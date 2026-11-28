@@ -6,6 +6,8 @@ from typing import Any, Mapping
 
 from pypdf import PdfReader
 
+from nico.comprehensive_printed_toc_links_v1 import mark_printed_toc_row
+
 VERSION = "nico.comprehensive_pdf_layout_polish.v1"
 _MARKER = "__nico_comprehensive_pdf_layout_polish_v1__"
 
@@ -101,6 +103,7 @@ def _render_polished_toc_pdf(
             pdf.drawString(54, y, title)
             pdf.setFont("Helvetica-Bold", _TOC_FONT_SIZE)
             pdf.drawRightString(558, y, str(final_page_number))
+            mark_printed_toc_row(pdf, y=y, font_size=_TOC_FONT_SIZE, target_page_number=final_page_number)
             y -= _TOC_ROW_PITCH
 
         pdf.setFont("Helvetica", 7)

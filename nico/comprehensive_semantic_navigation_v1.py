@@ -5,6 +5,7 @@ import math
 import re
 from typing import Any, Mapping
 
+from nico.comprehensive_printed_toc_links_v1 import bind_printed_toc_links, mark_printed_toc_row
 from nico.comprehensive_report_semantic_manifest_v1 import CANONICAL_TOC_SECTIONS
 from nico.report_pdf_text import extract_pdf_page_texts
 from nico.report_delivery_timing_v1 import report_delivery_phase
@@ -465,6 +466,7 @@ def _toc_pdf(
             pdf.drawString(54, y, title)
             pdf.setFont("Helvetica-Bold", 7.7)
             pdf.drawRightString(558, y, str(final_page_number))
+            mark_printed_toc_row(pdf, y=y, font_size=7.7, target_page_number=final_page_number)
             y -= 15.8
 
         pdf.setFont("Helvetica", 7)
@@ -642,6 +644,12 @@ def semantic_renumber_and_outline(pdf_bytes: bytes, *, owned_toc_only: bool = Fa
             )
         ).pages[0]
         page.merge_page(overlay, over=True)
+
+    bind_printed_toc_links(
+        writer, toc_page_count=toc_page_count,
+        target_page_numbers=(_final_page_index(int(record["source_page_index"]), toc_page_count) + 1
+                             for record in records),
+    )
 
     for toc_index in range(toc_page_count):
         try:

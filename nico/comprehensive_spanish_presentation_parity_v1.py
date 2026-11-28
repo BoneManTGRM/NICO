@@ -8,6 +8,8 @@ from copy import deepcopy
 from functools import lru_cache, wraps
 from typing import Any, Mapping
 
+from nico.comprehensive_printed_toc_links_v1 import bind_printed_toc_links, mark_printed_toc_row
+
 VERSION = "nico.comprehensive-spanish-presentation-parity.v1"
 _MARKER = "__nico_comprehensive_spanish_presentation_parity_v1__"
 
@@ -416,6 +418,7 @@ def _toc_page_spanish(nav: Any, entries: list[tuple[str, int]], total_pages: int
             pdf.drawString(54, y, fitted)
             pdf.setFont("Helvetica-Bold", 8.2)
             pdf.drawRightString(558, y, str(page_number))
+            mark_printed_toc_row(pdf, y=y, font_size=8.2, target_page_number=page_number)
             y -= 18
         pdf.setFont("Helvetica", 7)
         pdf.setFillColorRGB(0.39, 0.45, 0.55)
@@ -511,6 +514,10 @@ def _renumber_spanish(nav: Any, pdf: bytes) -> bytes:
             nav._rewrite_local_page_labels(page, writer)
         overlay = PdfReader(io.BytesIO(_page_overlay_spanish(index, total))).pages[0]
         page.merge_page(overlay, over=True)
+    bind_printed_toc_links(
+        writer, toc_page_count=toc_count,
+        target_page_numbers=(number for _, number in toc_entries),
+    )
     try:
         writer.add_outline_item("Índice", 1)
     except Exception:

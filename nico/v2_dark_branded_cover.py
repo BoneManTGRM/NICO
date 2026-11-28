@@ -67,6 +67,28 @@ def _executive_posture(canonical: Mapping[str, Any], technical: str, adjusted: s
     )
 
 
+def _scored_control_count(assessment: Mapping[str, Any]) -> tuple[int, int] | None:
+    sections = assessment.get("sections")
+    if not isinstance(sections, list) or not sections:
+        return None
+    ids: set[str] = set()
+    scored = 0
+    for section in sections:
+        if not isinstance(section, Mapping):
+            return None
+        control = section.get("id")
+        if not isinstance(control, str) or not control.strip() or control in ids:
+            return None
+        ids.add(control)
+        value = section.get("presented_score", section.get("score"))
+        if value is None:
+            continue
+        if type(value) not in (int, float) or not 0 <= value <= 100:
+            return None
+        scored += 1
+    return scored, len(ids)
+
+
 def _fit_line(value: str, font: str, size: float, width: float) -> str:
     """Abbreviate a display-only field using the same metrics used to draw it."""
     from reportlab.pdfbase.pdfmetrics import stringWidth
@@ -225,6 +247,17 @@ def _cover(canonical: Mapping[str, Any], *, spanish: bool) -> bytes:
         pdf.setFillColor(white)
         pdf.setFont("Helvetica", 8)
         pdf.drawString(left + 34, cy, _fit_line(title, "Helvetica", 8, width - 84 - 34 - 13))
+
+    scope_count = _scored_control_count(assessment)
+    if scope_count is not None:
+        scored, total = scope_count
+        pdf.setFillColor(muted)
+        pdf.setFont("Helvetica-Bold", 8.2)
+        pdf.drawString(
+            left, 100,
+            f"Controles técnicos puntuados: {scored} de {total}" if spanish
+            else f"Scored technical controls: {scored} of {total}",
+        )
 
     boundary = ES_BOUNDARY if spanish else EN_BOUNDARY
     pdf.setFillColor(colors.HexColor("#f0a23a"))

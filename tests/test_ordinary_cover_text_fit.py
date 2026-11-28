@@ -1,7 +1,7 @@
 from io import BytesIO
 import unittest
 
-from nico.v2_dark_branded_cover import _cover, _fit_line
+from nico.v2_dark_branded_cover import _cover, _fit_line, _scored_control_count
 from pypdf import PdfReader
 from reportlab.pdfbase.pdfmetrics import stringWidth
 
@@ -45,3 +45,16 @@ class CoverTextFitTests(unittest.TestCase):
                 self.assertEqual(positions[technical][0], positions["97/100"][0])
                 self.assertEqual(positions[adjusted][0], positions["91/100"][0])
         self.assertEqual(canonical["identity"]["repository"], repo)
+
+    def test_counts_only_valid_distinct_controls_and_labels_both_languages(self):
+        controls = [{"id": f"c{i}", "score": score}
+                    for i, score in enumerate((0, 96, 96, 96, 100, None, None))]
+        assessment = {"sections": controls, "technical_score": 97,
+                      "evidence_adjusted_score": 91}
+        self.assertEqual(_scored_control_count(assessment), (5, 7))
+        for spanish, label in ((False, "Scored technical controls: 5 of 7"),
+                               (True, "Controles técnicos puntuados: 5 de 7")):
+            page = PdfReader(BytesIO(_cover({"assessment": assessment}, spanish=spanish))).pages[0]
+            self.assertIn(label, page.extract_text())
+        self.assertIsNone(_scored_control_count({"sections": controls + [controls[0]]}))
+        self.assertIsNone(_scored_control_count({"sections": [{"id": "x", "score": True}]}))
