@@ -1,0 +1,92 @@
+"""Dormant store for one read of a sign-in prefill, not an authorization record."""
+from contextlib import closing, contextmanager
+from hashlib import sha256
+from math import isfinite
+
+from .oauth_state import TOKEN
+from .pending_intake import PendingIntake, decode_pending, encode_pending
+
+PREFILL_TTL_SECONDS = 120
+_TABLE = "nico_self_serve_requester_prefill"
+_SCHEMA = f"""CREATE TABLE {_TABLE} (
+    session_hash {{binary}} NOT NULL PRIMARY KEY,
+    actor_id BIGINT NOT NULL,
+    expires_at DOUBLE PRECISION NOT NULL,
+    intake_json TEXT NOT NULL
+)"""
+SQLITE_SCHEMA = _SCHEMA.format(binary="BLOB")
+POSTGRES_SCHEMA = _SCHEMA.format(binary="BYTEA")
+
+
+def _identity(actor_id, session):
+    # Both inputs come from trusted session middleware, never a form or query.
+    if (type(actor_id) is not int or not 0 < actor_id < 2**63
+            or type(session) is not str or TOKEN.fullmatch(session) is None):
+        return None
+    return sha256(b"nico requester prefill\0" + session.encode("ascii")).digest()
+
+
+class SqlRequesterPrefill:
+    """Bind the prefill to a verified actor and a fresh app-owned browser session."""
+
+    def __init__(self, connect, *, dialect, clock):
+        if dialect not in ("sqlite", "postgres"):
+            raise ValueError("unsupported prefill storage")
+        self._connect, self._clock = connect, clock
+        self._p = "?" if dialect == "sqlite" else "%s"
+
+    def _now(self):
+        value = self._clock()
+        if type(value) not in (int, float) or not isfinite(value) or not 0 <= value < 2**52:
+            raise ValueError("invalid trusted time")
+        return value
+
+    @contextmanager
+    def _transaction(self):
+        with closing(self._connect()) as conn:
+            if (getattr(conn, "autocommit", False) is True
+                    or self._p == "?" and conn.isolation_level is None):
+                raise ValueError("prefill storage requires transactions")
+            try:
+                with closing(conn.cursor()) as cursor:
+                    yield cursor
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+    def stage(self, *, actor_id: int, trusted_session: str, intake: PendingIntake) -> None:
+        session_hash = _identity(actor_id, trusted_session)
+        if session_hash is None or type(intake) is not PendingIntake:
+            raise ValueError("invalid verified prefill")
+        fields = (session_hash, actor_id, self._now() + PREFILL_TTL_SECONDS, encode_pending(intake))
+        values = ", ".join((self._p,) * len(fields))
+        with self._transaction() as cursor:
+            cursor.execute(
+                f"INSERT INTO {_TABLE} (session_hash, actor_id, expires_at, intake_json) VALUES ({values})",
+                fields,
+            )
+
+    def consume(self, *, actor_id: int, trusted_session: str) -> PendingIntake | None:
+        session_hash = _identity(actor_id, trusted_session)
+        if session_hash is None:
+            return None
+        p = self._p
+        with self._transaction() as cursor:
+            cursor.execute(
+                f"DELETE FROM {_TABLE} WHERE session_hash = {p} AND actor_id = {p} "
+                f"AND expires_at > {p} RETURNING intake_json",
+                (session_hash, actor_id, self._now()),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                return None
+            try:
+                return decode_pending(row[0])
+            except ValueError:
+                return None
+
+    def prune_expired(self) -> int:
+        with self._transaction() as cursor:
+            cursor.execute(f"DELETE FROM {_TABLE} WHERE expires_at <= {self._p}", (self._now(),))
+            return cursor.rowcount

@@ -13,6 +13,7 @@ from nico.self_serve_candidate.oauth_state import GithubAppFlow
 from nico.self_serve_candidate.oauth_state_store import SQLITE_SCHEMA, SqlOAuthStateStore
 from nico.self_serve_candidate.prefill_http import PrefillDependencies, requester_prefill_router
 from nico.self_serve_candidate.provider_download import VerifiedSession
+from nico.self_serve_candidate.prefill_store import SQLITE_SCHEMA as PREFILL_SCHEMA, SqlRequesterPrefill
 
 
 ORIGIN = "https://app.example"
@@ -29,6 +30,9 @@ class PrefillHTTP(unittest.TestCase):
         path = Path(temporary.name) / "pending.db"
         with sqlite3.connect(path) as conn:
             conn.execute(SQLITE_SCHEMA)
+            conn.execute(PREFILL_SCHEMA)
+        self.prefill_store = SqlRequesterPrefill(lambda: sqlite3.connect(path),
+                                                 dialect="sqlite", clock=lambda: 100)
         flow = GithubAppFlow(SqlOAuthStateStore(lambda: sqlite3.connect(path), dialect="sqlite"),
                              configured_redirect=ORIGIN + RETURN, clock=lambda: 100)
         self.terms = "review-v1"
@@ -147,19 +151,23 @@ class PrefillHTTP(unittest.TestCase):
     def test_exact_prefill_is_private_one_use_and_checks_current_terms(self):
         path = "/requester/self-serve/prefill"
         calls = []
-        pending = {}
+        session = "c" * 43
 
         def handoff(result):
             # Synthetic only. A real broker owns authenticated identity, storage,
             # rotation, expiry and atomic consume as specified by the dependency.
-            pending["fixture-session"] = result.intake
+            self.prefill_store.stage(actor_id=result.session.actor_id, trusted_session=session,
+                                     intake=result.intake)
             response = RedirectResponse(result.intake.assessment_path, status_code=303)
-            response.set_cookie("__Host-example", "fixture-session", secure=True, httponly=True)
+            response.set_cookie("__Host-example", session, secure=True, httponly=True)
             return response
 
         def consume(request):
             calls.append(1)
-            return pending.pop(request.cookies.get("__Host-example"), None)
+            # Synthetic verified-session middleware. No GitHub token goes to the browser.
+            if request.cookies.get("__Host-example") != session:
+                return None
+            return self.prefill_store.consume(actor_id=13, trusted_session=session)
 
         self.deps = replace(self.deps, handoff=handoff, consume_prefill=consume)
         self.install()
