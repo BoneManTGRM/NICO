@@ -492,6 +492,18 @@ export default function AssessmentWorkspace({locale = "en"}: {locale?: Locale}) 
     return {reviewStatus, clientReadyStatus, internalReviewHref, preflightIssue, runIssue, showStatePanel, scannerReviewNotice};
   }
 
+  function deriveReadbackView(stageId: string) {
+    const internalReview = internalReviewStateFor(result);
+    const packagePresentation = assessmentPackagePresentation(result, phase, stageId, internalReview.approvalCompleted);
+    const artifact = deriveArtifactView(packagePresentation, internalReview.approvalCompleted);
+    return {
+      ...artifact,
+      ...deriveReviewView(artifact.reportReady, internalReview, packagePresentation),
+      internalReview,
+      packagePresentation,
+    };
+  }
+
   function deriveCopyView() {
     const stageHistoryLabel = locale === "es-MX"
       ? `Ver historial de etapas automatizadas (${progressItems.length})`
@@ -505,10 +517,7 @@ export default function AssessmentWorkspace({locale = "en"}: {locale?: Locale}) 
 
   const {stageId, percent, evidenceCompletion, coverageLabel} = deriveProgressView();
   const {technicalValue, adjustedValue, technicalLabel, adjustedLabel, maturityStatus} = deriveScoreView();
-  const internalReview = internalReviewStateFor(result);
-  const packagePresentation = assessmentPackagePresentation(result, phase, stageId, internalReview.approvalCompleted);
-  const {immutableCommit, scannerStatus, markdownAvailable, pdfAvailable, reportReady, reportStatus} = deriveArtifactView(packagePresentation, internalReview.approvalCompleted);
-  const {reviewStatus, clientReadyStatus, internalReviewHref, preflightIssue, runIssue, showStatePanel, scannerReviewNotice} = deriveReviewView(reportReady, internalReview, packagePresentation);
+  const {immutableCommit, scannerStatus, markdownAvailable, pdfAvailable, reportReady, reportStatus, internalReview, packagePresentation, reviewStatus, clientReadyStatus, internalReviewHref, preflightIssue, runIssue, showStatePanel, scannerReviewNotice} = deriveReadbackView(stageId);
   const {stageHistoryLabel, artifactStatus, terminalView} = deriveCopyView();
   const executivePresentation = localizedExecutivePresentation(assessment?.executive_summary, copy, locale);
   const {acceptedPdfIdentity, acceptedPdfSha256, exactApprovedPdfAvailable, approvedLocaleMismatch} = acceptedPdfView(result, internalReview.approvalCompleted, pdfAvailable, requestedReportLanguage);

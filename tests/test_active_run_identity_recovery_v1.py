@@ -60,7 +60,18 @@ def test_page_resume_cannot_cancel_the_existing_exact_run_loop() -> None:
 
     assert 'window.addEventListener("pageshow", restorePage)' in HOOK
     assert 'window.addEventListener("online", restorePage)' in HOOK
-    assert "const restorePage = () => restoreAfterPageResume();" in HOOK
+    assert 'if (document.visibilityState === "visible") restoreAfterPageResume();' in restore
+    assert 'document.addEventListener("visibilitychange", restorePage)' in HOOK
+    assert 'window.addEventListener("focus", restorePage)' in HOOK
+    assert 'document.removeEventListener("visibilitychange", restorePage)' in HOOK
+    assert 'window.removeEventListener("focus", restorePage)' in HOOK
+    assert "void refreshVisibleRun(persisted);" in restore
+    assert restore.index("visibleRunId && visibleRunId !== persisted.runId") < restore.index("void refreshVisibleRun(persisted);")
+    foreground = HOOK.split("async function refreshVisibleRun", 1)[1].split("async function continueRun", 1)[0]
+    assert "const snapshot = await recoverRun(runId," in foreground
+    assert "exactRunId(latestResult.current) !== runId" in foreground
+    assert foreground.index("token !== sequence.current || selectedRunId() !== runId") < foreground.index("publishResult(snapshot)")
+    assert foreground.index("if (!stable) return;") < foreground.index("sequence.current += 1")
     assert "const restoreHistory = () => restoreAfterPageResume(true);" in HOOK
     assert 'window.addEventListener("popstate", restoreHistory)' in HOOK
     assert 'window.removeEventListener("pageshow", restorePage)' in HOOK

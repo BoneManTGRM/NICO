@@ -541,6 +541,16 @@ export function useAssessmentRun(locale: Locale): AssessmentRunController {
     }
   }
 
+  function finishTerminalRun(stable: Phase): void {
+    clearPersistedRun(true);
+    setPhase(stable);
+    setStarted(null);
+    setMessage(
+      stable === "complete" ? copy.comprehensiveComplete
+        : stable === "review_required" ? copy.comprehensiveReview : copy.stopped,
+    );
+  }
+
   async function refreshVisibleRun(persisted: PersistedRun): Promise<void> {
     const runId = persisted.runId;
     const token = sequence.current;
@@ -569,15 +579,9 @@ export function useAssessmentRun(locale: Locale): AssessmentRunController {
       // Invalidate the old polling loop before it can write another continuation
       // response or "in progress" message over this exact authoritative result.
       sequence.current += 1;
-      clearPersistedRun(true);
-      setPhase(stable);
-      setStarted(null);
       setError("");
       setIssue(null);
-      setMessage(
-        stable === "complete" ? copy.comprehensiveComplete
-          : stable === "review_required" ? copy.comprehensiveReview : copy.stopped,
-      );
+      finishTerminalRun(stable);
     } finally {
       if (foregroundRefresh.current === request) foregroundRefresh.current = null;
     }
@@ -626,14 +630,8 @@ export function useAssessmentRun(locale: Locale): AssessmentRunController {
         hydrateEngagementMetadata(current);
         const stable = terminal(service, current);
         if (stable) {
-          clearPersistedRun(true);
-          setPhase(stable);
           setAttempt(Math.min(count, MAX_POLL_ATTEMPTS));
-          setStarted(null);
-          setMessage(
-            stable === "complete" ? copy.comprehensiveComplete
-            : stable === "review_required" ? copy.comprehensiveReview : copy.stopped,
-          );
+          finishTerminalRun(stable);
           return;
         }
         if (count > MAX_POLL_ATTEMPTS) break;
@@ -820,13 +818,7 @@ export function useAssessmentRun(locale: Locale): AssessmentRunController {
       publishResult(recovered);
       const stable = terminal(service, recovered);
       if (stable) {
-        clearPersistedRun(true);
-        setPhase(stable);
-        setStarted(null);
-        setMessage(
-          stable === "complete" ? copy.comprehensiveComplete
-            : stable === "review_required" ? copy.comprehensiveReview : copy.stopped,
-        );
+        finishTerminalRun(stable);
         return;
       }
       await continueRun(recovered, scope, token, persisted.startedAt);

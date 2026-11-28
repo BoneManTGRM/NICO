@@ -171,8 +171,12 @@ for (const locale of ['en', 'es-MX']) {
       assert.match(text(tree), locale === 'en' ? /Internal approval required/ : /Requiere aprobación interna/);
       const waiting = nodes(workspace({locale, scanner: 'running', compactMobile})).find(n => n.type === 'article' && text(n).startsWith(copy.report + ' '));
       assert.ok(text(waiting).includes(copy.awaitingScanner));
-      const complete = nodes(workspace({locale, running: false, report: true, compactMobile})).find(n => n.type === 'article' && text(n).startsWith(copy.report + ' '));
-      assert.ok(text(complete).includes(copy.phases.complete));
+      const draft = workspace({locale, running: false, report: true, compactMobile});
+      const draftCard = nodes(draft).find(n => n.type === 'article' && text(n).startsWith(copy.report + ' '));
+      assert.equal(text(draftCard), copy.report + ' ' + copy.reviewDraftReady);
+      assert.ok(text(draft).includes(copy.clientReadyNo), 'a readable draft does not authorize delivery');
+      assert.ok(nodes(draft).some(n => n.props?.['data-assessment-pdf-kind'] === 'localized-draft-pending-approval'));
+      assert.ok(!nodes(draft).some(n => n.props?.['data-assessment-pdf-kind'] === 'accepted-edition'));
     });
   }
 }

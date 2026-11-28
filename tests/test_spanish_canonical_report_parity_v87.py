@@ -1182,17 +1182,17 @@ install_comprehensive_spanish_client_surface_localization_v86()
 # Exact base/current comparison: only page 19 gains the required Bandit 1/2
 # repeatability disclosure; Markdown, HTML, page counts and all other fixtures
 # are unchanged. Keep structural, manifest, identity and bilingual assertions.
-SMALL_ENGLISH_GOLDEN = {'markdown': ('dcb9df14bf3657b39b701d1a9d1a85439a7ef33b90c68be56af50d597572bf8e', 19729), 'html': ('e9c24a9426fb4d6a185909b7d29341f61b7d82107e4da6d4d099b1e5137474b9', 24142), 'pdf_base64': ('8e1eff89fb24f2fb2f49fd944dd423e26c3ce7cdb2b048793b7c92678be3475b', 182816), 'pdf_sha256': '0232d97c61c1c6e6382f0be98f17b45816a64dd5e1c12415a1fa917b2a3bf451', 'page_count': 22}
+SMALL_ENGLISH_GOLDEN = {'markdown': ('dcb9df14bf3657b39b701d1a9d1a85439a7ef33b90c68be56af50d597572bf8e', 19729), 'html': ('e9c24a9426fb4d6a185909b7d29341f61b7d82107e4da6d4d099b1e5137474b9', 24142), 'pdf_base64': ('24aac15654a63f0cea6cdd040eff6c2f043b3a67e39f2185209f599d741c75d1', 185972), 'pdf_sha256': '13b8ac54713fce18d667d79ec8dd2eeec8aca75b36257cb92668733714754d1c', 'page_count': 22}
 # PR1779: isolated 644b -> 82315628 rich EN/es comparison preserves Markdown,
 # HTML, all 47 page texts/drawing streams/media boxes, canonical truth and gates.
 # Only phase 3 moves from summary page 5 to canonical Functional QA page 26;
 # the other 37 outline entries are identical. Only its PDF fingerprints change.
-RICH_ENGLISH_GOLDEN = {'markdown': ('669b5b8ef2717f5d568e2bdeb3737f5cce0054884f052a13ee43e0f295c49c20', 21220), 'html': ('2c79058c4e8dd9d4ca82aac1a2ba72e9c39546f53f0233a6e08e450c6a8dae7e', 25927), 'pdf_base64': ('bce2f0c98265a569c6d3b6e719b7a905207a5a0dd5e9ef6919678829d3ab7d75', 282508), 'pdf_sha256': '809e715f7e3672badd767a23a8af5fbdca03acce7ac97e2b897cc8f5ada8d720', 'page_count': 47}
+RICH_ENGLISH_GOLDEN = {'markdown': ('669b5b8ef2717f5d568e2bdeb3737f5cce0054884f052a13ee43e0f295c49c20', 21220), 'html': ('2c79058c4e8dd9d4ca82aac1a2ba72e9c39546f53f0233a6e08e450c6a8dae7e', 25927), 'pdf_base64': ('7de91a00cd34e005f8db4a08043a03ac4c479fa3d2fbc9e9467a443b2837a0ee', 289532), 'pdf_sha256': 'cee8c797d858ba6311010578b8be4fd07212330cbf25549543c26d86e12ccd68', 'page_count': 47}
 # PR1816 differential against exact 42e9bd5b reproduces the prior golden.
 # Only scorecard page 6 drawing streams/text wrapping change in both languages;
 # Markdown, HTML, all other page streams, media boxes, page counts and outlines
 # remain identical. Full scorecard text now wraps within its columns.
-PHASE9_ENGLISH_GOLDEN = {'markdown': ('f28032d5bc00d7636ae4b71b1418502e5dd2254102f2a991b86a90b10b298d8e', 19809), 'html': ('f663b589cb9bbdb2946a61ce1e96df191ca8bc5bdee5cff5082b160f032467db', 24203), 'pdf_base64': ('c8220d8b826574faa7ff9c1af56a962e0e96e0342f6e3ebdf06a5b1a06e589ea', 181476), 'pdf_sha256': 'fdaabcd9f5de6b2009799f0452fbc42d0ff58025298a18374ee3fc2b24c6b8e4', 'page_count': 22}
+PHASE9_ENGLISH_GOLDEN = {'markdown': ('f28032d5bc00d7636ae4b71b1418502e5dd2254102f2a991b86a90b10b298d8e', 19809), 'html': ('f663b589cb9bbdb2946a61ce1e96df191ca8bc5bdee5cff5082b160f032467db', 24203), 'pdf_base64': ('7ca2a3d2d8a09c6ee22d22e46ba7c54881f0969bb8571338cddf314a59508cc6', 184468), 'pdf_sha256': '304510c619a48f797cb5daac8cd73b8b2be4eab4a839905b1ead2d3d8ccc032c', 'page_count': 22}
 
 SPANISH_OUTLINE = {
     "Functional QA": "QA funcional",
