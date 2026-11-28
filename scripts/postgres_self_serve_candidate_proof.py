@@ -12,6 +12,7 @@ from uuid import uuid4
 FIXTURE = "postgresql://nico:nico@127.0.0.1:5432/nico"
 RUN = "comprun_" + "1" * 32
 from nico.self_serve_candidate import bilingual_seal, oauth_state, oauth_state_store, sealed_readback, run_identity, pending_intake
+from nico.self_serve_candidate import prefill_store
 
 
 def pin_sources():
@@ -19,7 +20,7 @@ def pin_sources():
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, timeout=5).decode().strip()
     if os.environ.get("GITHUB_ACTIONS") == "true" and revision != os.environ.get("GITHUB_SHA"):
         raise RuntimeError("candidate_checkout_revision_mismatch")
-    for module in (bilingual_seal, oauth_state, oauth_state_store, sealed_readback, run_identity):
+    for module in (bilingual_seal, oauth_state, oauth_state_store, sealed_readback, run_identity, pending_intake, prefill_store):
         path = Path(module.__file__).resolve()
         relative = path.relative_to(root).as_posix()
         original = subprocess.check_output(["git", "show", f"HEAD:{relative}"], cwd=root, timeout=5)
@@ -95,6 +96,40 @@ class Proof(unittest.TestCase):
             self.assertEqual(len(winners), 1)
             self.assertEqual(winners[0].intake, draft)
         self.assertIsNone(consume(flow(lambda: 103), actor))
+
+
+    def test_prefill_single_read_and_expired_cleanup(self):
+        with connect(self.schema) as conn:
+            conn.execute(prefill_store.POSTGRES_SCHEMA)
+
+        def store(now):
+            return prefill_store.SqlRequesterPrefill(
+                lambda: connect(self.schema), dialect="postgres", clock=lambda: now,
+            )
+
+        intake = pending_intake.PendingIntake("Example/Project", "María Núñez", True, "ordinary-v1", "es-MX")
+        session = "c" * 43
+        abandoned = "d" * 43
+        store(100).stage(actor_id=11, trusted_session=session, intake=intake)
+        store(100).stage(actor_id=11, trusted_session=abandoned, intake=intake)
+        self.assertIsNone(store(101).consume(actor_id=12, trusted_session=session))
+        self.assertIsNone(store(101).consume(actor_id=11, trusted_session="e" * 43))
+
+        barrier = Barrier(2)
+        def compete(_):
+            barrier.wait(timeout=5)
+            return store(102).consume(actor_id=11, trusted_session=session)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(compete, range(2)))
+        self.assertEqual(results.count(intake), 1)
+        self.assertEqual(results.count(None), 1)
+        self.assertIsNone(store(103).consume(actor_id=11, trusted_session=session))
+
+        cleanup = store(100 + prefill_store.PREFILL_TTL_SECONDS)
+        self.assertIsNone(cleanup.consume(actor_id=11, trusted_session=abandoned))
+        self.assertEqual(cleanup.prune_expired(), 1)
+        self.assertEqual(cleanup.prune_expired(), 0)
 
 
 if __name__ == "__main__":
