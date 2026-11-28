@@ -37,7 +37,7 @@ class PendingIntake:
 
     @property
     def assessment_path(self) -> str:
-        return "/es/assessment" if self.locale == "es-MX" else "/assessment"
+        return "/es/requester/assessment" if self.locale == "es-MX" else "/requester/assessment"
 
     def with_current_terms(self, current_terms: str) -> "PendingIntake":
         """Keep the fields, but never carry consent onto different terms."""

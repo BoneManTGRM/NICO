@@ -77,7 +77,7 @@ class PrefillHTTP(unittest.TestCase):
         params = {"state": state, "code": "fixture"}
         self.assertEqual(wrong.get(RETURN, params=params).status_code, 403)
         r = self.client.get(RETURN, params=params)
-        self.assertEqual((r.status_code, r.headers["location"]), (303, "/assessment"))
+        self.assertEqual((r.status_code, r.headers["location"]), (303, "/requester/assessment"))
         self.assertIn("no-store", r.headers["cache-control"])
         self.assertEqual(r.headers["referrer-policy"], "no-referrer")
         self.assertIn("Max-Age=0", r.headers["set-cookie"])
@@ -105,7 +105,7 @@ class PrefillHTTP(unittest.TestCase):
         state = self.start({**FORM, "locale": "es-MX"})
         self.terms = "review-v2"
         r = self.client.get(RETURN, params={"state": state, "code": "fixture", "locale": "en"})
-        self.assertEqual((r.status_code, r.headers["location"]), (303, "/es/assessment"))
+        self.assertEqual((r.status_code, r.headers["location"]), (303, "/es/requester/assessment"))
         restored = self.handoffs[0].intake
         self.assertEqual(restored.repository, FORM["repository"])
         self.assertEqual(restored.full_name, FORM["full_name"])
@@ -113,7 +113,7 @@ class PrefillHTTP(unittest.TestCase):
 
     def test_locale_cannot_supply_an_arbitrary_return_path(self):
         self.install()
-        for locale in ("fr", "/es/assessment", "//other.example", None):
+        for locale in ("fr", "/es/requester/assessment", "//other.example", None):
             with self.subTest(locale=locale):
                 r = self.client.post(START, headers={"Origin": ORIGIN},
                                      json={**FORM, "locale": locale})
@@ -168,7 +168,7 @@ class PrefillHTTP(unittest.TestCase):
                                                           store=self.prefill_store))
         state = self.start({**FORM, "locale": "es-MX"})
         callback = self.client.get(RETURN, params={"state": state, "code": "fixture"})
-        self.assertEqual(callback.headers["location"], "/es/assessment")
+        self.assertEqual(callback.headers["location"], "/es/requester/assessment")
         self.assertNotIn("synthetic-session", str(callback.headers))
         self.assertNotIn("María", str(callback.headers))
         self.terms = "review-v2"
@@ -236,7 +236,7 @@ class PrefillHTTP(unittest.TestCase):
         response = self.client.get(RETURN, params={
             "state": self.start({**FORM, "locale": "es-MX"}), "code": "fixture",
         })
-        self.assertEqual((response.status_code, response.headers["location"]), (303, "/es/assessment"))
+        self.assertEqual((response.status_code, response.headers["location"]), (303, "/es/requester/assessment"))
         cookie = next(v for v in response.headers.get_list("set-cookie") if "requester_prefill" in v)
         self.assertNotIn("synthetic-session", cookie)
         self.assertNotIn("María", cookie)

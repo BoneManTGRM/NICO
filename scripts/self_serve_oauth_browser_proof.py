@@ -130,7 +130,7 @@ def prove(browser):
                     return 303, {"Set-Cookie": clear_binding_cookie(),
                                  "Location": result.intake.assessment_path}, ""
                 return 200, {}, "denied"
-            if addr.path == "/es/assessment":
+            if addr.path == "/es/requester/assessment":
                 return 200, {}, '<h1 lang="es-MX">Evaluación</h1>'
             return 404, {}, "Not found"
 
@@ -172,7 +172,7 @@ def prove(browser):
         stranger.locator("#return").click(timeout=8000)
         tab_a.locator("#return").click(timeout=8000)
         tab_b.locator("#return").click(timeout=8000)
-        tab_b.wait_for_url(app + "/es/assessment", timeout=8000)
+        tab_b.wait_for_url(app + "/es/requester/assessment", timeout=8000)
         assert tab_b.get_by_role("heading", name="Evaluación").is_visible()
         tab_b.goto(redirects["b"], timeout=8000)
         tab_b.locator("#return").click(timeout=8000)

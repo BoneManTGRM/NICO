@@ -99,7 +99,7 @@ class PendingIntakeRoundTrip(unittest.TestCase):
     def test_existing_four_field_state_returns_to_english(self):
         draft = decode_pending('["Example/Project","Name Here",true,"ordinary-v1"]')
         self.assertEqual(draft.locale, "en")
-        self.assertEqual(draft.assessment_path, "/assessment")
+        self.assertEqual(draft.assessment_path, "/requester/assessment")
 
     def test_locale_is_bounded_in_persisted_state(self):
         with self.assertRaises(ValueError):
