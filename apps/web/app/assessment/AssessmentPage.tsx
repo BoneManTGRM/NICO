@@ -1,3 +1,4 @@
+import RequesterSignInForm from "./RequesterSignInForm";
 import AssessmentWorkspace from "./AssessmentWorkspace";
 import AssessmentRuntimeTruthRepair from "./AssessmentRuntimeTruthRepair";
 import AssessmentMetricDisplayV44 from "./AssessmentMetricDisplayV44";
@@ -19,7 +20,11 @@ function releaseSha(): string {
   ).trim();
 }
 
-export default function AssessmentPage({locale = "en-US"}: {locale?: CanonicalLocale}) {
+export default function AssessmentPage({locale = "en-US", requesterTerms}: {
+  locale?: CanonicalLocale;
+  // Supplied only by the trusted requester route composition when ready.
+  requesterTerms?: string;
+}) {
   const exactReleaseSha = releaseSha();
   const presentationLocale: Locale = locale === "es-MX" ? "es-MX" : "en";
   return <>
@@ -29,6 +34,11 @@ export default function AssessmentPage({locale = "en-US"}: {locale?: CanonicalLo
     <AssessmentMetricDisplayV44 />
     <AssessmentProviderParityBridge locale={presentationLocale} />
     <AssessmentIntakeDomSnapshotBridge />
+    {requesterTerms ? <RequesterSignInForm
+      key={`${presentationLocale}:${requesterTerms}`}
+      locale={presentationLocale}
+      terms={requesterTerms}
+    /> : null}
     <AssessmentWorkspace locale={presentationLocale} />
     <AssessmentHydrationContract
       locale={presentationLocale}
