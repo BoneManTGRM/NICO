@@ -3169,6 +3169,16 @@ def _translate_presentation(value: Any) -> str:
         text,
     )
     text = re.sub(
+        r"(\d+) of (\d+) required analyzers have completed execution evidence\. Applicability established: (\d+); applicability unproven: (\d+); not applicable: (\d+)\.",
+        lambda match: f"Se acreditaron {match[1]} de {match[2]} analizadores requeridos con evidencia de ejecución. Aplicabilidad establecida: {match[3]}; aplicabilidad no comprobada: {match[4]}; no aplicables: {match[5]}.",
+        text,
+    )
+    text = re.sub(
+        r"Completed execution provenance: (\d+) from this assessment; (\d+) from retained authenticated CI; (\d+) unspecified\.",
+        lambda match: f"Origen de las ejecuciones acreditadas: {match[1]} de esta evaluación; {match[2]} de CI autenticada anterior; {match[3]} de origen no especificado.",
+        text,
+    )
+    text = re.sub(
         r"(\d+) of (\d+) required scanner executions completed\. Applicability established: (\d+); applicability unproven: (\d+); not applicable: (\d+)\.",
         lambda match: f"Se completaron {match[1]} de {match[2]} ejecuciones requeridas de analizadores. Aplicabilidad establecida: {match[3]}; aplicabilidad no comprobada: {match[4]}; no aplicables: {match[5]}.",
         text,

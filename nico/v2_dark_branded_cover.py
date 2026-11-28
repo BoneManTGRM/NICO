@@ -67,6 +67,25 @@ def _executive_posture(canonical: Mapping[str, Any], technical: str, adjusted: s
     )
 
 
+def _fit_line(value: str, font: str, size: float, width: float) -> str:
+    """Abbreviate a display-only field using the same metrics used to draw it."""
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+
+    if stringWidth(value, font, size) <= width:
+        return value
+    marker = "..."
+    if stringWidth(marker, font, size) > width:
+        return ""
+    lo, hi = 0, len(value)
+    while lo < hi:
+        middle = (lo + hi + 1) // 2
+        if stringWidth(value[:middle] + marker, font, size) <= width:
+            lo = middle
+        else:
+            hi = middle - 1
+    return value[:lo].rstrip() + marker
+
+
 def _cover(canonical: Mapping[str, Any], *, spanish: bool) -> bytes:
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import letter
@@ -154,7 +173,7 @@ def _cover(canonical: Mapping[str, Any], *, spanish: bool) -> bytes:
     pdf.drawString(left + 13, y_repo + 40, "ASSESSED REPOSITORY" if not spanish else "REPOSITORIO EVALUADO")
     pdf.setFillColor(white)
     pdf.setFont("Helvetica-Bold", 11)
-    pdf.drawString(left + 13, y_repo + 22, _text(identity.get("repository"))[:82])
+    pdf.drawString(left + 13, y_repo + 22, _fit_line(_text(identity.get("repository")), "Helvetica-Bold", 11, width - 110))
     pdf.setFillColor(muted)
     pdf.setFont("Helvetica", 6.2)
     pdf.drawString(left + 13, y_repo + 9, _text(identity.get("commit_sha")))
@@ -181,8 +200,9 @@ def _cover(canonical: Mapping[str, Any], *, spanish: bool) -> bytes:
         if stringWidth(candidate, "Helvetica", posture_size) <= max_width:
             line = candidate
         else:
-            lines.append(line)
-            line = word
+            if line:
+                lines.append(line)
+            line = _fit_line(word, "Helvetica", posture_size, max_width)
     if line:
         lines.append(line)
     for i, value in enumerate(lines[:8 if has_assurance else 5]):
@@ -204,7 +224,7 @@ def _cover(canonical: Mapping[str, Any], *, spanish: bool) -> bytes:
         pdf.drawCentredString(left + 18, cy + 1, str(index))
         pdf.setFillColor(white)
         pdf.setFont("Helvetica", 8)
-        pdf.drawString(left + 34, cy, title[:88])
+        pdf.drawString(left + 34, cy, _fit_line(title, "Helvetica", 8, width - 84 - 34 - 13))
 
     boundary = ES_BOUNDARY if spanish else EN_BOUNDARY
     pdf.setFillColor(colors.HexColor("#f0a23a"))
