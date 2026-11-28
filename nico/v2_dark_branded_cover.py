@@ -4,6 +4,8 @@ import base64
 import hashlib
 import io
 from copy import deepcopy
+from pathlib import Path
+from threading import Lock
 from typing import Any, Mapping
 
 from nico.comprehensive_client_ready_projection_v1 import (
@@ -12,7 +14,24 @@ from nico.comprehensive_client_ready_projection_v1 import (
     clean_finding_title,
 )
 
-VERSION = "nico.v2.dark-branded-cover.v3.4"
+VERSION = "nico.v2.dark-branded-cover.v3.5"
+_COVER_FONT_LOCK = Lock()
+
+
+def _portable_cover_fonts() -> tuple[str, str]:
+    """Embed the same bundled faces regardless of the rendering worker."""
+    import reportlab
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+
+    names = ("NicoCoverSans", "NicoCoverSansBold")
+    directory = Path(reportlab.__file__).resolve().parent / "fonts"
+    with _COVER_FONT_LOCK:
+        for name, filename in zip(names, ("Vera.ttf", "VeraBd.ttf")):
+            if name not in pdfmetrics.getRegisteredFontNames():
+                pdfmetrics.registerFont(TTFont(name, str(directory / filename)))
+    return names
+
 
 
 def _text(value: Any) -> str:
@@ -79,7 +98,8 @@ def _cover(canonical: Mapping[str, Any], *, spanish: bool) -> bytes:
     priorities = _priority_titles(canonical, spanish=spanish)
     width, height = letter
     buffer = io.BytesIO()
-    pdf = canvas.Canvas(buffer, pagesize=letter, invariant=1)
+    regular, bold = _portable_cover_fonts()
+    pdf = canvas.Canvas(buffer, pagesize=letter, initialFontName=regular, invariant=1)
 
     navy = colors.HexColor("#030817")
     panel = colors.HexColor("#0b1b34")
@@ -102,7 +122,7 @@ def _cover(canonical: Mapping[str, Any], *, spanish: bool) -> bytes:
 
     left = 42
     pdf.setFillColor(cyan)
-    pdf.setFont("Helvetica-Bold", 7.5)
+    pdf.setFont(bold, 7.5)
     pdf.drawString(
         left,
         height - 42,
@@ -111,10 +131,10 @@ def _cover(canonical: Mapping[str, Any], *, spanish: bool) -> bytes:
         else "NICO / EVIDENCE-BOUND ENGINEERING INTELLIGENCE",
     )
     pdf.setFillColor(white)
-    pdf.setFont("Helvetica-Bold", 25)
+    pdf.setFont(bold, 25)
     pdf.drawString(left, height - 88, "NICO COMPREHENSIVE")
     pdf.setFillColor(muted)
-    pdf.setFont("Helvetica", 11)
+    pdf.setFont(regular, 11)
     pdf.drawString(
         left,
         height - 108,
@@ -138,11 +158,11 @@ def _cover(canonical: Mapping[str, Any], *, spanish: bool) -> bytes:
         pdf.setStrokeColor(border)
         pdf.roundRect(x, y, card_w, 58, 8, fill=1, stroke=1)
         pdf.setFillColor(accent)
-        pdf.setFont("Helvetica-Bold", 6.2)
+        pdf.setFont(bold, 6.2)
         pdf.drawString(x + 10, y + 39, label)
         pdf.setFillColor(white)
-        value_size = min(15, (card_w - 20) * 15 / stringWidth(value, "Helvetica-Bold", 15))
-        pdf.setFont("Helvetica-Bold", value_size)
+        value_size = min(15, (card_w - 20) * 15 / stringWidth(value, bold, 15))
+        pdf.setFont(bold, value_size)
         pdf.drawString(x + 10, y + 15, value)
 
     y_repo = height - 255
@@ -150,18 +170,18 @@ def _cover(canonical: Mapping[str, Any], *, spanish: bool) -> bytes:
     pdf.setStrokeColor(border)
     pdf.roundRect(left, y_repo, width - 84, 60, 9, fill=1, stroke=1)
     pdf.setFillColor(cyan)
-    pdf.setFont("Helvetica-Bold", 6.5)
+    pdf.setFont(bold, 6.5)
     pdf.drawString(left + 13, y_repo + 40, "ASSESSED REPOSITORY" if not spanish else "REPOSITORIO EVALUADO")
     pdf.setFillColor(white)
-    pdf.setFont("Helvetica-Bold", 11)
+    pdf.setFont(bold, 11)
     pdf.drawString(left + 13, y_repo + 22, _text(identity.get("repository"))[:82])
     pdf.setFillColor(muted)
-    pdf.setFont("Helvetica", 6.2)
+    pdf.setFont(regular, 6.2)
     pdf.drawString(left + 13, y_repo + 9, _text(identity.get("commit_sha")))
     pdf.drawRightString(width - 55, y_repo + 9, _text(canonical.get("generated_at") or identity.get("generated_at")))
 
     pdf.setFillColor(white)
-    pdf.setFont("Helvetica-Bold", 15)
+    pdf.setFont(bold, 15)
     pdf.drawString(left, height - 285, "Postura ejecutiva" if spanish else "Executive posture")
     posture = _executive_posture(canonical, technical, adjusted, spanish=spanish)
     if canonical.get("source_security_assurance"):
@@ -171,14 +191,14 @@ def _cover(canonical: Mapping[str, Any], *, spanish: bool) -> bytes:
     posture_size = 9.5 if has_assurance else 7.1
     posture_leading = 13 if has_assurance else 10
     pdf.setFillColor(white if has_assurance else muted)
-    pdf.setFont("Helvetica", posture_size)
+    pdf.setFont(regular, posture_size)
     words = posture.split()
     lines: list[str] = []
     line = ""
     max_width = width - 84
     for word in words:
         candidate = f"{line} {word}".strip()
-        if stringWidth(candidate, "Helvetica", posture_size) <= max_width:
+        if stringWidth(candidate, regular, posture_size) <= max_width:
             line = candidate
         else:
             lines.append(line)
@@ -193,25 +213,25 @@ def _cover(canonical: Mapping[str, Any], *, spanish: bool) -> bytes:
     pdf.setStrokeColor(border)
     pdf.roundRect(left, box_y, width - 84, 132, 10, fill=1, stroke=1)
     pdf.setFillColor(cyan)
-    pdf.setFont("Helvetica-Bold", 6.5)
+    pdf.setFont(bold, 6.5)
     pdf.drawString(left + 14, box_y + 111, "ELEMENTOS PRIORITARIOS PARA REVISIÓN" if spanish else "PRIORITY REVIEW ITEMS")
     for index, title in enumerate(priorities[:3], start=1):
         cy = box_y + 82 - (index - 1) * 28
         pdf.setFillColor(teal)
         pdf.circle(left + 18, cy + 3, 7, fill=1, stroke=0)
         pdf.setFillColor(navy)
-        pdf.setFont("Helvetica-Bold", 7)
+        pdf.setFont(bold, 7)
         pdf.drawCentredString(left + 18, cy + 1, str(index))
         pdf.setFillColor(white)
-        pdf.setFont("Helvetica", 8)
+        pdf.setFont(regular, 8)
         pdf.drawString(left + 34, cy, title[:88])
 
     boundary = ES_BOUNDARY if spanish else EN_BOUNDARY
     pdf.setFillColor(colors.HexColor("#f0a23a"))
-    pdf.setFont("Helvetica-Bold", 6.4)
+    pdf.setFont(bold, 6.4)
     pdf.drawString(left, 75, boundary[:115])
     pdf.setFillColor(muted)
-    pdf.setFont("Helvetica", 6.2)
+    pdf.setFont(regular, 6.2)
     pdf.drawString(
         left,
         60,
@@ -220,14 +240,14 @@ def _cover(canonical: Mapping[str, Any], *, spanish: bool) -> bytes:
         else "READ-ONLY · IMMUTABLE SNAPSHOT · HUMAN REVIEW REQUIRED",
     )
     pdf.setFillColor(cyan)
-    pdf.setFont("Helvetica-Bold", 6.2)
+    pdf.setFont(bold, 6.2)
     pdf.drawRightString(
         width - left,
         60,
         "IMPULSADO POR REPARODYNAMICS" if spanish else "POWERED BY REPARODYNAMICS",
     )
     pdf.setFillColor(colors.HexColor("#f0a23a"))
-    pdf.setFont("Helvetica", 6.2)
+    pdf.setFont(regular, 6.2)
     pdf.drawString(
         left,
         45,
