@@ -18,12 +18,17 @@ SQLITE_SCHEMA = _SCHEMA.format(binary="BLOB")
 POSTGRES_SCHEMA = _SCHEMA.format(binary="BYTEA")
 
 
-def _identity(actor_id, session):
-    # Both inputs come from trusted session middleware, never a form or query.
-    if (type(actor_id) is not int or not 0 < actor_id < 2**63
-            or type(session) is not str or TOKEN.fullmatch(session) is None):
+def _session_hash(session):
+    if type(session) is not str or TOKEN.fullmatch(session) is None:
         return None
     return sha256(b"nico requester prefill\0" + session.encode("ascii")).digest()
+
+
+def _identity(actor_id, session):
+    # The actor must come from verified sign-in or the verified receipt lookup.
+    if type(actor_id) is not int or not 0 < actor_id < 2**63:
+        return None
+    return _session_hash(session)
 
 
 class SqlRequesterPrefill:
@@ -66,6 +71,20 @@ class SqlRequesterPrefill:
                 f"INSERT INTO {_TABLE} (session_hash, actor_id, expires_at, intake_json) VALUES ({values})",
                 fields,
             )
+
+    def resolve_prefill_actor(self, *, receipt: str) -> int | None:
+        """Resolve a prefill-only browser receipt, never a general app session."""
+        session_hash = _session_hash(receipt)
+        if session_hash is None:
+            return None
+        p = self._p
+        with self._transaction() as cursor:
+            cursor.execute(
+                f"SELECT actor_id FROM {_TABLE} WHERE session_hash = {p} AND expires_at > {p}",
+                (session_hash, self._now()),
+            )
+            row = cursor.fetchone()
+        return row[0] if row is not None else None
 
     def consume(self, *, actor_id: int, trusted_session: str) -> PendingIntake | None:
         session_hash = _identity(actor_id, trusted_session)

@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from nico.self_serve_candidate.oauth_state import GithubAppFlow
 from nico.self_serve_candidate.oauth_state_store import SQLITE_SCHEMA, SqlOAuthStateStore
+from nico.self_serve_candidate.prefill_browser_receipt import PrefillBrowserReceipts
 from nico.self_serve_candidate.prefill_http import PrefillDependencies, requester_prefill_router
 from nico.self_serve_candidate.prefill_session import RequesterBrowserSession, compose_requester_prefill
 from nico.self_serve_candidate.provider_download import VerifiedSession
@@ -225,3 +226,25 @@ class PrefillHTTP(unittest.TestCase):
         self.assertEqual(response.json(), {"reason": "prefill_unavailable"})
         self.assertNotIn("__Host-example", str(response.headers))
         self.assertNotIn("location", response.headers)
+
+
+    def test_real_receipt_recovers_only_one_prefill_after_github_callback(self):
+        path = "/requester/self-serve/prefill"
+        sessions = PrefillBrowserReceipts(self.prefill_store)
+        self.app.include_router(compose_requester_prefill(self.deps, sessions=sessions,
+                                                          store=self.prefill_store))
+        response = self.client.get(RETURN, params={
+            "state": self.start({**FORM, "locale": "es-MX"}), "code": "fixture",
+        })
+        self.assertEqual((response.status_code, response.headers["location"]), (303, "/es/assessment"))
+        cookie = next(v for v in response.headers.get_list("set-cookie") if "requester_prefill" in v)
+        self.assertNotIn("synthetic-session", cookie)
+        self.assertNotIn("María", cookie)
+        for attribute in ("Secure", "HttpOnly", "SameSite=strict", "Path=/", "Max-Age=120"):
+            self.assertIn(attribute, cookie)
+        pair = cookie.split(";", 1)[0]
+        self.assertEqual(self.client.get(path, headers={"Cookie": pair + "; " + pair}).status_code, 204)
+        other = TestClient(self.app, base_url=ORIGIN)
+        self.assertEqual(other.get(path).status_code, 204)
+        self.assertEqual(self.client.get(path).json(), {**FORM, "locale": "es-MX"})
+        self.assertEqual(self.client.get(path).status_code, 204)

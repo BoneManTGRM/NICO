@@ -112,6 +112,7 @@ class Proof(unittest.TestCase):
         abandoned = "d" * 43
         store(100).stage(actor_id=11, trusted_session=session, intake=intake)
         store(100).stage(actor_id=11, trusted_session=abandoned, intake=intake)
+        self.assertEqual(store(101).resolve_prefill_actor(receipt=session), 11)
         self.assertIsNone(store(101).consume(actor_id=12, trusted_session=session))
         self.assertIsNone(store(101).consume(actor_id=11, trusted_session="e" * 43))
 
@@ -125,9 +126,11 @@ class Proof(unittest.TestCase):
         self.assertEqual(results.count(intake), 1)
         self.assertEqual(results.count(None), 1)
         self.assertIsNone(store(103).consume(actor_id=11, trusted_session=session))
+        self.assertIsNone(store(103).resolve_prefill_actor(receipt=session))
 
         cleanup = store(100 + prefill_store.PREFILL_TTL_SECONDS)
         self.assertIsNone(cleanup.consume(actor_id=11, trusted_session=abandoned))
+        self.assertIsNone(cleanup.resolve_prefill_actor(receipt=abandoned))
         self.assertEqual(cleanup.prune_expired(), 1)
         self.assertEqual(cleanup.prune_expired(), 0)
 

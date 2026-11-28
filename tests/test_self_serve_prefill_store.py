@@ -58,3 +58,15 @@ class RequesterPrefillStoreTests(unittest.TestCase):
         self.assertEqual(len(row[0]), 32)
         self.assertNotEqual(row[0], self.session.encode())
         self.assertEqual(row[1], 11)
+
+
+    def test_receipt_resolution_expires_and_does_not_consume(self):
+        self.assertIsNone(self.store().resolve_prefill_actor(receipt="unverified"))
+        self.assertEqual(self.store().resolve_prefill_actor(receipt=self.session), 11)
+        self.assertEqual(self.read(), self.intake)
+        self.assertIsNone(self.store().resolve_prefill_actor(receipt=self.session))
+        unused = "d" * 43
+        self.store().stage(actor_id=12, trusted_session=unused, intake=self.intake)
+        self.now += PREFILL_TTL_SECONDS
+        self.assertIsNone(self.store().resolve_prefill_actor(receipt=unused))
+        self.assertEqual(self.store().prune_expired(), 1)
