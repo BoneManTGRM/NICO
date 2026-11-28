@@ -10,9 +10,11 @@ import re
 BASELINE_SHA = "aec46d5ca31e19f6d7e62b65d98f8e116396782f0e164a1a7d289e5f484878f4"
 TARGET = "5eb768b5776f88bae86e972c76267915cc874c85"
 OVERLAYS = frozenset({
+    "apps/web/app/assessment/AssessmentPage.tsx",
     "apps/web/app/assessment/AssessmentWorkspace.tsx",
     "apps/web/app/assessment/assessmentCopy.ts",
     "apps/web/app/assessment/assessmentEvidence.ts",
+    "apps/web/app/assessment/useAssessmentRun.ts",
     "apps/web/vercel.json",
 })
 MAX_FILE = 4 * 1024 * 1024

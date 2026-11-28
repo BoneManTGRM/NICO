@@ -269,9 +269,58 @@ test('ordinary page resume does not cancel or duplicate an accepted continuation
   const h=harness(c=>{if(c.method==='POST'){posts++;return posts===1?new Promise(r=>{finish=r;}):Response.json(accepted('comprun_A'));}
     return Response.json(posts>=2?accepted('comprun_A'):active);});
   h.window.location.searchParams.set('run_id','comprun_A');h.reload();await settle();const before=h.calls.length;
-  for(const event of ['pageshow','online','visibilitychange'])h.dispatch(event);await settle();assert.equal(h.calls.length,before);
+  for(const event of ['pageshow','online','visibilitychange'])h.dispatch(event);await settle();
+  assert.equal(h.calls.length,before+1);assert.equal(h.calls.at(-1).method,'GET');
+  assert.ok(h.calls.at(-1).url.endsWith('/comprun_A'));
   finish(Response.json({...active,progress_percent:50}));await settle();assert.equal(posts,2);assert.equal(h.render().phase,'review_required');
   assert.equal(h.render().result.commit_sha,'a'.repeat(40));assert.equal(h.calls.filter(c=>c.url.endsWith('/comprehensive-intake')).length,0);
+});
+test('Safari foreground checks exact durable status while continuation is suspended',async()=>{
+  let settlePost, settled=false;
+  const active={...accepted('comprun_A'),status:'running',terminal:false,progress_percent:96,
+    current_stage:'client_acceptance_pending'};
+  const h=harness(c=>{
+    if(c.method==='POST')return new Promise(resolve=>{settlePost=resolve;});
+    return Response.json(settled?{...accepted('comprun_A'),reports:{pdf_available:true},assessment:{technical_score:93}}:active);
+  });
+  h.window.location.searchParams.set('run_id','comprun_A');h.reload();await settle();
+  assert.equal(h.render().result.progress_percent,96);
+  assert.equal(h.calls.filter(c=>c.method==='POST').length,1);
+  const before=h.calls.length;
+  settled=true;
+  for(const event of ['visibilitychange','pageshow','focus'])h.dispatch(event);
+  await settle();
+  assert.equal(h.calls.length,before+1);assert.equal(h.calls.at(-1).method,'GET');
+  assert.equal(h.render().phase,'review_required');
+  assert.equal(h.render().result.progress_percent,100);
+  assert.equal(h.render().result.assessment.technical_score,93);
+  assert.equal(h.render().result.client_delivery_allowed,false);
+  settlePost(Response.json({...active,progress_percent:97}));
+  await settle();
+  assert.equal(h.calls.length,before+1);
+  assert.equal(h.render().phase,'review_required');
+  assert.equal(h.render().result.progress_percent,100);
+  assert.equal(h.storage.has(KEY),false);
+});
+test('a package identifier or intermediate export alone is not a ready review draft',()=>{
+  const filename=path.join(ROOT,'apps/web/app/assessment/assessmentPackagePresentation.ts');
+  const compiled=ts.transpileModule(fs.readFileSync(filename,'utf8'),{
+    compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020},
+  }).outputText;
+  const module={exports:{}};
+  vm.runInNewContext(compiled,{module,exports:module.exports});
+  const view=module.exports.assessmentPackagePresentation;
+  const active={status:'running',terminal:false,reports:{report_id:'identifier-only'}};
+  assert.equal(view(active,'running','client_acceptance_pending',false).draftReady,false);
+  assert.equal(view(active,'running','client_acceptance_pending',false).finalStatusPending,true);
+  const terminal={...active,status:'review_required',terminal:true};
+  assert.equal(view(terminal,'review_required','client_acceptance_pending',false).finalPackageUnconfirmed,true);
+  assert.equal(view({...terminal,reports:{pdf_available:true}},'review_required','client_acceptance_pending',false).draftReady,true);
+  assert.equal(view({...terminal,reports:{pdf_available:true}},'complete','client_acceptance_pending',true).draftReady,false);
+  const intermediate={...terminal,reports:undefined,record:{stage_results:{
+    decision_report_generation:{report_package:{pdf_available:true}},
+  }}};
+  assert.equal(view(intermediate,'review_required','client_acceptance_pending',false).draftReady,false);
 });
 test('terminal URL stays protected without visible result until explicit Start new reset',async()=>{
   const h=harness(c=>Response.json(accepted(c.url.split('/').at(-1))));h.window.location.searchParams.set('run_id','comprun_A');h.reload();await settle();

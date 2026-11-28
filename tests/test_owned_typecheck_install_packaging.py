@@ -106,3 +106,22 @@ def test_actual_packaged_fingerprint_manifest_is_canonical():
     assert len(known['read_inputs'])==785
     assert known['compiler']['version']=='6.0.3'
     assert len(known['generated_inputs'])==5
+
+
+def test_historical_frontend_overlay_members_are_exact_pinned_source():
+    stage_spec = spec_from_file_location('stage_typecheck_reference', TOOL/'stage_typecheck_reference.py')
+    stage = module_from_spec(stage_spec)
+    stage_spec.loader.exec_module(stage)
+    _, known = pack._baseline(TOOL/'historical_typescript_inputs.json.gz')
+    overlay = TOOL/'historical-overlay'
+    actual = {file.relative_to(overlay).as_posix() for file in overlay.rglob('*') if file.is_file()}
+    assert actual == stage.OVERLAYS == {
+        'apps/web/app/assessment/AssessmentPage.tsx',
+        'apps/web/app/assessment/AssessmentWorkspace.tsx',
+        'apps/web/app/assessment/assessmentCopy.ts',
+        'apps/web/app/assessment/assessmentEvidence.ts',
+        'apps/web/app/assessment/useAssessmentRun.ts',
+        'apps/web/vercel.json',
+    }
+    for name in actual:
+        assert pack.digest((overlay/name).read_bytes()) == known['source_inventory'][name]

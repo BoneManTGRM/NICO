@@ -37,7 +37,11 @@ def test_mobile_page_resume_recovers_and_continues_the_same_run() -> None:
     assert "resumePersistedRun(persisted)" in source
     assert 'window.addEventListener("pageshow", restorePage)' in source
     assert 'window.addEventListener("online", restorePage)' in source
-    assert "const restorePage = () => restoreAfterPageResume();" in source
+    assert 'if (document.visibilityState === "visible") restoreAfterPageResume();' in source
+    assert 'document.addEventListener("visibilitychange", restorePage)' in source
+    assert 'window.addEventListener("focus", restorePage)' in source
+    assert "void refreshVisibleRun(persisted);" in source
+    assert "const snapshot = await recoverRun(runId," in source
     assert "const restoreHistory = () => restoreAfterPageResume(true);" in source
     assert 'window.addEventListener("popstate", restoreHistory)' in source
     assert "const persisted = readPersistedRun(restoreTerminalUrl);" in source
