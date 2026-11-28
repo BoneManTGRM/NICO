@@ -1,4 +1,5 @@
 from dataclasses import replace
+from secrets import token_urlsafe
 import sqlite3
 import tempfile
 import unittest
@@ -12,6 +13,7 @@ from fastapi.testclient import TestClient
 from nico.self_serve_candidate.oauth_state import GithubAppFlow
 from nico.self_serve_candidate.oauth_state_store import SQLITE_SCHEMA, SqlOAuthStateStore
 from nico.self_serve_candidate.prefill_http import PrefillDependencies, requester_prefill_router
+from nico.self_serve_candidate.prefill_session import RequesterBrowserSession, compose_requester_prefill
 from nico.self_serve_candidate.provider_download import VerifiedSession
 from nico.self_serve_candidate.prefill_store import SQLITE_SCHEMA as PREFILL_SCHEMA, SqlRequesterPrefill
 
@@ -151,29 +153,23 @@ class PrefillHTTP(unittest.TestCase):
     def test_exact_prefill_is_private_one_use_and_checks_current_terms(self):
         path = "/requester/self-serve/prefill"
         calls = []
-        session = "c" * 43
+        class Sessions:
+            def issue(self, verified, response):
+                self.binding = RequesterBrowserSession(verified.actor_id, token_urlsafe(32))
+                response.set_cookie("__Host-example", self.binding.handle, secure=True, httponly=True)
+                return self.binding
 
-        def handoff(result):
-            # Synthetic only. A real broker owns authenticated identity, storage,
-            # rotation, expiry and atomic consume as specified by the dependency.
-            self.prefill_store.stage(actor_id=result.session.actor_id, trusted_session=session,
-                                     intake=result.intake)
-            response = RedirectResponse(result.intake.assessment_path, status_code=303)
-            response.set_cookie("__Host-example", session, secure=True, httponly=True)
-            return response
+            def resolve(self, request):
+                calls.append(1)
+                return self.binding if request.cookies.get("__Host-example") == self.binding.handle else None
 
-        def consume(request):
-            calls.append(1)
-            # Synthetic verified-session middleware. No GitHub token goes to the browser.
-            if request.cookies.get("__Host-example") != session:
-                return None
-            return self.prefill_store.consume(actor_id=13, trusted_session=session)
-
-        self.deps = replace(self.deps, handoff=handoff, consume_prefill=consume)
-        self.install()
+        self.app.include_router(compose_requester_prefill(self.deps, sessions=Sessions(),
+                                                          store=self.prefill_store))
         state = self.start({**FORM, "locale": "es-MX"})
         callback = self.client.get(RETURN, params={"state": state, "code": "fixture"})
         self.assertEqual(callback.headers["location"], "/es/assessment")
+        self.assertNotIn("synthetic-session", str(callback.headers))
+        self.assertNotIn("María", str(callback.headers))
         self.terms = "review-v2"
         self.assertEqual(self.client.get(path, headers={"sec-fetch-site": "same-site"}).status_code, 403)
         self.assertEqual(self.client.get(path, headers={"origin": "https://other.example"}).status_code, 403)
@@ -187,3 +183,45 @@ class PrefillHTTP(unittest.TestCase):
         self.assertEqual(answer.headers["referrer-policy"], "no-referrer")
         self.assertEqual(answer.json(), {**FORM, "locale": "es-MX", "permission_attested": False})
         self.assertEqual(self.client.get(path).status_code, 204)
+
+
+    def test_composed_handoff_rejects_mismatched_issuer_and_discards_cookie(self):
+        class MismatchedSessions:
+            def issue(self, verified, response):
+                handle = token_urlsafe(32)
+                response.set_cookie("__Host-example", handle, secure=True, httponly=True)
+                return RequesterBrowserSession(verified.actor_id + 1, handle)
+
+            def resolve(self, request):
+                return None
+
+        self.app.include_router(compose_requester_prefill(self.deps, sessions=MismatchedSessions(),
+                                                          store=self.prefill_store))
+        state = self.start()
+        response = self.client.get(RETURN, params={"state": state, "code": "fixture"})
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("__Host-example", str(response.headers))
+        self.assertNotIn("location", response.headers)
+
+
+    def test_unavailable_store_does_not_send_redirect_or_session_cookie(self):
+        class Sessions:
+            def issue(self, verified, response):
+                handle = token_urlsafe(32)
+                response.set_cookie("__Host-example", handle, secure=True, httponly=True)
+                return RequesterBrowserSession(verified.actor_id, handle)
+
+            def resolve(self, request):
+                return None
+
+        class UnavailableStore:
+            def stage(self, **fields):
+                raise sqlite3.OperationalError("fixture database unavailable")
+
+        self.app.include_router(compose_requester_prefill(self.deps, sessions=Sessions(),
+                                                          store=UnavailableStore()))
+        response = self.client.get(RETURN, params={"state": self.start(), "code": "fixture"})
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json(), {"reason": "prefill_unavailable"})
+        self.assertNotIn("__Host-example", str(response.headers))
+        self.assertNotIn("location", response.headers)
