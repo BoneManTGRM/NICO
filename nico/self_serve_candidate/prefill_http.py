@@ -40,6 +40,10 @@ class PrefillDependencies:
     # Must issue private, session-bound continuation via an app-owned response.
     # It must not authorize delivery or start a run.
     handoff: Callable[[ResumedIntake], Response]
+    # The app-owned broker must verify a fresh requester session for this browser
+    # and atomically consume the short-lived continuation tied to that session.
+    # This router deliberately cannot derive one from request data.
+    consume_prefill: Callable[[Request], PendingIntake | None] | None = None
 
 
 def _error(status, reason):
@@ -109,5 +113,33 @@ def requester_prefill_router(deps: PrefillDependencies) -> APIRouter:
             response.headers[name] = value
         response.headers.append("Set-Cookie", clear_binding_cookie())
         return response
+
+    @router.get("/prefill", include_in_schema=False)
+    def prefill(request: Request):
+        if deps.consume_prefill is None:
+            return _error(404, "prefill_unavailable")
+        origins = request.headers.getlist("origin")
+        fetch_sites = request.headers.getlist("sec-fetch-site")
+        if ((origins and origins != [deps.browser_origin])
+                or (fetch_sites and fetch_sites != ["same-origin"])):
+            return _error(403, "origin_not_allowed")
+        if request.url.query:
+            return _error(400, "invalid_prefill")
+        draft = deps.consume_prefill(request)
+        if draft is None:
+            return Response(status_code=204, headers=_PRIVATE)
+        if type(draft) is not PendingIntake:
+            return _error(503, "prefill_unavailable")
+        try:
+            draft = draft.with_current_terms(deps.terms_revision())
+        except ValueError:
+            return _error(503, "prefill_unavailable")
+        return JSONResponse({
+            "repository": draft.repository,
+            "full_name": draft.full_name,
+            "permission_attested": draft.permission_attested,
+            "terms_shown": draft.terms_shown,
+            "locale": draft.locale,
+        }, headers=_PRIVATE)
 
     return router

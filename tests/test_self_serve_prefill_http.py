@@ -139,3 +139,43 @@ class PrefillHTTP(unittest.TestCase):
         self.assertNotIn("set-cookie", denied.headers)
         self.assertEqual(self.exchanges, 0)
         self.assertEqual(self.client.get(RETURN, params=params).status_code, 303)
+
+    def test_prefill_is_unavailable_when_trusted_broker_is_not_configured(self):
+        self.install()
+        self.assertEqual(self.client.get("/requester/self-serve/prefill").status_code, 404)
+
+    def test_exact_prefill_is_private_one_use_and_checks_current_terms(self):
+        path = "/requester/self-serve/prefill"
+        calls = []
+        pending = {}
+
+        def handoff(result):
+            # Synthetic only. A real broker owns authenticated identity, storage,
+            # rotation, expiry and atomic consume as specified by the dependency.
+            pending["fixture-session"] = result.intake
+            response = RedirectResponse(result.intake.assessment_path, status_code=303)
+            response.set_cookie("__Host-example", "fixture-session", secure=True, httponly=True)
+            return response
+
+        def consume(request):
+            calls.append(1)
+            return pending.pop(request.cookies.get("__Host-example"), None)
+
+        self.deps = replace(self.deps, handoff=handoff, consume_prefill=consume)
+        self.install()
+        state = self.start({**FORM, "locale": "es-MX"})
+        callback = self.client.get(RETURN, params={"state": state, "code": "fixture"})
+        self.assertEqual(callback.headers["location"], "/es/assessment")
+        self.terms = "review-v2"
+        self.assertEqual(self.client.get(path, headers={"sec-fetch-site": "same-site"}).status_code, 403)
+        self.assertEqual(self.client.get(path, headers={"origin": "https://other.example"}).status_code, 403)
+        self.assertEqual(self.client.get(path + "?repo=other").status_code, 400)
+        self.assertEqual(calls, [])
+        stranger = TestClient(self.app, base_url=ORIGIN)
+        self.assertEqual(stranger.get(path).status_code, 204)
+        answer = self.client.get(path, headers={"sec-fetch-site": "same-origin"})
+        self.assertEqual(answer.status_code, 200)
+        self.assertEqual(answer.headers["cache-control"], "private, no-store")
+        self.assertEqual(answer.headers["referrer-policy"], "no-referrer")
+        self.assertEqual(answer.json(), {**FORM, "locale": "es-MX", "permission_attested": False})
+        self.assertEqual(self.client.get(path).status_code, 204)
