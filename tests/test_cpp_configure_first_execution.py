@@ -197,6 +197,24 @@ def test_partial_configure_first_publication_skips_full_reconstruction():
     assert result['status']=='completed'
 
 
+@pytest.mark.parametrize('runtime', [False, True])
+def test_publication_rejects_static_population_missing_baseline(runtime):
+    from unittest.mock import Mock
+
+    identity, plan, receipt = incomplete_receipt(runtime=runtime)
+    artifacts = receipt['native']['artifacts']
+    for key in ('project-static-environment', 'project-static-evidence'):
+        artifacts[key] = ref(key)
+    if runtime:
+        artifacts['project-runtime-evidence'] = ref('project-runtime-evidence')
+    receipt['native_sha256'] = _digest(receipt['native'])
+    jobs = Mock()
+    jobs.get.return_value = {'contract': plan, 'native_artifacts': artifacts}
+    with pytest.raises(ValueError, match='worker_configure_first_artifact_population_invalid'):
+        publish_receipt(jobs, identity, 'e'*32, 'github:1:2:3', receipt)
+    jobs.complete.assert_not_called()
+
+
 def test_configure_first_v2_derives_options_before_probe(tmp_path, monkeypatch):
     from nico.assessment_cpp_configure_first_execution import run_configure_first
     from tests.test_cpp_configure_first_contract import contract

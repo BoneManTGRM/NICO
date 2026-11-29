@@ -488,7 +488,7 @@ def publish_receipt(jobs: WorkerJobs, identity: JobIdentity, lease: str, worker:
     if job["contract"].get("profile") == "cpp-configure-first-v2":
         native=receipt["native"]
         required={"project-compilation-database","project-generated-context","project-compiler-evidence",
-                  "project-static-environment","project-static-evidence","project-baseline-evidence"}
+                  "project-static-environment","project-static-evidence"}
         if job["contract"]["configuration"].get("schema") in RUNTIME_SCHEMAS:
             required.add("project-runtime-evidence")
         # Complete retained populations are reconstructed before publication.

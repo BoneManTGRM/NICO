@@ -112,6 +112,34 @@ def _qualified(row, canonical, identity):
     return True
 
 
+def _retained_bytes_verified(original, identity, contract):
+    from nico.assessment_worker_jobs import CPP_ARTIFACT_KEYS, MAX_CPP_ARTIFACT_GZIP_BYTES, MAX_CPP_ARTIFACT_RAW_BYTES
+    from nico.scanner_raw_artifact_storage_v1 import read_scanner_artifact
+
+    binding = dict(run_id=identity.run_id, scan_id=identity.scan_id, customer_id=identity.customer_id,
+                   project_id=identity.project_id, repository=identity.repository_id, commit_sha=identity.revision,
+                   scanner_name="cppcheck")
+    if _mapping(original.get("raw_artifact")).get("storage_backend") != "postgres":
+        return False
+    receipt = read_scanner_artifact(original, binding=binding, limit=MAX_CPP_ARTIFACT_RAW_BYTES).metadata
+    if receipt["availability"] != "verified" or receipt["actual_raw_bytes"] > contract["max_receipt_bytes"]:
+        return False
+    for key, reference in original["worker_provenance"]["native_artifacts"].items():
+        if (key not in CPP_ARTIFACT_KEYS or not isinstance(reference, dict)
+                or reference.get("storage_backend") != "postgres" or type(reference.get("gzip_bytes")) is not int
+                or not 0 < reference["gzip_bytes"] <= MAX_CPP_ARTIFACT_GZIP_BYTES
+                or type(reference.get("retained_bytes")) is not int
+                or not 0 < reference["retained_bytes"] <= MAX_CPP_ARTIFACT_RAW_BYTES):
+            return False
+        child_binding = dict(binding, scanner_name="cppcheck:" + key)
+        metadata = read_scanner_artifact(
+            {"raw_artifact": reference}, binding=child_binding, limit=MAX_CPP_ARTIFACT_RAW_BYTES,
+        ).metadata
+        if metadata["availability"] != "verified":
+            return False
+    return True
+
+
 def _confirmed_worker_result(row):
     """Read the exact completed job and server-published scanner result. Never dispatch."""
     from nico.assessment_worker_jobs import JobConflict, JobIdentity, WorkerJobs
@@ -150,7 +178,8 @@ def _confirmed_worker_result(row):
             "scan_id", "run_id", "commit_sha", "raw_artifact_sha256", "worker_provenance",
             "cppcheck_source_coverage", "cpp_build_evidence"))
             and original[0].get("raw_artifact_retention_complete") is True
-            and original[0].get("verified_complete") is True)
+            and original[0].get("verified_complete") is True
+            and _retained_bytes_verified(original[0], identity, contract))
     except (JobConflict, KeyError, TypeError, ValueError):
         return False
 

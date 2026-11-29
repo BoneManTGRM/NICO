@@ -131,6 +131,65 @@ def test_report_cannot_claim_new_replay_contract_for_an_existing_baseline_job(mo
     adapter.get.assert_not_called()
 
 
+
+@pytest.mark.parametrize(("defect", "target"), [
+    ("missing", "compiler"), ("missing", "baseline"), ("missing", "runtime"),
+    ("missing", "receipt"), ("changed_bytes", "runtime"), ("other_run", "compiler"),
+])
+def test_persisted_worker_evidence_is_read_again_before_issuance(tmp_path, monkeypatch, defect, target):
+    from dataclasses import asdict
+    import gzip
+    import sqlite3
+    from unittest.mock import Mock
+    from nico import scanner_raw_artifact_storage_v1 as storage
+    from nico.assessment_worker_jobs import JobIdentity, WorkerJobs
+    from nico.storage import PostgresAdapter, STORE
+    from tests.test_cpp_configure_first_contract import owned_ctest_contract
+
+    plan = owned_ctest_contract()
+    scope = dict(run_id="owned-run", repository="owned/control", commit_sha="a" * 40,
+                 project_id="project", customer_id="customer")
+    row = _native_row(scope)
+    source = JobIdentity("customer", "project", "owned-run", "owned-scan", "owned/control",
+                         scope["commit_sha"], _digest(plan), "b" * 40)
+    db = storage.ScannerArtifactStore(lambda: sqlite3.connect(tmp_path / "evidence.sqlite"), dialect="sqlite")
+    db.ensure_schema()
+    monkeypatch.setattr(storage, "_default_store", lambda: db)
+    artifacts = row["worker_provenance"]["native_artifacts"]
+    ids = {}
+    for kind in ("receipt", "compiler", "baseline", "runtime"):
+        key = f"project-{kind}-evidence"
+        raw = canonical_bytes("worker receipt" if kind == "receipt" else kind)
+        compressed = gzip.compress(raw, mtime=0)
+        name = "cppcheck" if kind == "receipt" else "cppcheck:" + key
+        binding = dict(scope, scan_id=source.scan_id, scanner_name=name)
+        digest = sha256(raw).hexdigest()
+        ids[kind] = db.put(binding, compressed, digest)
+        ref = dict(artifact_id=ids[kind], storage_backend="postgres", sha256=digest,
+                   gzip_sha256=sha256(compressed).hexdigest(), gzip_bytes=len(compressed), retained_bytes=len(raw))
+        if kind == "receipt":
+            row["raw_artifact"] = ref
+        else:
+            artifacts[key] = dict(ref, key=key)
+    row["worker_provenance"].update(identity=asdict(source), job_id=source.job_id)
+    job = dict(status="completed", receipt_sha256=row["raw_artifact_sha256"], native_artifacts=artifacts, contract=plan)
+    adapter = Mock(spec=PostgresAdapter)
+    adapter.get.return_value = dict(worker_job_id=source.job_id, actual_commit_sha=source.revision,
+                                    receipt_sha256=job["receipt_sha256"], scanner_results=[row])
+    monkeypatch.setattr(STORE, "adapter", adapter)
+    monkeypatch.setattr(WorkerJobs, "get", lambda jobs, identity: job if identity == source else None)
+    assert issuance._confirmed_worker_result(row)
+    with db.connect() as conn:
+        if defect == "missing":
+            conn.execute("DELETE FROM scanner_raw_artifacts WHERE artifact_id=?", (ids[target],))
+        elif defect == "changed_bytes":
+            conn.execute("UPDATE scanner_raw_artifacts SET gzip_blob=zeroblob(length(gzip_blob)) WHERE artifact_id=?",
+                         (ids[target],))
+        else:
+            conn.execute("UPDATE scanner_raw_artifacts SET run_id='other-run' WHERE artifact_id=?", (ids[target],))
+    assert not issuance._confirmed_worker_result(row)
+
+
 @pytest.mark.parametrize(("paths", "allowed"), [
     (["src/site.ts", "pyproject.toml"], True),
     (["src/site.ts", "native/helper.c"], False),
