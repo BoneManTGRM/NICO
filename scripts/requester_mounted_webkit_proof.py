@@ -222,8 +222,67 @@ def _backend(directory, port):
     runtime_mount._configured_factory = lambda app: connect
     if not runtime_mount.install_requester_prefill(app):
         raise RuntimeError("fixture_requester_routes_not_mounted")
-    uvicorn.run(app, host="127.0.0.1", port=port, access_log=False, log_config=None,
+    uvicorn.run(_observe_accept_retry(app, directory), host="127.0.0.1", port=port, access_log=False, log_config=None,
                 ssl_certfile=str(directory / "cert"), ssl_keyfile=str(directory / "key"))
+
+
+def _observe_accept_retry(app, directory):
+    trace = directory / "accept-status"
+
+    def record(event):
+        with trace.open("a", encoding="ascii") as log:
+            print(event, file=log)
+
+    async def observed(scope, receive, send):
+        if scope["type"] != "http" or scope["path"] != _ACCEPT or scope["method"] != "POST":
+            return await app(scope, receive, send)
+        record("received")
+
+        async def observe_status(message):
+            if message["type"] == "http.response.start":
+                record(message["status"])
+            await send(message)
+
+        return await app(scope, receive, observe_status)
+
+    return observed
+
+
+def _prove_accept_retry(page, directory, submission, run_id, locale):
+    # The submitted receipt is already visible. Only a single sequential
+    # replay can append /accept events between here and the browser response.
+    with (directory / "accept-status").open(encoding="ascii") as trace:
+        trace.seek(0, os.SEEK_END)
+        started = monotonic()
+        status, receipt = page.evaluate(
+            """async ([url, body, expected]) => {
+                let status = null;
+                try {
+                    const r = await fetch(url, {method: 'POST',
+                        headers: {'Content-Type': 'application/json'}, body});
+                    status = r.status;
+                    const value = await r.json();
+                    if (value && Object.keys(value).length === 1 &&
+                        typeof value.run_id === 'string' && /^comprun_[0-9a-f]{32}$/.test(value.run_id)) {
+                        return [status, value.run_id === expected ? 'original' : 'different'];
+                    }
+                } catch {}
+                return [status, 'none'];
+            }""", [_ACCEPT, submission.request.post_data, run_id],
+        )
+        elapsed = round((monotonic() - started) * 1000)
+        events = trace.read().splitlines()
+    received = "received" in events
+    upstream = next((int(event) for event in events if event.isdecimal()), None)
+    print(f"Mounted {locale} retry: http_status={status} elapsed_ms={elapsed} "
+          f"backend_received={received} backend_status={upstream} receipt={receipt}", flush=True)
+    assert received, "retry_did_not_reach_backend"
+    assert upstream is not None, "retry_backend_response_not_observed"
+    assert events == ["received", str(upstream)], "retry_backend_exchange_count"
+    assert upstream == 200, "retry_backend_rejected"
+    assert status == 200, "retry_relay_failed"
+    assert receipt != "none", "retry_invalid_receipt"
+    assert receipt == "original", "retry_different_run"
 
 
 def _proxy(front):
@@ -398,14 +457,7 @@ def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_co
         assert is_canonical_run_id(run_id)
         receipt_text = page.get_by_role("status").locator("code")
         expect(receipt_text).to_have_text(run_id)
-        retry = page.evaluate(
-            """async ([url, body]) => {
-                const r = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body});
-                return [r.status, await r.json()];
-            }""",
-            [_ACCEPT, submitted.value.request.post_data],
-        )
-        assert retry == [200, {"run_id": run_id}], "request_retry_changed_run"
+        _prove_accept_retry(page, directory, submitted.value, run_id, locale)
         page.reload()
         expect(receipt_text).to_have_text(run_id)
         if initially_unapproved:
