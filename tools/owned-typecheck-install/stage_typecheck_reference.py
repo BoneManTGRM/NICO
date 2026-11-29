@@ -15,6 +15,8 @@ OVERLAYS = frozenset({
     "apps/web/app/assessment/assessmentCopy.ts",
     "apps/web/app/assessment/assessmentEvidence.ts",
     "apps/web/app/assessment/useAssessmentRun.ts",
+    "apps/web/app/layout.tsx",
+    "apps/web/next.config.js",
     "apps/web/vercel.json",
 })
 MAX_FILE = 4 * 1024 * 1024

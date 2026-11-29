@@ -183,7 +183,7 @@ jobs:
         command -v trufflehog
 
     - name: Check out the immutable TypeScript assessment target
-      if: github.event_name == 'pull_request' && github.repository == 'BoneManTGRM/NICO' && github.event.pull_request.head.repo.full_name == 'BoneManTGRM/NICO' && github.head_ref == 'fix/atlas-nico-owned-typescript-release-20261127'
+      if: github.event_name == 'pull_request' && github.repository == 'BoneManTGRM/NICO' && github.event.pull_request.head.repo.full_name == 'BoneManTGRM/NICO' && (github.head_ref == 'fix/atlas-nico-owned-typescript-release-20261127' || github.head_ref == 'fix/atlas-nico-owned-reference-drift-20261129')
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: BoneManTGRM/NICO
@@ -203,6 +203,10 @@ jobs:
         # Earlier npm install/build steps may rewrite the lockfile and emit
         # host dependencies. Qualify only the exact committed source tree.
         git archive HEAD | tar --extract -C "$docker_context"
+        owned_tool="$docker_context/tools/owned-typecheck-install"
+        python "$owned_tool/stage_typecheck_reference.py" "$docker_context" "$owned_tool/historical-overlay" \
+          "$owned_tool/historical_typescript_inputs.json.gz" "$docker_context/.owned-reference-preflight"
+        rm -rf -- "$docker_context/.owned-reference-preflight"
         args=()
         if [ -d ".owned-typecheck-source/repo/.git" ]; then
           test "$(git -C .owned-typecheck-source/repo rev-parse HEAD)" = 5eb768b5776f88bae86e972c76267915cc874c85
@@ -215,7 +219,7 @@ jobs:
         timeout --kill-after=10s 90s bash scripts/qualify_docker_node_runtime.sh 2>&1 | tee audit-results/docker-node-qualification.log
 
     - name: Qualify installed TypeScript and normal scanner retention
-      if: github.event_name == 'pull_request' && github.repository == 'BoneManTGRM/NICO' && github.event.pull_request.head.repo.full_name == 'BoneManTGRM/NICO' && github.head_ref == 'fix/atlas-nico-owned-typescript-release-20261127'
+      if: github.event_name == 'pull_request' && github.repository == 'BoneManTGRM/NICO' && github.event.pull_request.head.repo.full_name == 'BoneManTGRM/NICO' && (github.head_ref == 'fix/atlas-nico-owned-typescript-release-20261127' || github.head_ref == 'fix/atlas-nico-owned-reference-drift-20261129')
       timeout-minutes: 4
       shell: bash
       run: |
