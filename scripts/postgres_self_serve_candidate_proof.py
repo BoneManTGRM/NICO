@@ -13,7 +13,8 @@ from uuid import uuid4
 FIXTURE = "postgresql://nico:nico@127.0.0.1:5432/nico"
 RUN = "comprun_" + "1" * 32
 from nico.self_serve_candidate import bilingual_seal, oauth_state, oauth_state_store, sealed_readback, run_identity, pending_intake
-from nico.self_serve_candidate import prefill_store, runtime_mount
+from nico.self_serve_candidate import prefill_store, report_store, runtime_mount
+from scripts import requester_report_schema
 
 
 def pin_sources():
@@ -21,7 +22,8 @@ def pin_sources():
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, timeout=5).decode().strip()
     if os.environ.get("GITHUB_ACTIONS") == "true" and revision != os.environ.get("GITHUB_SHA"):
         raise RuntimeError("candidate_checkout_revision_mismatch")
-    for module in (bilingual_seal, oauth_state, oauth_state_store, sealed_readback, run_identity, pending_intake, prefill_store, runtime_mount):
+    for module in (bilingual_seal, oauth_state, oauth_state_store, sealed_readback, run_identity, pending_intake,
+                   prefill_store, report_store, runtime_mount, requester_report_schema):
         path = Path(module.__file__).resolve()
         relative = path.relative_to(root).as_posix()
         original = subprocess.check_output(["git", "show", f"HEAD:{relative}"], cwd=root, timeout=5)
@@ -59,6 +61,44 @@ class Proof(unittest.TestCase):
             conn.execute("CREATE SCHEMA " + self.schema)
             conn.execute(oauth_state_store.POSTGRES_SCHEMA)
             conn.execute(bilingual_seal.POSTGRES_SCHEMA)
+
+    def test_report_schema_migration_preserves_bytes_and_revocations(self):
+        from psycopg import sql
+
+        empty_schema = "nico_1917_proof_" + uuid4().hex
+        with connect(self.schema) as conn:
+            conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(empty_schema)))
+            with conn.cursor() as cur:
+                bilingual_seal.stage_bilingual(cur, dialect="postgres", run_id=RUN, revision=2, editions=fixture())
+        for schema in (empty_schema, self.schema):
+            with self.subTest(schema=schema), connect(schema) as conn:
+                conn.autocommit = True
+                conn.execute(requester_report_schema.migration_sql())
+                report_store.RequesterReportStore(lambda: connect(schema), dialect="postgres").verify_schema()
+                self.assertEqual(conn.execute("SELECT count(*) FROM nico_self_serve_report_grants").fetchone(), (0,))
+                conn.execute("INSERT INTO nico_self_serve_report_grants VALUES (%s, 2, 'revoked', '{}', '{}')", (RUN,))
+                conn.execute(requester_report_schema.migration_sql())
+                self.assertEqual(conn.execute("SELECT state FROM nico_self_serve_report_grants").fetchall(), [("revoked",)])
+                if schema == empty_schema:
+                    self.assertEqual(conn.execute("SELECT count(*) FROM nico_self_serve_retained_editions").fetchone(), (0,))
+                else:
+                    with conn.cursor() as cur:
+                        for edition in fixture():
+                            self.assertEqual(bilingual_seal.read_edition(cur, dialect="postgres", run_id=RUN,
+                                             revision=2, locale=edition.locale, expected=edition.binding), edition.content)
+
+    def test_report_schema_migration_rolls_back_for_incompatible_legacy_table(self):
+        from psycopg import errors
+
+        with connect(self.schema) as conn:
+            conn.autocommit = True
+            # This legacy lookalike lacks the unique key for immutable editions.
+            conn.execute("ALTER TABLE nico_self_serve_retained_editions "
+                         "DROP CONSTRAINT nico_self_serve_retained_editions_pkey")
+            with self.assertRaises(errors.InvalidColumnReference):
+                conn.execute(requester_report_schema.migration_sql())
+            conn.execute("ROLLBACK")
+            self.assertEqual(conn.execute("SELECT to_regclass('nico_self_serve_report_grants')").fetchone(), (None,))
 
     def test_bilingual_rollback_restart_readback_and_duplicate(self):
         def stage(conn):

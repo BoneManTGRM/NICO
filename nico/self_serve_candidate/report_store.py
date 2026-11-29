@@ -19,6 +19,18 @@ GRANT_SCHEMA = """CREATE TABLE nico_self_serve_report_grants (
     authority_json TEXT NOT NULL, seals_json TEXT NOT NULL,
     PRIMARY KEY (run_id, revision)
 )"""
+# EXPLAIN (without ANALYZE) only plans the statements. This verifies both
+# column names and the unique keys that prevent conflicting grants/editions.
+REPORT_SCHEMA_CHECKS = (
+    """EXPLAIN INSERT INTO nico_self_serve_retained_editions
+       (run_id, revision, locale, digest, size, content)
+       VALUES (NULL, NULL, NULL, NULL, NULL, NULL)
+       ON CONFLICT (run_id, revision, locale) DO NOTHING""",
+    """EXPLAIN INSERT INTO nico_self_serve_report_grants
+       (run_id, revision, state, authority_json, seals_json)
+       VALUES (NULL, NULL, NULL, NULL, NULL)
+       ON CONFLICT (run_id, revision) DO NOTHING""",
+)
 
 _SELECT_RUN = """SELECT r.repository, r.commit_sha, r.customer_id, r.project_id, r.revision,
                         r.integrity_sha256, r.status, r.terminal, i.payload
@@ -88,10 +100,12 @@ class RequesterReportStore:
     def verify_schema(self):
         # Web boot must not create, migrate, or issue artifacts.
         with self._transaction() as cur:
-            cur.execute("SELECT run_id, revision, state, authority_json, seals_json "
-                        "FROM nico_self_serve_report_grants LIMIT 0")
-            cur.execute("SELECT run_id, revision, locale, digest, size, content "
-                        "FROM nico_self_serve_retained_editions LIMIT 0")
+            for check in REPORT_SCHEMA_CHECKS:
+                cur.execute(check)
+
+    def verify_run_schema(self):
+        with self._transaction() as cur:
+            cur.execute((_SELECT_RUN + " LIMIT 0").replace("?", self.p), ("",))
 
     def _bound(self, cur, run_id, *, lock=False):
         if not is_requester_run_id(run_id):
