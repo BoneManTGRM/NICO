@@ -81,6 +81,10 @@ def _receipt_name(commissioned):
 def _backend(directory, port):
     db = directory / "synthetic.sqlite"
     with closing(sqlite3.connect(db)) as cn:
+        # The real dispatcher writes while the accepted requester reads its
+        # receipt. Use the same SQLite journal as the multiworker recovery proof.
+        journal = cn.execute("PRAGMA journal_mode=WAL").fetchone()
+        assert journal == ("wal",), "fixture_concurrent_reader_journal_unavailable"
         cn.execute(STATE_SCHEMA)
         cn.execute(PREFILL_SCHEMA)
         cn.commit()
@@ -156,12 +160,16 @@ def _backend(directory, port):
 
         report_issuance._prepare_automated_delivery_pdf = counted_render
 
-        def inert_job(_controller, *, run_id, payload):
+        def inert_job(run_id, payload, *, browser_projection):
+            assert browser_projection is True and payload == {}
             # Persist only synthetic stage results in the ordinary run admitted by
             # the real requester. No source checkout, scanner, or published report.
             record = service.load_read_only(run_id)
             identity = record["identity"]
-            assert identity["repository"] == FORM["repository"] and identity["commit_sha"] == github.commit
+            reservation = service.load_public_intake(run_id)
+            assert reservation and reservation["status"] == "accepted"
+            assert identity["repository"] == FORM["repository"]
+            assert identity["commit_sha"] == reservation["accepted_commit_sha"] == reservation["payload"]["requester_binding"]["source_commit"]
             assert identity["customer_id"] == f"github-user-{OWNER}"
             with closing(connect()) as connection, connection:
                 connection.execute("INSERT INTO fixture_jobs VALUES (?, ?, ?)", (run_id, OWNER, identity["report_language"]))
@@ -178,12 +186,23 @@ def _backend(directory, port):
                     result["status"] = "review_required"
                 updated = apply_comprehensive_stage_result(record, stage_id=stage, result=result)
                 record = storage.save(updated, expected_revision=record["revision"])
-            return {"run_id": run_id, "status": "dispatched"}
 
         def no_acquisition(*args, **kwargs):
             raise AssertionError("the synthetic dispatcher must never acquire source")
 
-        ordinary.dispatch_browser_continuation = inert_job
+        # Keep the real admission/acknowledgment boundary. Replacing the
+        # dispatcher itself runs the entire synthetic report inside POST /accept.
+        # Only this dedicated controller can receive the local continuation.
+        def observed_job(run_id, payload, *, browser_projection):
+            try:
+                return inert_job(run_id, payload, browser_projection=browser_projection)
+            except Exception:
+                # The real dispatcher contains worker failures. Surface a safe
+                # fixture-only signal without disclosing request or report bytes.
+                (directory / f"fixture-worker-failed-{run_id}").touch()
+                raise
+
+        controller.continue_run = observed_job
         ordinary.capture_repository_snapshot = no_acquisition
         class ObservedStore(RequesterReportStore):
             def candidate_page(self, policy, after):
@@ -207,8 +226,67 @@ def _backend(directory, port):
     runtime_mount._configured_factory = lambda app: connect
     if not runtime_mount.install_requester_prefill(app):
         raise RuntimeError("fixture_requester_routes_not_mounted")
-    uvicorn.run(app, host="127.0.0.1", port=port, access_log=False, log_config=None,
+    uvicorn.run(_observe_accept_retry(app, directory), host="127.0.0.1", port=port, access_log=False, log_config=None,
                 ssl_certfile=str(directory / "cert"), ssl_keyfile=str(directory / "key"))
+
+
+def _observe_accept_retry(app, directory):
+    trace = directory / "accept-status"
+
+    def record(event):
+        with trace.open("a", encoding="ascii") as log:
+            print(event, file=log)
+
+    async def observed(scope, receive, send):
+        if scope["type"] != "http" or scope["path"] != _ACCEPT or scope["method"] != "POST":
+            return await app(scope, receive, send)
+        record("received")
+
+        async def observe_status(message):
+            if message["type"] == "http.response.start":
+                record(message["status"])
+            await send(message)
+
+        return await app(scope, receive, observe_status)
+
+    return observed
+
+
+def _prove_accept_retry(page, directory, submission, run_id, locale):
+    # The submitted receipt is already visible. Only a single sequential
+    # replay can append /accept events between here and the browser response.
+    with (directory / "accept-status").open(encoding="ascii") as trace:
+        trace.seek(0, os.SEEK_END)
+        started = monotonic()
+        status, receipt = page.evaluate(
+            """async ([url, body, expected]) => {
+                let status = null;
+                try {
+                    const r = await fetch(url, {method: 'POST',
+                        headers: {'Content-Type': 'application/json'}, body});
+                    status = r.status;
+                    const value = await r.json();
+                    if (value && Object.keys(value).length === 1 &&
+                        typeof value.run_id === 'string' && /^comprun_[0-9a-f]{32}$/.test(value.run_id)) {
+                        return [status, value.run_id === expected ? 'original' : 'different'];
+                    }
+                } catch {}
+                return [status, 'none'];
+            }""", [_ACCEPT, submission.request.post_data, run_id],
+        )
+        elapsed = round((monotonic() - started) * 1000)
+        events = trace.read().splitlines()
+    received = "received" in events
+    upstream = next((int(event) for event in events if event.isdecimal()), None)
+    print(f"Mounted {locale} retry: http_status={status} elapsed_ms={elapsed} "
+          f"backend_received={received} backend_status={upstream} receipt={receipt}", flush=True)
+    assert received, "retry_did_not_reach_backend"
+    assert upstream is not None, "retry_backend_response_not_observed"
+    assert events == ["received", str(upstream)], "retry_backend_exchange_count"
+    assert upstream == 200, "retry_backend_rejected"
+    assert status == 200, "retry_relay_failed"
+    assert receipt != "none", "retry_invalid_receipt"
+    assert receipt == "original", "retry_different_run"
 
 
 def _proxy(front):
@@ -383,19 +461,13 @@ def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_co
         assert is_canonical_run_id(run_id)
         receipt_text = page.get_by_role("status").locator("code")
         expect(receipt_text).to_have_text(run_id)
-        retry = page.evaluate(
-            """async ([url, body]) => {
-                const r = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body});
-                return [r.status, await r.json()];
-            }""",
-            [_ACCEPT, submitted.value.request.post_data],
-        )
-        assert retry == [200, {"run_id": run_id}], "request_retry_changed_run"
+        _prove_accept_retry(page, directory, submitted.value, run_id, locale)
         page.reload()
         expect(receipt_text).to_have_text(run_id)
         if initially_unapproved:
             deadline = monotonic() + 20
             while not (directory / "wrong-actor-scan-observed").is_file():
+                _require_fixture_worker(directory, run_id)
                 if monotonic() >= deadline:
                     raise AssertionError("NICO did not scan the terminal run under the nonmatching policy")
                 sleep(0.1)
@@ -502,10 +574,16 @@ def _write_policy(directory, actor):
     temp.replace(directory / "issuer-policy.json")
 
 
+def _require_fixture_worker(directory, run_id):
+    if (directory / f"fixture-worker-failed-{run_id}").is_file():
+        raise AssertionError("owned synthetic continuation failed")
+
+
 def _wait_for_approved(directory, run_id, expected_commit):
     deadline = monotonic() + 60
     with closing(sqlite3.connect(f"file:{directory / 'synthetic.sqlite'}?mode=ro", uri=True)) as db:
         while monotonic() < deadline:
+            _require_fixture_worker(directory, run_id)
             active = db.execute("SELECT 1 FROM nico_self_serve_report_grants WHERE run_id=? AND state='active'",
                                 (run_id,)).fetchone()
             if active:

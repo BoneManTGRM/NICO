@@ -4,6 +4,7 @@ from nico.report_pdf_text import extract_pdf_page_texts
 from nico.report_delivery_timing_v1 import report_delivery_phase
 
 import io
+import re
 import unicodedata
 from typing import Any
 
@@ -78,11 +79,12 @@ _RAW_INTERNAL_MARKERS = (
     "complexity_evidence.",
     "pre_render_scanner_truth.",
     "configuration_controls.",
-    "snapshot.",
     "roadmap[",
     "staffing_plan[",
     "scanner_execution_records[",
 )
+
+_SNAPSHOT_FIELD_PATH = re.compile(r"\bsnapshot\.(?=[a-z0-9_])")
 
 
 def _normalized(value: str) -> str:
@@ -95,10 +97,22 @@ def _drop_internal_page(text: str) -> bool:
     normalized = _normalized(text)
     if any(marker in normalized for marker in _PRESERVED_CLIENT_MARKERS):
         return False
-    if (
-        "instantanea inmutable del repositorio" in normalized
-        and "evidencia conservada" in normalized
-        and "id de etapa: immutable_repository_snapshot" in normalized
+    # Keep the internal stage-only appendix out in both locales. Its
+    # translated twin must not depend on English sentence punctuation.
+    if any(
+        all(marker in normalized for marker in markers)
+        for markers in (
+            (
+                "immutable repository snapshot",
+                "retained evidence",
+                "stage id: immutable_repository_snapshot",
+            ),
+            (
+                "instantanea inmutable del repositorio",
+                "evidencia conservada",
+                "id de etapa: immutable_repository_snapshot",
+            ),
+        )
     ):
         return True
     if "evidence appendix" in normalized or "apendice de evidencia" in normalized:
@@ -106,6 +120,8 @@ def _drop_internal_page(text: str) -> bool:
     if "report_contract_reason" in normalized or "comprehensive_final_report_semantic_contract_failed" in normalized:
         return True
     structural_count = sum(normalized.count(marker) for marker in _RAW_INTERNAL_MARKERS)
+    # A sentence ending in “snapshot.” is prose, not a dotted evidence field.
+    structural_count += len(_SNAPSHOT_FIELD_PATH.findall(normalized))
     # Legitimate client sections share these headings after sparse-page reflow.
     # Repetition alone cannot establish internal-page ownership. Keep the legacy
     # threshold when an internal field/path marker actually supplies that evidence.
