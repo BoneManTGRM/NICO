@@ -179,6 +179,14 @@ jobs:
         timeout-minutes: 8
         run: python scripts/reviewer_proof_environment.py
 
+      - name: Verify mounted bilingual form recovery in hosted WebKit
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          test -x "${RUNNER_TEMP}/nico-requester-fixture/bin/python"
+          "${RUNNER_TEMP}/nico-requester-fixture/bin/python" -m scripts.requester_mounted_webkit_proof
+
       - name: Verify synthetic reviewer lexical binding in hosted WebKit
         if: github.event_name == 'pull_request'
         timeout-minutes: 4
@@ -646,3 +654,4 @@ jobs:
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/statuses/${RELEASE_SHA}" \
             --data-binary @/tmp/ios-status.json
+
