@@ -55,7 +55,8 @@ COMMIT = "bc" * 20
 class SyntheticGitHub:
     """Two valid repository admins can sign in independently. Only one owns the run."""
 
-    def __init__(self):
+    def __init__(self, *, callback=CALLBACK):
+        self.callback = callback
         self.tokens = {actor: "ghu_" + str(actor) * 15 for actor in (OWNER, COLLEAGUE)}
         self.revoked = set()
         self.admin = True
@@ -70,7 +71,7 @@ class SyntheticGitHub:
         if request.method == "POST" and path == "/login/oauth/access_token":
             assert request.url.host == "github.com"
             params = parse_qs(request.content.decode())
-            assert params["redirect_uri"] == [CALLBACK]
+            assert params["redirect_uri"] == [self.callback]
             assert len(params["code_verifier"][0]) == 43
             actor = {"owner": OWNER, "colleague": COLLEAGUE}[params["code"][0]]
             self.exchanges += 1

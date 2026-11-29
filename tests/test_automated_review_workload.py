@@ -4,7 +4,8 @@ from fastapi import HTTPException
 import pytest
 
 from nico.comprehensive_api_routes import require_automated_delivery_authorization
-from nico.comprehensive_run_record import FINAL_REPORT_STAGE_ID
+from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
+from nico.comprehensive_run_record import FINAL_REPORT_STAGE_ID, apply_comprehensive_stage_result, create_comprehensive_run_record
 from nico.review_workload_truth_v1 import canonical_review_work_counts, verified_zero_review_work
 from tests.test_exception_first_reviewer_api_v1 import _record
 
@@ -42,6 +43,22 @@ def test_legacy_decision_does_not_add_or_repair_missing_counts():
     with pytest.raises(HTTPException):
         require_automated_delivery_authorization(record, INTENT)
     assert "automated_review_workload" not in final
+
+
+def test_final_stage_ignores_supplied_clearance_and_preserves_human_review_of_incomplete_evidence():
+    template, _, canonical = clean_report()
+    record = create_comprehensive_run_record(authorized=True, **template["identity"])
+    register = canonical["client_finding_remediation_register"]
+    register["operational_findings"] = [{"status": "open", "record_sources": 12}]
+    register["summary"].update(decision_finding_count=1, operational_or_context_finding_count=1)
+    for stage in COMPREHENSIVE_STAGES:
+        result = {"status": "complete"}
+        if stage == FINAL_REPORT_STAGE_ID:
+            result.update(report_package={"json": canonical}, automated_review_workload=COUNTS)
+        record = apply_comprehensive_stage_result(record, stage_id=stage, result=result)
+    assert record["status"] == "review_required"
+    assert record["human_review_required"] is True
+    assert "automated_review_workload" not in record["stage_results"][FINAL_REPORT_STAGE_ID]
 
 
 @pytest.mark.parametrize(("section", "field"), [
