@@ -130,6 +130,7 @@ def test_terminal_success_does_not_bypass_ui_and_artifact_validation(
 
     assert emitted[-1]["lifecycle"]["terminal"] is True
     assert emitted[-1]["status"] == "timed_out"
+    assert emitted[-1]["client_delivery_allowed"] is None
 
 
 def _pending_manifest() -> dict[str, Any]:
@@ -166,6 +167,7 @@ def test_rendered_draft_waits_for_a_matching_terminal_manifest(monkeypatch, loca
 
     assert module._wait_for_terminal_with_telemetry(page, "comprun_test", 10.0) == page.ui
     assert [sample["status"] for sample in emitted] == ["running", "terminal_observed"]
+    assert emitted[-1]["client_delivery_allowed"] is False
     assert clock.value == 5.0
 
 
@@ -180,11 +182,13 @@ def test_draft_copy_alone_cannot_qualify_a_run(monkeypatch, mutation):
     page = _Page(clock)
     _localized_draft_ui(page, "es-MX")
     payload = {**_pending_manifest(), **mutation}
+    emitted = []
     monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
     monkeypatch.setattr(module, "_fetch_run_payload", lambda *_: payload)
-    monkeypatch.setattr(module, "_emit", lambda _: None)
+    monkeypatch.setattr(module, "_emit", emitted.append)
     with pytest.raises(AssertionError, match="Timed out waiting for terminal Spanish run"):
         module._wait_for_terminal_with_telemetry(page, "comprun_test", 2.0)
+    assert emitted[-1]["client_delivery_allowed"] is payload["client_delivery_allowed"]
 
 
 def test_wait_fails_fast_when_backend_is_terminal_but_ui_is_stale(
