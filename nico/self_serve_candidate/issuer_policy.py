@@ -34,10 +34,17 @@ class IssuerPolicy(BaseModel):
         return (type(commit) is str and re.fullmatch("[0-9a-f]{40}", commit) is not None
                 and (self.commit_source == "accepted_request" or self.commit_sha == commit))
 
+    def matches_scope(self, actor_id, scope, commit):
+        return (self.recipient_actor_id == actor_id and self.app_id == scope.app_id
+                and self.installation_id == scope.installation_id and self.repository_id == scope.repository_id
+                and self.allows_commit(commit))
+
     def matches(self, run):
-        return (self.recipient_actor_id == run.actor_id and self.app_id == run.scope.app_id
-                and self.installation_id == run.scope.installation_id
-                and self.repository_id == run.scope.repository_id and self.allows_commit(run.commit))
+        return self.matches_scope(run.actor_id, run.scope, run.commit)
+
+    def allows_pilot_request(self, actor_id, scope, commit):
+        # A replacement configuration cannot silently expand an already mounted pilot.
+        return self.matches_scope(actor_id, scope, commit) and current_native_policy() == self
 
 
 # A request header, cookie or API parameter cannot supply this process-local object.
@@ -72,4 +79,7 @@ def native_issuer_origin(request):
 
 
 def bound_native_policy(request, policy):
-    return type(policy) is IssuerPolicy and native_issuer_origin(request) and current_native_policy() == policy
+    if type(policy) is not IssuerPolicy or not native_issuer_origin(request):
+        return False
+    pilot_scope = getattr(request.app.state, "requester_pilot_scope", None)
+    return (pilot_scope is None or pilot_scope == policy) and current_native_policy() == policy

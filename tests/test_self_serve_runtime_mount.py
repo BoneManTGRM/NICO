@@ -1,5 +1,6 @@
 from contextlib import closing
 import os
+from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep, time
@@ -71,6 +72,36 @@ class RuntimeMount(unittest.TestCase):
     def test_disabled_or_unreviewed_retention_never_connects(self):
         self.assertFalse(self.install({}))
         self.assertFalse(self.install({**CONFIG, "NICO_REQUESTER_PREFILL_RETENTION_VERIFIED": ""}))
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(self.routes(), set())
+
+    def test_regular_api_cannot_mount_requester_with_pilot_configuration(self):
+        for mode in ("1", "", "true", "01"):
+            with self.subTest(mode=mode):
+                self.assertFalse(self.install({**CONFIG, "NICO_REQUESTER_PILOT_ONLY": mode}))
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(self.routes(), set())
+
+    def test_private_pilot_refuses_regular_controller_and_missing_configuration(self):
+        for mode in ("0", "1"):
+            with self.subTest(mode=mode), patch.dict(os.environ, {
+                **CONFIG, "NICO_REQUESTER_PILOT_ONLY": mode, "NICO_REQUESTER_HANDOFF_ENABLED": "1",
+            }, clear=True):
+                self.assertFalse(install_requester_prefill(self.app, pilot=True))
+        from nico.comprehensive_api_controller import ComprehensiveApiController
+        from nico.self_serve_candidate.issuer_policy import IssuerPolicy
+        scope = IssuerPolicy(policy="ordinary-zero-review-en-es-MX-v2", recipient_actor_id=12, app_id=56,
+                             installation_id=34, repository_id=78, commit_source="accepted_request")
+        policy_file = Path(self.path).with_suffix(".json")
+        policy_file.write_text(scope.model_dump_json())
+        self.app.state.comprehensive_api_controller = ComprehensiveApiController(
+            self.app.state.comprehensive_api_controller._service)
+        with patch.dict(os.environ, {
+            **CONFIG, "NICO_REQUESTER_PILOT_ONLY": "1", "NICO_REQUESTER_HANDOFF_ENABLED": "1",
+            "NICO_REQUESTER_GITHUB_APP_ID": "56", "NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED": "1",
+            "NICO_REQUESTER_ISSUER_POLICY_FILE": str(policy_file),
+        }, clear=True):
+            self.assertFalse(install_requester_prefill(self.app, pilot=True))
         self.assertEqual(self.calls, 0)
         self.assertEqual(self.routes(), set())
 

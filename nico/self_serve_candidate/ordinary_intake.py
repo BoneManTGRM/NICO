@@ -26,6 +26,7 @@ class VerifiedOrdinaryRequest:
     source_commit: str
     repository: str
     report_language: str
+    pilot: bool = False
 
     def reservation_payload(self, payload):
         # Refuse a changed target even if a legacy repository normalizer
@@ -39,10 +40,13 @@ class VerifiedOrdinaryRequest:
         return {**payload, "requester_binding": self.fields()}
 
     def fields(self):
-        return dict(actor_id=self.authority.actor_id, app_id=self.authority.app_id,
+        fields = dict(actor_id=self.authority.actor_id, app_id=self.authority.app_id,
                     installation_id=self.authority.installation_id,
                     repository_id=self.authority.repository_id, source_commit=self.source_commit,
                     request_sha256=self.binding.request_sha256)
+        if self.pilot:
+            fields["pilot"] = True
+        return fields
 
 
 def accept_ordinary_request(request: Request, *, run_id: str, authority: Standing,
@@ -57,7 +61,11 @@ def accept_ordinary_request(request: Request, *, run_id: str, authority: Standin
         permission_attested=intake.permission_attested, terms_revision=intake.terms_shown,
     )
     repository = intake.repository.removeprefix("https://github.com/").rstrip("/")
-    verified = VerifiedOrdinaryRequest(binding, authority, source_commit, repository, intake.locale)
+    pilot_scope = getattr(request.app.state, "requester_pilot_scope", None)
+    if pilot_scope is not None and not pilot_scope.allows_pilot_request(authority.actor_id, authority, source_commit):
+        raise OrdinaryIntakeDenied("requester_authority_required")
+    verified = VerifiedOrdinaryRequest(binding, authority, source_commit, repository, intake.locale,
+                                       pilot=pilot_scope is not None)
     # An internal Request supplies the same app/controller, with no specialist
     # credentials. The verified object is inaccessible to the public JSON route.
     internal = Request({**request.scope, "headers": [], "state": {},

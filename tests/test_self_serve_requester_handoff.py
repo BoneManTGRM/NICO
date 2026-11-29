@@ -4,6 +4,7 @@ from dataclasses import replace
 from hashlib import sha256
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -26,10 +27,13 @@ from nico.self_serve_candidate.download_binding import (
 )
 from nico.self_serve_candidate.github_oauth_exchange import exchange_github_actor
 from nico.self_serve_candidate.github_target import resolve_target
+from nico.self_serve_candidate.issuer_policy import IssuerPolicy
 from nico.self_serve_candidate.oauth_state import GithubAppFlow
 from nico.self_serve_candidate.oauth_state_store import SQLITE_SCHEMA as STATE_SCHEMA, SqlOAuthStateStore
 from nico.self_serve_candidate.ordinary_intake import accept_ordinary_request
+from nico.self_serve_candidate.report_store import RequesterReportStore
 from nico.self_serve_candidate.requester_handoff import OrdinaryRequesterHandoff
+from nico.self_serve_candidate.requester_reports import RequesterReports
 from nico.self_serve_candidate.prefill_browser_receipt import PrefillBrowserReceipts
 from nico.self_serve_candidate.prefill_http import PrefillDependencies
 from nico.self_serve_candidate.prefill_session import compose_requester_prefill
@@ -176,15 +180,24 @@ class RequesterHandoffTest(unittest.TestCase):
 
         deps = PrefillDependencies(ORIGIN, "fixture_id", flow, lambda: self.terms, exchange, self.fail)
 
-        def install(app):
+        def install(app, *, pilot_scope=None):
+            reports = None
+            if pilot_scope is not None:
+                reports = RequesterReports(
+                    RequesterReportStore(connect, dialect="sqlite", pilot=True),
+                    client_factory=lambda: httpx.Client(transport=httpx.MockTransport(self.github)),
+                    delivery_ready=False, pilot_scope=pilot_scope,
+                )
+            handoff = OrdinaryRequesterHandoff(
+                resolve_target=lambda session, intake: resolve_target(
+                    self.provider, session, app_id=APP, repository=intake.repository),
+                accept=accept_ordinary_request, store=prefill, clock=clock, key=b"independent synthetic requester proof",
+                pilot_scope=pilot_scope, reports=reports,
+            )
             app.include_router(compose_requester_prefill(
-                deps, sessions=PrefillBrowserReceipts(prefill), store=prefill,
-                handoff=OrdinaryRequesterHandoff(
-                    resolve_target=lambda session, intake: resolve_target(
-                        self.provider, session, app_id=APP, repository=intake.repository),
-                    accept=accept_ordinary_request, store=prefill, clock=clock, key=b"independent synthetic requester proof",
-                ),
-            ))
+                deps, sessions=PrefillBrowserReceipts(prefill), store=prefill, handoff=handoff))
+            if reports:
+                app.include_router(reports.router(handoff, browser_origin=ORIGIN))
 
         self.install = install
         self.install(self.app)
@@ -217,6 +230,107 @@ class RequesterHandoffTest(unittest.TestCase):
         return browser.post(PREFIX + "/accept", headers={"Origin": ORIGIN}, json={
             "handoff_id": handoff, "terms_shown": FORM["terms_shown"], "locale": FORM["locale"], **extra,
         })
+
+    def pilot_browser(self):
+        scope = IssuerPolicy(
+            policy="ordinary-zero-review-en-es-MX-v1", recipient_actor_id=OWNER, app_id=APP,
+            installation_id=INSTALLATION, repository_id=REPOSITORY, commit_sha=COMMIT,
+        )
+        policy_file = self.path.with_name("policy.json")
+        policy_file.write_text(scope.model_dump_json())
+        env = patch.dict(os.environ, {"NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED": "1",
+                                      "NICO_REQUESTER_ISSUER_POLICY_FILE": str(policy_file)})
+        env.start()
+        self.addCleanup(env.stop)
+        app = FastAPI()
+        app.state.comprehensive_api_controller = self.app.state.comprehensive_api_controller
+        app.state.requester_pilot_scope = scope
+        self.install(app, pilot_scope=scope)
+        return self.browser(app), scope, policy_file
+
+    def recover(self, browser, run_id, action, *, locale="en", code="owner"):
+        started = browser.post(PREFIX + "/recover", headers={"Origin": ORIGIN}, json={
+            "run_id": run_id, "action": action, "locale": locale})
+        self.assertEqual(started.status_code, 200, started.text)
+        state = parse_qs(urlsplit(started.json()["authorization_url"]).query)["state"][0]
+        return browser.get(PREFIX + "/callback", params={"state": state, "code": code})
+
+    def test_pilot_only_allows_pinned_request_and_checks_again_before_accept(self):
+        browser, scope, policy_file = self.pilot_browser()
+
+        def callback(code):
+            return browser.get(PREFIX + "/callback", params={"code": code, "state": self.start(browser)})
+
+        self.assertEqual(callback("colleague").status_code, 403)
+        for field, other in (("repo_id", REPOSITORY + 1), ("installation", INSTALLATION + 1),
+                             ("commit", "cd" * 20)):
+            with self.subTest(field=field), patch.object(self.github, field, other):
+                self.assertEqual(callback("owner").status_code, 403)
+
+        handoff, _ = self.sign_in(browser)
+        # A valid replacement delegation still cannot widen this running pilot.
+        policy_file.write_text(scope.model_copy(update={"recipient_actor_id": COLLEAGUE}).model_dump_json())
+        self.assertEqual(browser.get(PREFIX + "/prefill").status_code, 204)
+        self.assertEqual(self.accept(browser, handoff).status_code, 403)
+        self.assertEqual(callback("colleague").status_code, 403)
+        self.assertEqual((self.starts, self.jobs), ([], []))
+
+    def test_private_recovery_refuses_another_authorized_ordinary_requester(self):
+        # Even the actual requester of another admitted run is outside this pilot.
+        original, _ = self.sign_in(self.owner, "colleague")
+        run_id = self.accept(self.owner, original).json()["run_id"]
+        self.assertTrue(self.job_started.wait(5))
+
+        browser, _, _ = self.pilot_browser()
+        for action, locale in (("resume", "en"), ("progress", "en"),
+                               ("download", "en"), ("download", "es-MX")):
+            with self.subTest(action=action, locale=locale):
+                callback = self.recover(browser, run_id, action, locale=locale, code="colleague")
+                self.assertEqual(callback.status_code, 404)
+                self.assertNotIn(run_id, callback.text)
+        self.assertEqual((self.starts, self.jobs), ([run_id], [run_id]))
+
+    def test_pilot_and_ordinary_runs_stay_separate_for_the_same_actor_and_intent(self):
+        # Share even the application key and physical store for this cross-mode regression.
+        pilot, _, _ = self.pilot_browser()
+        ordinary_handoff, _ = self.sign_in(self.owner)
+        pilot_handoff, _ = self.sign_in(pilot)
+        ordinary_id = self.accept(self.owner, ordinary_handoff).json()["run_id"]
+        pilot_id = self.accept(pilot, pilot_handoff).json()["run_id"]
+        self.assertNotEqual(ordinary_id, pilot_id)
+        for browser, own_id, foreign_id in ((pilot, pilot_id, ordinary_id), (self.owner, ordinary_id, pilot_id)):
+            cookie_copy = self.browser(self.app if browser is pilot else pilot.app)
+            cookie_copy.cookies.update(browser.cookies)
+            self.assertEqual(cookie_copy.get(PREFIX + "/prefill").status_code, 204)
+            store = RequesterReportStore(lambda: sqlite3.connect(self.path), dialect="sqlite", pilot=browser is pilot)
+            principal = Principal("https://github.com", str(OWNER))
+            self.assertEqual(store.bound_run(own_id, principal).run_id, own_id)
+            with self.assertRaises(DownloadUnavailable):
+                store.bound_run(foreign_id, principal)
+        self.assertEqual(self.recover(pilot, ordinary_id, "resume").status_code, 404)
+        self.assertCountEqual(self.starts, [ordinary_id, pilot_id])
+
+    def test_pilot_withdrawal_blocks_recovery_progress_and_both_downloads(self):
+        browser, _, policy_file = self.pilot_browser()
+        handoff, _ = self.sign_in(browser)
+        accepted = self.accept(browser, handoff)
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        run_id = accepted.json()["run_id"]
+        self.assertTrue(self.job_started.wait(5))
+        headers = {"Origin": ORIGIN}
+
+        self.assertEqual(self.recover(browser, run_id, "resume").status_code, 303)
+        self.assertEqual(browser.get(PREFIX + "/prefill").json()["run_id"], run_id)
+        self.assertEqual(browser.post(PREFIX + "/progress", headers=headers, json={"run_id": run_id}).status_code, 200)
+        policy_file.unlink()
+        self.assertEqual(browser.get(PREFIX + "/prefill").status_code, 204)
+        for action, locale in (("progress", "en"), ("download", "en"), ("download", "es-MX")):
+            with self.subTest(action=action, locale=locale):
+                body = {"run_id": run_id, **({"locale": locale} if action == "download" else {})}
+                self.assertEqual(browser.post(PREFIX + "/" + action, headers=headers, json=body).status_code, 401)
+                self.assertEqual(self.recover(browser, run_id, action, locale=locale).status_code, 404)
+        self.assertEqual(self.recover(browser, run_id, "resume").status_code, 404)
+        self.assertEqual((self.starts, self.jobs), ([run_id], [run_id]))
 
     def test_callback_replay_and_concurrent_accept_share_one_bound_ordinary_run(self):
         handoff, params = self.sign_in(self.owner)

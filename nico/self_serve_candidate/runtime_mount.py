@@ -14,6 +14,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .github_oauth_exchange import exchange_github_actor
 from .github_target import resolve_target
+from .issuer_policy import current_native_policy
 from .oauth_state import GithubAppFlow
 from .oauth_state_store import SqlOAuthStateStore
 from .prefill_browser_receipt import PrefillBrowserReceipts
@@ -39,6 +40,12 @@ _QUERY_PREFILL = (
 def _configured_factory(app):
     controller = getattr(app.state, "comprehensive_api_controller", None)
     store = getattr(getattr(controller, "_service", None), "_store", None)
+    if getattr(app.state, "requester_pilot_scope", None) is not None:
+        from scripts.requester_pilot import InertPilotController, _IsolatedPilotDatabase
+        if (type(controller) is not InertPilotController or getattr(store, "_dialect", None) != "postgres"
+                or type(store._connection_factory) is not _IsolatedPilotDatabase):
+            raise ValueError("isolated_requester_pilot_required")
+        return store._connection_factory
     state = getattr(app.state, "comprehensive_runtime", {})
     if (getattr(store, "_dialect", None) != "postgres"
             or state.get("persistence_adapter") != "postgres"
@@ -77,14 +84,16 @@ def _configured_handoff(app, store):
 
     secret = os.environ["NICO_REQUESTER_GITHUB_CLIENT_SECRET"].encode("ascii")
     key = hmac.digest(secret, b"nico ordinary requester run identity v1", "sha256")
+    pilot_scope = getattr(app.state, "requester_pilot_scope", None)
     try:
-        reports = configured_reports(app, _configured_factory(app))
+        reports = configured_reports(app, _configured_factory(app), pilot_scope=pilot_scope)
     except Exception:
         # Leave the existing handoff available when canonical storage fails
         # its read probe. No private read can rely on an unverified store.
         reports = None
     return OrdinaryRequesterHandoff(
         resolve_target=resolve, accept=accept_ordinary_request, clock=monotonic, key=key, store=store, reports=reports,
+        pilot_scope=pilot_scope,
     )
 
 
@@ -120,7 +129,7 @@ class _Retention:
         else:
             self.last_clean = monotonic()
 
-    def attach(self, app, *, issuer=False):
+    def attach(self, app, *, issuer=False, pilot=False):
         original = app.router.lifespan_context
 
         @asynccontextmanager
@@ -140,7 +149,8 @@ class _Retention:
                 issue_task = None
                 if issuer:
                     from .issuer_worker import maintain_requester_issuance
-                    issue_task = create_task(maintain_requester_issuance(target, halt, interval=_ISSUER_INTERVAL_SECONDS))
+                    issue_task = create_task(maintain_requester_issuance(
+                        target, halt, interval=_ISSUER_INTERVAL_SECONDS, pilot=pilot))
                 try:
                     yield state
                 finally:
@@ -156,10 +166,14 @@ class _Retention:
         app.router.lifespan_context = lifespan
 
 
-def install_requester_prefill(app):
+def install_requester_prefill(app, *, pilot=False):
     """Mount commissioned requester routes and maintenance on the existing application."""
+    # A typo or an enabled pilot on the regular API must never select live dispatch.
+    mode = os.getenv("NICO_REQUESTER_PILOT_ONLY", "0")
+    if mode != ("1" if pilot else "0"):
+        return False
     if getattr(app.state, "requester_prefill_enabled", False):
-        return True
+        return (getattr(app.state, "requester_pilot_scope", None) is not None) == pilot
     app.state.requester_prefill_enabled = False
     app.state.requester_handoff_enabled = False
     app.state.requester_progress_enabled = False
@@ -177,12 +191,25 @@ def install_requester_prefill(app):
             or not _CLIENT_ID.fullmatch(client_id) or not 1 <= len(secret) <= 256
             or not secret.isascii() or not secret.isalnum()):
         return False
+    app.state.requester_pilot_scope = None
+    if pilot:
+        policy = current_native_policy()
+        if (os.getenv("NICO_REQUESTER_HANDOFF_ENABLED") != "1" or policy is None
+                or str(policy.app_id) != os.getenv("NICO_REQUESTER_GITHUB_APP_ID")):
+            return False
+        from scripts.requester_pilot import InertPilotController
+        controller = getattr(app.state, "comprehensive_api_controller", None)
+        if type(controller) is not InertPilotController or controller._pilot_scope != policy:
+            return False
+        app.state.requester_pilot_scope = policy
     try:
         connect = _configured_factory(app)
         store = SqlRequesterPrefill(connect, dialect="postgres", clock=time)
         state = SqlOAuthStateStore(connect, dialect="postgres")
         handoff = (_configured_handoff(app, store)
                    if os.getenv("NICO_REQUESTER_HANDOFF_ENABLED") == "1" else None)
+        if pilot and (handoff.reports is None or not handoff.reports.delivery_ready):
+            return False
         retention = _Retention(state, store, handoff)
         flow = GithubAppFlow(state, configured_redirect=redirect, clock=time)
         router = compose_requester_prefill(
@@ -211,13 +238,13 @@ def install_requester_prefill(app):
                 mounted.append(handoff.reports.router(handoff, browser_origin=origin))
                 if handoff.reports.delivery_ready:
                     native_issuer = os.getenv("NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED") == "1"
-                    mounted.append(requester_issuance_router(handoff.reports.store, automatic=native_issuer))
+                    mounted.append(requester_issuance_router(handoff.reports.store, automatic=native_issuer, pilot=pilot))
     except Exception:
         # Provider, DSN, or schema errors must not leak or disturb ordinary boot.
         return False
     for part in mounted:
         app.include_router(part)
-    retention.attach(app, issuer=native_issuer)
+    retention.attach(app, issuer=native_issuer, pilot=pilot)
     app.state.requester_prefill_enabled = True
     app.state.requester_handoff_enabled = handoff is not None
     app.state.requester_progress_enabled = handoff is not None and handoff.reports is not None

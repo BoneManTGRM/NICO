@@ -7,6 +7,7 @@ from threading import Lock
 
 from fastapi.responses import JSONResponse, RedirectResponse
 
+from .download_binding import DownloadUnavailable, Principal
 from .github_requester_standing import Standing
 from .github_target import VerifiedTarget
 from .intake_binding import verified_request_digest
@@ -54,15 +55,17 @@ class OrdinaryRequesterHandoff:
     new token completes during its own OAuth callback, even on another worker.
     The existing ordinary reservation owns the durable actor/target/run binding.
     """
-    def __init__(self, *, resolve_target, accept, clock, key: bytes, store: SqlRequesterPrefill, reports=None):
+    def __init__(self, *, resolve_target, accept, clock, key: bytes, store: SqlRequesterPrefill, reports=None,
+                 pilot_scope=None):
         if type(key) is not bytes or len(key) < 32:
             raise ValueError("invalid requester handoff key")
-        self._key = key
+        self._key = hmac.digest(key, b"nico private requester pilot v1", "sha256") if pilot_scope else key
         self._store = store
         self._resolve = resolve_target
         self._accept = accept
         self._clock = clock
         self.reports = reports
+        self._pilot_scope = pilot_scope
         self._credentials = {}
         self._guard = Lock()
 
@@ -88,6 +91,8 @@ class OrdinaryRequesterHandoff:
 
     def _issue(self, session, record, destination, *, response=None):
         self.prune_expired()
+        if self._pilot_scope is not None:
+            record = dict(record, pilot=True)
         handle = token_urlsafe(32)
         key = _session_key(handle)
         with self._guard:
@@ -101,8 +106,17 @@ class OrdinaryRequesterHandoff:
                             secure=True, httponly=True, samesite="strict")
         return response
 
+    def _authorized_target(self, session, intake):
+        target = self._resolve(session, intake)
+        if self._pilot_scope is not None and (
+            target is None or target.standing.actor_id != session.actor_id
+            or not self._pilot_scope.allows_pilot_request(session.actor_id, target.standing, target.commit)
+        ):
+            return None
+        return target
+
     def issue(self, resumed):
-        target = self._resolve(resumed.session, resumed.intake)
+        target = self._authorized_target(resumed.session, resumed.intake)
         if target is None or target.standing.actor_id != resumed.session.actor_id:
             return JSONResponse({"reason": "requester_authority_required"}, status_code=403)
         intake = resumed.intake
@@ -121,13 +135,37 @@ class OrdinaryRequesterHandoff:
     def _fresh_target(self, key, actor, record, session):
         if session.actor_id != actor or not self._store.session_is_active(key=key, actor_id=actor):
             return False
-        current = self._resolve(session, PendingIntake(**record["intake"]))
+        current = self._authorized_target(session, PendingIntake(**record["intake"]))
         return (isinstance(current, VerifiedTarget) and asdict(current) == record["target"]
                 and self._store.session_is_active(key=key, actor_id=actor))
 
+    def _read_session(self, key):
+        shared = self._store.read_session(key)
+        if shared is None:
+            return None
+        actor, record = shared
+        if record.get("pilot", False) is not (self._pilot_scope is not None):
+            return None
+        if self._pilot_scope is None:
+            return shared
+        if "intake" in record:
+            target = record["target"]
+            scope, commit = Standing(**target["standing"]), target["commit"]
+            if scope.actor_id != actor:
+                return None
+        else:
+            # A previously recovered receipt carries only a locator. The canonical
+            # reservation determines its immutable scope, including after a restart.
+            try:
+                run = self.reports.store.bound_run(record["run_id"], Principal("https://github.com", str(actor)))
+            except DownloadUnavailable:
+                return None
+            scope, commit = run.scope, run.commit
+        return shared if self._pilot_scope.allows_pilot_request(actor, scope, commit) else None
+
     def restore(self, request, terms_revision):
         key = _key(request)
-        shared = self._store.read_session(key)
+        shared = self._read_session(key)
         if shared is None:
             return None
         actor, record = shared
@@ -147,7 +185,7 @@ class OrdinaryRequesterHandoff:
         return payload
 
     def _pending(self, key, form):
-        shared = self._store.read_session(key)
+        shared = self._read_session(key)
         if shared is None:
             raise PermissionError
         actor, record = shared
@@ -231,7 +269,7 @@ class OrdinaryRequesterHandoff:
         credential = self._credential(key)
         if credential is None:
             raise FreshSignInRequired
-        shared = self._store.read_session(key)
+        shared = self._read_session(key)
         if shared is None:
             raise FreshSignInRequired
         actor, record = shared
