@@ -18,6 +18,7 @@ from nico.comprehensive_same_run_locale_report_v1 import _assemble_target, _vali
 from .bilingual_seal import RetainedEdition
 from .download_binding import DownloadUnavailable, Principal
 from .issuer_policy import IssuerPolicy, bound_native_policy, current_native_policy, native_issuer_origin
+from .pilot_receipt import require_fixture_mode
 from .prefill_http import _read_form
 from .run_identity import is_requester_run_id
 from .sealed_readback import SealedPdf
@@ -57,7 +58,7 @@ class _Revocation(BaseModel):
     revision: Annotated[int, Field(gt=0, lt=2**31)]
 
 
-def _sealed_pair(record, payload):
+def _sealed_pair(record, payload, *, pilot=False):
     source = record["identity"]["report_language"]
     if source not in _LANGUAGES:
         raise ValueError("invalid_report_language")
@@ -88,17 +89,17 @@ def _sealed_pair(record, payload):
         (source, record, expected), (other, context, review_artifact_identity(context)),
     ):
         prepared = _prepare_automated_delivery_pdf(
-            edition, expected_artifact_identity=identity, native_requester=True,
+            edition, expected_artifact_identity=identity, native_requester=True, pilot=pilot,
         )
         content = prepared.pdf_bytes
         pair.append(RetainedEdition(language, SealedPdf(sha256(content).hexdigest(), len(content)), content))
     return tuple(pair)
 
 
-def requester_issuance_router(store, *, automatic=False) -> APIRouter:
+def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRouter:
     router = APIRouter(prefix="/internal/requester-reports", include_in_schema=False)
 
-    if not automatic:
+    if not automatic or store.pilot != pilot:
         return router
 
     def source(request, run_id):
@@ -113,6 +114,8 @@ def requester_issuance_router(store, *, automatic=False) -> APIRouter:
         record = service.load_read_only(run_id)
         if record["identity"]["run_id"] != run_id or record["identity"]["commit_sha"] != binding["source_commit"]:
             raise DownloadUnavailable()
+        package = report_package_from_record(record)
+        require_fixture_mode(record, package.get("json"), pilot=pilot)
         return record, actor
 
     def operate(request, run_id, operation, form):
@@ -156,7 +159,7 @@ def requester_issuance_router(store, *, automatic=False) -> APIRouter:
         if previous:
             seals = {ed.locale: {"sha256": ed.binding.sha256_hex, "size": ed.binding.size} for ed in previous}
         else:
-            seals = store.prepare_pair(record=record, recipient=recipient, editions=_sealed_pair(record, payload),
+            seals = store.prepare_pair(record=record, recipient=recipient, editions=_sealed_pair(record, payload, pilot=pilot),
                                        policy=form.policy_scope)
         return {"editions": seals, "human_reviewed": False}
 

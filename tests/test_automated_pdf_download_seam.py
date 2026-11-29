@@ -184,3 +184,77 @@ def test_human_certificate_is_byte_identical_even_for_es_mx_language_argument():
     )
     baseline = build_authorized_report_pdf(source, **arguments)
     assert build_authorized_report_pdf(source, report_language="es-MX", **arguments) == baseline
+
+
+def _pilot_fixture(locale):
+    from nico.comprehensive_run_record import FINAL_REPORT_STAGE_ID
+    from nico.self_serve_candidate.pilot_receipt import MARKER
+
+    record, _ = _fixture(locale)
+    report = record["reports"]
+    report_id = "requester-pilot-" + record["identity"]["run_id"]
+    report["report_id"] = report_id
+    report["json"].update({MARKER: True, "report_id": report_id})
+    report["canonical_truth_sha256"] = canonical_sha256(report["json"])
+    record["stage_results"] = {FINAL_REPORT_STAGE_ID: {MARKER: True}}
+    return record
+
+
+@pytest.mark.parametrize("locale", ["en", "es-MX"])
+def test_private_test_receipt_excludes_source_pages_and_has_its_own_grant_purpose(locale):
+    from nico.self_serve_candidate.issuer_worker import _Ineligible, _verify_certificate
+    from nico.self_serve_candidate.pilot_receipt import DISCLOSURES
+    from pypdf import PdfWriter
+
+    record = _pilot_fixture(locale)
+    args = {"expected_artifact_identity": review_artifact_identity(record), "authorized_at": TIMESTAMP}
+    with pytest.raises(ValueError, match="pilot_fixture_in_ordinary_issuer"):
+        delivery._prepare_automated_delivery_pdf(record, native_requester=True, **args)
+    with pytest.raises(ValueError, match="pilot_requires_native_issuer"):
+        delivery._prepare_automated_delivery_pdf(record, pilot=True, **args)
+    prepared = delivery._prepare_automated_delivery_pdf(record, native_requester=True, pilot=True, **args)
+    assert prepared.authorization["authorization_mode"] == "private_download_test"
+    assert prepared.authorization["human_reviewed"] is False
+    assert prepared.authorization["security_certification"] is False
+    pages = PdfReader(io.BytesIO(prepared.pdf_bytes)).pages
+    assert len(pages) == 1
+    receipt = pages[0].extract_text()
+    assert DISCLOSURES[locale] in receipt and LABELS[locale][0] not in receipt
+    assert prepared.authorization["source_pdf_sha256"] == record["reports"]["pdf_sha256"]
+    assert record["reports"]["pdf_sha256"] in receipt
+    binding = {key: record["identity"][key] for key in ("repository", "run_id", "commit_sha")}
+    binding["locale"] = locale
+    _verify_certificate(prepared.pdf_bytes, **binding, pilot=True)
+    with pytest.raises(_Ineligible):
+        _verify_certificate(prepared.pdf_bytes, **binding)
+    for key in binding:
+        other = ("es-MX" if locale == "en" else "en") if key == "locale" else "different"
+        with pytest.raises(_Ineligible):
+            _verify_certificate(prepared.pdf_bytes, **{**binding, key: other}, pilot=True)
+    writer = PdfWriter()
+    writer.add_page(pages[0])
+    writer.add_blank_page(width=500, height=500)
+    extra = io.BytesIO()
+    writer.write(extra)
+    with pytest.raises(_Ineligible):
+        _verify_certificate(extra.getvalue(), **binding, pilot=True)
+
+
+@pytest.mark.parametrize("missing", ["stage", "canonical", "report_id", "all"])
+def test_partial_or_unmarked_fixtures_cannot_receive_a_private_test_receipt(missing):
+    from nico.comprehensive_run_record import FINAL_REPORT_STAGE_ID
+    from nico.self_serve_candidate.pilot_receipt import MARKER, require_fixture_mode
+
+    record = _pilot_fixture("en")
+    canonical = record["reports"]["json"]
+    if missing in ("stage", "all"):
+        del record["stage_results"][FINAL_REPORT_STAGE_ID][MARKER]
+    if missing in ("canonical", "all"):
+        del canonical[MARKER]
+    if missing in ("report_id", "all"):
+        canonical["report_id"] = "other"
+    with pytest.raises(ValueError, match="pilot_fixture_required"):
+        require_fixture_mode(record, canonical, pilot=True)
+    if missing != "all":
+        with pytest.raises(ValueError, match="pilot_fixture_in_ordinary_issuer"):
+            require_fixture_mode(record, canonical, pilot=False)

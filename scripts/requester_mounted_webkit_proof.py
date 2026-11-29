@@ -141,10 +141,10 @@ def _backend(directory, port):
 
         render_pdf = report_issuance._prepare_automated_delivery_pdf
 
-        def counted_render(record, *, expected_artifact_identity, native_requester):
+        def counted_render(record, *, expected_artifact_identity, native_requester, pilot=False):
             assert native_requester is True
             result = render_pdf(record, expected_artifact_identity=expected_artifact_identity,
-                                native_requester=native_requester)
+                                native_requester=native_requester, pilot=pilot)
             identity = record["identity"]
             with closing(connect()) as connection, connection:
                 connection.execute("INSERT INTO fixture_renders VALUES (?, ?)", (identity["run_id"], identity["report_language"]))

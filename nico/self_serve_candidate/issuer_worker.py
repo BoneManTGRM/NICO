@@ -10,6 +10,7 @@ from pypdf import PdfReader
 from starlette.concurrency import run_in_threadpool
 
 from .issuer_policy import IssuerPolicy, _NATIVE_ISSUER, current_native_policy
+from .pilot_receipt import DISCLOSURES, HEADINGS
 from .run_identity import is_requester_run_id
 
 _PREFIX = "/internal/requester-reports"
@@ -47,15 +48,29 @@ async def _read(client, method, path, *, payload=None, language=None, limit=32_7
         return value
 
 
-def _verify_certificate(content, *, locale, run_id, repository, commit_sha):
+def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilot=False):
     if not content.startswith(b"%PDF-"):
         raise _Ineligible()
     from pypdf.errors import PyPdfError
     try:
-        first_page = PdfReader(BytesIO(content), strict=True).pages[0]
+        pages = PdfReader(BytesIO(content), strict=True).pages
+        if pilot and len(pages) != 1:
+            raise _Ineligible()
+        first_page = pages[0]
         lines = [part.strip() for part in first_page.extract_text().splitlines() if part.strip()]
     except (PyPdfError, IndexError, KeyError, ValueError) as exc:
         raise _Ineligible() from exc
+    if pilot:
+        labels = (("Human reviewed", "Issuer", "Run", "Repository", "Commit", "Fixture PDF SHA-256")
+                  if locale == "en" else
+                  ("Revisión humana", "Emisor", "Ejecución", "Repositorio", "Revisión de código",
+                   "SHA-256 del PDF de prueba"))
+        prefix = [HEADINGS[locale], DISCLOSURES[locale]]
+        for label, value in zip(labels[:-1], ("NO", "NICO", run_id, repository, commit_sha), strict=True):
+            prefix.extend((label, value))
+        if (lines[:-1] != prefix + [labels[-1]] or not re.fullmatch("[0-9a-f]{64}", lines[-1])):
+            raise _Ineligible()
+        return
     if locale == "en":
         labels = ("Review mode", "Human reviewed", "Authorizer", "Authorizer role",
                   "Run", "Repository", "Commit", "Approved source PDF SHA-256")
@@ -75,7 +90,7 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha):
             raise _Ineligible()
 
 
-async def _process(client, policy, candidate):
+async def _process(client, policy, candidate, *, pilot=False):
     run_id = candidate["run_id"]
     revision = candidate["revision"]
     repository = candidate["repository"]
@@ -113,7 +128,7 @@ async def _process(client, policy, candidate):
         if verified[lang] != expected:
             raise _Ineligible()
         await run_in_threadpool(_verify_certificate, content, locale=lang, run_id=run_id,
-                                repository=repository, commit_sha=commit)
+                                repository=repository, commit_sha=commit, pilot=pilot)
     if verified["en"]["sha256"] == verified["es-MX"]["sha256"]:
         raise _Ineligible()
     result = await _read(client, "POST", path + "activate", payload={**intent, "editions": verified})
@@ -121,7 +136,7 @@ async def _process(client, policy, candidate):
         raise RuntimeError("issuer_receipt_unavailable")
 
 
-async def reconcile_requester_reports(client, *, policy, after=None):
+async def reconcile_requester_reports(client, *, policy, after=None, pilot=False):
     """One bounded page for NICO's private issuer. Pass next_after to continue."""
     policy = IssuerPolicy.model_validate(policy)
     if after is not None and not is_requester_run_id(after):
@@ -135,7 +150,7 @@ async def reconcile_requester_reports(client, *, policy, after=None):
     activated = blocked = unconfirmed = 0
     for candidate in runs:
         try:
-            await _process(client, policy, candidate)
+            await _process(client, policy, candidate, pilot=pilot)
         except (_Ineligible, KeyError, TypeError):
             blocked += 1
         except (httpx.HTTPError, RuntimeError):
@@ -160,14 +175,14 @@ def native_issuer_client(app, *, halt=None):
                              trust_env=False, follow_redirects=False)
 
 
-async def maintain_requester_issuance(app, halt, *, interval):
+async def maintain_requester_issuance(app, halt, *, interval, pilot=False):
     cursor = None
     async with native_issuer_client(app, halt=halt) as client:
         while not halt.is_set():
             try:
                 policy = await run_in_threadpool(current_native_policy)
                 if policy is not None:
-                    result = await reconcile_requester_reports(client, policy=policy, after=cursor)
+                    result = await reconcile_requester_reports(client, policy=policy, after=cursor, pilot=pilot)
                     cursor = result["next_after"]
                     app.state.requester_issuer_status = "unconfirmed" if result.get("unconfirmed") else "ready"
                 else:

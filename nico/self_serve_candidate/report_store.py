@@ -74,10 +74,12 @@ class _AuthorizedSnapshot:
 
 
 class RequesterReportStore:
-    def __init__(self, connect, *, dialect):
+    def __init__(self, connect, *, dialect, pilot=False):
         if dialect not in ("postgres", "sqlite"):
             raise ValueError("unsupported requester storage")
         self._connect = connect
+        self.pilot = pilot
+        self._native_issuer = "nico-pilot" if pilot else "nico"
         self.dialect = dialect
         self.p = "%s" if dialect == "postgres" else "?"
 
@@ -119,7 +121,7 @@ class RequesterReportStore:
             raise DownloadUnavailable()
         intake = _decode_json_object_payload(row[8])
         binding = intake.get("requester_binding")
-        if not isinstance(binding, dict):
+        if not isinstance(binding, dict) or binding.get("pilot", False) is not self.pilot:
             raise DownloadUnavailable()
         actor, app, installation, repo = (binding.get(k) for k in (
             "actor_id", "app_id", "installation_id", "repository_id"))
@@ -175,6 +177,8 @@ class RequesterReportStore:
             return {"runs": candidates, "next_after": ids[15] if len(ids) > 16 else None}
 
     def _issuer_run(self, cur, record, recipient, policy=None):
+        if self.pilot and policy is None:
+            raise DownloadUnavailable()
         identity = record["identity"]
         run = self._bound(cur, identity.get("run_id"), lock=True)
         if (run.principal != recipient or (policy is not None and not policy.matches(run))
@@ -197,7 +201,9 @@ class RequesterReportStore:
             raise DownloadUnavailable()
         # Grants from before native issuance were prepared under the legacy operator.
         issuer = authority.pop("issuer", "legacy")
-        if (issuer not in ("legacy", "nico") or expected_issuer is not None and issuer != expected_issuer
+        allowed = (self._native_issuer,) if self.pilot else (self._native_issuer, "legacy")
+        if (issuer not in allowed
+                or expected_issuer is not None and issuer != expected_issuer
                 or authority != asdict(run) or row[0] == "revoked"):
             raise DownloadUnavailable()
         seals = json.loads(row[2])
@@ -215,13 +221,13 @@ class RequesterReportStore:
     def prepared_pair(self, *, record, recipient, policy=None):
         with self._transaction(write=True) as cur:
             run = self._issuer_run(cur, record, recipient, policy)
-            grant = self._grant(cur, run, lock=True, expected_issuer="nico" if policy is not None else "legacy")
+            grant = self._grant(cur, run, lock=True, expected_issuer=self._native_issuer if policy is not None else "legacy")
             return tuple(self._retained(cur, run, lang, grant[1][lang]) for lang in LOCALES) if grant else ()
 
     def prepare_pair(self, *, record, recipient, editions, policy=None):
         with self._transaction(write=True) as cur:
             run = self._issuer_run(cur, record, recipient, policy)
-            existing = self._grant(cur, run, lock=True, expected_issuer="nico" if policy is not None else "legacy")
+            existing = self._grant(cur, run, lock=True, expected_issuer=self._native_issuer if policy is not None else "legacy")
             if existing:
                 editions = tuple(self._retained(cur, run, lang, existing[1][lang]) for lang in LOCALES)
             else:
@@ -230,7 +236,7 @@ class RequesterReportStore:
             if not existing:
                 authority = asdict(run)
                 if policy is not None:
-                    authority["issuer"] = "nico"
+                    authority["issuer"] = self._native_issuer
                 cur.execute(_PREPARE.replace("?", self.p),
                             (run.run_id, run.revision, json.dumps(authority), json.dumps(seals)))
             return seals
@@ -238,7 +244,7 @@ class RequesterReportStore:
     def activate_pair(self, *, record, recipient, expected, policy=None, authorize=None):
         with self._transaction(write=True) as cur:
             run = self._issuer_run(cur, record, recipient, policy)
-            grant = self._grant(cur, run, lock=True, expected_issuer="nico" if policy is not None else "legacy")
+            grant = self._grant(cur, run, lock=True, expected_issuer=self._native_issuer if policy is not None else "legacy")
             if grant is None or grant[1] != expected:
                 raise DownloadUnavailable()
             for locale, seal in expected.items():
@@ -250,7 +256,7 @@ class RequesterReportStore:
     def read_prepared(self, *, record, recipient, policy, locale):
         with self._transaction(write=True) as cur:
             run = self._issuer_run(cur, record, recipient, policy)
-            grant = self._grant(cur, run, lock=True, expected_issuer="nico" if policy is not None else "legacy")
+            grant = self._grant(cur, run, lock=True, expected_issuer=self._native_issuer if policy is not None else "legacy")
             if grant is None or grant[0] != "prepared":
                 raise DownloadUnavailable()
             return self._retained(cur, run, locale, grant[1][locale])
