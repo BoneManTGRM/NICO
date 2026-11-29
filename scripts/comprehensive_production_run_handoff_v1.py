@@ -8,6 +8,11 @@ import re
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+if __package__:
+    from .production_proof_repository_scope_v1 import proof_repository_scope
+else:
+    from production_proof_repository_scope_v1 import proof_repository_scope
+
 VERSION = "nico.comprehensive-production-run-handoff.v1"
 SOURCE_SCHEMA = "nico.spanish_comprehensive_live_acceptance.v3.3"
 RECOVERED_SOURCE_SCHEMA = "nico.spanish_comprehensive_existing_run_recovery.v1"
@@ -24,6 +29,16 @@ _HUMAN_AUTHORITY_KEYS = (
 
 def _text(value: Any) -> str:
     return str(value or "").strip()
+
+
+def same_proof_repository(observed: str, expected: str) -> bool:
+    """The backend can report a GitHub slug for an intake that used its full URL."""
+    try:
+        actual = proof_repository_scope(observed)["repository_identity"]
+        target = proof_repository_scope(expected)["repository_identity"]
+    except ValueError:
+        return False
+    return actual.casefold() == target.casefold()
 
 
 def _human_authority_objects_absent(value: Mapping[str, Any]) -> bool:
@@ -131,6 +146,7 @@ def load_source_proof(
     source_workflow_run_id: str,
     source_workflow_run_attempt: str,
     expected_proof_tool_sha: str,
+    expected_assessed_commit: str | None = None,
 ) -> dict[str, Any]:
     raw = path.read_bytes()
     payload = json.loads(raw.decode("utf-8"))
@@ -184,6 +200,9 @@ def load_source_proof(
         == _text(payload.get("run_id")),
         "source_proof_assessed_commit_invalid": bool(
             _GIT_SHA.fullmatch(assessed_commit_sha)
+        ),
+        "source_proof_fixture_commit_mismatch": (
+            expected_assessed_commit is None or assessed_commit_sha == expected_assessed_commit
         ),
         "source_proof_terminal_commit_mismatch": _text(terminal.get("commit_sha"))
         == assessed_commit_sha,
@@ -335,10 +354,9 @@ def load_source_proof(
                 "recovered_source_evidence_ledger_missing": bool(evidence_ledger_id),
                 "recovered_source_initial_run_mismatch": _text(initial.get("run_id"))
                 == _text(payload.get("run_id")),
-                "recovered_source_initial_repository_mismatch": _text(
-                    initial.get("repository")
-                ).casefold()
-                == repository.casefold(),
+                "recovered_source_initial_repository_mismatch": same_proof_repository(
+                    _text(initial.get("repository")), repository
+                ),
                 "recovered_source_initial_commit_mismatch": _text(
                     initial.get("commit_sha")
                 )
@@ -368,10 +386,9 @@ def load_source_proof(
                     canonical_terminal.get("run_id")
                 )
                 == _text(payload.get("run_id")),
-                "recovered_source_terminal_repository_mismatch": _text(
-                    canonical_terminal.get("repository")
-                ).casefold()
-                == repository.casefold(),
+                "recovered_source_terminal_repository_mismatch": same_proof_repository(
+                    _text(canonical_terminal.get("repository")), repository
+                ),
                 "recovered_source_terminal_commit_mismatch": _text(
                     canonical_terminal.get("commit_sha")
                 )
@@ -549,6 +566,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--source-proof", type=Path, required=True)
     parser.add_argument("--expected-sha", required=True)
     parser.add_argument("--repository", required=True)
+    parser.add_argument("--expected-assessed-commit", help="Pinned commit of the assessment fixture")
     parser.add_argument("--source-workflow-run-id", required=True)
     parser.add_argument("--source-workflow-run-attempt", required=True)
     parser.add_argument("--expected-proof-tool-sha", required=True)
@@ -561,6 +579,7 @@ def main(argv: list[str] | None = None) -> int:
     result = load_source_proof(
         args.source_proof,
         expected_sha=args.expected_sha,
+        expected_assessed_commit=args.expected_assessed_commit,
         repository=args.repository,
         source_workflow_run_id=args.source_workflow_run_id,
         source_workflow_run_attempt=args.source_workflow_run_attempt,

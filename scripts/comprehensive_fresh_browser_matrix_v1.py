@@ -26,6 +26,8 @@ from scripts.comprehensive_production_run_handoff_v1 import (
     load_source_proof, require_canonical_json_digest, require_matching_canonical_truth_digest,
 )
 from scripts.github_actions_nico_proof_auth_v1 import AuthenticatedBrowser, acquire_production_proof_session
+from scripts.nico_production_ci_fixture import fixture_identity
+from scripts.production_proof_repository_scope_v1 import proof_repository_scope
 
 VERSION = "nico.comprehensive_fresh_browser_matrix.v1"
 CELLS = (
@@ -34,7 +36,6 @@ CELLS = (
     ("iphone-webkit-es-MX", "webkit", "es-MX"),
 )
 ORIGIN = "https://app.nicoaudit.com"
-REPOSITORY = "https://gitlab.com/gitlab-org/gitlab-test"
 CLIENT = "TEST ENGAGEMENT — NOT A CLIENT ASSESSMENT"
 
 
@@ -143,13 +144,14 @@ def verify_terminal(payload: dict, canonical: dict, run_id: str, commit: str) ->
     return require_retained_assessment(canonical, payload, expected_commit=commit, expected_run=run_id)
 
 
-def run_cell(playwright, session: str, cell: tuple, args, commit: str, evidence: dict):
+def run_cell(playwright, session: str, cell: tuple, args, fixture: tuple[str, str], evidence: dict):
     from pypdf import PdfReader
     import mobile_restart_live_acceptance_v1 as recovery
     import spanish_comprehensive_live_acceptance_v1 as scope
     import spanish_comprehensive_live_acceptance_v2 as telemetry
 
     name, engine, language = cell
+    repository, commit = fixture
     evidence["started_at"] = datetime.now(timezone.utc).isoformat()
     folder = args.output.parent / name
     folder.mkdir(parents=True, exist_ok=True)
@@ -166,7 +168,7 @@ def run_cell(playwright, session: str, cell: tuple, args, commit: str, evidence:
     requests = []
     run_id = ""
     completed = False
-    scope._install_reserved_proof_scope(page)
+    scope._install_reserved_proof_scope(page, fixture=fixture)
 
     def record(request):
         path = urlparse(request.url).path
@@ -177,13 +179,13 @@ def run_cell(playwright, session: str, cell: tuple, args, commit: str, evidence:
     page.on("request", record)
     try:
         route = "/es/assessment" if language == "es-MX" else "/assessment"
-        page.goto(f"{ORIGIN}{route}?tier=comprehensive&fresh_browser_cell={name}#assessment",
+        page.goto(f"{ORIGIN}{route}?tier=comprehensive&fresh_browser_cell={name}&expected_commit_sha={commit}#assessment",
                   wait_until="domcontentloaded", timeout=120_000)
         page.locator(scope.SPANISH_HYDRATED_WORKSPACE_SELECTOR).first.wait_for(state="visible", timeout=120_000)
         page.wait_for_function("language => document.documentElement.lang === language", arg=language, timeout=120_000)
         spanish = language == "es-MX"
         project = f"TEST — fresh browser qualification — {name}"
-        page.get_by_label("URL o identificador del repositorio" if spanish else "Repository URL or identifier").fill(REPOSITORY)
+        page.get_by_label("URL o identificador del repositorio" if spanish else "Repository URL or identifier").fill(repository)
         page.get_by_label("Nombre del cliente, opcional" if spanish else "Client name, optional").fill(CLIENT)
         page.get_by_label("Nombre del proyecto, opcional" if spanish else "Project name, optional").fill(project)
         page.locator(recovery.AUTHORIZATION_SELECTOR).check()
@@ -208,6 +210,9 @@ def run_cell(playwright, session: str, cell: tuple, args, commit: str, evidence:
         report = page.request.get(f"{ORIGIN}/api/nico/assessment/comprehensive-run/{run_id}/report/json", timeout=120_000)
         assert report.ok, f"Canonical JSON returned HTTP {report.status}"
         canonical = report.json()
+        reported_repository = (canonical.get("identity") or {}).get("repository") or canonical.get("repository")
+        if proof_repository_scope(reported_repository) != proof_repository_scope(repository):
+            raise ValueError("Canonical report repository differs from the reviewed fixture")
         evidence["scanner_retention"] = verify_terminal(payload, canonical, run_id, commit)
         digest = require_canonical_json_digest(canonical, report.headers.get("x-nico-canonical-truth-sha256"))
         require_matching_canonical_truth_digest(digest, payload["reports"]["canonical_truth_sha256"])
@@ -270,7 +275,9 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     assert re.fullmatch(r"[0-9a-f]{40}", args.expected_sha)
     assert 0 < args.timeout_seconds <= 1200
-    handoff = load_source_proof(args.source_proof, expected_sha=args.expected_sha, repository=REPOSITORY,
+    repository, fixture_commit, _ = fixture_identity()
+    handoff = load_source_proof(args.source_proof, expected_sha=args.expected_sha, repository=repository,
+                               expected_assessed_commit=fixture_commit,
                                source_workflow_run_id=args.source_workflow_run_id,
                                source_workflow_run_attempt=args.source_workflow_run_attempt,
                                expected_proof_tool_sha=args.expected_sha)
@@ -288,7 +295,7 @@ def main(argv=None) -> int:
                     # Each bounded cell gets a fresh unchanged restricted session.
                     session, auth = acquire_production_proof_session(ORIGIN)
                     evidence["authentication"] = auth
-                    run_cell(playwright, session, cell, args, handoff["assessed_commit_sha"], evidence)
+                    run_cell(playwright, session, cell, args, (repository, fixture_commit), evidence)
                 except Exception as exc:
                     evidence.update(status="failed", error=f"{type(exc).__name__}: {str(exc)[:1000]}")
                 finally:

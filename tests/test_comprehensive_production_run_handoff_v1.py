@@ -13,6 +13,7 @@ from scripts.comprehensive_production_run_handoff_v1 import (
     require_canonical_json_digest,
     require_matching_canonical_truth_digest,
     load_source_proof,
+    main,
     select_source_bound_status,
     source_binding_marker,
 )
@@ -233,20 +234,56 @@ def test_valid_source_proof_binds_exact_run_sha_and_workflow(tmp_path: Path) -> 
     assert result["delivery_status"] == "blocked"
 
 
+@pytest.mark.parametrize("proof_factory", [_proof, _recovered_proof])
+def test_handoff_cli_requires_the_pinned_fixture_even_for_internally_consistent_evidence(
+    tmp_path: Path, proof_factory,
+) -> None:
+    path = _write(tmp_path, proof_factory())
+    output = tmp_path / "handoff.json"
+    common = [
+        "--source-proof", str(path),
+        "--expected-sha", SHA,
+        "--repository", REPOSITORY,
+        "--source-workflow-run-id", SOURCE_RUN_ID,
+        "--source-workflow-run-attempt", SOURCE_RUN_ATTEMPT,
+        "--expected-proof-tool-sha", PROOF_TOOL_SHA,
+        "--output", str(output),
+    ]
+    with pytest.raises(ValueError, match="source_proof_fixture_commit_mismatch"):
+        main([*common, "--expected-assessed-commit", SHA])
+    assert not output.exists()
+
+    assert main([*common, "--expected-assessed-commit", ASSESSED_SHA]) == 0
+    assert json.loads(output.read_text())["assessed_commit_sha"] == ASSESSED_SHA
+
+
 def test_valid_existing_run_recovery_is_a_strict_handoff_source(
     tmp_path: Path,
 ) -> None:
     payload = _recovered_proof()
+    public_url = f"https://github.com/{REPOSITORY}"
+    payload["repository"] = public_url
     path = _write(tmp_path, payload)
 
     result = load_source_proof(
         path,
         expected_sha=SHA,
-        repository=REPOSITORY,
+        repository=public_url,
         source_workflow_run_id=SOURCE_RUN_ID,
         source_workflow_run_attempt=SOURCE_RUN_ATTEMPT,
         expected_proof_tool_sha=PROOF_TOOL_SHA,
     )
+
+    payload["terminal_canonical_state"]["repository"] = f"https://gitlab.com/{REPOSITORY}"
+    with pytest.raises(ValueError, match="recovered_source_terminal_repository_mismatch"):
+        load_source_proof(
+            _write(tmp_path, payload),
+            expected_sha=SHA,
+            repository=public_url,
+            source_workflow_run_id=SOURCE_RUN_ID,
+            source_workflow_run_attempt=SOURCE_RUN_ATTEMPT,
+            expected_proof_tool_sha=PROOF_TOOL_SHA,
+        )
 
     assert result["status"] == "validated"
     assert result["source_artifact_schema"] == RECOVERED_SOURCE_SCHEMA

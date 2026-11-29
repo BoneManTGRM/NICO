@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from scripts.nico_production_ci_fixture import fixture_identity
 from scripts.production_proof_repository_scope_v1 import proof_repository_scope
 
 
@@ -34,13 +35,13 @@ def test_production_and_recovery_entrypoints_bind_scope_before_use():
     assert resume.index("spanish._configure_proof_repository(args.repository)") < resume.index("_load_failed_source(")
 
 
-def _scope_fixture():
+def _scope_fixture(repository="https://gitlab.com/gitlab-org/gitlab-test", commit="a" * 40):
     from scripts.production_proof_repository_scope_v1 import validate_report_repository_scope
-    scope = proof_repository_scope("https://gitlab.com/gitlab-org/gitlab-test")
+    scope = proof_repository_scope(repository)
     metadata = {k: scope[k] for k in ("access_method", "authorized_scope")}
-    canonical = {"identity": {"repository": scope["repository_identity"], "commit_sha": "a" * 40, **metadata},
+    canonical = {"identity": {"repository": scope["repository_identity"], "commit_sha": commit, **metadata},
                  "engagement_metadata": dict(metadata)}
-    acceptance = {"repository": "https://gitlab.com/gitlab-org/gitlab-test", "assessed_commit_sha": "a" * 40}
+    acceptance = {"repository": repository, "assessed_commit_sha": commit}
     audit = {"repository": scope["repository_identity"]}
     text = "\n".join(metadata.values())
     return validate_report_repository_scope, canonical, acceptance, audit, text
@@ -49,6 +50,20 @@ def _scope_fixture():
 def test_completion_scope_accepts_matching_gitlab_evidence():
     validate, canonical, acceptance, audit, text = _scope_fixture()
     assert validate(canonical, acceptance, audit, text) == "gitlab.com/gitlab-org/gitlab-test"
+
+
+def test_github_production_fixture_binds_short_coordinates_and_pdf_scope():
+    repository, commit, _ = fixture_identity()
+    validate, canonical, acceptance, audit, text = _scope_fixture(repository, commit)
+    coordinates = repository.removeprefix("https://github.com/")
+    canonical["identity"]["repository"] = coordinates
+    audit["repository"] = coordinates
+    assert validate(canonical, acceptance, audit, text) == f"github.com/{coordinates}"
+    with pytest.raises(ValueError, match="PDF authorization metadata mismatch"):
+        validate(canonical, acceptance, audit, text.replace("Public GitHub", "Public GitLab"))
+    canonical["identity"]["commit_sha"] = "0" * 40
+    with pytest.raises(ValueError, match="assessed commit mismatch"):
+        validate(canonical, acceptance, audit, text)
 
 
 @pytest.mark.parametrize("field,value", [

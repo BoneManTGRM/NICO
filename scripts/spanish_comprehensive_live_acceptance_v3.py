@@ -37,6 +37,7 @@ import spanish_comprehensive_live_acceptance_v1 as base
 import spanish_comprehensive_live_acceptance_v2 as telemetry
 from provider_neutral_repository_locator_contract_v1 import SPANISH_REPOSITORY_LABEL
 from production_proof_repository_scope_v1 import proof_repository_scope
+from scripts.nico_production_ci_fixture import fixture_identity
 from comprehensive_production_export_retention_v1 import (
     capture_terminal_exports,
     collect_supported_exports,
@@ -74,6 +75,15 @@ def _configure_proof_repository(repository: str) -> None:
     PROOF_ACCESS_METHOD = scope["access_method"]
     PROOF_AUTHORIZED_SCOPE = scope["authorized_scope"]
     PROOF_REPOSITORY_IDENTITY = scope["repository_identity"]
+
+
+def _production_fixture(repository: str) -> tuple[str, str] | None:
+    fixture_url, commit, _ = fixture_identity()
+    if repository == fixture_url:
+        return fixture_url, commit
+    if os.getenv("NICO_REQUIRE_PINNED_PRODUCTION_FIXTURE") or os.getenv("NICO_PRODUCTION_SMOKE_REPOSITORY"):
+        raise ValueError("Production proof repository differs from the reviewed fixture")
+    return None
 
 
 SPANISH_ACCESS_METHOD_LABEL = "Método de acceso"
@@ -1042,6 +1052,7 @@ def _submit_and_verify_spanish_intake(page: Any, *, frontend_origin: str) -> str
 def _commercial_spanish_run_proof(browser: Any, args: Any) -> dict[str, Any]:
     """Run the real compact-mobile intake with distinctive commercial metadata."""
 
+    fixture = _production_fixture(args.repository)
     _configure_proof_repository(args.repository)
     exclusion_fixture = _exclusion_fixture()
     context = browser.new_context(
@@ -1063,7 +1074,7 @@ def _commercial_spanish_run_proof(browser: Any, args: Any) -> dict[str, Any]:
         args.source_workflow_run_id,
         args.source_workflow_run_attempt,
     )
-    base._install_reserved_proof_scope(page)
+    base._install_reserved_proof_scope(page, fixture=fixture)
 
     def record_request(request: Any) -> None:
         parsed = urlparse(request.url)
@@ -1084,8 +1095,9 @@ def _commercial_spanish_run_proof(browser: Any, args: Any) -> dict[str, Any]:
     started_at = time.time()
     exclusion_ui: dict[str, Any] = {}
     try:
+        pin = f"&expected_commit_sha={fixture[1]}" if fixture else ""
         page.goto(
-            f"{origin}{base.SPANISH_ROUTE}?tier=comprehensive&spanish_production_probe={time.time_ns()}#assessment",
+            f"{origin}{base.SPANISH_ROUTE}?tier=comprehensive&spanish_production_probe={time.time_ns()}{pin}#assessment",
             wait_until="domcontentloaded",
             timeout=args.navigation_timeout_ms,
         )
@@ -1139,6 +1151,8 @@ def _commercial_spanish_run_proof(browser: Any, args: Any) -> dict[str, Any]:
             run_id=run_id,
             boundary="immediately_after_intake",
         )
+        if fixture and initial_engagement["snapshot_commit_sha"] != fixture[1]:
+            raise ValueError("Captured production source differs from the reviewed fixture commit")
         proof_scope = base._verify_proof_scope(page, origin, run_id)
 
         running_reload = base.recovery._reload_and_restore(
