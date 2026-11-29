@@ -142,7 +142,7 @@ test("progress retries only transient 503 reads of the same run, at most twice",
     const result = readRequesterProgress(async (url, init) => {
       assert.equal(url, "/requester/self-serve/progress");
       assert.deepEqual(JSON.parse(init.body), {run_id: run});
-      return Response.json(report, {status: statuses[hits++]});
+      return globalThis.Response.json(report, {status: statuses[hits++]});
     }, run);
     if (statuses[permittedAttempts - 1] === 200) assert.deepEqual(await result, report);
     else await assert.rejects(result);
@@ -155,14 +155,14 @@ test("progress retries only transient 503 reads of the same run, at most twice",
 });
 
 test("hiding the page cancels a pending progress retry and a download 503 is single-attempt", async () => {
-  const controller = new AbortController();
+  const controller = new globalThis.AbortController();
   let calls = 0;
   const transient = async () => {
     calls++;
-    return new Response(null, {status: 503});
+    return new globalThis.Response(null, {status: 503});
   };
   const reading = readRequesterProgress(transient, run, controller.signal);
-  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => globalThis.setImmediate(resolve));
   controller.abort();
   await assert.rejects(reading, {name: "AbortError"});
   assert.equal(calls, 1);
