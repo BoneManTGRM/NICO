@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 import types
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
+
+from scripts.comprehensive_production_run_handoff_v1 import draft_ready_ui
 
 
 MODULE_PATH = (
@@ -21,25 +25,19 @@ def _load_module() -> Any:
     recovery = types.ModuleType("mobile_restart_live_acceptance_v1")
     recovery.BROWSER_PROJECTION_HEADER = "X-NICO-Browser-Projection"
     recovery.BROWSER_PROJECTION_VALUE = "terminal-manifest-v1"
-    recovery.TERMINAL_PHASES = {
-        "Internal review required",
-        "Revisión interna requerida",
-    }
+    recovery.draft_ready_ui = draft_ready_ui
     recovery._wait_for_terminal = lambda *args, **kwargs: None
     recovery._ui_state = lambda page: dict(page.ui)
 
     proof = types.ModuleType("spanish_comprehensive_live_acceptance_v1")
     proof.main = lambda argv=None: 0
 
-    sys.modules[recovery.__name__] = recovery
-    sys.modules[proof.__name__] = proof
     module_name = "spanish_comprehensive_live_acceptance_v2_under_test"
-    sys.modules.pop(module_name, None)
     spec = importlib.util.spec_from_file_location(module_name, MODULE_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
+    with patch.dict(sys.modules, {recovery.__name__: recovery, proof.__name__: proof}):
+        spec.loader.exec_module(module)
     return module
 
 
@@ -132,6 +130,65 @@ def test_terminal_success_does_not_bypass_ui_and_artifact_validation(
 
     assert emitted[-1]["lifecycle"]["terminal"] is True
     assert emitted[-1]["status"] == "timed_out"
+    assert emitted[-1]["client_delivery_allowed"] is None
+
+
+def _pending_manifest() -> dict[str, Any]:
+    return {
+        "run_id": "comprun_test", "commit_sha": "a" * 40,
+        "terminal": True, "status": "review_required", "approval_status": "pending_human_approval",
+        "human_review_required": True, "human_review_completed": False,
+        "client_delivery_allowed": False, "delivery_status": "blocked",
+    }
+
+
+def _localized_draft_ui(page: _Page, locale: str) -> None:
+    copy_path = MODULE_PATH.parents[1] / "apps/web/app/assessment/assessmentCopy.ts"
+    copy = copy_path.read_text(encoding="utf-8")
+    index = 0 if locale == "en" else 1
+    draft = re.findall(r'reviewDraftReady: "([^"]+)"', copy)[index]
+    review = re.findall(r'internalReviewRequired: "([^"]+)"', copy)[index]
+    page.ui.update(phase=draft, report=draft, review=review)
+
+
+@pytest.mark.parametrize("locale", ["en", "es-MX"])
+def test_rendered_draft_waits_for_a_matching_terminal_manifest(monkeypatch, locale):
+    module = _load_module()
+    clock = _Clock()
+    page = _Page(clock)
+    _localized_draft_ui(page, locale)
+    pending = _pending_manifest()
+    manifests = iter([{**pending, "terminal": False, "status": "running"}, pending])
+    emitted = []
+    monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(module, "_fetch_run_payload", lambda *_: next(manifests))
+    monkeypatch.setattr(module, "_emit", emitted.append)
+    monkeypatch.setattr(module, "_telemetry_seconds", lambda: 5.0)
+
+    assert module._wait_for_terminal_with_telemetry(page, "comprun_test", 10.0) == page.ui
+    assert [sample["status"] for sample in emitted] == ["running", "terminal_observed"]
+    assert emitted[-1]["client_delivery_allowed"] is False
+    assert clock.value == 5.0
+
+
+@pytest.mark.parametrize("mutation", [
+    {"run_id": "another-run"}, {"commit_sha": "b" * 40}, {"status": "running"},
+    {"terminal": "true"}, {"approval_status": "approved_final"}, {"human_review_completed": True},
+    {"client_delivery_allowed": True}, {"delivery_status": "released"},
+])
+def test_draft_copy_alone_cannot_qualify_a_run(monkeypatch, mutation):
+    module = _load_module()
+    clock = _Clock()
+    page = _Page(clock)
+    _localized_draft_ui(page, "es-MX")
+    payload = {**_pending_manifest(), **mutation}
+    emitted = []
+    monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(module, "_fetch_run_payload", lambda *_: payload)
+    monkeypatch.setattr(module, "_emit", emitted.append)
+    with pytest.raises(AssertionError, match="Timed out waiting for terminal Spanish run"):
+        module._wait_for_terminal_with_telemetry(page, "comprun_test", 2.0)
+    assert emitted[-1]["client_delivery_allowed"] is payload["client_delivery_allowed"]
 
 
 def test_wait_fails_fast_when_backend_is_terminal_but_ui_is_stale(

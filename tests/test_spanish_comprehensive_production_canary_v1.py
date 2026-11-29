@@ -85,17 +85,17 @@ def test_spanish_production_workflow_is_an_exact_main_release_gate() -> None:
     assert "SPANISH_PROOF_PROGRESS" in telemetry
     assert "acquire_production_proof_session" in authenticated
     assert "AuthenticatedBrowser" in authenticated
-    assert 'SPANISH_TERMINAL_PHASE = "Se requiere revisión experta"' in terminal
+    assert 'SPANISH_TERMINAL_PHASE = SPANISH_PENDING_DRAFT' in terminal
     assert 'SPANISH_TERMINAL_REVIEW = "Revisión interna requerida"' in terminal
-    assert 'SPANISH_TERMINAL_REPORT = "Completa"' in terminal
+    assert 'SPANISH_TERMINAL_REPORT = SPANISH_PENDING_DRAFT' in terminal
     assert 'payload["report_language_requested"] == "es-MX"' in text
     assert 'payload["production_proof_scope_verified"] is True' in text
     assert 'payload["github_actions_oidc_session_verified"] is True' in text
     assert 'payload["production_proof_session_scope"] == "nico_production_proof"' in text
     assert 'payload["production_proof_session_token_retained"] is False' in text
-    assert 'payload["terminal"]["phase"] == "Se requiere revisión experta"' in text
+    assert 'payload["terminal"]["phase"] == SPANISH_PENDING_DRAFT' in text
     assert 'payload["terminal"]["review"] == "Revisión interna requerida"' in text
-    assert 'payload["terminal"]["report"] == "Completa"' in text
+    assert 'payload["terminal"]["report"] == SPANISH_PENDING_DRAFT' in text
     assert 'payload["spanish_pdf_presentation_verified"] is True' in text
     assert 'payload["human_review_required"] is True' in text
     assert 'payload["client_delivery_allowed"] is False' in text

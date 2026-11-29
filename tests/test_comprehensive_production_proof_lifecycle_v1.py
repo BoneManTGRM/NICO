@@ -83,9 +83,9 @@ def test_spanish_proof_queues_releases_and_preserves_reserved_scope() -> None:
     assert "scripts/spanish_comprehensive_live_acceptance_v3.py" in workflow
     assert "spanish-comprehensive-live-proof.progress.json" in workflow
     assert "SPANISH_PROOF_PROGRESS" in telemetry
-    assert 'SPANISH_TERMINAL_PHASE = "Se requiere revisión experta"' in terminal_boundary
+    assert 'SPANISH_TERMINAL_PHASE = SPANISH_PENDING_DRAFT' in terminal_boundary
     assert 'SPANISH_TERMINAL_REVIEW = "Revisión interna requerida"' in terminal_boundary
-    assert 'SPANISH_TERMINAL_REPORT = "Completa"' in terminal_boundary
+    assert 'SPANISH_TERMINAL_REPORT = SPANISH_PENDING_DRAFT' in terminal_boundary
     assert 'payload["production_proof_scope_verified"] is True' in workflow
     assert 'PROOF_CUSTOMER_ID = "nico_production_proof"' in script
     assert 'PROOF_PROJECT_ID = "spanish_comprehensive_production"' in script

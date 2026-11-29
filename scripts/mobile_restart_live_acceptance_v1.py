@@ -16,6 +16,7 @@ from playwright.sync_api import Browser, Page, sync_playwright
 from github_actions_nico_proof_auth_v1 import redact_proof_secrets
 
 from comprehensive_production_run_handoff_v1 import (
+    draft_ready_ui,
     load_source_proof,
     require_canonical_json_digest,
     require_matching_canonical_truth_digest,
@@ -41,13 +42,6 @@ NATIVE_VISIBILITY_ENV = "NICO_PROOF_NATIVE_VISIBILITY"
 NATIVE_VISIBILITY_RUNTIME = "nico.playwright_native_visibility.v1"
 WEBKIT_NATIVE_VISIBILITY_ENV = "NICO_PROOF_WEBKIT_NATIVE_VISIBILITY"
 WEBKIT_NATIVE_VISIBILITY_RUNTIME = "nico.playwright_webkit_native_visibility.v1"
-TERMINAL_PHASES = {
-    "Internal review required",
-    "Revisión interna requerida",
-    # Historical aliases remain accepted for already-deployed editions.
-    "Expert review required",
-    "Se requiere revisión experta",
-}
 TERMINAL_UI_PENDING_SCORE_MARKERS = (
     "awaiting",
     "not scored",
@@ -237,7 +231,7 @@ def _wait_for_terminal(page: Page, run_id: str, timeout_seconds: float) -> dict[
     last: dict[str, str] = {}
     while time.monotonic() < deadline:
         last = _ui_state(page)
-        if last.get("run_id") == run_id and last.get("phase") in TERMINAL_PHASES:
+        if last.get("run_id") == run_id and draft_ready_ui(last):
             return last
         if last.get("phase") in {"Assessment requires attention", "La evaluación requiere atención"}:
             raise AssertionError(f"Assessment failed before terminal recovery proof: {last}")
@@ -250,7 +244,7 @@ def _terminal_ui_ready(state: dict[str, str], run_id: str, expected_sha: str) ->
     lowered_score = score.lower()
     return bool(
         state.get("run_id") == run_id
-        and state.get("phase") in TERMINAL_PHASES
+        and draft_ready_ui(state)
         and state.get("commit_sha") == expected_sha
         and state.get("report_actions_present") == "true"
         and state.get("report_actions_visible") == "true"

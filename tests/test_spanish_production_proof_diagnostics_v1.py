@@ -52,7 +52,8 @@ def test_telemetry_projects_bounded_worker_and_deadline_diagnostics() -> None:
     assert "SPANISH_PROOF_PROGRESS" in source
     assert "ensure_ascii=False" in source
     assert "worker_traceback" not in source
-    assert '"client_delivery_allowed": False' in source
+    assert '"client_delivery_allowed": payload.get("client_delivery_allowed")' in source
+    assert 'payload.get("client_delivery_allowed") is False' in source
 
 
 def test_wrapper_restores_shared_wait_function_after_every_outcome() -> None:

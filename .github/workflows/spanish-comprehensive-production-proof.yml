@@ -427,7 +427,7 @@ jobs:
           import subprocess
           from pathlib import Path
 
-          from scripts.comprehensive_production_run_handoff_v1 import SOURCE_SCHEMA, load_source_proof
+          from scripts.comprehensive_production_run_handoff_v1 import SOURCE_SCHEMA, SPANISH_PENDING_DRAFT, load_source_proof
 
           matrix = json.loads(Path("audit-results/fresh-browser-matrix/matrix.json").read_text())
           assert matrix["status"] == "passed"
@@ -569,9 +569,9 @@ jobs:
           assert payload["production_proof_customer_id"] == "nico_production_proof"
           assert payload["production_proof_project_id"] == "spanish_comprehensive_production"
           assert payload["duplicate_intake_absent"] is True
-          assert payload["terminal"]["phase"] == "Se requiere revisión experta"
+          assert payload["terminal"]["phase"] == SPANISH_PENDING_DRAFT
           assert payload["terminal"]["review"] == "Revisión interna requerida"
-          assert payload["terminal"]["report"] == "Completa"
+          assert payload["terminal"]["report"] == SPANISH_PENDING_DRAFT
           assert payload["spanish_pdf_presentation_verified"] is True
           assert payload["forbidden_pdf_markers_absent"] is True
           assert payload["pdf_signature_verified"] is True
