@@ -67,6 +67,7 @@ def fixture_tls(directory):
         check=True, timeout=15, capture_output=True,
     )
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.minimum_version = ssl.TLSVersion.TLSv1_2
     tls.load_cert_chain(certificate, key)
     return tls
 
