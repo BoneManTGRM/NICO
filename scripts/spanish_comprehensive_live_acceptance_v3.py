@@ -8,6 +8,7 @@ import os
 import re
 import signal
 import threading
+from collections import deque
 from contextlib import contextmanager
 import sys
 import time
@@ -31,6 +32,7 @@ from comprehensive_production_run_handoff_v1 import (
     require_matching_canonical_truth_digest,
     source_binding_marker,
 )
+from nico.comprehensive_api_controller import VERSION as COMPREHENSIVE_RESPONSE_SCHEMA
 from nico.spanish_client_evidence_summary_contract_v1 import (
     client_evidence_summary_has_five_fields,
 )
@@ -1022,20 +1024,7 @@ def _verify_excluded_engagement_ui(page: Any) -> dict[str, Any]:
     }
 
 
-def _submit_and_verify_spanish_intake(
-    page: Any, *, frontend_origin: str, fixture: tuple[str, str] | None = None,
-) -> str:
-    """Observe acceptance; a browser-persisted pending ID is not a backend run."""
-    expected_url = f"{frontend_origin}/api/nico/assessment/comprehensive-intake"
-    with page.expect_response(
-        lambda response: (
-            response.request.method == "POST"
-            and response.url == expected_url
-        ),
-        timeout=180_000,
-    ) as pending:
-        page.locator(base.recovery.ACTION_SELECTOR).click()
-    response = pending.value
+def _spanish_intake_payload(response: Any) -> dict[str, Any]:
     try:
         payload = response.json()
     except ValueError:
@@ -1053,14 +1042,125 @@ def _submit_and_verify_spanish_intake(
             f"Spanish intake rejected: HTTP {int(response.status)} "
             f"(code={safe_code}); backend acceptance not established"
         )
-    assert isinstance(payload, dict) and payload.get("intake_reserved", False) is False, (
+    assert isinstance(payload, dict), "intake response does not establish backend acceptance"
+    return payload
+
+
+def _require_pinned_spanish_request(posted: Any, run_id: str, fixture: tuple[str, str]) -> None:
+    fixture_url, pin = fixture
+    repository = fixture_url.removeprefix("https://github.com/")
+    assert isinstance(posted, dict) and (
+        posted.get("run_id") == run_id and posted.get("provider") == "github"
+        and posted.get("repository") == repository and posted.get("expected_commit_sha") == pin
+        and posted.get("authorized") is True and posted.get("authorization_confirmed") is True
+        and posted.get("report_language") == "es-MX"
+    ), "accepted response does not match the pinned authorized browser request"
+
+
+def _observe_spanish_intake(
+    page: Any, *, frontend_origin: str, fixture: tuple[str, str] | None,
+) -> tuple[Any, dict[str, Any], bool]:
+    """Return the submitted request, its backend receipt, and whether an exact GET confirmed it."""
+    intake_url = f"{frontend_origin}/api/nico/assessment/comprehensive-intake"
+    status_prefix = f"{frontend_origin}/api/nico/assessment/comprehensive-run/"
+    posted = None
+    status_url = ""
+    reads: deque[Any] = deque()
+
+    def is_submission(response: Any) -> bool:
+        nonlocal posted, status_url
+        if response.request.method != "POST" or response.url != intake_url:
+            return False
+        # Arm the exact GET filter on POST headers, before waiting for either body.
+        if response.ok:
+            try:
+                posted = json.loads(response.request.post_data or "")
+            except (ValueError, TypeError):
+                posted = None
+            run_id = posted.get("run_id") if isinstance(posted, dict) else None
+            if isinstance(run_id, str) and re.fullmatch(r"comprun_[0-9a-f]{32}", run_id):
+                status_url = status_prefix + run_id
+        return True
+
+    def is_status_read(response: Any) -> bool:
+        return response.request.method == "GET" and response.url == status_url
+
+    def observe_read(response: Any) -> None:
+        if is_status_read(response):
+            reads.append(response)
+
+    page.on("response", observe_read)
+    try:
+        with page.expect_response(is_submission, timeout=180_000) as pending:
+            page.locator(base.recovery.ACTION_SELECTOR).click()
+        response = pending.value
+        payload = _spanish_intake_payload(response)
+        if fixture is None or payload.get("operation") != "intake_pending":
+            return posted, payload, False
+        assert status_url, "submitted intake lacks a valid run identity"
+        run_id = posted["run_id"]
+        repository, commit = fixture
+        _require_pinned_spanish_request(posted, run_id, fixture)
+        scope = {
+            "run_id": run_id,
+            "repository": repository.removeprefix("https://github.com/"),
+            "customer_id": base.PROOF_CUSTOMER_ID,
+            "project_id": base.PROOF_PROJECT_ID,
+            "report_language": "es-MX",
+        }
+
+        deadline = time.monotonic() + ENGAGEMENT_VISIBILITY_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            assert (
+                payload.get("artifact_schema") == "nico.comprehensive_public_intake_reservation.v1"
+                and payload.get("intake_reserved") is True and payload.get("terminal") is False
+                and payload.get("status") == "running" and payload.get("canonical_status") == "intake_pending"
+                and payload.get("failure_code") == "" and payload.get("repository_provider") == "github"
+                and all(payload.get(key) == value for key, value in scope.items())
+            ), "invalid pending intake reservation"
+            if not reads:
+                page.wait_for_event(
+                    "response", predicate=is_status_read,
+                    timeout=max(1, (deadline - time.monotonic()) * 1000),
+                )
+            read = reads.popleft()
+            # The browser owns transient retries (assessmentRunRequests.ts).
+            if read.status in {404, 408, 425, 429, 500, 502, 503, 504}:
+                continue
+            payload = _spanish_intake_payload(read)
+            if payload.get("operation") != "intake_pending":
+                record = payload.get("record")
+                identity = record.get("identity") if isinstance(record, dict) else None
+                expected = {**scope, "commit_sha": commit}
+                assert (
+                    payload.get("artifact_schema") == COMPREHENSIVE_RESPONSE_SCHEMA
+                    and payload.get("operation") in ("status", "intake_started", "intake_idempotent_reuse")
+                    and isinstance(identity, dict)
+                    and all(identity.get(key) == value for key, value in expected.items())
+                    and all(payload.get(key) == value for key, value in expected.items())
+                ), "browser recovery did not confirm the pinned canonical run"
+                return posted, payload, True
+        raise AssertionError("browser recovery did not confirm the reserved intake before timeout")
+    finally:
+        page.remove_listener("response", observe_read)
+
+
+def _submit_and_verify_spanish_intake(
+    page: Any, *, frontend_origin: str, fixture: tuple[str, str] | None = None,
+) -> str:
+    """Observe acceptance; a browser-persisted pending ID is not a backend run."""
+    posted, payload, recovered = _observe_spanish_intake(
+        page, frontend_origin=frontend_origin, fixture=fixture,
+    )
+    assert payload.get("intake_reserved", False) is False, (
         "intake response does not establish backend acceptance"
     )
     operation = payload.get("operation")
     durable_github_start = operation == "started" and fixture is not None
-    assert durable_github_start or operation in ("intake_started", "intake_idempotent_reuse"), (
-        "intake response does not establish backend acceptance"
-    )
+    assert (
+        durable_github_start or operation in ("intake_started", "intake_idempotent_reuse")
+        or (recovered and operation == "status")
+    ), "intake response does not establish backend acceptance"
     run_id = payload.get("run_id")
     valid_identity = (
         isinstance(run_id, str)
@@ -1072,16 +1172,7 @@ def _submit_and_verify_spanish_intake(
     if fixture is not None:
         fixture_url, pin = fixture
         repository = fixture_url.removeprefix("https://github.com/")
-        try:
-            posted = json.loads(response.request.post_data or "")
-        except (ValueError, TypeError):
-            posted = None
-        assert isinstance(posted, dict) and (
-            posted.get("run_id") == run_id and posted.get("provider") == "github"
-            and posted.get("repository") == repository and posted.get("expected_commit_sha") == pin
-            and posted.get("authorized") is True and posted.get("authorization_confirmed") is True
-            and posted.get("report_language") == "es-MX"
-        ), "accepted response does not match the pinned authorized browser request"
+        _require_pinned_spanish_request(posted, run_id, fixture)
         assert (
             payload.get("repository") == repository and payload.get("commit_sha") == pin
             and payload.get("customer_id") == base.PROOF_CUSTOMER_ID
