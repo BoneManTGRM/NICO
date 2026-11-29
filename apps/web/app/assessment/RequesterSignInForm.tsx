@@ -32,18 +32,37 @@ const copy = {
   },
 } as const;
 
+const pilotCopy = {
+  en: {
+    title: "Private download test",
+    detail: "Use GitHub to verify access and download two test PDFs. NICO runs no assessment during this test.",
+    permission: "I have permission to use this repository for the private download test.",
+    accept: "Request test PDFs", accepted: "Download test accepted. Run ID",
+    recover: "Return to my download test with GitHub", open: "Open a download test by run ID",
+  },
+  "es-MX": {
+    title: "Prueba de descarga privada",
+    detail: "Verifica tu acceso con GitHub y descarga dos PDF de prueba. NICO no realiza ninguna evaluación durante esta prueba.",
+    permission: "Tengo permiso para usar este repositorio en la prueba de descarga privada.",
+    accept: "Solicitar los PDF de prueba", accepted: "Solicitud de prueba aceptada. ID de ejecución",
+    recover: "Volver a mi prueba de descarga con GitHub", open: "Abrir una prueba de descarga con su ID",
+  },
+} as const;
+
 // The locator can select a run for fresh sign-in. It grants no access to progress or files.
-const locatorKey = "nico.requester.lastRun";
-function rememberRun(id: string) {
+function rememberRun(locatorKey: string, id: string) {
   try { window.localStorage.setItem(locatorKey, id); } catch { /* Storage can be unavailable. */ }
 }
 
-export default function RequesterSignInForm({locale, terms, handoffEnabled = false}: {
+export default function RequesterSignInForm({locale, terms, handoffEnabled = false, pilotOnly = false}: {
   locale: RequesterLocale;
   terms: string;
   handoffEnabled?: boolean;
+  pilotOnly?: boolean;
 }) {
-  const labels = copy[locale];
+  const pilot = pilotOnly ? pilotCopy[locale] : undefined;
+  const labels = {...copy[locale], ...pilot};
+  const locatorKey = pilotOnly ? "nico.requester.pilot.lastRun" : "nico.requester.lastRun";
   const [form, setForm] = useState<RequesterForm>({
     repository: "", full_name: "", permission_attested: false,
   });
@@ -73,7 +92,7 @@ export default function RequesterSignInForm({locale, terms, handoffEnabled = fal
     void readback.current.then((restored) => {
       if (active && restored && !edited.current && !submitting.current) {
         if (restored.run_id) {
-          rememberRun(restored.run_id);
+          rememberRun(locatorKey, restored.run_id);
           setRunId(restored.run_id);
         }
         if (restored.recovered === true) {
@@ -91,7 +110,7 @@ export default function RequesterSignInForm({locale, terms, handoffEnabled = fal
       // A missing or expired prefill does not prevent a new sign-in.
     });
     return () => { active = false; };
-  }, [locale, terms, handoffEnabled]);
+  }, [locale, terms, handoffEnabled, locatorKey]);
 
   function update(updateFields: Partial<RequesterForm>) {
     edited.current = true;
@@ -111,12 +130,12 @@ export default function RequesterSignInForm({locale, terms, handoffEnabled = fal
     try {
       if (handoffId) {
         if (requestRun) {
-          rememberRun(requestRun);
+          rememberRun(locatorKey, requestRun);
           setReturnRun(requestRun);
         }
         const accepted = await acceptRequesterAssessment(fetch, handoffId, locale, terms);
         if (accepted) {
-          rememberRun(accepted);
+          rememberRun(locatorKey, accepted);
           setRunId(accepted);
         } else {
           setHandoffId(undefined);
@@ -166,9 +185,10 @@ export default function RequesterSignInForm({locale, terms, handoffEnabled = fal
 
   return <section aria-label={labels.title}>
     <h2>{labels.title}</h2>
+    {pilot && <p>{pilot.detail}</p>}
     {runId ? <>
       <p role="status">{labels.accepted} <code>{runId}</code></p>
-      <RequesterRunPanel runId={runId} locale={locale} initial={initialProgress} />
+      <RequesterRunPanel pilotOnly={pilotOnly} runId={runId} locale={locale} initial={initialProgress} />
     </> : <form onSubmit={start} noValidate>
       <fieldset disabled={busy}>
         <label>{labels.repository}

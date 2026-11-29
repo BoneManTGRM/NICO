@@ -2,19 +2,23 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const ts = require("typescript");
 const { Headers, Request, Response } = globalThis;
-const path = require("node:path").join(__dirname, "../app/requester/self-serve/[step]/route.ts");
-const js = ts.transpileModule(fs.readFileSync(path,"utf8"), {compilerOptions:{module: ts.ModuleKind.CommonJS, target:ts.ScriptTarget.ES2022}, reportDiagnostics:true});
-assert.deepEqual(js.diagnostics, []);
-const mod = {exports:{}};
-const contractPath = require("node:path").resolve(__dirname, "../app/assessment/requesterSignInTransport.ts");
-const contract = {exports:{}};
-new Function("exports","module",ts.transpileModule(fs.readFileSync(contractPath,"utf8"),
-  {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText)(contract.exports,contract);
-new Function("exports","module","require",js.outputText)(mod.exports,mod,(name) => {
-  assert.equal(name, "../../../assessment/requesterSignInTransport");
-  return contract.exports;
-});
-const {POST,GET}=mod.exports;
+// Exercise the same server entry, components and route modules the Next app uses.
+function loadTypescript(module, filename) {
+  const result = ts.transpileModule(fs.readFileSync(filename, "utf8"), {
+    fileName: filename,
+    compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX},
+    reportDiagnostics: true,
+  });
+  assert.deepEqual(result.diagnostics, []);
+  module._compile(result.outputText, filename);
+}
+require.extensions[".ts"] = loadTypescript;
+require.extensions[".tsx"] = loadTypescript;
+const {POST, GET} = require("../app/requester/self-serve/[step]/route.ts");
+const {createElement} = require("react");
+const {renderToStaticMarkup} = require("react-dom/server");
+const entry = require("../app/requester/assessment/RequesterAssessmentEntry.tsx").default;
+const panel = require("../app/assessment/RequesterRunPanel.tsx").default;
 process.env.NICO_REQUESTER_ORIGIN="https://app.example.test";
 process.env.NICO_REQUESTER_BACKEND_ORIGIN="https://backend.example.test";
 const root=process.env.NICO_REQUESTER_ORIGIN+"/requester/self-serve/";
@@ -162,6 +166,54 @@ globalThis.fetch=async (url,options)=>{hits.push([String(url),options]); return 
   assert.match(recoveredPage,/href="\/es\/requester\/assessment"/);
   assert.doesNotMatch(recoveredPage,/private record detail/);
   assert.equal(r.headers.getSetCookie().length,1);
+  process.env.NICO_REQUESTER_TERMS_REVISION = "fixture-1";
+  const completed = {runId: run, initial: projection};
+  function markup(component, props) {
+    return renderToStaticMarkup(createElement(component, props));
+  }
+  assert.match(markup(entry, {locale: "en"}), /Self-serve assessment/);
+  assert.match(markup(panel, {...completed, locale: "es-MX"}), /Descargar PDF en inglés/);
+  process.env.NICO_REQUESTER_PILOT_ONLY = "1";
+  process.env.NICO_REQUESTER_PILOT_BUILD = "1";
+  const pilotPage = markup(entry, {locale: "en"});
+  assert.match(pilotPage, /NICO runs no assessment during this test/);
+  assert.match(pilotPage, /href="\/assessment\?tier=comprehensive#assessment"/);
+  assert.match(pilotPage, /href="\/es\/requester\/assessment"/);
+  assert.match(markup(entry, {locale: "es-MX"}), /NICO no realiza ninguna evaluación/);
+  const englishPanel = markup(panel, {...completed, locale: "en", pilotOnly: true});
+  assert.match(englishPanel, /Download English test PDF/);
+  assert.match(englishPanel, /Download Mexican Spanish test PDF/);
+  assert.match(englishPanel, /Human reviewed: No/);
+  assert.doesNotMatch(englishPanel, /Stages completed/);
+  const spanishPanel = markup(panel, {...completed, locale: "es-MX", pilotOnly: true});
+  assert.match(spanishPanel, /Descargar PDF de prueba en inglés/);
+  assert.match(spanishPanel, /Descargar PDF de prueba en español de México/);
+  assert.match(spanishPanel, /Revisión humana: No/);
+
+  const pilotUpstream = "https://backend.example.test/internal/requester-pilot/self-serve/";
+  response = Response.json({reason: "denied"}, {status: 403});
+  r = await GET(new Request(root + "callback?code=fixture&state=fixture"));
+  assert.equal(r.status, 403);
+  assert.match(await r.text(), /Return to download test/);
+  assert.equal(hits.at(-1)[0], pilotUpstream + "callback?code=fixture&state=fixture");
+  response = new Response(bytes, {headers: pdfHeaders});
+  r = await privatePost("download", edition);
+  assert.equal(r.status, 200);
+  assert.deepEqual(new Uint8Array(await r.arrayBuffer()), bytes);
+  assert.equal(hits.at(-1)[0], pilotUpstream + "download");
+
+  const beforeInvalid = hits.length;
+  for (const [serving, build, handoff] of [["typo", "0", "1"], ["", "0", "1"], ["1", "0", "1"],
+    ["0", "1", "1"], ["invalid", "invalid", "1"], ["1", "1", "0"]]) {
+    process.env.NICO_REQUESTER_PILOT_ONLY = serving;
+    process.env.NICO_REQUESTER_PILOT_BUILD = build;
+    process.env.NICO_REQUESTER_HANDOFF_ENABLED = handoff;
+    assert.throws(() => markup(entry, {locale: "en"}), /404/);
+    assert.equal((await GET(new Request(root + "callback"))).status, 503);
+  }
+  assert.equal(hits.length, beforeInvalid);
+  delete process.env.NICO_REQUESTER_PILOT_ONLY;
+  delete process.env.NICO_REQUESTER_PILOT_BUILD;
   delete process.env.NICO_REQUESTER_HANDOFF_ENABLED;
   assert.equal((await privatePost("download",edition)).status,404);
   assert.equal((await privatePost("recover",{...edition,action:"progress"})).status,404);

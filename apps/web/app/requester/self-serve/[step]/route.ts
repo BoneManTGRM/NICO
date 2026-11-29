@@ -1,3 +1,4 @@
+import {requesterMode} from "../../requesterMode";
 import {callbackProgressKey, checkedProgress} from "../../../assessment/requesterSignInTransport";
 
 // Forward only requester-specific cookies to the pinned backend.
@@ -64,6 +65,8 @@ async function formBody(request: Request): Promise<Uint8Array<ArrayBuffer> | nul
 
 async function requesterTransport(request: Request): Promise<Response> {
   if (process.env.NICO_REQUESTER_ENTRY_ENABLED !== "1") return unavailable(404);
+  const mode = requesterMode();
+  if (!mode) return unavailable(503);
   const front = exactHttpsOrigin(process.env.NICO_REQUESTER_ORIGIN);
   const backend = exactHttpsOrigin(process.env.NICO_REQUESTER_BACKEND_ORIGIN);
   const url = new URL(request.url);
@@ -127,7 +130,8 @@ async function requesterTransport(request: Request): Promise<Response> {
       body = form;
       headers.set("Content-Type", "application/json");
     }
-    const upstream = await fetch(new URL(url.pathname + url.search, backend), {
+    const upstreamPath = mode === "pilot" ? "/internal/requester-pilot/self-serve/" + step : url.pathname;
+    const upstream = await fetch(new URL(upstreamPath + url.search, backend), {
       method: request.method, headers, body, redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(15_000),
     });
     const cookies = upstream.headers.getSetCookie();
@@ -193,8 +197,9 @@ async function requesterTransport(request: Request): Promise<Response> {
       if (cookies.length === 1 && checkedCookie(cookies[0], oauth, 0, "lax")) out.append("Set-Cookie", cookies[0]);
       return new Response('<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1">' +
         '<title>GitHub verification</title><main><p>GitHub verification could not complete.</p>' +
-        '<a href="/requester/assessment">Return to assessment</a><div lang="es-MX">' +
-        '<p>No se pudo completar la verificación con GitHub.</p><a href="/es/requester/assessment">Volver a la evaluación</a>' +
+        `<a href="/requester/assessment">${mode === "pilot" ? "Return to download test" : "Return to assessment"}</a><div lang="es-MX">` +
+        '<p>No se pudo completar la verificación con GitHub.</p>' +
+        `<a href="/es/requester/assessment">${mode === "pilot" ? "Volver a la prueba de descarga" : "Volver a la evaluación"}</a>` +
         '</div></main></html>', {status: upstream.status < 500 ? upstream.status : 502, headers: out});
     }
     if (upstream.status >= 400 && upstream.status <= 499) return unavailable(upstream.status);

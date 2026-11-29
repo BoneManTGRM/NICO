@@ -1,4 +1,5 @@
-import type {ReactNode} from "react";
+import {Fragment, type ReactNode} from "react";
+import RequesterPilotShell from "./requester/RequesterPilotShell";
 import {Geist, Geist_Mono} from "next/font/google";
 import "../styles/globals.css";
 import "../styles/navigation.css";
@@ -76,39 +77,42 @@ export const metadata = {
 };
 
 export default function RootLayout({children}: {children: ReactNode}) {
+  const WorkspaceShell = process.env.NICO_REQUESTER_PILOT_BUILD === "1" ? RequesterPilotShell : Fragment;
   return (
     <html lang="en" suppressHydrationWarning className={`${geistSans.variable} ${geistMono.variable}`}>
       <body className="nico-app">
         <MidWorkspaceProvider>
-          <AssessmentActiveRunReset />
-          <ComprehensiveStuckRunRecovery />
-          <AssessmentRunStateGuard />
-          <AssessmentStatusResilience />
-          <AssessmentStatusOutcomeGuard />
-          <AssessmentExpressRecoveryGuard />
-          <AssessmentProgressIntegrityGuard />
-          <AssessmentFinalGateAuthoritativeGuard />
-          <AssessmentApiTransportBridge />
-          <AssessmentExactCommitTransport />
-          <AssessmentFailureResponseBridge />
-          <AssessmentReviewPdfDownload />
-          <AssessmentMarkdownCopyBridge />
-          <AssessmentHomeRedirect />
-          <LegacyFullRunRedirect />
-          <AssessmentRequestGuard />
-          <ReportPresentationGuard />
-          <AssessmentScoreAssuranceGuard />
-          <OperationsPreloadGuard />
-          <RetainerAutoEvidenceLauncher />
-          <WorkspaceClarityRepair />
-          <UnifiedAssessmentPublicGuard />
-          <AssessmentFinalReviewAction />
-          <PrimaryNavigation />
-          <WorkflowCallout />
-          <GenericRepositoryExample />
-          <AssessmentFailureEvidencePanel />
-          <AssessmentExpressRecoveryActions />
-          <AssessmentRecoveryActions />
+          <WorkspaceShell>
+            <AssessmentActiveRunReset />
+            <ComprehensiveStuckRunRecovery />
+            <AssessmentRunStateGuard />
+            <AssessmentStatusResilience />
+            <AssessmentStatusOutcomeGuard />
+            <AssessmentExpressRecoveryGuard />
+            <AssessmentProgressIntegrityGuard />
+            <AssessmentFinalGateAuthoritativeGuard />
+            <AssessmentApiTransportBridge />
+            <AssessmentExactCommitTransport />
+            <AssessmentFailureResponseBridge />
+            <AssessmentReviewPdfDownload />
+            <AssessmentMarkdownCopyBridge />
+            <AssessmentHomeRedirect />
+            <LegacyFullRunRedirect />
+            <AssessmentRequestGuard />
+            <ReportPresentationGuard />
+            <AssessmentScoreAssuranceGuard />
+            <OperationsPreloadGuard />
+            <RetainerAutoEvidenceLauncher />
+            <WorkspaceClarityRepair />
+            <UnifiedAssessmentPublicGuard />
+            <AssessmentFinalReviewAction />
+            <PrimaryNavigation />
+            <WorkflowCallout />
+            <GenericRepositoryExample />
+            <AssessmentFailureEvidencePanel />
+            <AssessmentExpressRecoveryActions />
+            <AssessmentRecoveryActions />
+          </WorkspaceShell>
           {children}
         </MidWorkspaceProvider>
       </body>

@@ -28,15 +28,28 @@ const copy = {
   },
 } as const;
 
+const pilotCopy = {
+  en: {
+    title: "Download test progress", waiting: "Checking for the two test PDFs.",
+    download: {en: "Download English test PDF", "es-MX": "Download Mexican Spanish test PDF"},
+    downloadError: "The test PDF is unavailable.",
+  },
+  "es-MX": {
+    title: "Progreso de la prueba de descarga", waiting: "Buscando los dos PDF de prueba.",
+    download: {en: "Descargar PDF de prueba en inglés", "es-MX": "Descargar PDF de prueba en español de México"},
+    downloadError: "El PDF de prueba no está disponible.",
+  },
+} as const;
+
 function nextRead(progress: RequesterProgress): number | undefined {
   if (progress.status === "running" || progress.status === "queued") return 15_000;
   if (progress.status === "completed" && progress.available_locales.length < 2) return 30_000;
 }
 
-export default function RequesterRunPanel({runId, locale, initial}: {
-  runId: string; locale: RequesterLocale; initial?: RequesterProgress;
+export default function RequesterRunPanel({runId, locale, initial, pilotOnly = false}: {
+  runId: string; locale: RequesterLocale; initial?: RequesterProgress; pilotOnly?: boolean;
 }) {
-  const labels = copy[locale];
+  const labels = pilotOnly ? {...copy[locale], ...pilotCopy[locale]} : copy[locale];
   const [progress, setProgress] = useState(initial);
   const [readState, setReadState] = useState<"loading" | "ready" | "expired" | "error">(initial ? "ready" : "loading");
   const [revision, setRevision] = useState(0);
@@ -147,8 +160,8 @@ export default function RequesterRunPanel({runId, locale, initial}: {
   return <section aria-label={labels.title}>
     <h3>{labels.title}</h3>
     {progress ? <>
-      <p>{labels[progress.status]} · {labels.stages} {progress.completed_stages}/{progress.total_stages}</p>
-      {progress.total_stages > 0 ? <progress aria-label={labels.stages} max={progress.total_stages} value={progress.completed_stages} /> : null}
+      <p>{labels[progress.status]}{!pilotOnly && <> · {labels.stages} {progress.completed_stages}/{progress.total_stages}</>}</p>
+      {!pilotOnly && progress.total_stages > 0 ? <progress aria-label={labels.stages} max={progress.total_stages} value={progress.completed_stages} /> : null}
       {progress.status === "completed" && !progress.available_locales.length ? <p>{labels.waiting}</p> : null}
       {progress.available_locales.length ? <div>
         <p>{labels.review}</p>
