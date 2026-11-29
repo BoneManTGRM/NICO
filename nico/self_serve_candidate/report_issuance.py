@@ -1,4 +1,4 @@
-"""Prepare an exact bilingual pair and activate or revoke its requester grant under SARA authority."""
+"""Prepare and activate recipient-bound NICO report editions under scoped issuer authority."""
 from hashlib import sha256
 from typing import Annotated, Literal
 
@@ -8,7 +8,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from nico import comprehensive_api_routes as ordinary
-from nico.admin_security import require_comprehensive_operator
 from nico.comprehensive_automated_delivery_v1 import _prepare_automated_delivery_pdf
 from nico.comprehensive_localized_edition_v1 import _context
 from nico.comprehensive_review_decision_v1 import (
@@ -18,7 +17,7 @@ from nico.comprehensive_same_run_locale_report_v1 import _assemble_target, _vali
 
 from .bilingual_seal import RetainedEdition
 from .download_binding import DownloadUnavailable, Principal
-from .issuer_policy import IssuerPolicy
+from .issuer_policy import IssuerPolicy, bound_native_policy, current_native_policy, native_issuer_origin
 from .prefill_http import _read_form
 from .run_identity import is_requester_run_id
 from .sealed_readback import SealedPdf
@@ -30,7 +29,7 @@ _LANGUAGES = ("en", "es-MX")
 class _Issuance(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     recipient_actor_id: Annotated[int, Field(gt=0, lt=2**63)]
-    policy_scope: IssuerPolicy | None = None
+    policy_scope: IssuerPolicy
     expected_artifact_identity: dict
     automated_authorization_confirmed: bool
     exact_artifact_confirmed: bool
@@ -88,7 +87,9 @@ def _sealed_pair(record, payload):
     for language, edition, identity in (
         (source, record, expected), (other, context, review_artifact_identity(context)),
     ):
-        prepared = _prepare_automated_delivery_pdf(edition, expected_artifact_identity=identity)
+        prepared = _prepare_automated_delivery_pdf(
+            edition, expected_artifact_identity=identity, native_requester=True,
+        )
         content = prepared.pdf_bytes
         pair.append(RetainedEdition(language, SealedPdf(sha256(content).hexdigest(), len(content)), content))
     return tuple(pair)
@@ -97,12 +98,8 @@ def _sealed_pair(record, payload):
 def requester_issuance_router(store, *, automatic=False) -> APIRouter:
     router = APIRouter(prefix="/internal/requester-reports", include_in_schema=False)
 
-    def authorized(request):
-        values = request.headers.getlist("x-nico-admin-token")
-        if len(values) != 1 or not values[0] or not values[0].isascii():
-            return False
-        allowed, identity = require_comprehensive_operator(values[0])
-        return allowed and identity.get("authority") == "sara_comprehensive_operator"
+    if not automatic:
+        return router
 
     def source(request, run_id):
         if not is_requester_run_id(run_id):
@@ -119,22 +116,31 @@ def requester_issuance_router(store, *, automatic=False) -> APIRouter:
         return record, actor
 
     def operate(request, run_id, operation, form):
+        policy = form.policy_scope if isinstance(form, _Issuance) else current_native_policy()
+        if not bound_native_policy(request, policy):
+            raise DownloadUnavailable()
         if operation == "revoke":
-            if not store.revoke_pair(run_id=run_id, revision=form.revision):
+            if not store.revoke_pair(run_id=run_id, revision=form.revision, policy=policy,
+                                     authorize=lambda: bound_native_policy(request, policy)):
                 raise DownloadUnavailable()
             return {"state": "revoked"}
         record, actor = source(request, run_id)
+        if actor != policy.recipient_actor_id:
+            raise DownloadUnavailable()
         recipient = Principal("https://github.com", str(actor))
         if operation == "inspect":
-            return {"recipient_actor_id": actor, "expected_artifact_identity": review_artifact_identity(record)}
-        if actor != form.recipient_actor_id or (form.policy_scope is not None and not automatic):
+            if not policy.matches(store.bound_run(run_id, recipient)):
+                raise DownloadUnavailable()
+            return {"recipient_actor_id": actor, "expected_artifact_identity": review_artifact_identity(record),
+                    "repository": record["identity"]["repository"], "commit_sha": record["identity"]["commit_sha"]}
+        if actor != form.recipient_actor_id:
             raise DownloadUnavailable()
         payload = form.model_dump()
         assert_expected_review_artifact_identity(record, form.expected_artifact_identity)
         ordinary.require_automated_delivery_authorization(record, payload)
         if operation.startswith("read-"):
             locale = operation.removeprefix("read-")
-            if form.policy_scope is None or locale not in _LANGUAGES:
+            if locale not in _LANGUAGES:
                 raise DownloadUnavailable()
             edition = store.read_prepared(record=record, recipient=recipient, policy=form.policy_scope, locale=locale)
             return Response(edition.content, media_type="application/pdf",
@@ -143,7 +149,8 @@ def requester_issuance_router(store, *, automatic=False) -> APIRouter:
             if set(form.editions) != set(_LANGUAGES):
                 raise DownloadUnavailable()
             expected = {lang: SealedPdf(seal.sha256, seal.size) for lang, seal in form.editions.items()}
-            store.activate_pair(record=record, recipient=recipient, expected=expected, policy=form.policy_scope)
+            store.activate_pair(record=record, recipient=recipient, expected=expected, policy=form.policy_scope,
+                                authorize=lambda: bound_native_policy(request, form.policy_scope))
             return {"state": "active", "human_reviewed": False}
         previous = store.prepared_pair(record=record, recipient=recipient, policy=form.policy_scope)
         if previous:
@@ -153,25 +160,26 @@ def requester_issuance_router(store, *, automatic=False) -> APIRouter:
                                        policy=form.policy_scope)
         return {"editions": seals, "human_reviewed": False}
 
-    if automatic:
-        @router.post("/candidates")
-        async def candidates(request: Request):
-            if not authorized(request) or request.url.query:
+    @router.post("/candidates")
+    async def candidates(request: Request):
+        if not native_issuer_origin(request) or request.url.query:
+            return JSONResponse({"reason": "issuer_required"}, status_code=403, headers=_PRIVATE)
+        form = await _read_form(request, _Discovery)
+        if isinstance(form, Response):
+            return form
+        try:
+            if not await run_in_threadpool(bound_native_policy, request, form.policy_scope):
                 return JSONResponse({"reason": "issuer_required"}, status_code=403, headers=_PRIVATE)
-            form = await _read_form(request, _Discovery)
-            if isinstance(form, Response):
-                return form
-            try:
-                page = await run_in_threadpool(store.candidate_page, form.policy_scope, form.after)
-            except Exception:
-                return JSONResponse({"reason": "candidates_unavailable"}, status_code=503, headers=_PRIVATE)
-            return JSONResponse(page, headers=_PRIVATE)
+            page = await run_in_threadpool(store.candidate_page, form.policy_scope, form.after)
+        except Exception:
+            return JSONResponse({"reason": "candidates_unavailable"}, status_code=503, headers=_PRIVATE)
+        return JSONResponse(page, headers=_PRIVATE)
 
     @router.api_route("/{run_id}/{operation}", methods=["GET", "POST"])
     async def issuance(request: Request, run_id: str, operation: Literal["inspect", "prepare", "activate", "revoke", "read-en", "read-es-MX"]):
-        if not authorized(request):
+        if not native_issuer_origin(request):
             return JSONResponse({"reason": "issuer_required"}, status_code=403, headers=_PRIVATE)
-        if not is_requester_run_id(run_id) or request.url.query or (operation.startswith("read-") and not automatic):
+        if not is_requester_run_id(run_id) or request.url.query:
             return JSONResponse({"reason": "unavailable"}, status_code=404, headers=_PRIVATE)
         if (request.method == "GET") != (operation == "inspect"):
             return JSONResponse({"reason": "method_not_allowed"}, status_code=405, headers=_PRIVATE)

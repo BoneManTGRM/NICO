@@ -101,6 +101,7 @@ class Proof(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT to_regclass('nico_self_serve_report_grants')").fetchone(), (None,))
 
     def test_authorized_issuer_discovery_and_retained_pair_retry(self):
+        from psycopg.errors import LockNotAvailable
         from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
         from nico.comprehensive_run_record import apply_comprehensive_stage_result, create_comprehensive_run_record
         from nico.comprehensive_run_store import ComprehensiveRunStore, _public_intake_payload_sha256
@@ -117,24 +118,25 @@ class Proof(unittest.TestCase):
         policy = issuer_policy.IssuerPolicy(policy="ordinary-zero-review-en-es-MX-v1", app_id=2,
                                            installation_id=3, repository_id=4, recipient_actor_id=1, commit_sha="a" * 40)
 
-        def reserve(index, *, actor=1, installation=3, terminal=True, accept=True, namespace="5251"):
+        def reserve(index, *, actor=1, installation=3, terminal=True, accept=True, namespace="5251",
+                    commit=policy.commit_sha):
             run_id = f"comprun_{namespace}{index:028x}"
             identity = dict(run_id=run_id, repository="Fixture/Repository", customer_id=f"github-user-{actor}",
                             project_id="github-repository-4")
-            record = create_comprehensive_run_record(**identity, authorized=True, commit_sha=policy.commit_sha,
+            record = create_comprehensive_run_record(**identity, authorized=True, commit_sha=commit,
                                                      evidence_ledger_id=f"fixture-{index}")
             if terminal:
                 for stage in COMPREHENSIVE_STAGES:
                     record = apply_comprehensive_stage_result(record, stage_id=stage, result={"status": "complete"})
             canonical.create(record)
             binding = dict(actor_id=actor, app_id=2, installation_id=installation, repository_id=4,
-                           source_commit=policy.commit_sha, request_sha256="sha256:" + "a" * 64)
+                           source_commit=commit, request_sha256="sha256:" + "a" * 64)
             payload = dict(**identity, provider="github", requester_binding=binding)
             lease = canonical.reserve_public_intake(run_id=run_id, request_sha256=_public_intake_payload_sha256(payload),
                                                     payload=payload, updated_at=record["updated_at"])
             if accept:
                 self.assertTrue(canonical.complete_public_intake(run_id=run_id, lease_id=lease["lease_id"],
-                                commit_sha=policy.commit_sha, updated_at=record["updated_at"]))
+                                commit_sha=commit, updated_at=record["updated_at"]))
             return record
 
         eligible = [reserve(i) for i in range(17)]
@@ -144,6 +146,7 @@ class Proof(unittest.TestCase):
         reserve(18, installation=9)
         reserve(19, terminal=False)
         reserve(20, accept=False)
+        later_revision = reserve(21, commit="b" * 40)
         run_ids = [record["identity"]["run_id"] for record in eligible]
 
         def discover():
@@ -156,6 +159,15 @@ class Proof(unittest.TestCase):
             return [item["run_id"] for item in items]
 
         self.assertEqual(discover(), run_ids)
+        standing = issuer_policy.IssuerPolicy(policy="ordinary-zero-review-en-es-MX-v2", app_id=2,
+                                              installation_id=3, repository_id=4, recipient_actor_id=1,
+                                              commit_source="accepted_request")
+        first = reports.candidate_page(standing, None)
+        second = reports.candidate_page(standing, first["next_after"])
+        self.assertIsNone(second["next_after"])
+        self.assertEqual([(row["run_id"], row["commit_sha"]) for row in first["runs"] + second["runs"]],
+                         [(record["identity"]["run_id"], record["identity"]["commit_sha"])
+                          for record in [*eligible, later_revision]])
         principal = Principal("https://github.com", str(policy.recipient_actor_id))
         issuer = dict(record=eligible[0], recipient=principal, policy=policy)
         editions = fixture()
@@ -164,13 +176,37 @@ class Proof(unittest.TestCase):
         self.assertEqual(discover(), run_ids)
         for edition in editions:
             self.assertEqual(reports.read_prepared(**issuer, locale=edition.locale), edition)
-        reports.activate_pair(**issuer, expected=seals)
-        reports.activate_pair(**issuer, expected=seals)
+        with self.assertRaises(DownloadUnavailable):
+            reports.activate_pair(**issuer, expected=seals)
+        with self.assertRaises(DownloadUnavailable):
+            reports.activate_pair(record=eligible[0], recipient=principal, expected=seals)
+
+        def check_policy_while_locked(allowed):
+            # A separate transaction cannot acquire the grant row during the
+            # last authority check. A false decision leaves both editions private.
+            with self.assertRaises(LockNotAvailable), connection() as other:
+                other.execute("SELECT state FROM nico_self_serve_report_grants "
+                              "WHERE run_id=%s AND revision=%s FOR UPDATE NOWAIT",
+                              (run_ids[0], eligible[0]["revision"]))
+            return allowed
+
+        with self.assertRaises(DownloadUnavailable):
+            reports.activate_pair(**issuer, expected=seals, authorize=lambda: check_policy_while_locked(False))
+        with self.assertRaises(DownloadUnavailable):
+            reports.activate_pair(**issuer, expected=seals, authorize=lambda: 1)
+        self.assertEqual(reports.available_locales(reports.bound_run(run_ids[0], principal)), [])
+        reports.activate_pair(**issuer, expected=seals, authorize=lambda: check_policy_while_locked(True))
+        reports.activate_pair(**issuer, expected=seals, authorize=lambda: True)
         self.assertEqual(discover(), run_ids[1:])
         self.assertTrue(reports.revoke_pair(run_id=run_ids[0], revision=eligible[0]["revision"]))
         self.assertEqual(discover(), run_ids[1:])
         with self.assertRaises(DownloadUnavailable):
-            reports.activate_pair(**issuer, expected=seals)
+            reports.activate_pair(**issuer, expected=seals, authorize=lambda: True)
+        # A native issuer must not adopt a pair prepared under the legacy authority.
+        reports.prepare_pair(record=eligible[1], recipient=principal, editions=editions)
+        with self.assertRaises(DownloadUnavailable):
+            reports.activate_pair(record=eligible[1], recipient=principal, policy=policy,
+                                  expected=seals, authorize=lambda: True)
 
     def test_bilingual_rollback_restart_readback_and_duplicate(self):
         def stage(conn):

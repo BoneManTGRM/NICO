@@ -151,7 +151,7 @@ class RequesterReportStore:
                        LEFT JOIN nico_self_serve_report_grants g
                          ON g.run_id=r.run_id AND g.revision=r.revision
                        WHERE i.status='accepted' AND r.status='review_required' AND r.terminal
-                         AND r.customer_id=? AND r.project_id=? AND r.commit_sha=? AND r.run_id>?
+                         AND r.customer_id=? AND r.project_id=? AND r.commit_sha=COALESCE(?,r.commit_sha) AND r.run_id>?
                          AND r.run_id MATCHES ? AND (g.state IS NULL OR g.state='prepared')
                        ORDER BY r.run_id LIMIT 17"""
         with self._transaction() as cur:
@@ -171,7 +171,7 @@ class RequesterReportStore:
                     continue
                 if policy.matches(run):
                     candidates.append({"run_id": run_id, "repository": run.repository,
-                                       "revision": run.revision})
+                                       "revision": run.revision, "commit_sha": run.commit})
             return {"runs": candidates, "next_after": ids[15] if len(ids) > 16 else None}
 
     def _issuer_run(self, cur, record, recipient, policy=None):
@@ -186,13 +186,19 @@ class RequesterReportStore:
             raise DownloadUnavailable()
         return run
 
-    def _grant(self, cur, run, *, lock=False):
+    def _grant(self, cur, run, *, lock=False, expected_issuer=None):
         suffix = " FOR UPDATE" if lock and self.dialect == "postgres" else ""
         cur.execute((_SELECT_GRANT + suffix).replace("?", self.p), (run.run_id, run.revision))
         row = cur.fetchone()
         if row is None:
             return None
-        if json.loads(row[1]) != asdict(run) or row[0] == "revoked":
+        authority = json.loads(row[1])
+        if not isinstance(authority, dict):
+            raise DownloadUnavailable()
+        # Grants from before native issuance were prepared under the legacy operator.
+        issuer = authority.pop("issuer", "legacy")
+        if (issuer not in ("legacy", "nico") or expected_issuer is not None and issuer != expected_issuer
+                or authority != asdict(run) or row[0] == "revoked"):
             raise DownloadUnavailable()
         seals = json.loads(row[2])
         if set(seals) != set(LOCALES):
@@ -209,43 +215,58 @@ class RequesterReportStore:
     def prepared_pair(self, *, record, recipient, policy=None):
         with self._transaction(write=True) as cur:
             run = self._issuer_run(cur, record, recipient, policy)
-            grant = self._grant(cur, run, lock=True)
+            grant = self._grant(cur, run, lock=True, expected_issuer="nico" if policy is not None else "legacy")
             return tuple(self._retained(cur, run, lang, grant[1][lang]) for lang in LOCALES) if grant else ()
 
     def prepare_pair(self, *, record, recipient, editions, policy=None):
         with self._transaction(write=True) as cur:
             run = self._issuer_run(cur, record, recipient, policy)
-            existing = self._grant(cur, run, lock=True)
+            existing = self._grant(cur, run, lock=True, expected_issuer="nico" if policy is not None else "legacy")
             if existing:
                 editions = tuple(self._retained(cur, run, lang, existing[1][lang]) for lang in LOCALES)
             else:
                 stage_bilingual(cur, dialect=self.dialect, run_id=run.run_id, revision=run.revision, editions=editions)
             seals = {e.locale: {"sha256": e.binding.sha256_hex, "size": e.binding.size} for e in editions}
             if not existing:
+                authority = asdict(run)
+                if policy is not None:
+                    authority["issuer"] = "nico"
                 cur.execute(_PREPARE.replace("?", self.p),
-                            (run.run_id, run.revision, json.dumps(asdict(run)), json.dumps(seals)))
+                            (run.run_id, run.revision, json.dumps(authority), json.dumps(seals)))
             return seals
 
-    def activate_pair(self, *, record, recipient, expected, policy=None):
+    def activate_pair(self, *, record, recipient, expected, policy=None, authorize=None):
         with self._transaction(write=True) as cur:
             run = self._issuer_run(cur, record, recipient, policy)
-            grant = self._grant(cur, run, lock=True)
+            grant = self._grant(cur, run, lock=True, expected_issuer="nico" if policy is not None else "legacy")
             if grant is None or grant[1] != expected:
                 raise DownloadUnavailable()
             for locale, seal in expected.items():
                 self._retained(cur, run, locale, seal)
+            if policy is not None and (authorize is None or authorize() is not True):
+                raise DownloadUnavailable()
             cur.execute(_ACTIVATE.replace("?", self.p), (run.run_id, run.revision))
 
     def read_prepared(self, *, record, recipient, policy, locale):
         with self._transaction(write=True) as cur:
             run = self._issuer_run(cur, record, recipient, policy)
-            grant = self._grant(cur, run, lock=True)
+            grant = self._grant(cur, run, lock=True, expected_issuer="nico" if policy is not None else "legacy")
             if grant is None or grant[0] != "prepared":
                 raise DownloadUnavailable()
             return self._retained(cur, run, locale, grant[1][locale])
 
-    def revoke_pair(self, *, run_id, revision):
+    def revoke_pair(self, *, run_id, revision, policy=None, authorize=None):
         with self._transaction(write=True) as cur:
+            if policy is not None:
+                run = self._bound(cur, run_id, lock=True)
+                if run.revision != revision or not policy.matches(run):
+                    raise DownloadUnavailable()
+                # NICO may withdraw an exact-scope historical grant without
+                # adopting its bytes for preparation or activation.
+                if self._grant(cur, run, lock=True) is None:
+                    return False
+                if authorize is None or authorize() is not True:
+                    raise DownloadUnavailable()
             cur.execute(_REVOKE.replace("?", self.p), (run_id, revision))
             return cur.rowcount == 1
 

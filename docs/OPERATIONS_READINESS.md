@@ -77,16 +77,10 @@ Readiness success proves operational prerequisites only. It does not prove a rep
 
 ## Ordinary requester PDF issuance
 
-The existing SARA service can issue private English and Mexican Spanish PDFs for an explicitly delegated requester, installation, repository and commit. The backend checks the accepted run and its retained review counts. An absent, conflicting or positive count blocks issuance. The requester page can read an active edition and has no issuer credential.
+NICO’s backend discovers eligible terminal requester runs and issues private English and Mexican Spanish PDFs under a separate operator delegation. The backend checks the accepted run, three explicit review-work counts, both retained editions and their exact digests and certificate fields. The requester page can read only an active edition.
 
-After rollout approval, provision the report tables through the existing migration connection using the SQL emitted by `python -m scripts.requester_report_schema`. Commission the backend and the SARA process with `NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED=1`. Supply SARA's existing scoped credential through its approved secret store. Keep that credential outside the frontend and the delegation file.
+After rollout approval, provision the report tables through the existing migration connection using the SQL emitted by `python -m scripts.requester_report_schema`. Commission the NICO backend with `NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED=1` and set `NICO_REQUESTER_ISSUER_POLICY_FILE` to an absolute path in private operator-controlled configuration. The issuer runs inside NICO’s backend lifecycle and receives its authority from the private delegation and an in-process capability. It uses no service password or external worker.
 
-In SARA's operator-controlled configuration, set `policy` to `ordinary-zero-review-en-es-MX-v1`. Supply numeric `recipient_actor_id`, `app_id`, `installation_id`, and `repository_id`, plus the full `commit_sha` authorized for assessment. A repository name, a browser receipt or the current branch tip cannot substitute for these values.
+Both policy versions require numeric `recipient_actor_id`, `app_id`, `installation_id`, and `repository_id`. For a single commit, use `policy: ordinary-zero-review-en-es-MX-v1` and supply its exact 40-character `commit_sha`. To delegate the same actor and installation for future accepted commits in that repository, use `policy: ordinary-zero-review-en-es-MX-v2` and `commit_source: accepted_request`. NICO obtains the exact commit for each run from its accepted reservation and verifies it against the run and both retained certificates.
 
-Run the reconciler in the existing SARA environment using its delegation file.
-
-```sh
-python -m nico.self_serve_candidate.issuer_worker --policy-file /path/to/delegation.json --watch
-```
-
-SARA discovers terminal runs in scope and checks both retained editions against their expected size, SHA-256, and automated disclosure before activating the pair. A restart can resume a prepared pair. Revoked grants remain closed. The separate human-reviewed Comprehensive process keeps its existing approval path.
+The issuer checks its delegation again inside the activation transaction. A missing, changed or invalid delegation prevents publication under that scope. A restart can resume a prepared pair even when the requester has closed the page. Revoked grants stay closed. The separate human-reviewed Comprehensive process keeps its existing approval path.

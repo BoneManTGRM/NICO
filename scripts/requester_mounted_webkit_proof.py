@@ -1,4 +1,4 @@
-"""Loopback proof of ordinary intake, independent SARA issuance and requester downloads."""
+"""Loopback proof of ordinary intake, NICO background issuance and requester downloads."""
 from contextlib import ExitStack, closing
 from hashlib import sha256
 from io import BytesIO
@@ -6,7 +6,7 @@ from http import HTTPStatus
 from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from secrets import token_bytes, token_urlsafe
+from secrets import token_bytes
 from select import select
 import json
 import os
@@ -35,7 +35,7 @@ from nico.self_serve_candidate.prefill_store import SQLITE_SCHEMA as PREFILL_SCH
 from nico.self_serve_candidate.requester_handoff import OrdinaryRequesterHandoff
 from nico.self_serve_candidate.run_identity import is_canonical_run_id
 from tests.test_self_serve_requester_handoff import (
-    APP, COMMIT, FORM, INSTALLATION, OWNER, REPOSITORY, SyntheticGitHub,
+    APP, COLLEAGUE, COMMIT, FORM, INSTALLATION, OWNER, REPOSITORY, SyntheticGitHub,
 )
 
 _ORIGIN = "https://nico.front.test"
@@ -105,6 +105,7 @@ def _backend(directory, port):
     github = SyntheticGitHub(callback=_ORIGIN + _CALLBACK)
 
     def provider_client():
+        github.commit = (directory / "simulated-github-head").read_text(encoding="ascii")
         return httpx.Client(transport=httpx.MockTransport(github))
 
     def exchange(client_id, secret, redirect, code, pending):
@@ -124,8 +125,13 @@ def _backend(directory, port):
     ordinary.register_comprehensive_api_routes(app, controller=controller)
 
     if os.environ.get("NICO_REQUESTER_HANDOFF_ENABLED") == "1":
+        from nico.admin_security import ADMIN_TOKEN_ENV, COMPREHENSIVE_OPERATOR_PASSWORD_ENV, SARA_OPERATOR_PASSWORD_ENV
         from nico.self_serve_candidate import report_issuance
         from tests.test_self_serve_report_issuance import eligible_requester_package
+
+        assert all(name not in os.environ for name in (
+            ADMIN_TOKEN_ENV, COMPREHENSIVE_OPERATOR_PASSWORD_ENV, SARA_OPERATOR_PASSWORD_ENV,
+        )), "NICO's requester issuer must work without any legacy operator credential"
 
         with closing(connect()) as connection, connection:
             connection.execute(EDITIONS)
@@ -135,8 +141,10 @@ def _backend(directory, port):
 
         render_pdf = report_issuance._prepare_automated_delivery_pdf
 
-        def counted_render(record, *, expected_artifact_identity):
-            result = render_pdf(record, expected_artifact_identity=expected_artifact_identity)
+        def counted_render(record, *, expected_artifact_identity, native_requester):
+            assert native_requester is True
+            result = render_pdf(record, expected_artifact_identity=expected_artifact_identity,
+                                native_requester=native_requester)
             identity = record["identity"]
             with closing(connect()) as connection, connection:
                 connection.execute("INSERT INTO fixture_renders VALUES (?, ?)", (identity["run_id"], identity["report_language"]))
@@ -149,7 +157,7 @@ def _backend(directory, port):
             # the real requester. No source checkout, scanner, or published report.
             record = service.load_read_only(run_id)
             identity = record["identity"]
-            assert identity["repository"] == FORM["repository"] and identity["commit_sha"] == COMMIT
+            assert identity["repository"] == FORM["repository"] and identity["commit_sha"] == github.commit
             assert identity["customer_id"] == f"github-user-{OWNER}"
             with closing(connect()) as connection, connection:
                 connection.execute("INSERT INTO fixture_jobs VALUES (?, ?, ?)", (run_id, OWNER, identity["report_language"]))
@@ -173,11 +181,22 @@ def _backend(directory, port):
 
         ordinary.dispatch_browser_continuation = inert_job
         ordinary.capture_repository_snapshot = no_acquisition
-        reports = RequesterReports(RequesterReportStore(connect, dialect="sqlite"), client_factory=provider_client)
+        class ObservedStore(RequesterReportStore):
+            def candidate_page(self, policy, after):
+                with closing(connect()) as connection:
+                    terminal = connection.execute("SELECT 1 FROM nico_comprehensive_runs WHERE terminal LIMIT 1").fetchone()
+                page = super().candidate_page(policy, after)
+                if terminal and policy.recipient_actor_id == COLLEAGUE:
+                    assert page["runs"] == []
+                    (directory / "wrong-actor-scan-observed").touch()
+                return page
+
+        reports = RequesterReports(ObservedStore(connect, dialect="sqlite"), client_factory=provider_client)
         runtime_mount._configured_handoff = lambda app, store: OrdinaryRequesterHandoff(
             resolve_target=target, accept=accept_ordinary_request, clock=monotonic, key=token_bytes(32), store=store,
             reports=reports,
         )
+    runtime_mount._ISSUER_INTERVAL_SECONDS = 0.2
     runtime_mount._exchange = exchange
     # The fixture adapts the mounted OAuth stores' parameter markers to SQLite.
     # The real ordinary run, reservation, grant and edition stores all use SQLite.
@@ -286,7 +305,7 @@ def _wire_proof(front, cert, path, locale, commissioned):
     print(f"Two distinct Next callback cookie headers verified for {locale}", flush=True)
 
 
-def _prove(browser, proxy, path, locale, commissioned, issue_and_read):
+def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_commit, initially_unapproved):
     # Ignore only the ephemeral test certificate. The proxy has no route to the internet.
     with browser.new_context(proxy={"server": proxy}, ignore_https_errors=True, service_workers="block") as context:
         account = "owner"
@@ -363,17 +382,33 @@ def _prove(browser, proxy, path, locale, commissioned, issue_and_read):
         assert retry == [200, {"run_id": run_id}], "request_retry_changed_run"
         page.reload()
         expect(receipt_text).to_have_text(run_id)
-        # A completed run with no authorized issuer action has no downloadable editions.
-        status = page.evaluate("""async run_id => {
-            const r = await fetch('/requester/self-serve/progress', {method: 'POST',
-              headers: {'Content-Type':'application/json'}, body: JSON.stringify({run_id})});
-            return [r.status, await r.json()];
-        }""", run_id)
-        assert status[0] == 200 and status[1]["status"] == "completed" and status[1]["available_locales"] == []
-        assert page.evaluate("""async run_id => (await fetch('/requester/self-serve/download', {
-            method: 'POST', headers: {'Content-Type':'application/json'},
-            body: JSON.stringify({run_id, locale:'en'})})).status""", run_id) == 404
-        approved = issue_and_read(run_id)
+        if initially_unapproved:
+            deadline = monotonic() + 20
+            while not (directory / "wrong-actor-scan-observed").is_file():
+                if monotonic() >= deadline:
+                    raise AssertionError("NICO did not scan the terminal run under the nonmatching policy")
+                sleep(0.1)
+            # The unprivileged requester has a completed run. The independent
+            # NICO policy currently authorizes only a different synthetic actor.
+            status = page.evaluate("""async run_id => {
+                const r = await fetch('/requester/self-serve/progress', {method: 'POST',
+                  headers: {'Content-Type':'application/json'}, body: JSON.stringify({run_id})});
+                return [r.status, await r.json()];
+            }""", run_id)
+            assert status[0] == 200 and status[1]["status"] == "completed" and status[1]["available_locales"] == []
+            assert page.evaluate("""async run_id => (await fetch('/requester/self-serve/download', {
+                method: 'POST', headers: {'Content-Type':'application/json'},
+                body: JSON.stringify({run_id, locale:'en'})})).status""", run_id) == 404
+        # Background issuance must finish even if the browser goes offline.
+        # Change the private operator policy once; subsequent admissions are
+        # discovered without further operator input.
+        context.set_offline(True)
+        try:
+            if initially_unapproved:
+                _write_policy(directory, OWNER)
+            approved = _wait_for_approved(directory, run_id, expected_commit)
+        finally:
+            context.set_offline(False)
         refresh = "Actualizar progreso" if locale == "es-MX" else "Refresh progress"
         page.get_by_role("button", name=refresh, exact=True).click()
         _download_pair(page, path, locale, run_id, approved)
@@ -388,7 +423,7 @@ def _prove(browser, proxy, path, locale, commissioned, issue_and_read):
         with page.expect_response(lambda r: r.url.startswith(_ORIGIN + _CALLBACK + "?")) as denied:
             page.locator("#fixture-return").click()
         assert denied.value.status == 404
-        print(f"Terminal ordinary run acquired by SARA, bilingual pair delivered only to requester: {locale}", flush=True)
+        print(f"NICO issued the exact bilingual pair for the original requester: {locale}", flush=True)
         return run_id
 
 
@@ -447,41 +482,28 @@ def _download_pair(page, path, locale, run_id, approved):
         assert page.url == _ORIGIN + path
 
 
-def _issuer_cli(directory, port):
-    from unittest.mock import patch
-    from nico.self_serve_candidate import issuer_worker
-
-    # Exercise the same CLI, policy-file loader, HTTP and certificate verifier
-    # as the SARA process. Redirect only its pinned origin and TLS trust root
-    # inside this fixture subprocess.
-    if not os.environ.get("NICO_SARA_OPERATOR_PASSWORD", "").startswith("synthetic-mount-"):
-        raise RuntimeError("fixture requires its own ephemeral issuer credential")
-    loopback = f"https://127.0.0.1:{port}"
-    client = httpx.Client
-    tls = ssl.create_default_context(cafile=str(directory / "cert"))
-
-    def local_client(**kwargs):
-        assert kwargs["base_url"] == loopback
-        return client(verify=tls, **kwargs)
-
-    argv = ["issuer_worker", "--policy-file", str(directory / "issuer-policy.json")]
-    with (patch.object(issuer_worker, "_BACKEND", loopback),
-          patch.object(httpx, "Client", local_client),
-          patch.object(sys, "argv", argv)):
-        issuer_worker.main()
+def _write_policy(directory, actor):
+    policy = {"app_id": APP, "installation_id": INSTALLATION, "repository_id": REPOSITORY,
+              "recipient_actor_id": actor, "commit_source": "accepted_request", "policy": "ordinary-zero-review-en-es-MX-v2"}
+    temp = directory / "next-policy.json"
+    temp.write_text(json.dumps(policy), encoding="utf-8")
+    temp.chmod(0o400)
+    temp.replace(directory / "issuer-policy.json")
 
 
-def _run_issuer(directory, port, credential, root):
-    env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
-    env.update(NICO_SARA_OPERATOR_PASSWORD=credential, NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED="1")
-    result = subprocess.run(
-        [sys.executable, "-m", "scripts.requester_mounted_webkit_proof", "--issuer", str(directory), str(port)],
-        cwd=root, env=env, timeout=90, check=True, stdout=subprocess.PIPE,
-    )
-    assert json.loads(result.stdout) == {"activated": 1, "blocked": 0, "next_after": None}
+def _wait_for_approved(directory, run_id, expected_commit):
+    deadline = monotonic() + 60
+    with closing(sqlite3.connect(f"file:{directory / 'synthetic.sqlite'}?mode=ro", uri=True)) as db:
+        while monotonic() < deadline:
+            active = db.execute("SELECT 1 FROM nico_self_serve_report_grants WHERE run_id=? AND state='active'",
+                                (run_id,)).fetchone()
+            if active:
+                return _approved_bytes(directory, run_id, expected_commit)
+            sleep(0.2)
+    raise AssertionError("NICO background issuer did not activate the terminal run")
 
 
-def _approved_bytes(directory, run_id):
+def _approved_bytes(directory, run_id, expected_commit):
     # Independent, read-only evidence from the DB. No renderer, issuer route,
     # grant writes or regenerated bytes are used as the download oracle.
     with closing(sqlite3.connect(f"file:{directory / 'synthetic.sqlite'}?mode=ro", uri=True)) as db:
@@ -496,13 +518,15 @@ def _approved_bytes(directory, run_id):
     result = {}
     for language, raw, digest, size, seals, authority, commit in rows:
         bound = json.loads(authority)
-        assert bound["run_id"] == run_id and bound["actor_id"] == OWNER and bound["commit"] == commit == COMMIT
+        assert bound["run_id"] == run_id and bound["actor_id"] == OWNER and bound["commit"] == commit == expected_commit
         assert bound["scope"] == {"app_id": APP, "installation_id": INSTALLATION, "repository_id": REPOSITORY}
         assert json.loads(seals)[language] == {"sha256": digest, "size": size}
         assert sha256(raw).hexdigest() == digest and len(raw) == size
         cover = " ".join(PdfReader(BytesIO(raw)).pages[0].extract_text().split())
         label = {"en": "Human reviewed NO", "es-MX": "Revisión humana NO"}[language]
-        assert label in cover
+        authorizer = {"en": "Authorizer NICO", "es-MX": "Autorizado por NICO"}[language]
+        assert label in cover and authorizer in cover and "SARA" not in cover
+        assert run_id in cover and FORM["repository"] in cover and expected_commit in cover
         result[language] = raw
     assert set(result) == {"en", "es-MX"} and result["en"] != result["es-MX"]
     return result
@@ -545,14 +569,9 @@ def _mounted_proof(root, web, browser, commissioned):
             NICO_REQUESTER_BACKEND_ORIGIN=f"https://127.0.0.1:{back}",
             NEXT_TELEMETRY_DISABLED="1", NODE_ENV="production", NODE_EXTRA_CA_CERTS=str(directory / "cert"),
         )
-        issuer_credential = "synthetic-mount-" + token_urlsafe(32)
         if commissioned:
             env["NICO_REQUESTER_HANDOFF_ENABLED"] = "1"
-            policy = {"app_id": APP, "installation_id": INSTALLATION, "repository_id": REPOSITORY,
-                      "recipient_actor_id": OWNER, "commit_sha": COMMIT, "policy": "ordinary-zero-review-en-es-MX-v1"}
-            policy_file = directory / "issuer-policy.json"
-            policy_file.write_text(json.dumps(policy), encoding="utf-8")
-            policy_file.chmod(0o400)
+            _write_policy(directory, COLLEAGUE)
         for command, cwd, port in (
             ([sys.executable, "-m", "scripts.requester_mounted_webkit_proof", "--backend",
               str(directory), str(back)], root, back),
@@ -560,7 +579,8 @@ def _mounted_proof(root, web, browser, commissioned):
         ):
             child_env = env.copy()
             if commissioned and port == back:
-                child_env.update(NICO_SARA_OPERATOR_PASSWORD=issuer_credential, NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED="1")
+                child_env.update(NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED="1",
+                                 NICO_REQUESTER_ISSUER_POLICY_FILE=str(directory / "issuer-policy.json"))
             process = subprocess.Popen(command, cwd=cwd, env=child_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             stack.callback(_stop, process)
             _ready(process, port)
@@ -570,13 +590,14 @@ def _mounted_proof(root, web, browser, commissioned):
         address = f"http://127.0.0.1:{proxy.server_port}"
         expected_jobs = []
 
-        def issue_and_read(run_id):
-            _run_issuer(directory, back, issuer_credential, root)
-            return _approved_bytes(directory, run_id)
-
-        for path, locale in (("/es/requester/assessment", "es-MX"), ("/requester/assessment", "en")):
+        for path, locale, commit in (("/es/requester/assessment", "es-MX", COMMIT),
+                                     ("/requester/assessment", "en", "d3" * 20)):
+            # The synthetic default branch advances between admissions. The
+            # NICO policy remains the same; each grant must pin its own run.
+            (directory / "simulated-github-head").write_text(commit, encoding="ascii")
             _wire_proof(front, directory / "cert", path, locale, commissioned)
-            run_id = _prove(browser, address, path, locale, commissioned, issue_and_read)
+            run_id = _prove(browser, address, path, locale, commissioned, directory,
+                            expected_commit=commit, initially_unapproved=not expected_jobs)
             if commissioned:
                 expected_jobs.append((run_id, OWNER, locale))
                 with closing(sqlite3.connect(directory / "synthetic.sqlite")) as connection:
@@ -590,7 +611,5 @@ def _mounted_proof(root, web, browser, commissioned):
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--backend":
         _backend(Path(sys.argv[2]), int(sys.argv[3]))
-    elif len(sys.argv) == 4 and sys.argv[1] == "--issuer":
-        _issuer_cli(Path(sys.argv[2]), int(sys.argv[3]))
     else:
         main()

@@ -1,6 +1,6 @@
 """Opt-in registration of requester form recovery on the existing NICO API."""
-from asyncio import Event, create_task, wait_for
-from contextlib import asynccontextmanager, closing
+from asyncio import CancelledError, Event, create_task, wait_for
+from contextlib import asynccontextmanager, closing, suppress
 from functools import partial
 import hmac
 import os
@@ -22,6 +22,7 @@ from .prefill_session import compose_requester_prefill
 from .prefill_store import SqlRequesterPrefill
 from .requester_handoff import OrdinaryRequesterHandoff
 
+_ISSUER_INTERVAL_SECONDS = 60
 _CALLBACK_PATH = "/requester/self-serve/callback"
 _TERMS = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _CLIENT_ID = re.compile(r"[A-Za-z0-9_]{5,128}")
@@ -119,7 +120,7 @@ class _Retention:
         else:
             self.last_clean = monotonic()
 
-    def attach(self, app):
+    def attach(self, app, *, issuer=False):
         original = app.router.lifespan_context
 
         @asynccontextmanager
@@ -136,10 +137,19 @@ class _Retention:
                             await self.sweep()
 
                 task = create_task(worker())
+                issue_task = None
+                if issuer:
+                    from .issuer_worker import maintain_requester_issuance
+                    issue_task = create_task(maintain_requester_issuance(target, halt, interval=_ISSUER_INTERVAL_SECONDS))
                 try:
                     yield state
                 finally:
                     halt.set()
+                    if issue_task is not None:
+                        issue_task.cancel()
+                        with suppress(CancelledError):
+                            await issue_task
+                        target.state.requester_issuer_status = "stopped"
                     await task
                     self.last_clean = None
 
@@ -147,13 +157,14 @@ class _Retention:
 
 
 def install_requester_prefill(app):
-    """Mount only after explicit commissioning. Never creates storage or jobs."""
+    """Mount commissioned requester routes and maintenance on the existing application."""
     if getattr(app.state, "requester_prefill_enabled", False):
         return True
     app.state.requester_prefill_enabled = False
     app.state.requester_handoff_enabled = False
     app.state.requester_progress_enabled = False
     app.state.requester_reports_enabled = False
+    app.state.requester_issuer_status = "disabled"
     if (os.getenv("NICO_REQUESTER_PREFILL_ENABLED") != "1"
             or os.getenv("NICO_REQUESTER_PREFILL_RETENTION_VERIFIED") != "1"):
         return False
@@ -182,6 +193,7 @@ def install_requester_prefill(app):
         )
         _verify_tables(connect)
         mounted = [router]
+        native_issuer = False
         if handoff is not None:
             if handoff.reports is None:
                 unavailable = APIRouter(prefix="/requester/self-serve", include_in_schema=False)
@@ -198,15 +210,14 @@ def install_requester_prefill(app):
 
                 mounted.append(handoff.reports.router(handoff, browser_origin=origin))
                 if handoff.reports.delivery_ready:
-                    mounted.append(requester_issuance_router(
-                        handoff.reports.store, automatic=os.getenv("NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED") == "1",
-                    ))
+                    native_issuer = os.getenv("NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED") == "1"
+                    mounted.append(requester_issuance_router(handoff.reports.store, automatic=native_issuer))
     except Exception:
         # Provider, DSN, or schema errors must not leak or disturb ordinary boot.
         return False
     for part in mounted:
         app.include_router(part)
-    retention.attach(app)
+    retention.attach(app, issuer=native_issuer)
     app.state.requester_prefill_enabled = True
     app.state.requester_handoff_enabled = handoff is not None
     app.state.requester_progress_enabled = handoff is not None and handoff.reports is not None

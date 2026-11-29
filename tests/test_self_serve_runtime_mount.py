@@ -137,7 +137,7 @@ class RuntimeMount(unittest.TestCase):
             response = client.post(PREFIX + "/" + suffix, json={"run_id": run_id, **extra},
                                    headers={"origin": ORIGIN})
             self.assertEqual(response.status_code, 401)
-        self.assertEqual(client.post("/internal/requester-reports/" + run_id + "/activate").status_code, 403)
+        self.assertEqual(client.post("/internal/requester-reports/" + run_id + "/activate").status_code, 404)
         self.assertEqual(client.post(PREFIX + "/internal/requester-reports/" + run_id + "/activate").status_code, 404)
 
     def test_expiry_worker_sweeps_both_tables_then_preserves_live_rows(self):
