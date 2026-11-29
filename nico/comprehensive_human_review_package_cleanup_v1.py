@@ -311,8 +311,8 @@ def build_scanner_execution_stage(
         unavailable=limitations,
         status="complete" if records and not incomplete else "review_required",
     )
-    from nico.assessment_cpp_full_project_report import enrich_scanner_stage
-    return enrich_scanner_stage(canonical, stage)
+    from nico.native_build_report_status import describe_native_build
+    return describe_native_build(canonical, stage)
 
 
 def _percent(numerator: int, denominator: int) -> str:

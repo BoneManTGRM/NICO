@@ -1,0 +1,216 @@
+"""Describe native build inputs and sanitizer replay in the Comprehensive report."""
+import re
+from collections.abc import Mapping
+
+from nico.assessment_cpp_full_project_report import SUPPORTED_PROFILES, enrich_scanner_stage
+from nico.full_assessment_complexity_evidence import CPP_SOURCE_SUFFIXES
+from nico.node_scanner_applicability_v1 import valid_input_inventory
+from nico.scanner_applicability_v1 import _repository_signals
+
+
+def _mapping(value):
+    return value if isinstance(value, Mapping) else {}
+
+
+def _digest(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _source_present(canonical, commit):
+    assessment = _mapping(canonical.get("assessment"))
+    summary = _mapping(assessment.get("scanner_applicability_summary"))
+    signals = _mapping(summary.get("repository_signals"))
+    if "cpp_source" not in signals:
+        signals = _repository_signals(canonical)
+    if signals.get("cpp_source") is True:
+        return True
+    # Frozen reports can retain the source inventory on an ordinary scanner.
+    for section in (canonical, assessment):
+        for key in ("requested_scanner_records", "scanner_execution_records", "not_applicable_scanner_records"):
+            for item in section.get(key) or []:
+                row = _mapping(item)
+                inventory = _mapping(row.get("applicability_evidence"))
+                paths = inventory.get("cpp_input_paths")
+                if (isinstance(paths, list) and paths and row.get("commit_sha") == commit
+                        and valid_input_inventory(inventory, commit)
+                        and any(isinstance(path, str) and path.lower().endswith(CPP_SOURCE_SUFFIXES) for path in paths)):
+                    return True
+    return False
+
+
+def _bound_build(canonical, row):
+    identity = _mapping(canonical.get("identity"))
+    provenance = _mapping(row.get("worker_provenance"))
+    binding = _mapping(provenance.get("identity"))
+    build = row["cpp_build_evidence"]
+    expected_scan = _mapping(_mapping(canonical.get("cpp_worker_child")).get("identity")).get("scan_id")
+    expected_scan = expected_scan or identity.get("scan_id")
+    # Older canonical reports kept only run and revision. Require the full
+    # retained receipt identity and reject conflicts in any supplied scope.
+    for key, receipt_key in (("repository", "repository_id"), ("project_id", "project_id"), ("customer_id", "customer_id")):
+        value = binding.get(receipt_key)
+        if not value or any(key in source and source[key] != value for source in (identity, row)):
+            return False
+    return (
+        (row.get("scanner_name") or row.get("tool")) == "cppcheck"
+        and all(row.get(key) is True for key in ("current_run", "exact_commit_match",
+                                                 "execution_observed_for_this_report", "raw_artifact_retention_complete"))
+        and bool(identity.get("run_id")) and binding.get("run_id") == row.get("run_id") == identity["run_id"]
+        and bool(identity.get("commit_sha")) and binding.get("revision") == row.get("commit_sha") == identity["commit_sha"]
+        and bool(row.get("scan_id")) and row["scan_id"] == binding.get("scan_id")
+        and (not expected_scan or expected_scan == row["scan_id"])
+        and provenance.get("profile") == build["profile"] and _digest(row.get("raw_artifact_sha256"))
+        and provenance.get("receipt_sha256") == row["raw_artifact_sha256"]
+    )
+
+
+def _observed_build(row):
+    build = row["cpp_build_evidence"]
+    if (_mapping(row.get("cppcheck_source_coverage")).get("repository_build_executed") is not True
+            or not _digest(build.get("compilation_database_sha256"))):
+        return False
+    if build["profile"] == "cpp-configure-first-v2":
+        count = build.get("configured_invocations")
+        return build.get("compiled") is True and type(count) is int and count > 0
+    if build.get("build_completed") is not True or build.get("project_build_system_executed") is not True:
+        return False
+    baseline = [item for item in build.get("stages") or [] if _mapping(item).get("id") == "baseline-build"]
+    if baseline:
+        return (len(baseline) == 1 and baseline[0].get("attempted") is True
+                and baseline[0].get("status") == "completed" and type(baseline[0].get("exit_code")) is int
+                and baseline[0]["exit_code"] == 0)
+    # A retained compiler projection can survive trimming of the original stage list.
+    compiler = _mapping(_mapping(build.get("compiler_evidence")).get("baseline"))
+    compiled = _names(compiler.get("compiled_translation_units"))
+    configured = _names(build.get("compilation_database_translation_units"))
+    return (bool(compiled) and bool(configured) and compiled <= configured
+            and compiled == _names(build.get("compiled_translation_units"))
+            and _digest(compiler.get("native_evidence_sha256")))
+
+
+def _names(values):
+    if isinstance(values, list) and all(isinstance(name, str) and name.strip() for name in values):
+        names = set(values)
+        if len(names) == len(values):
+            return names
+    return None
+
+
+def _validated_replay(group, proof, stages, sanitizer):
+    """Cross-check the retained binary replay projection against its CTest and controller rows."""
+    proof = _mapping(proof)
+    required = _names(proof.get("required_tests"))
+    by_id = {}
+    for item in stages:
+        key = item.get("id")
+        if key in (f"{group}-unit", f"{group}-integration", f"{group}-native-test-evidence"):
+            if key in by_id:
+                return False
+            by_id[key] = item
+    populations = [_names(_mapping(by_id.get(f"{group}-{kind}")).get("required_tests")) for kind in ("unit", "integration")]
+    if None in populations or required != populations[0] | populations[1]:
+        return False
+    controller = _mapping(by_id.get(f"{group}-native-test-evidence"))
+    instrumented = proof.get("binary_instrumentation_verified")
+    if (type(instrumented) is not bool or sanitizer.get("isolated_binary_replay_verified") is not instrumented
+            or controller.get("observation_kind") != "controller" or controller.get("attempted") is not True
+            or type(controller.get("exit_code")) is not int or controller["exit_code"] != 0
+            or controller.get("status") != ("completed" if instrumented else "partial")):
+        return False
+    count_fields = ("required_tests", "executed_tests", "binary_bound_tests", "passed_tests")
+    if any(_names(controller.get(key)) != _names(proof.get(key)) for key in count_fields):
+        return False
+    return _replay_outcomes_valid(group, proof, proof.get("required_tests"))
+
+
+def _replay_outcomes_valid(group, proof, expected_names):
+    from nico.assessment_cpp_native_tests import runtime_user
+
+    required = _names(expected_names)
+    instrumented = proof.get("binary_instrumentation_verified")
+    if type(instrumented) is not bool or required != _names(proof.get("required_tests")):
+        return False
+    snapshots = _mapping(proof.get("snapshot_hashes"))
+    if not required or len(required) > 64 or not snapshots or not all(_digest(value) for value in snapshots.values()):
+        return False
+    outcomes = proof.get("native_outcomes")
+    if not isinstance(outcomes, list) or not all(isinstance(item, Mapping) for item in outcomes):
+        return False
+    if any(type(item.get("exit_code")) is not int or type(item.get("binary_bound")) is not bool
+           or type(item.get("timed_out")) is not bool or type(item.get("output_truncated")) is not bool for item in outcomes):
+        return False
+    executed = _names([item.get("name") for item in outcomes])
+    if executed is None or not executed <= required:
+        return False
+    # validate_evidence assigns a distinct UID to each test in the sorted plan.
+    # Partial evidence can retain any subset, so match users by test name.
+    users = {name: runtime_user(group, index) for index, name in enumerate(sorted(required))}
+    observed_users = [item.get("runtime_user") for item in outcomes]
+    if (proof.get("configured_runtime_users") != list(users.values()) or proof.get("runtime_users") != observed_users
+            or observed_users != [users[item["name"]] for item in outcomes]):
+        return False
+    bound = {item["name"] for item in outcomes if item["binary_bound"]}
+    passed = {item["name"] for item in outcomes if item["binary_bound"] and item["exit_code"] == 0
+              and not item["timed_out"] and not item["output_truncated"]}
+    return (executed == _names(proof.get("executed_tests")) and bound == _names(proof.get("binary_bound_tests"))
+            and passed == _names(proof.get("passed_tests")) and (not instrumented or bound == required)
+            and proof.get("tests_passed") is (instrumented and passed == required))
+
+
+def _full_project_report_evidence(build):
+    stages = [item for item in build.get("stages") or [] if isinstance(item, Mapping)]
+    proofs = _mapping(build.get("native_test_binary_evidence"))
+    retained = {}
+    verified = set()
+    for group in ("address", "undefined"):
+        proof = _mapping(proofs.get(group))
+        sanitizer = _mapping(_mapping(build.get("sanitizers")).get(group))
+        if _validated_replay(group, proof, stages, sanitizer):
+            retained[group] = proof
+            if proof["binary_instrumentation_verified"]:
+                verified.add(group)
+    # The renderer also prints controller counts. Discard contradictory replay rows
+    # from its presentation copy while preserving compiler and original CTest results.
+    withheld = {f"{group}-native-test-evidence" for group in ("address", "undefined") if group not in retained}
+    report_build = {**build, "stages": [item for item in stages if item.get("id") not in withheld],
+                    "native_test_binary_evidence": retained}
+    return report_build, [], verified
+
+
+def describe_native_build(canonical, stage):
+    from nico.v2_premium_report_renderer import _is_spanish
+
+    rows = [_mapping(row) for row in canonical.get("scanner_execution_records") or []]
+    projects = [row for row in rows if _mapping(row.get("cpp_build_evidence")).get("profile") in SUPPORTED_PROFILES]
+    if not projects and not _source_present(canonical, _mapping(canonical.get("identity")).get("commit_sha")):
+        return stage
+
+    spanish = _is_spanish(canonical)
+    bound_projects = [row for row in projects if _bound_build(canonical, row)]
+    if len(bound_projects) != 1 or not _observed_build(bound_projects[0]):
+        summary = ("No se ha verificado si esta evaluación incluye entradas de compilación nativa."
+                   if spanish else "Native build input is unverified for this assessment.")
+        return {**stage, "summary": f"{stage['summary']} {summary}",
+                "status": "review_required" if projects else stage["status"]}
+
+    row = bound_projects[0]
+    build = row["cpp_build_evidence"]
+    if build["profile"] == "cpp-configure-first-v2":
+        from nico.configure_first_report import configure_first_report_evidence
+        report_build, lines, verified = configure_first_report_evidence(row, spanish, _replay_outcomes_valid)
+    else:
+        report_build, lines, verified = _full_project_report_evidence(build)
+    stage = enrich_scanner_stage({**canonical, "scanner_execution_records": [{**row, "cpp_build_evidence": report_build}]}, stage)
+    if lines:
+        stage["summary"] = " ".join([stage["summary"], *lines])
+        stage["evidence"].extend(lines)
+    gaps = [
+        (f"No se ha verificado la repetición aislada de las pruebas con {label}."
+         if spanish else f"The isolated {label} test replay is unverified.")
+        for group, label in (("address", "ASan"), ("undefined", "UBSan")) if group not in verified
+    ]
+    if not gaps:
+        return stage
+    summary = ("Se observó una compilación nativa. La evidencia de la repetición independiente con sanitizadores está incompleta."
+               if spanish else "Native build observed. Independent sanitizer replay evidence is incomplete.")
+    return {**stage, "summary": f"{stage['summary']} {summary}", "unavailable": [*stage["unavailable"], *gaps]}
