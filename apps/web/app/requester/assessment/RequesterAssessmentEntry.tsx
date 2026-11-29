@@ -10,6 +10,7 @@ export default function RequesterAssessmentEntry({locale}: {locale: RequesterLoc
     notFound();
   }
   return <main lang={locale === "es-MX" ? "es-MX" : "en"}>
-    <RequesterSignInForm locale={locale} terms={terms} />
+    <RequesterSignInForm locale={locale} terms={terms}
+      handoffEnabled={process.env.NICO_REQUESTER_HANDOFF_ENABLED === "1"} />
   </main>;
 }

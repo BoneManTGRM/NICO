@@ -3,7 +3,9 @@
 import {useEffect, useRef, useState} from "react";
 import type {FormEvent} from "react";
 import {acceptRequesterAssessment, readRequesterPrefill, requesterAuthorizationURL} from "./requesterSignInTransport";
-import type {RequesterForm, RequesterLocale, RequesterPrefill} from "./requesterSignInTransport";
+import {consumeCallbackProgress, RequesterAuthenticationRequired, requesterRecoveryURL} from "./requesterSignInTransport";
+import RequesterRunPanel from "./RequesterRunPanel";
+import type {RequesterForm, RequesterLocale, RequesterPrefill, RequesterProgress} from "./requesterSignInTransport";
 
 const copy = {
   en: {
@@ -12,6 +14,7 @@ const copy = {
     signIn: "Continue with GitHub", starting: "Opening GitHub…",
     accept: "Request assessment", accepting: "Submitting request…",
     accepted: "Assessment request accepted. Run ID",
+    recover: "Return to my assessment with GitHub", open: "Open an assessment by run ID", id: "Run ID",
     retry: "Could not confirm your request. Try again to check the same request.",
     denied: "Sign in again to verify your authority for this repository.",
     error: "Could not continue with GitHub. Check the form and try again.",
@@ -22,21 +25,33 @@ const copy = {
     signIn: "Continuar con GitHub", starting: "Abriendo GitHub…",
     accept: "Solicitar evaluación", accepting: "Enviando solicitud…",
     accepted: "Solicitud de evaluación aceptada. ID de ejecución",
+    recover: "Volver a mi evaluación con GitHub", open: "Abrir una evaluación con su ID", id: "ID de ejecución",
     retry: "No se pudo confirmar la solicitud. Inténtalo de nuevo para consultar la misma solicitud.",
     denied: "Vuelve a iniciar sesión para verificar tu autorización para este repositorio.",
     error: "No se pudo continuar con GitHub. Revisa el formulario e inténtalo de nuevo.",
   },
 } as const;
 
-export default function RequesterSignInForm({locale, terms}: {
+// The locator can select a run for fresh sign-in. It grants no access to progress or files.
+const locatorKey = "nico.requester.lastRun";
+function rememberRun(id: string) {
+  try { window.localStorage.setItem(locatorKey, id); } catch { /* Storage can be unavailable. */ }
+}
+
+export default function RequesterSignInForm({locale, terms, handoffEnabled = false}: {
   locale: RequesterLocale;
   terms: string;
+  handoffEnabled?: boolean;
 }) {
   const labels = copy[locale];
   const [form, setForm] = useState<RequesterForm>({
     repository: "", full_name: "", permission_attested: false,
   });
   const [handoffId, setHandoffId] = useState<string>();
+  const [requestRun, setRequestRun] = useState<string>();
+  const [returnRun, setReturnRun] = useState<string>();
+  const [enteredRun, setEnteredRun] = useState("");
+  const [initialProgress, setInitialProgress] = useState<RequesterProgress>();
   const [runId, setRunId] = useState<string>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -48,23 +63,40 @@ export default function RequesterSignInForm({locale, terms}: {
 
   useEffect(() => {
     let active = true;
+    if (handoffEnabled) {
+      try {
+        const saved = window.localStorage.getItem(locatorKey);
+        if (saved && /^comprun_[0-9a-f]{32}$/.test(saved)) setReturnRun(saved);
+      } catch { /* Sign-in remains available without browser storage. */ }
+    }
     readback.current ??= readRequesterPrefill(fetch, locale, terms);
     void readback.current.then((restored) => {
       if (active && restored && !edited.current && !submitting.current) {
-        const {handoff_id, run_id, ...fields} = restored;
-        setForm(fields);
-        setHandoffId(handoff_id);
-        setRunId(run_id);
+        if (restored.run_id) {
+          rememberRun(restored.run_id);
+          setRunId(restored.run_id);
+        }
+        if (restored.recovered === true) {
+          try {
+            setInitialProgress(consumeCallbackProgress(window.sessionStorage, restored.run_id, locale));
+          } catch { /* Direct progress reads remain available when storage is disabled. */ }
+        } else {
+          const {handoff_id, request_run_id, repository, full_name, permission_attested} = restored;
+          setForm({repository, full_name, permission_attested});
+          setHandoffId(handoff_id);
+          setRequestRun(request_run_id);
+        }
       }
     }).catch(() => {
       // A missing or expired prefill does not prevent a new sign-in.
     });
     return () => { active = false; };
-  }, [locale, terms]);
+  }, [locale, terms, handoffEnabled]);
 
   function update(updateFields: Partial<RequesterForm>) {
     edited.current = true;
     setHandoffId(undefined);
+    setRequestRun(undefined);
     setError("");
     setForm((current) => ({...current, ...updateFields}));
   }
@@ -78,8 +110,13 @@ export default function RequesterSignInForm({locale, terms}: {
     setError("");
     try {
       if (handoffId) {
+        if (requestRun) {
+          rememberRun(requestRun);
+          setReturnRun(requestRun);
+        }
         const accepted = await acceptRequesterAssessment(fetch, handoffId, locale, terms);
         if (accepted) {
+          rememberRun(accepted);
           setRunId(accepted);
         } else {
           setHandoffId(undefined);
@@ -90,8 +127,38 @@ export default function RequesterSignInForm({locale, terms}: {
         return;
       }
       window.location.assign(await requesterAuthorizationURL(fetch, form, locale, terms));
-    } catch {
+    } catch (failure) {
+      if (failure instanceof RequesterAuthenticationRequired && requestRun && handoffId) {
+        try {
+          window.location.assign(await requesterRecoveryURL(fetch, {
+            action: "accept", run_id: requestRun, handoff_id: handoffId, locale, terms_shown: terms,
+          }));
+          return;
+        } catch (cause) {
+          if (cause instanceof RequesterAuthenticationRequired) {
+            setHandoffId(undefined);
+            setError(labels.denied);
+            setBusy(false);
+            submitting.current = false;
+            return;
+          }
+        }
+      }
       setError(handoffId ? labels.retry : labels.error);
+      setBusy(false);
+      submitting.current = false;
+    }
+  }
+
+  async function returnToAssessment(id: string) {
+    if (!/^comprun_[0-9a-f]{32}$/.test(id) || submitting.current) return;
+    submitting.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      window.location.assign(await requesterRecoveryURL(fetch, {action: "progress", run_id: id, locale}));
+    } catch {
+      setError(labels.error);
       setBusy(false);
       submitting.current = false;
     }
@@ -99,7 +166,10 @@ export default function RequesterSignInForm({locale, terms}: {
 
   return <section aria-label={labels.title}>
     <h2>{labels.title}</h2>
-    {runId ? <p role="status">{labels.accepted} <code>{runId}</code></p> : <form onSubmit={start} noValidate>
+    {runId ? <>
+      <p role="status">{labels.accepted} <code>{runId}</code></p>
+      <RequesterRunPanel runId={runId} locale={locale} initial={initialProgress} />
+    </> : <form onSubmit={start} noValidate>
       <fieldset disabled={busy}>
         <label>{labels.repository}
           <input required maxLength={160} value={form.repository}
@@ -119,7 +189,16 @@ export default function RequesterSignInForm({locale, terms}: {
           {handoffId ? (busy ? labels.accepting : labels.accept) : (busy ? labels.starting : labels.signIn)}
         </button>
       </fieldset>
+      {handoffEnabled && returnRun && !handoffId ?
+        <button type="button" disabled={busy} onClick={() => returnToAssessment(returnRun)}>{labels.recover}</button> : null}
       {error ? <p role="alert">{error}</p> : null}
     </form>}
+    {handoffEnabled && !runId && !handoffId ? <details>
+      <summary>{labels.open}</summary>
+      <label>{labels.id}<input value={enteredRun} maxLength={40} autoComplete="off"
+        autoCapitalize="none" spellCheck={false} onChange={e => setEnteredRun(e.target.value.trim())} /></label>
+      <button type="button" disabled={busy || !/^comprun_[0-9a-f]{32}$/.test(enteredRun)}
+        onClick={() => returnToAssessment(enteredRun)}>{labels.signIn}</button>
+    </details> : null}
   </section>;
 }

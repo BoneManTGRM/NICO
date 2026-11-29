@@ -4,7 +4,20 @@ export type RequesterForm = {
   full_name: string;
   permission_attested: boolean;
 };
-export type RequesterPrefill = RequesterForm & {handoff_id?: string; run_id?: string};
+export type RequesterProgress = {
+  run_id: string;
+  status: "queued" | "running" | "completed" | "blocked" | "failed";
+  completed_stages: number;
+  total_stages: number;
+  available_locales: RequesterLocale[];
+};
+export type RequesterPrefill = (RequesterForm & {recovered?: false; handoff_id?: string; request_run_id?: string; run_id?: string})
+  | {recovered: true; run_id: string};
+
+type RecoveryRequest =
+  | {action: "accept"; run_id: string; locale: RequesterLocale; handoff_id: string; terms_shown: string}
+  | {action: "resume" | "progress" | "download"; run_id: string; locale: RequesterLocale};
+
 
 const path = "/requester/self-serve";
 const handle = /^[A-Za-z0-9_-]{43}$/;
@@ -16,14 +29,26 @@ export async function requesterAuthorizationURL(
   locale: RequesterLocale,
   terms: string,
 ): Promise<string> {
-  const response = await request(path + "/sign-in", {
+  return await authorizationURL(request, "/sign-in", {...form, locale, terms_shown: terms});
+}
+
+export function requesterRecoveryURL(request: typeof fetch, recovery: RecoveryRequest): Promise<string> {
+  if (!runId.test(recovery.run_id)) throw new Error("invalid_requester_run");
+  return authorizationURL(request, "/recover", recovery);
+}
+
+async function authorizationURL(request: typeof fetch, endpoint: string, body: object): Promise<string> {
+  const response = await request(path + endpoint, {
     method: "POST",
     credentials: "same-origin",
     cache: "no-store",
     redirect: "error",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({...form, locale, terms_shown: terms}),
+    body: JSON.stringify(body),
   });
+  if (endpoint === "/recover" && [401, 403, 404, 409, 410].includes(response.status)) {
+    throw new RequesterAuthenticationRequired();
+  }
   if (!response.ok) throw new Error("requester_sign_in_unavailable");
   const data = await response.json();
   if (typeof data?.authorization_url !== "string" || data.authorization_url.length > 8192) {
@@ -53,6 +78,12 @@ export async function readRequesterPrefill(
   if (response.status === 204) return null;
   if (!response.ok) throw new Error("requester_prefill_unavailable");
   const data = await response.json();
+  if (data?.recovered === true) {
+    if (data.locale !== locale || typeof data.run_id !== "string" || !runId.test(data.run_id)) {
+      throw new Error("requester_prefill_unavailable");
+    }
+    return {recovered: true, run_id: data.run_id};
+  }
   if (data?.locale !== locale || typeof data.repository !== "string" ||
       data.repository.length === 0 || data.repository.length > 160 ||
       typeof data.full_name !== "string" || !data.full_name.trim() || data.full_name.length > 400 ||
@@ -64,13 +95,15 @@ export async function readRequesterPrefill(
     full_name: data.full_name,
     permission_attested: data.permission_attested && data.terms_shown === terms,
   };
-  if (data.handoff_id !== undefined || data.run_id !== undefined) {
+  if (data.handoff_id !== undefined || data.run_id !== undefined || data.request_run_id !== undefined) {
     if (typeof data.handoff_id !== "string" || !handle.test(data.handoff_id) ||
+        (data.request_run_id !== undefined && (typeof data.request_run_id !== "string" || !runId.test(data.request_run_id))) ||
         (data.run_id !== undefined && (typeof data.run_id !== "string" || !runId.test(data.run_id)))) {
       throw new Error("requester_prefill_unavailable");
     }
     if (restored.permission_attested) {
       restored.handoff_id = data.handoff_id;
+      if (data.request_run_id !== undefined) restored.request_run_id = data.request_run_id;
       if (data.run_id !== undefined) restored.run_id = data.run_id;
     }
   }
@@ -88,11 +121,74 @@ export async function acceptRequesterAssessment(
   });
   // Definitive rejection requires fresh sign-in. An ambiguous result must
   // retain the original handle so that retry returns the very same run.
-  if ([401, 403, 409, 410].includes(response.status)) return null;
+  if (response.status === 401) throw new RequesterAuthenticationRequired();
+  if ([403, 409, 410].includes(response.status)) return null;
   if (!response.ok) throw new Error("requester_handoff_unavailable");
   const data = await response.json();
   if (typeof data?.run_id !== "string" || !runId.test(data.run_id)) {
     throw new Error("requester_handoff_unavailable");
   }
   return data.run_id;
+}
+
+export class RequesterAuthenticationRequired extends Error {}
+
+export const callbackProgressKey = "nico.requester.callbackProgress";
+
+export function consumeCallbackProgress(storage: Storage, id: string, locale: RequesterLocale) {
+  const raw = storage.getItem(callbackProgressKey);
+  storage.removeItem(callbackProgressKey);
+  if (!raw || raw.length > 1024) return undefined;
+  try {
+    const value = JSON.parse(raw);
+    const age = Date.now() - value.received;
+    if (!Number.isSafeInteger(value.received) || age < 0 || age > 10_000 || value.locale !== locale) return undefined;
+    return checkedProgress(value.progress, id);
+  } catch {
+    return undefined;
+  }
+}
+
+
+export function checkedProgress(data: RequesterProgress, expectedRun: string): RequesterProgress {
+  if (typeof expectedRun !== "string" || !runId.test(expectedRun) || data?.run_id !== expectedRun || !["queued", "running", "completed", "blocked", "failed"].includes(data.status)
+      || !Number.isSafeInteger(data.completed_stages) || !Number.isSafeInteger(data.total_stages)
+      || data.completed_stages < 0 || data.completed_stages > data.total_stages
+      || !Array.isArray(data.available_locales) || data.available_locales.length > 2
+      || !data.available_locales.every((value) => value === "en" || value === "es-MX")
+      || new Set(data.available_locales).size !== data.available_locales.length) {
+    throw new Error("invalid_requester_progress");
+  }
+  return {run_id: data.run_id, status: data.status, completed_stages: data.completed_stages,
+    total_stages: data.total_stages, available_locales: data.available_locales};
+}
+
+async function readBound(request: typeof fetch, endpoint: string, body: {run_id: string; locale?: RequesterLocale},
+                         signal?: AbortSignal): Promise<Response> {
+  if (!runId.test(body.run_id)) throw new Error("invalid_requester_run");
+  const response = await request(path + endpoint, {
+    method: "POST", credentials: "same-origin", redirect: "error", cache: "no-store", signal,
+    headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+  });
+  if (response.status === 401) throw new RequesterAuthenticationRequired();
+  if (!response.ok) throw new Error("requester_read_unavailable");
+  return response;
+}
+
+export async function readRequesterProgress(request: typeof fetch, id: string, signal?: AbortSignal) {
+  const response = await readBound(request, "/progress", {run_id: id}, signal);
+  return checkedProgress(await response.json(), id);
+}
+
+export async function readRequesterPdf(request: typeof fetch, id: string, locale: RequesterLocale, signal?: AbortSignal) {
+  const response = await readBound(request, "/download", {run_id: id, locale}, signal);
+  const filename = `nico-${id}-${locale}.pdf`;
+  if (response.headers.get("Content-Type") !== "application/pdf" ||
+      response.headers.get("Content-Language") !== locale ||
+      response.headers.get("Content-Disposition") !== `attachment; filename="${filename}"`) {
+    throw new Error("requester_pdf_unavailable");
+  }
+  const blob = await response.blob();
+  if (await blob.slice(0, 5).text() !== "%PDF-") throw new Error("requester_pdf_unavailable");
+  return {blob, filename};
 }

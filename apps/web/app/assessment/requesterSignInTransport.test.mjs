@@ -1,6 +1,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {acceptRequesterAssessment, readRequesterPrefill, requesterAuthorizationURL} from "./requesterSignInTransport.ts";
+import {acceptRequesterAssessment, callbackProgressKey, checkedProgress, consumeCallbackProgress, readRequesterPrefill, readRequesterProgress, readRequesterPdf,
+  RequesterAuthenticationRequired, requesterAuthorizationURL, requesterRecoveryURL} from "./requesterSignInTransport.ts";
 
 const form = {repository: "Owner/Project", full_name: "María Núñez", permission_attested: true};
 
@@ -68,4 +69,69 @@ test("accept retries send the same intent and never send an actor, commit or run
   assert.deepEqual(bodies[0], {handoff_id, locale: "es-MX", terms_shown: "v1"});
   assert.deepEqual(bodies[1], bodies[0]);
   assert.equal(await accept(403), null);
+});
+
+const run = "comprun_" + "5251" + "f".repeat(28);
+const report = {run_id: run, status: "completed", completed_stages: 5, total_stages: 5, available_locales: ["en", "es-MX"]};
+test("recovered progress accepts only the selected run, presentation locale and bounded stage counts", async () => {
+  const restored = {recovered: true, run_id: run, locale: "en", progress: report};
+  const read = data => readRequesterPrefill(async () => globalThis.Response.json(data), "en", "v1");
+  assert.deepEqual(await read(restored), {recovered: true, run_id: run});
+  for (const update of [{run_id:"other"}, {total_stages:3}, {completed_stages:-1},
+    {status:"not-granted"}, {available_locales:["es"]}, {available_locales:["en","en"]}]) {
+    assert.throws(() => checkedProgress({...report, ...update}, run));
+  }
+  await assert.rejects(read({...restored, locale:"es-MX"}));
+});
+
+test("private reads and recovery send exact selectors in the body, and no reusable authority", async () => {
+  const request = (endpoint, body, response) => async (url, init) => {
+    assert.equal(url, "/requester/self-serve/" + endpoint);
+    assert.equal(init.credentials, "same-origin");
+    assert.equal(init.cache, "no-store");
+    assert.equal(init.redirect, "error");
+    assert.equal(init.method, "POST");
+    assert.deepEqual(JSON.parse(init.body), body);
+    return response;
+  };
+  assert.deepEqual(await readRequesterProgress(request("progress", {run_id:run}, globalThis.Response.json(report)), run), report);
+  const recovery = {action:"progress", locale:"es-MX", run_id:run};
+  const url = "https://github.com/login/oauth/authorize?state=fixture";
+  assert.equal(await requesterRecoveryURL(request("recover", recovery, globalThis.Response.json({authorization_url:url})), recovery), url);
+  await assert.rejects(readRequesterProgress(async () => new globalThis.Response(null, {status:401}), run), RequesterAuthenticationRequired);
+  await assert.rejects(acceptRequesterAssessment(async () => new globalThis.Response(null,{status:401}), "h".repeat(43), "en", "v1"), RequesterAuthenticationRequired);
+});
+
+test("downloads preserve approved bytes and reject a different run, wrong language and non-PDF responses", async () => {
+  const bytes = Uint8Array.from([37, 80, 68, 70, 45, 0, 255]);
+  const filename = `nico-${run}-es-MX.pdf`;
+  const disposition = `attachment; filename="${filename}"`;
+  const headers = {"Content-Type":"application/pdf", "Content-Disposition":disposition, "Content-Language":"es-MX"};
+  const read = (patch = {}, body = bytes) => readRequesterPdf(async (url, init) => {
+    assert.equal(url, "/requester/self-serve/download");
+    assert.deepEqual(JSON.parse(init.body), {run_id:run, locale:"es-MX"});
+    return new globalThis.Response(body, {headers:{...headers, ...patch}});
+  }, run, "es-MX");
+  const answer = await read();
+  assert.equal(answer.filename, filename);
+  assert.deepEqual(new Uint8Array(await answer.blob.arrayBuffer()), bytes);
+  await assert.rejects(read({"Content-Disposition": disposition.replace(run, run.replace("f", "a"))}));
+  await assert.rejects(read({"Content-Language":"en"}));
+  await assert.rejects(read({"Content-Type":"text/html"}));
+  await assert.rejects(read({}, "not a PDF"));
+});
+
+test("callback progress can be consumed once in its tab for the freshly restored run and page locale", () => {
+  const entries = new Map();
+  const storage = {getItem: key => entries.get(key), removeItem: key => entries.delete(key)};
+  const save = (received = Date.now()) => entries.set(callbackProgressKey, JSON.stringify({locale:"en", progress:report, received}));
+  save();
+  assert.deepEqual(consumeCallbackProgress(storage, run, "en"), report);
+  assert.equal(consumeCallbackProgress(storage, run, "en"), undefined);
+  save(Date.now()-11_000);
+  assert.equal(consumeCallbackProgress(storage, run, "en"), undefined);
+  save();
+  assert.equal(consumeCallbackProgress(storage, run, "es-MX"), undefined);
+  save();
+  assert.equal(consumeCallbackProgress(storage, "comprun_" + "b".repeat(32), "en"), undefined);
 });

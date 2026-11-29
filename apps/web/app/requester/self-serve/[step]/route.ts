@@ -1,3 +1,5 @@
+import {callbackProgressKey, checkedProgress} from "../../../assessment/requesterSignInTransport";
+
 // Forward only requester-specific cookies to the pinned backend.
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -69,12 +71,15 @@ async function requesterTransport(request: Request): Promise<Response> {
 
   const step = url.pathname.slice(prefix.length);
   const commissioned = process.env.NICO_REQUESTER_HANDOFF_ENABLED === "1";
-  const accept = commissioned && step === "accept";
-  if (!url.pathname.startsWith(prefix) || (!accept && !["sign-in", "callback", "prefill"].includes(step))) {
+  const privateRead = step === "progress" || step === "download";
+  const accept = step === "accept";
+  const recover = step === "recover";
+  if (!url.pathname.startsWith(prefix) || !(["sign-in", "callback", "prefill"].includes(step) ||
+      (commissioned && (accept || privateRead || recover)))) {
     return unavailable(404);
   }
-  const start = step === "sign-in";
-  const post = start || accept;
+  const start = step === "sign-in" || recover;
+  const post = start || accept || privateRead;
   if (request.method !== (post ? "POST" : "GET")) return unavailable(405);
   if (step !== "callback" && url.search) return unavailable(400);
   if (url.search.length > 4096) return unavailable(400);
@@ -82,7 +87,7 @@ async function requesterTransport(request: Request): Promise<Response> {
   const origin = request.headers.get("origin");
   const fetchSite = request.headers.get("sec-fetch-site");
   if ((origin !== null && origin !== front) || (post && origin !== front) ||
-      ((step === "prefill" || accept) && fetchSite !== null && fetchSite !== "same-origin")) return unavailable(403);
+      ((step === "prefill" || accept || privateRead || recover) && fetchSite !== null && fetchSite !== "same-origin")) return unavailable(403);
 
   const headers = new Headers({Accept: "application/json"});
   if (origin) headers.set("Origin", origin);
@@ -92,6 +97,7 @@ async function requesterTransport(request: Request): Promise<Response> {
     const raw = request.headers.get("cookie");
     const cookie = filterReceipt(raw, step === "callback" ? oauth : receipt);
     if (accept && !cookie) return unavailable(403);
+    if (privateRead && !cookie) return unavailable(401);
     if (cookie) {
       const previous = commissioned && step === "callback" ? filterReceipt(raw, session) : null;
       headers.set("Cookie", previous ? cookie + "; " + previous : cookie);
@@ -99,10 +105,25 @@ async function requesterTransport(request: Request): Promise<Response> {
   }
   try {
     let body: Uint8Array<ArrayBuffer> | undefined;
+    let expectedFilename: string | undefined;
+    let progressRun: string | undefined;
     if (post) {
       if (request.headers.get("content-type")?.split(";")[0].trim() !== "application/json") return unavailable(415);
       const form = await formBody(request);
       if (!form) return unavailable(413);
+      if (privateRead) {
+        let input;
+        try { input = JSON.parse(new TextDecoder().decode(form)); }
+        catch { return unavailable(400); }
+        if (!input || typeof input.run_id !== "string" || !/^comprun_[0-9a-f]{32}$/.test(input.run_id)) return unavailable(400);
+        if (step === "download") {
+          if (!["en", "es-MX"].includes(input.locale)) return unavailable(400);
+          expectedFilename = `nico-${input.run_id}-${input.locale}.pdf`;
+          headers.set("Accept", "application/pdf");
+        } else {
+          progressRun = input.run_id;
+        }
+      }
       body = form;
       headers.set("Content-Type", "application/json");
     }
@@ -111,6 +132,46 @@ async function requesterTransport(request: Request): Promise<Response> {
     });
     const cookies = upstream.headers.getSetCookie();
     const out = new Headers(privateHeaders);
+    if (upstream.status === 200 && commissioned && (step === "download" || step === "callback") &&
+        upstream.headers.get("Content-Type") === "application/pdf") {
+      const language = upstream.headers.get("Content-Language");
+      const filename = /^attachment; filename="(nico-comprun_[0-9a-f]{32}-(en|es-MX)\.pdf)"$/.exec(
+        upstream.headers.get("Content-Disposition") ?? "",
+      );
+      if (!filename || language !== filename[2] || !upstream.body ||
+          (step === "download" ? filename[1] !== expectedFilename || cookies.length !== 0
+            : cookies.length !== 1 || !checkedCookie(cookies[0], oauth, 0, "lax"))) return unavailable(502);
+      out.set("Content-Type", "application/pdf");
+      out.set("Content-Disposition", `attachment; filename="${filename[1]}"`);
+      out.set("Content-Language", language);
+      out.set("X-Content-Type-Options", "nosniff");
+      if (step === "callback") out.append("Set-Cookie", cookies[0]);
+      return new Response(upstream.body, {headers: out});
+    }
+    if (upstream.status === 200 && commissioned && (step === "callback" || step === "progress") &&
+        upstream.headers.get("Content-Type")?.split(";")[0] === "application/json") {
+      const value = await upstream.json();
+      const progress = checkedProgress(value, step === "progress" ? progressRun : value.run_id);
+      if (step === "progress") {
+        if (cookies.length) return unavailable(502);
+        return Response.json(progress, {headers: out});
+      }
+      const locale = upstream.headers.get("Content-Language");
+      if ((locale !== "en" && locale !== "es-MX") || cookies.length !== 2 ||
+          cookies.filter(c => checkedCookie(c, session, 120, "strict")).length !== 1 ||
+          cookies.filter(c => checkedCookie(c, oauth, 0, "lax")).length !== 1) return unavailable(502);
+      // Transfer only the projection authorized by this consumed callback. No bearer
+      // token, grant, PDF or run data goes into the navigation URL.
+      const target = locale === "en" ? "/requester/assessment" : "/es/requester/assessment";
+      const nonce = globalThis.crypto.randomUUID();
+      const state = JSON.stringify({progress, locale}).replace(/</g, "\\u003c");
+      const transfer = `try{const value=${state};value.received=Date.now();sessionStorage.setItem(${JSON.stringify(callbackProgressKey)},JSON.stringify(value));}catch{}location.replace(${JSON.stringify(target)});`;
+      out.set("Content-Type", "text/html; charset=utf-8");
+      out.set("Content-Security-Policy", `default-src 'none'; script-src 'nonce-${nonce}'; base-uri 'none'; frame-ancestors 'none'`);
+      out.set("X-Content-Type-Options", "nosniff");
+      for (const cookie of cookies) out.append("Set-Cookie", cookie);
+      return new Response(`<!doctype html><html lang="${locale}"><title>NICO</title><script nonce="${nonce}">${transfer}</script><a href="${target}">NICO</a></html>`, {headers: out});
+    }
     if (upstream.status === 303 && step === "callback") {
       const location = upstream.headers.get("location");
       if (!location || !destinations.has(location) || cookies.length !== 2 ||
@@ -123,8 +184,21 @@ async function requesterTransport(request: Request): Promise<Response> {
     if (upstream.status === 204 && step === "prefill" && cookies.length === 0) {
       return new Response(null, {status: 204, headers: out});
     }
+    if (step === "callback" && upstream.status >= 400) {
+      // A top-level OAuth return can be denied after an account switch or a
+      // stale grant. Give the requester a way back without exposing its cause.
+      out.set("Content-Type", "text/html; charset=utf-8");
+      out.set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+      out.set("X-Content-Type-Options", "nosniff");
+      if (cookies.length === 1 && checkedCookie(cookies[0], oauth, 0, "lax")) out.append("Set-Cookie", cookies[0]);
+      return new Response('<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+        '<title>GitHub verification</title><main><p>GitHub verification could not complete.</p>' +
+        '<a href="/requester/assessment">Return to assessment</a><div lang="es-MX">' +
+        '<p>No se pudo completar la verificación con GitHub.</p><a href="/es/requester/assessment">Volver a la evaluación</a>' +
+        '</div></main></html>', {status: upstream.status < 500 ? upstream.status : 502, headers: out});
+    }
     if (upstream.status >= 400 && upstream.status <= 499) return unavailable(upstream.status);
-    if (upstream.status !== 200 || step === "callback" ||
+    if (upstream.status !== 200 || step === "callback" || step === "download" ||
         upstream.headers.get("content-type")?.split(";")[0].trim() !== "application/json" ||
         (start ? cookies.length !== 1 || !checkedCookie(cookies[0], oauth, 300, "lax") : cookies.length !== 0)) {
       return unavailable(502);

@@ -1,5 +1,6 @@
 """Loopback-only form proof against the locked Next build and real API router."""
 from contextlib import ExitStack, closing
+from io import BytesIO
 from http import HTTPStatus
 from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,10 +21,14 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse, Response
+from reportlab.pdfgen.canvas import Canvas
 from playwright.sync_api import expect, sync_playwright
 import uvicorn
 
 from nico.self_serve_candidate import runtime_mount
+from nico.self_serve_candidate.requester_reports import RequesterReports
+from nico.self_serve_candidate.download_binding import DownloadUnavailable
 from nico.self_serve_candidate.github_requester_standing import Standing
 from nico.self_serve_candidate.github_target import VerifiedTarget
 from nico.self_serve_candidate.oauth_state_store import SQLITE_SCHEMA as STATE_SCHEMA
@@ -63,6 +68,14 @@ application.prepare().then(() => {
   }).listen(Number(front), '127.0.0.1');
 }).catch(() => { process.exitCode=1; });
 """
+
+
+def _fixture_pdf(language):
+    stream = BytesIO()
+    canvas = Canvas(stream, invariant=True)
+    canvas.drawString(40, 750, f"Fixture {language} - Human reviewed: No")
+    canvas.save()
+    return stream.getvalue()
 
 
 def _receipt_name(commissioned):
@@ -112,8 +125,31 @@ def _backend(directory, port):
         with closing(connect()) as connection:
             connection.execute("CREATE TABLE fixture_jobs(run_id TEXT PRIMARY KEY, actor INTEGER, locale TEXT)")
             connection.commit()
+        sealed = {language: _fixture_pdf(language) for language in ("en", "es-MX")}
+
+        class FixtureReports(RequesterReports):
+            def authorized_resume(self, request, run_id, session):
+                with closing(connect()) as connection:
+                    row = connection.execute("SELECT actor FROM fixture_jobs WHERE run_id = ?", (run_id,)).fetchone()
+                if not row or row[0] != session.actor_id or session.actor_id != 42:
+                    raise DownloadUnavailable
+
+            def read(self, request, *, run_id, locale, action, session, check_session=None):
+                self.authorized_resume(request, run_id, session)
+                if check_session:
+                    check_session()
+                if action == "progress":
+                    return JSONResponse({"run_id": run_id, "status": "completed", "completed_stages": 5,
+                                         "total_stages": 5, "available_locales": list(sealed)})
+                assert action == "download" and locale in sealed
+                return Response(sealed[locale], media_type="application/pdf", headers={
+                    "Content-Disposition": f'attachment; filename="nico-{run_id}-{locale}.pdf"',
+                    "Content-Language": locale, "Cache-Control": "private, no-store",
+                })
+
         runtime_mount._configured_handoff = lambda app, store: OrdinaryRequesterHandoff(
             resolve_target=target, accept=inert_job, clock=monotonic, key=token_bytes(32), store=store,
+            reports=FixtureReports(None, client_factory=None),
         )
     runtime_mount._exchange = exchange
     app = FastAPI()
@@ -248,7 +284,9 @@ def _prove(browser, proxy, path, locale, commissioned):
         context.route("**/*", respond)
         page = context.new_page()
         page.set_default_timeout(12000)
-        assert page.goto(_ORIGIN + path).status == 200
+        with page.expect_response(_ORIGIN + _PREFILL) as initialized:
+            assert page.goto(_ORIGIN + path).status == 200
+        assert initialized.value.status == 204
         fields = page.locator("form input:not([type=checkbox])")
         box = page.get_by_role("checkbox")
         submit = page.locator("form button[type=submit]")
@@ -300,8 +338,59 @@ def _prove(browser, proxy, path, locale, commissioned):
         assert retry == [200, {"run_id": run_id}], "request_retry_changed_run"
         page.reload()
         expect(receipt_text).to_have_text(run_id)
+        _prove_private_return(context, page, path, locale, run_id)
         print(f"Mounted ordinary request accepted and recovered in WebKit: {locale}", flush=True)
         return run_id
+
+
+def _prove_private_return(context, page, path, locale, run_id):
+    spanish = locale == "es-MX"
+    context.clear_cookies()
+    if spanish:
+        page.evaluate("window.localStorage.clear()")
+    with page.expect_response(_ORIGIN + _PREFILL):
+        page.reload()
+    if spanish:
+        page.get_by_text("Abrir una evaluación con su ID", exact=True).click()
+        page.locator("details input").fill(run_id)
+        page.locator("details").get_by_role("button", name="Continuar con GitHub", exact=True).click()
+    else:
+        page.get_by_role("button", name="Return to my assessment with GitHub").click()
+    page.wait_for_url(_PROVIDER + "**")
+    with page.expect_response(lambda r: r.url.startswith(_ORIGIN + _CALLBACK + "?")) as returned:
+        page.locator("#fixture-return").click()
+    assert returned.value.status == 200
+    assert returned.value.headers["content-type"].startswith("text/html")
+    page.wait_for_url(_ORIGIN + path)
+    expect(page.get_by_role("status").locator("code")).to_have_text(run_id)
+    expect(page.get_by_text("Revisión humana: No" if spanish else "Human reviewed: No", exact=True)).to_be_visible()
+    for language, label in (
+        ("en", "Descargar PDF en inglés" if spanish else "Download English PDF"),
+        ("es-MX", "Descargar PDF en español de México" if spanish else "Download Mexican Spanish PDF"),
+    ):
+        with page.expect_download() as saved:
+            page.get_by_role("button", name=label, exact=True).click()
+        assert saved.value.suggested_filename == f"nico-{run_id}-{language}.pdf"
+        assert saved.value.path().read_bytes() == _fixture_pdf(language)
+        assert page.url == _ORIGIN + path
+    # A missing local credential at download time must still deliver the same
+    # edition after GitHub verification, without navigating away from this page.
+    context.clear_cookies()
+    page.get_by_role("button", name="Descargar PDF en inglés" if spanish else "Download English PDF",
+                     exact=True).click()
+    verify = "Verificar con GitHub para descargar (en)" if spanish else "Verify with GitHub to download (en)"
+    with page.expect_popup() as window:
+        page.get_by_role("button", name=verify, exact=True).click()
+    popup = window.value
+    popup.wait_for_url(_PROVIDER + "**")
+    assert popup.evaluate("window.opener === null")
+    with popup.expect_download() as recovered:
+        popup.locator("#fixture-return").click()
+    assert recovered.value.suggested_filename == f"nico-{run_id}-en.pdf"
+    assert recovered.value.path().read_bytes() == _fixture_pdf("en")
+    assert page.url == _ORIGIN + path
+    popup.close()
+    print(f"Requester progress and both exact PDF downloads after fresh sign-in verified in WebKit: {locale}", flush=True)
 
 
 def main():

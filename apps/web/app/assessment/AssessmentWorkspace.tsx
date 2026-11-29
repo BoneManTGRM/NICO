@@ -3,6 +3,7 @@
 import {useEffect, useMemo, useRef, useState} from "react";
 import type {MouseEvent as ReactMouseEvent} from "react";
 import {downloadPendingReviewPdf} from "../AssessmentReviewPdfDownload";
+import {downloadBlob} from "./downloadBlob";
 import styles from "./assessment.module.css";
 import workspaceStyles from "./engagementWorkspace.module.css";
 import mobileStyles from "./compactMobileAssessment.module.css";
@@ -282,16 +283,6 @@ function restoreArtifactScroll(scrollTop: number): void {
   });
 }
 
-function downloadBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
-}
 
 async function artifactError(response: Response, fallback: string): Promise<Error> {
   const payload = await response.json().catch(() => null) as {detail?: unknown; message?: unknown; error?: unknown} | null;
