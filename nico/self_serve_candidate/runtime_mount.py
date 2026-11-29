@@ -1,0 +1,252 @@
+"""Opt-in registration of requester form recovery on the existing NICO API."""
+from asyncio import CancelledError, Event, create_task, wait_for
+from contextlib import asynccontextmanager, closing, suppress
+from functools import partial
+import hmac
+import os
+import re
+from time import monotonic, time
+
+import httpx
+from fastapi import APIRouter
+from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
+
+from .github_oauth_exchange import exchange_github_actor
+from .github_target import resolve_target
+from .issuer_policy import current_native_policy
+from .oauth_state import GithubAppFlow
+from .oauth_state_store import SqlOAuthStateStore
+from .prefill_browser_receipt import PrefillBrowserReceipts
+from .prefill_http import PrefillDependencies
+from .prefill_session import compose_requester_prefill
+from .prefill_store import SqlRequesterPrefill
+from .requester_handoff import OrdinaryRequesterHandoff
+
+_ISSUER_INTERVAL_SECONDS = 60
+_CALLBACK_PATH = "/requester/self-serve/callback"
+_TERMS = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_CLIENT_ID = re.compile(r"[A-Za-z0-9_]{5,128}")
+_QUERY_STATE = (
+    "SELECT state_hash, browser_hash, redirect_uri, expires_at, verifier, intake_json "
+    "FROM nico_self_serve_oauth_pending LIMIT 0"
+)
+_QUERY_PREFILL = (
+    "SELECT session_hash, actor_id, expires_at, intake_json "
+    "FROM nico_self_serve_requester_prefill LIMIT 0"
+)
+
+
+def _configured_factory(app):
+    controller = getattr(app.state, "comprehensive_api_controller", None)
+    store = getattr(getattr(controller, "_service", None), "_store", None)
+    if getattr(app.state, "requester_pilot_scope", None) is not None:
+        from scripts.requester_pilot import InertPilotController, _IsolatedPilotDatabase
+        if (type(controller) is not InertPilotController or getattr(store, "_dialect", None) != "postgres"
+                or type(store._connection_factory) is not _IsolatedPilotDatabase):
+            raise ValueError("isolated_requester_pilot_required")
+        return store._connection_factory
+    state = getattr(app.state, "comprehensive_runtime", {})
+    if (getattr(store, "_dialect", None) != "postgres"
+            or state.get("persistence_adapter") != "postgres"
+            or state.get("survives_container_replacement_verified") is not True):
+        raise ValueError("requester_prefill_requires_existing_verified_postgres")
+    return store._connection_factory
+
+
+def _verify_tables(connect):
+    # No migrations or provisioning on web boot. Do not select real intake data.
+    with closing(connect()) as connection, closing(connection.cursor()) as cursor:
+        if getattr(connection, "autocommit", False) is True:
+            raise ValueError("requester_prefill_requires_transactions")
+        cursor.execute(_QUERY_STATE)
+        cursor.execute(_QUERY_PREFILL)
+
+
+def _exchange(client_id, secret, redirect, code, pending):
+    # Explicit direct provider connection, no browser HTTP credentials or ambient proxy.
+    with httpx.Client(trust_env=False) as client:
+        return exchange_github_actor(client, client_id=client_id, client_secret=secret,
+                                     code=code, pending=pending, configured_redirect=redirect)
+
+
+def _configured_handoff(app, store):
+    from .ordinary_intake import accept_ordinary_request
+    from .requester_reports import configured_reports
+
+    app_id = os.getenv("NICO_REQUESTER_GITHUB_APP_ID", "")
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", app_id):
+        raise ValueError("invalid_requester_app_id")
+
+    def resolve(session, intake):
+        with httpx.Client(trust_env=False) as client:
+            return resolve_target(client, session, app_id=int(app_id), repository=intake.repository)
+
+    secret = os.environ["NICO_REQUESTER_GITHUB_CLIENT_SECRET"].encode("ascii")
+    key = hmac.digest(secret, b"nico ordinary requester run identity v1", "sha256")
+    pilot_scope = getattr(app.state, "requester_pilot_scope", None)
+    try:
+        reports = configured_reports(app, _configured_factory(app), pilot_scope=pilot_scope)
+    except Exception:
+        # Leave the existing handoff available when canonical storage fails
+        # its read probe. No private read can rely on an unverified store.
+        reports = None
+    return OrdinaryRequesterHandoff(
+        resolve_target=resolve, accept=accept_ordinary_request, clock=monotonic, key=key, store=store, reports=reports,
+        pilot_scope=pilot_scope,
+    )
+
+
+def _unmounted_handoff(_resumed):
+    raise RuntimeError("requester_prefill_handoff_not_composed")
+
+
+class _Retention:
+    """Own expiry for only the two short-lived requester tables."""
+    interval = 30
+    max_age = 60
+
+    def __init__(self, state_store, prefill_store, handoff=None):
+        self.handoff = handoff
+        self.state_store = state_store
+        self.prefill_store = prefill_store
+        self.last_clean = None
+
+    def ready(self):
+        return self.last_clean is not None and monotonic() - self.last_clean <= self.max_age
+
+    def prune(self):
+        if self.handoff is not None:
+            self.handoff.prune_expired()
+        self.state_store.prune_expired(time())
+        self.prefill_store.prune_expired()
+
+    async def sweep(self):
+        try:
+            await run_in_threadpool(self.prune)
+        except Exception:
+            self.last_clean = None  # Fail closed without logging row descriptions.
+        else:
+            self.last_clean = monotonic()
+
+    def attach(self, app, *, issuer=False, pilot=False):
+        original = app.router.lifespan_context
+
+        @asynccontextmanager
+        async def lifespan(target):
+            async with original(target) as state:
+                halt = Event()
+                await self.sweep()
+
+                async def worker():
+                    while not halt.is_set():
+                        try:
+                            await wait_for(halt.wait(), self.interval)
+                        except TimeoutError:
+                            await self.sweep()
+
+                task = create_task(worker())
+                issue_task = None
+                if issuer:
+                    from .issuer_worker import maintain_requester_issuance
+                    issue_task = create_task(maintain_requester_issuance(
+                        target, halt, interval=_ISSUER_INTERVAL_SECONDS, pilot=pilot))
+                try:
+                    yield state
+                finally:
+                    halt.set()
+                    if issue_task is not None:
+                        issue_task.cancel()
+                        with suppress(CancelledError):
+                            await issue_task
+                        target.state.requester_issuer_status = "stopped"
+                    await task
+                    self.last_clean = None
+
+        app.router.lifespan_context = lifespan
+
+
+def install_requester_prefill(app, *, pilot=False):
+    """Mount commissioned requester routes and maintenance on the existing application."""
+    # A typo or an enabled pilot on the regular API must never select live dispatch.
+    mode = os.getenv("NICO_REQUESTER_PILOT_ONLY", "0")
+    if mode != ("1" if pilot else "0"):
+        return False
+    if getattr(app.state, "requester_prefill_enabled", False):
+        return (getattr(app.state, "requester_pilot_scope", None) is not None) == pilot
+    app.state.requester_prefill_enabled = False
+    app.state.requester_handoff_enabled = False
+    app.state.requester_progress_enabled = False
+    app.state.requester_reports_enabled = False
+    app.state.requester_issuer_status = "disabled"
+    if (os.getenv("NICO_REQUESTER_PREFILL_ENABLED") != "1"
+            or os.getenv("NICO_REQUESTER_PREFILL_RETENTION_VERIFIED") != "1"):
+        return False
+    origin = os.getenv("NICO_REQUESTER_ORIGIN", "")
+    redirect = os.getenv("NICO_REQUESTER_GITHUB_CALLBACK", "")
+    client_id = os.getenv("NICO_REQUESTER_GITHUB_CLIENT_ID", "")
+    secret = os.getenv("NICO_REQUESTER_GITHUB_CLIENT_SECRET", "")
+    terms = os.getenv("NICO_REQUESTER_TERMS_REVISION", "")
+    if (redirect != origin + _CALLBACK_PATH or not _TERMS.fullmatch(terms)
+            or not _CLIENT_ID.fullmatch(client_id) or not 1 <= len(secret) <= 256
+            or not secret.isascii() or not secret.isalnum()):
+        return False
+    app.state.requester_pilot_scope = None
+    if pilot:
+        policy = current_native_policy(pilot=True)
+        if (os.getenv("NICO_REQUESTER_HANDOFF_ENABLED") != "1" or policy is None
+                or str(policy.app_id) != os.getenv("NICO_REQUESTER_GITHUB_APP_ID")):
+            return False
+        from scripts.requester_pilot import InertPilotController
+        controller = getattr(app.state, "comprehensive_api_controller", None)
+        if type(controller) is not InertPilotController or controller._pilot_scope != policy:
+            return False
+        app.state.requester_pilot_scope = policy
+    try:
+        connect = _configured_factory(app)
+        store = SqlRequesterPrefill(connect, dialect="postgres", clock=time)
+        state = SqlOAuthStateStore(connect, dialect="postgres")
+        handoff = (_configured_handoff(app, store)
+                   if os.getenv("NICO_REQUESTER_HANDOFF_ENABLED") == "1" else None)
+        if pilot and (handoff.reports is None or not handoff.reports.delivery_ready):
+            return False
+        retention = _Retention(state, store, handoff)
+        flow = GithubAppFlow(state, configured_redirect=redirect, clock=time)
+        router = compose_requester_prefill(
+            PrefillDependencies(origin, client_id, flow, lambda: terms,
+                                partial(_exchange, client_id, secret, redirect),
+                                _unmounted_handoff, accept_new_intake=retention.ready),
+            sessions=PrefillBrowserReceipts(store), store=store, handoff=handoff,
+        )
+        _verify_tables(connect)
+        mounted = [router]
+        native_issuer = False
+        if handoff is not None:
+            if handoff.reports is None:
+                unavailable = APIRouter(prefix="/requester/self-serve", include_in_schema=False)
+
+                @unavailable.post("/progress")
+                @unavailable.post("/download")
+                def storage_unavailable():
+                    return JSONResponse({"reason": "requester_report_storage_unavailable"}, status_code=503,
+                                        headers={"Cache-Control": "private, no-store"})
+
+                mounted.append(unavailable)
+            else:
+                from .report_issuance import requester_issuance_router
+
+                mounted.append(handoff.reports.router(handoff, browser_origin=origin))
+                if handoff.reports.delivery_ready:
+                    native_issuer = os.getenv("NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED") == "1"
+                    mounted.append(requester_issuance_router(handoff.reports.store, automatic=native_issuer, pilot=pilot))
+    except Exception:
+        # Provider, DSN, or schema errors must not leak or disturb ordinary boot.
+        return False
+    for part in mounted:
+        app.include_router(part)
+    retention.attach(app, issuer=native_issuer, pilot=pilot)
+    app.state.requester_prefill_enabled = True
+    app.state.requester_handoff_enabled = handoff is not None
+    app.state.requester_progress_enabled = handoff is not None and handoff.reports is not None
+    app.state.requester_reports_enabled = app.state.requester_progress_enabled and handoff.reports.delivery_ready
+    return True

@@ -74,6 +74,17 @@ def observe_python_source(source: bytes, *, repository: str, commit_sha: str,
             'statements': {str(k): sorted(v) for k, v in statements.items()}, 'calls': calls}
 
 
+def project_candidate_lines(observation: Mapping, lines: set[int]) -> dict:
+    """Reduce retained line indexes after full-blob parsing and call resolution."""
+    if (observation.get('status') != 'parsed'
+            or not all(isinstance(observation.get(key), Mapping) for key in ('statements', 'calls'))):
+        return dict(observation)
+    keys = {str(line) for line in lines}
+    return {**observation, 'retained_candidate_lines': dict.fromkeys(sorted(keys), True),
+            **{key: {line: value for line, value in observation[key].items() if line in keys}
+               for key in ('statements', 'calls')}}
+
+
 def candidate_source_observation(candidate: Mapping, observation: Mapping, *,
                                  observed_commit: str, expected_commit: str, expected_repository: str) -> dict:
     """Describe exact-line structure; never infer safety, reachability or approval."""
@@ -100,6 +111,11 @@ def candidate_source_observation(candidate: Mapping, observation: Mapping, *,
     line = candidate.get('line')
     if type(line) is not int or line < 1:
         return {**result, 'reason': 'source_line_missing'}
+    if 'retained_candidate_lines' in observation:
+        retained_lines = observation['retained_candidate_lines']
+        if (not isinstance(retained_lines, Mapping)
+                or retained_lines.get(str(line)) is not True):
+            return {**result, 'reason': 'source_parse_unavailable'}
     kinds = observation.get('statements', {}).get(str(line), [])
     rule = candidate.get('rule_id') or candidate.get('rule')
     required_kind = {'B101': 'Assert', 'B404': 'Import', 'B405': 'Import', 'B603': 'Call', 'B607': 'Call'}.get(rule)

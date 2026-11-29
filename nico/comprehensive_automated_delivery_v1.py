@@ -14,6 +14,7 @@ from typing import Any
 from nico.comprehensive_authorized_report_v1 import (
     AUTOMATED_AUTHORIZATION_REASON,
     AUTOMATED_AUTHORIZER_ROLE,
+    REQUESTER_AUTHORIZATION_REASON,
     authorized_text,
     build_authorized_report_pdf,
 )
@@ -60,6 +61,8 @@ def _prepare_automated_delivery_pdf(
     *,
     expected_artifact_identity: Mapping[str, Any],
     authorized_at: str | None = None,
+    native_requester: bool = False,
+    pilot: bool = False,
 ) -> _PreparedAutomatedPdf:
     """Prepare exact authorized bytes only after the caller's review/eligibility gates.
 
@@ -95,6 +98,10 @@ def _prepare_automated_delivery_pdf(
     canonical_source = package.get("json")
     if not isinstance(canonical_source, Mapping):
         raise ValueError("automated_delivery_canonical_report_required")
+    from nico.self_serve_candidate.pilot_receipt import DISCLOSURES, render_receipt, require_fixture_mode
+    require_fixture_mode(record, canonical_source, pilot=pilot)
+    if pilot and not native_requester:
+        raise ValueError("requester_pilot_requires_native_issuer")
     report_language = _validate_status_canonical_identity(
         {**identity, "reports": package}, canonical_source,
     )["report_language"]
@@ -111,17 +118,23 @@ def _prepare_automated_delivery_pdf(
         "status": "authorized",
         "human_reviewed": False,
         "security_certification": False,
-        "authorizer_identity": "SARA",
+        "authorizer_identity": "NICO" if native_requester else "SARA",
         "authorizer_role": AUTOMATED_AUTHORIZER_ROLE,
         "authorized_at": timestamp,
-        "authorization_reason": AUTOMATED_AUTHORIZATION_REASON,
+        "authorization_reason": REQUESTER_AUTHORIZATION_REASON if native_requester else AUTOMATED_AUTHORIZATION_REASON,
         "source_report_artifact_digest": exact_identity["report_artifact_digest"],
         "source_pdf_sha256": source_pdf_sha,
         "run_id": str(identity.get("run_id") or ""),
         "repository": str(identity.get("repository") or ""),
         "commit_sha": str(identity.get("commit_sha") or ""),
     }
+    if pilot:
+        authorization.update(authorization_mode="private_download_test",
+                             authorization_reason=DISCLOSURES[report_language])
     authorization["authorization_sha256"] = _sha256(_json_bytes(authorization))
+    if pilot:
+        receipt = render_receipt(locale=report_language, identity=identity, source_digest=source_pdf_sha)
+        return _PreparedAutomatedPdf(receipt, authorization, package, identity["run_id"])
     authorized_pdf = build_authorized_report_pdf(
         source_pdf,
         identity=identity,

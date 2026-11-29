@@ -12,7 +12,18 @@ PROOF = (ROOT / "scripts/mobile_restart_live_acceptance_v1.py").read_text(encodi
 def test_terminal_runs_stop_being_active_jobs() -> None:
     assert "export function readStoredRun" in PERSISTENCE
     assert "export function readPersistedRun" in PERSISTENCE
-    assert HOOK.count("clearPersistedRun(true);") == 2
+    cleanup = HOOK.split("function finishTerminalRun", 1)[1].split("async function refreshVisibleRun", 1)[0]
+    assert "clearPersistedRun(true);" in cleanup
+    assert "setStarted(null);" in cleanup
+    assert HOOK.count("clearPersistedRun(true);") == 1
+    for source, next_source, result, guard in (
+        ("async function refreshVisibleRun", "async function continueRun", "snapshot", "if (!stable) return;"),
+        ("async function continueRun", "function applyIssue", "current", "if (stable) {"),
+        ("async function resumePersistedRun", "function applyPendingIntakeIssue", "recovered", "if (stable) {"),
+    ):
+        path = HOOK.split(source, 1)[1].split(next_source, 1)[0]
+        assert path.index(f"const stable = terminal(service, {result})") < path.index(guard)
+        assert path.index(guard) < path.index("finishTerminalRun(stable);")
     assert "const persisted = readPersistedRun();" in HOOK
     assert "activeContinuationRunId.current === persisted.runId" in HOOK
     assert "const stable = terminal(service, recovered)" in HOOK

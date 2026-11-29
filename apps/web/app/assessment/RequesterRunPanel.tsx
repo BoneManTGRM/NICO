@@ -1,0 +1,181 @@
+"use client";
+
+import {useEffect, useRef, useState} from "react";
+import {downloadBlob} from "./downloadBlob";
+import {readRequesterPdf, readRequesterProgress, RequesterAuthenticationRequired, requesterRecoveryURL} from "./requesterSignInTransport";
+import type {RequesterLocale, RequesterProgress} from "./requesterSignInTransport";
+
+const copy = {
+  en: {
+    waiting: "The assessment is complete. Checking for approved PDFs.",
+    title: "Assessment progress", stages: "Stages completed", review: "Human reviewed: No",
+    queued: "Queued", running: "Running", completed: "Completed", blocked: "Blocked", failed: "Failed",
+    checking: "Checking progress…", retry: "Refresh progress", signIn: "Verify with GitHub to see progress",
+    error: "Progress is unavailable. You can retry or verify your GitHub access.",
+    download: {en: "Download English PDF", "es-MX": "Download Mexican Spanish PDF"},
+    downloadAuth: "Verify with GitHub to download", downloadError: "The approved PDF is unavailable.",
+    authError: "Could not open GitHub. Try again.",
+  },
+  "es-MX": {
+    waiting: "La evaluación ha terminado. Buscando los PDF aprobados.",
+    title: "Progreso de la evaluación", stages: "Etapas completadas", review: "Revisión humana: No",
+    queued: "En espera", running: "En curso", completed: "Completada", blocked: "Bloqueada", failed: "Fallida",
+    checking: "Consultando el progreso…", retry: "Actualizar progreso", signIn: "Verificar con GitHub para ver el progreso",
+    error: "El progreso no está disponible. Inténtalo de nuevo o verifica tu acceso con GitHub.",
+    download: {en: "Descargar PDF en inglés", "es-MX": "Descargar PDF en español de México"},
+    downloadAuth: "Verificar con GitHub para descargar", downloadError: "El PDF aprobado no está disponible.",
+    authError: "No se pudo abrir GitHub. Inténtalo de nuevo.",
+  },
+} as const;
+
+const pilotCopy = {
+  en: {
+    title: "Download test progress", waiting: "Checking for the two test PDFs.",
+    download: {en: "Download English test PDF", "es-MX": "Download Mexican Spanish test PDF"},
+    downloadError: "The test PDF is unavailable.",
+  },
+  "es-MX": {
+    title: "Progreso de la prueba de descarga", waiting: "Buscando los dos PDF de prueba.",
+    download: {en: "Descargar PDF de prueba en inglés", "es-MX": "Descargar PDF de prueba en español de México"},
+    downloadError: "El PDF de prueba no está disponible.",
+  },
+} as const;
+
+function nextRead(progress: RequesterProgress): number | undefined {
+  if (progress.status === "running" || progress.status === "queued") return 15_000;
+  if (progress.status === "completed" && progress.available_locales.length < 2) return 30_000;
+}
+
+export default function RequesterRunPanel({runId, locale, initial, pilotOnly = false}: {
+  runId: string; locale: RequesterLocale; initial?: RequesterProgress; pilotOnly?: boolean;
+}) {
+  const labels = pilotOnly ? {...copy[locale], ...pilotCopy[locale]} : copy[locale];
+  const [progress, setProgress] = useState(initial);
+  const [readState, setReadState] = useState<"loading" | "ready" | "expired" | "error">(initial ? "ready" : "loading");
+  const [revision, setRevision] = useState(0);
+  const [downloadAuth, setDownloadAuth] = useState<RequesterLocale>();
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const operation = useRef<AbortController>();
+  useEffect(() => () => { operation.current?.abort(); }, []);
+
+  useEffect(() => {
+    let active = true;
+    let flight: AbortController | undefined;
+    let timer: number | undefined;
+    function cancelRead() {
+      window.clearTimeout(timer);
+      flight?.abort();
+    }
+    async function refresh() {
+      cancelRead();
+      if (!active || document.visibilityState === "hidden") return;
+      const controller = new AbortController();
+      flight = controller;
+      try {
+        const current = await readRequesterProgress(fetch, runId, controller.signal);
+        if (!active || controller.signal.aborted) return;
+        setProgress(current);
+        setReadState("ready");
+        const delay = nextRead(current);
+        if (delay) timer = window.setTimeout(refresh, delay);
+      } catch (failure) {
+        if (!active || controller.signal.aborted) return;
+        setProgress(undefined);
+        setReadState(failure instanceof RequesterAuthenticationRequired ? "expired" : "error");
+      }
+    }
+    function onVisibility() {
+      if (document.visibilityState === "hidden") {
+        cancelRead();
+        setProgress(undefined);
+        setReadState("loading");
+      } else {
+        void refresh();
+      }
+    }
+    function onPageShow(event: PageTransitionEvent) {
+      if (event.persisted) onVisibility();
+    }
+    if (initial && revision === 0) {
+      const delay = nextRead(initial);
+      if (delay) timer = window.setTimeout(refresh, delay);
+    } else {
+      void refresh();
+    }
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      active = false;
+      cancelRead();
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pageshow", onPageShow);
+    };
+  }, [runId, initial, revision]);
+
+  async function save(language: RequesterLocale) {
+    if (operation.current) return;
+    const controller = new AbortController();
+    operation.current = controller;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await readRequesterPdf(fetch, runId, language, controller.signal);
+      if (!controller.signal.aborted) downloadBlob(result.blob, result.filename);
+    } catch (failure) {
+      if (!controller.signal.aborted) {
+        if (failure instanceof RequesterAuthenticationRequired) setDownloadAuth(language);
+        else {
+          setError(labels.downloadError);
+          setRevision(v => v + 1);
+        }
+      }
+    } finally {
+      operation.current = undefined;
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  }
+
+  async function verify(language?: RequesterLocale) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    // A successful OAuth callback can deliver an attachment directly. Keep the
+    // requester page open while GitHub verifies this download in another tab.
+    const tab = language ? window.open("about:blank", "_blank") : null;
+    if (tab) tab.opener = null;
+    try {
+      const url = await requesterRecoveryURL(fetch, {
+        action: language ? "download" : "progress", run_id: runId, locale: language || locale,
+      });
+      (tab || window).location.assign(url);
+    } catch {
+      tab?.close();
+      setError(labels.authError);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <section aria-label={labels.title}>
+    <h3>{labels.title}</h3>
+    {progress ? <>
+      <p>{labels[progress.status]}{!pilotOnly && <> · {labels.stages} {progress.completed_stages}/{progress.total_stages}</>}</p>
+      {!pilotOnly && progress.total_stages > 0 ? <progress aria-label={labels.stages} max={progress.total_stages} value={progress.completed_stages} /> : null}
+      {progress.status === "completed" && !progress.available_locales.length ? <p>{labels.waiting}</p> : null}
+      {progress.available_locales.length ? <div>
+        <p>{labels.review}</p>
+        {progress.available_locales.map(language =>
+          <button key={language} type="button" disabled={busy} onClick={() => save(language)}>{labels.download[language]}</button>)}
+      </div> : null}
+    </> : readState === "loading" ? <p>{labels.checking}</p> : null}
+    {readState === "error" ? <p role="alert">{labels.error}</p> : null}
+    {downloadAuth ? <button type="button" disabled={busy} onClick={() => verify(downloadAuth)}>
+      {labels.downloadAuth} ({downloadAuth})
+    </button> : null}
+    {(readState === "expired" || readState === "error") ?
+      <button type="button" disabled={busy} onClick={() => verify()}>{labels.signIn}</button> : null}
+    <button type="button" disabled={busy} onClick={() => setRevision(v => v + 1)}>{labels.retry}</button>
+    {error ? <p role="alert">{error}</p> : null}
+  </section>;
+}

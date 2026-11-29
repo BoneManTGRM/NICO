@@ -11,6 +11,10 @@ AUTOMATED_AUTHORIZATION_REASON = (
     "Exact artifact passed independent logical verification, deterministic compilation, "
     "immutable identity validation, and the zero-unresolved-review-work gate."
 )
+REQUESTER_AUTHORIZATION_REASON = (
+    "The scanner, exact-source and operational review counts are verified zero. "
+    "The delivery grant binds this edition to the approved requester, run, repository and commit."
+)
 _SPANISH_AUTOMATED_TITLE = "NICO Integral — EVALUACIÓN TÉCNICA AUTOMATIZADA AUTORIZADA"
 
 _REPLACEMENTS = (
@@ -161,6 +165,22 @@ def _certificate_pdf(
                 "El artefacto exacto superó la verificación lógica independiente, "
                 "la compilación determinista, la validación de identidad inmutable "
                 "y el control de cero tareas de revisión pendientes."
+            )
+    if automated and authorizer == "NICO":
+        if spanish_automated:
+            policy_statement = (
+                "NICO autoriza la entrega de esta edición según la política configurada para el solicitante. "
+                "Ningún especialista humano en ciberseguridad revisó ni certificó este informe."
+            )
+            authorization_reason = (
+                "NICO verificó que no hay tareas pendientes de revisión de analizadores, código fuente exacto "
+                "u operaciones. El permiso de entrega vincula esta edición con el solicitante, la ejecución, "
+                "el repositorio y la revisión de código autorizados."
+            )
+        else:
+            policy_statement = (
+                "NICO authorizes delivery of this edition under its policy for the authorized requester. "
+                "No human cybersecurity specialist reviewed or certified this report."
             )
     table = Table(rows, colWidths=[155, 315])
     table.setStyle(

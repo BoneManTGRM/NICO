@@ -59,7 +59,16 @@ def test_frontend_retries_and_recovers_existing_run_state() -> None:
     assert "await continueRun(recovered, scope, token, persisted.startedAt)" in hook
     assert 'window.addEventListener("pageshow", restorePage)' in hook
     assert 'window.addEventListener("online", restorePage)' in hook
-    assert "const restorePage = () => restoreAfterPageResume();" in hook
+    assert 'if (document.visibilityState === "visible") restoreAfterPageResume();' in hook
+    assert 'document.addEventListener("visibilitychange", restorePage)' in hook
+    assert 'document.removeEventListener("visibilitychange", restorePage)' in hook
+    assert "void refreshVisibleRun(persisted);" in hook
+    foreground = hook.split("async function refreshVisibleRun", 1)[1].split(
+        "async function continueRun", 1
+    )[0]
+    assert "await recoverRun(runId," in foreground
+    assert 'selectedRunId() !== runId' in foreground
+    assert '"/continue"' not in foreground and '"POST"' not in foreground
     assert "const restoreHistory = () => restoreAfterPageResume(true);" in hook
     assert 'window.addEventListener("popstate", restoreHistory)' in hook
     assert 'window.removeEventListener("pageshow", restorePage)' in hook

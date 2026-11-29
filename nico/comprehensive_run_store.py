@@ -79,7 +79,7 @@ def _public_intake_payload_sha256(payload: Mapping[str, Any]) -> str:
 
 
 def _terminal_public_intake_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Retain only non-sensitive UI identity after acquisition is terminal."""
+    """Retain bounded identity and authorization bindings after acquisition."""
 
     safe_fields = (
         "run_id",
@@ -90,6 +90,7 @@ def _terminal_public_intake_payload(payload: Mapping[str, Any]) -> dict[str, Any
         "assessment_depth",
         "report_language",
         "requested_access_mode",
+        "requester_binding",
     )
     terminal = {
         field: payload.get(field)

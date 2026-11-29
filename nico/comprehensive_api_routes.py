@@ -987,21 +987,18 @@ def _approved_delivery_response(record: dict[str, Any]) -> Response:
     )
 
 
-def _automated_delivery_response(
-    record: dict[str, Any],
-    payload: Mapping[str, Any],
-) -> Response:
-    queue = _review_queue_projection(record)
-    if int(queue.get("human_review_work_units") or 0) != 0:
+def require_automated_delivery_authorization(record: dict[str, Any], payload: Mapping[str, Any]) -> None:
+    from nico.review_workload_truth_v1 import verified_zero_review_work
+
+    _, canonical = _canonical_review_queue_register(record)
+    retained = record["stage_results"][_FINAL_REPORT_STAGE_ID].get("automated_review_workload")
+    if not verified_zero_review_work(canonical, retained):
         raise HTTPException(
             status_code=409,
             detail={
                 "code": "automated_delivery_unresolved_review_work",
-                "message": (
-                    "Automated delivery requires zero unresolved human-review work units. "
-                    "This job stopped safely and must not be represented as authorized."
-                ),
-                "human_review_required": False,
+                "message": "Automated delivery requires verified zero scanner, exact-source, and operational review work.",
+                "human_review_required": True,
                 "client_delivery_allowed": False,
             },
         )
@@ -1011,6 +1008,13 @@ def _automated_delivery_response(
         or payload.get("automated_disclosure_confirmed") is not True
     ):
         raise ValueError("explicit_automated_delivery_authorization_required")
+
+
+def _automated_delivery_response(
+    record: dict[str, Any],
+    payload: Mapping[str, Any],
+) -> Response:
+    require_automated_delivery_authorization(record, payload)
     candidate = build_automated_delivery_package(
         record,
         expected_artifact_identity=payload.get("expected_artifact_identity"),
@@ -1095,6 +1099,11 @@ def _reserve_prepared_public_intake(
     request: Request,
     payload: Mapping[str, Any],
 ) -> Mapping[str, Any]:
+    from nico.self_serve_candidate.ordinary_intake import VerifiedOrdinaryRequest
+
+    verified = getattr(request, "scope", {}).get("nico.verified_ordinary_request")
+    if isinstance(verified, VerifiedOrdinaryRequest):
+        payload = verified.reservation_payload(payload)
     controller = _controller(request)
     service = getattr(controller, "_service", None)
     request_hash = _public_intake_request_sha256(payload)
@@ -1344,6 +1353,10 @@ def register_comprehensive_api_routes(
             )
         return app
 
+    from nico.self_serve_candidate.ordinary_intake import ProtectRequesterRuns
+
+    app.add_middleware(ProtectRequesterRuns)
+
     @app.post("/assessment/comprehensive-intake")
     async def start_comprehensive_intake(request: Request) -> dict[str, Any]:
         try:
@@ -1358,6 +1371,14 @@ def register_comprehensive_api_routes(
     async def start_comprehensive(request: Request) -> dict[str, Any]:
         try:
             payload = await request.json()
+            from nico.self_serve_candidate.run_identity import is_requester_run_id
+
+            run_id = str(payload.get("run_id") or "").strip() if isinstance(payload, dict) else ""
+            if is_requester_run_id(run_id):
+                service = _service(_controller(request))
+                row = await run_in_threadpool(service.load_public_intake, run_id)
+                if row and "requester_binding" in row["payload"]:
+                    raise HTTPException(status_code=404, detail="not_found")
             return _with_runtime_truth(
                 request,
                 _controller(request).start(payload),

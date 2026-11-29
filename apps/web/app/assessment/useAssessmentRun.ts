@@ -231,6 +231,7 @@ export function useAssessmentRun(locale: Locale): AssessmentRunController {
   const recoveryInFlight = useRef(false);
   const intakeInFlight = useRef(false);
   const activeContinuationRunId = useRef("");
+  const foregroundRefresh = useRef<{runId: string; token: number} | null>(null);
   const latestResult = useRef<Result | null>(null);
 
   function publishResult(next: Result | null): Result | null {
@@ -274,38 +275,47 @@ export function useAssessmentRun(locale: Locale): AssessmentRunController {
     }
 
     const restoreAfterPageResume = (restoreTerminalUrl = false) => {
-      // The exact URL-bound run is authoritative. A different tab may update the
-      // shared active-run pointer, but it must never replace this page's run.
+      // An explicit URL remains the authority even if another tab changes the
+      // shared run pointer. Ordinary page events do not reopen a terminal run.
+      const visible = latestResult.current;
+      const visibleRunId = exactRunId(visible);
       const persisted = readPersistedRun(restoreTerminalUrl);
-      const visibleRunId = exactRunId(latestResult.current);
-      if (
-        !persisted ||
-        recoveryInFlight.current ||
-        intakeInFlight.current ||
-        activeContinuationRunId.current === persisted.runId
-      ) {
-        return;
-      }
+      if (!persisted) return;
       if (visibleRunId && visibleRunId !== persisted.runId) {
-        offerSelectedRunRecovery(visibleRunId);
+        if (!recoveryInFlight.current && !intakeInFlight.current) {
+          offerSelectedRunRecovery(visibleRunId);
+        }
         return;
       }
-      void resumePersistedRun(persisted);
+      if (visible && visibleRunId === persisted.runId && (
+        activeContinuationRunId.current === persisted.runId ||
+        recoveryInFlight.current ||
+        intakeInFlight.current
+      )) {
+        // Safari can suspend the continuation's three-second timer or request.
+        // Get durable status now; don't start a second continuation or intake.
+        void refreshVisibleRun(persisted);
+        return;
+      }
+      if (!recoveryInFlight.current && !intakeInFlight.current) {
+        void resumePersistedRun(persisted);
+      }
     };
-    const restorePage = () => restoreAfterPageResume();
+    const restorePage = () => {
+      if (document.visibilityState === "visible") restoreAfterPageResume();
+    };
     const restoreHistory = () => restoreAfterPageResume(true);
     window.addEventListener("pageshow", restorePage);
     window.addEventListener("popstate", restoreHistory);
     window.addEventListener("online", restorePage);
-    const restoreAfterForeground = () => {
-      if (document.visibilityState === "visible") restoreAfterPageResume();
-    };
-    document.addEventListener("visibilitychange", restoreAfterForeground);
+    window.addEventListener("focus", restorePage);
+    document.addEventListener("visibilitychange", restorePage);
     return () => {
       window.removeEventListener("pageshow", restorePage);
       window.removeEventListener("popstate", restoreHistory);
       window.removeEventListener("online", restorePage);
-      document.removeEventListener("visibilitychange", restoreAfterForeground);
+      window.removeEventListener("focus", restorePage);
+      document.removeEventListener("visibilitychange", restorePage);
       sequence.current += 1;
     };
   }, [locale]);
@@ -531,6 +541,52 @@ export function useAssessmentRun(locale: Locale): AssessmentRunController {
     }
   }
 
+  function finishTerminalRun(stable: Phase): void {
+    clearPersistedRun(true);
+    setPhase(stable);
+    setStarted(null);
+    setMessage(
+      stable === "complete" ? copy.comprehensiveComplete
+        : stable === "review_required" ? copy.comprehensiveReview : copy.stopped,
+    );
+  }
+
+  async function refreshVisibleRun(persisted: PersistedRun): Promise<void> {
+    const runId = persisted.runId;
+    const token = sequence.current;
+    if (exactRunId(latestResult.current) !== runId || selectedRunId() !== runId ||
+        (foregroundRefresh.current?.runId === runId &&
+         foregroundRefresh.current.token === token)) return;
+    const request = {runId, token};
+    foregroundRefresh.current = request;
+    try {
+      const snapshot = await recoverRun(runId, {
+        repository: persisted.repository,
+        customerId: persisted.customerId,
+        projectId: persisted.projectId,
+      });
+      if (!snapshot || token !== sequence.current || selectedRunId() !== runId ||
+          exactRunId(latestResult.current) !== runId) return;
+      const stable = terminal(service, snapshot);
+      // A continuation may already have published a terminal result while the
+      // foreground GET was in flight. Do not replace it with a nonterminal reply.
+      if (!stable && latestResult.current && terminal(service, latestResult.current)) return;
+      const visible = publishResult(snapshot);
+      if (visible !== snapshot) return;
+      hydrateEngagementMetadata(snapshot);
+      if (!stable) return;
+
+      // Invalidate the old polling loop before it can write another continuation
+      // response or "in progress" message over this exact authoritative result.
+      sequence.current += 1;
+      setError("");
+      setIssue(null);
+      finishTerminalRun(stable);
+    } finally {
+      if (foregroundRefresh.current === request) foregroundRefresh.current = null;
+    }
+  }
+
   async function continueRun(
     initial: Result,
     scope: Scope,
@@ -569,19 +625,13 @@ export function useAssessmentRun(locale: Locale): AssessmentRunController {
           offerSelectedRunRecovery(continuationRunId);
           return;
         }
+        current = publishResult(current) || current;
         persistExactRun(current, scope, startedAt);
         hydrateEngagementMetadata(current);
-        publishResult(current);
         const stable = terminal(service, current);
         if (stable) {
-          clearPersistedRun(true);
-          setPhase(stable);
           setAttempt(Math.min(count, MAX_POLL_ATTEMPTS));
-          setStarted(null);
-          setMessage(
-            stable === "complete" ? copy.comprehensiveComplete
-            : stable === "review_required" ? copy.comprehensiveReview : copy.stopped,
-          );
+          finishTerminalRun(stable);
           return;
         }
         if (count > MAX_POLL_ATTEMPTS) break;
@@ -635,6 +685,7 @@ export function useAssessmentRun(locale: Locale): AssessmentRunController {
             evidenceLedgerId: current.evidence_ledger_id,
           });
         } catch (requestError) {
+          if (token !== sequence.current || selectedRunId() !== continuationRunId) return;
           const recovered = await recoverRun(runId, {
             repository: current.repository,
             customerId: current.customer_id || scope.customerId,
@@ -643,13 +694,16 @@ export function useAssessmentRun(locale: Locale): AssessmentRunController {
               current.commit_sha || current.repository_snapshot?.commit_sha,
             evidenceLedgerId: current.evidence_ledger_id,
           });
+          if (token !== sequence.current || selectedRunId() !== continuationRunId) return;
           if (!recovered) {
             throw requestError;
           }
           current = recovered;
           setMessage(`${copy.service.label}: ${copy.recoveredRunState}`);
         }
+        if (token !== sequence.current || selectedRunId() !== continuationRunId) return;
         await wait(POLL_INTERVAL_MS);
+        if (token !== sequence.current || selectedRunId() !== continuationRunId) return;
         if (count === MAX_POLL_ATTEMPTS && !terminal(service, current)) {
           // Publication may finish after the last continuation returned. Reconcile
           // through the existing exact-run GET before pausing browser polling.
@@ -764,13 +818,7 @@ export function useAssessmentRun(locale: Locale): AssessmentRunController {
       publishResult(recovered);
       const stable = terminal(service, recovered);
       if (stable) {
-        clearPersistedRun(true);
-        setPhase(stable);
-        setStarted(null);
-        setMessage(
-          stable === "complete" ? copy.comprehensiveComplete
-            : stable === "review_required" ? copy.comprehensiveReview : copy.stopped,
-        );
+        finishTerminalRun(stable);
         return;
       }
       await continueRun(recovered, scope, token, persisted.startedAt);

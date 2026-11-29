@@ -12,7 +12,9 @@ from pypdf.generic import ByteStringObject, ContentStream, TextStringObject
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.pdfgen import canvas
+
 from nico.comprehensive_four_phase_pdf_v1 import PHASE_BOX_TOP_Y
+from nico.comprehensive_printed_toc_links_v1 import bind_printed_toc_links, mark_printed_toc_row
 
 VERSION = "nico.comprehensive-manifest-navigation.v1.2"
 _MARKER = "__nico_comprehensive_manifest_navigation_v1__"
@@ -242,6 +244,7 @@ def _toc_page(entries: list[tuple[str, int]], total_pages: int) -> bytes:
             pdf.drawString(54, y, fitted)
             pdf.setFont("Helvetica-Bold", _TOC_FONT_SIZE)
             pdf.drawRightString(558, y, str(page_number))
+            mark_printed_toc_row(pdf, y=y, font_size=_TOC_FONT_SIZE, target_page_number=page_number)
             y -= _TOC_ROW_PITCH
         pdf.setFont("Helvetica", 7)
         pdf.setFillColorRGB(0.39, 0.45, 0.55)
@@ -285,6 +288,11 @@ def _renumber_and_outline(pdf: bytes) -> bytes:
             _rewrite_local_page_labels(page, writer)
         overlay = PdfReader(io.BytesIO(_page_overlay(index, total))).pages[0]
         page.merge_page(overlay, over=True)
+
+    bind_printed_toc_links(
+        writer, toc_page_count=toc_count,
+        target_page_numbers=(number for _, number in toc_entries),
+    )
 
     try:
         writer.add_outline_item("Table of Contents", 1)

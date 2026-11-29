@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from nico.report_json_copy import deepcopy, copy_with_tree_ownership
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -349,15 +350,48 @@ def scanner_execution_summary(records: list[Mapping[str, Any]], *, spanish: bool
         return ("Las poblaciones de aplicabilidad y ejecución de analizadores no están verificadas." if spanish
             else "Scanner applicability and execution populations are unverified.")
     required = [r for r in records if r.get("applicable") is not False]
-    complete = sum(r.get("completed") is True for r in required)
+    completed = [r for r in required if r.get("completed") is True]
+    complete = len(completed)
     applicable = sum(r.get("applicable") is True for r in required)
     unproven = len(required) - applicable
     excluded = len(records) - len(required)
+    retained_ci = sum(
+        r.get("scanner_name") == "typescript"
+        and r.get("execution_source") == "authenticated_nico_postbuild_ci"
+        and r.get("metadata_authenticated") is True
+        and r.get("verified_for_this_report") is True
+        and r.get("raw_artifact_retention_complete") is True
+        and r.get("output_capture_complete") is True
+        and r.get("execution_observed_for_this_report") is False
+        and r.get("current_run") is False
+        and r.get("ci_source_sha") == r.get("commit_sha")
+        and isinstance(r.get("commit_sha"), str)
+        and re.fullmatch(r"[0-9a-f]{40}", r["commit_sha"]) is not None
+        for r in completed
+    )
+    fresh = sum(r.get("execution_observed_for_this_report") is True
+                and r.get("current_run") is True
+                and r.get("execution_source") != "authenticated_nico_postbuild_ci" for r in completed)
+    unspecified = complete - retained_ci - fresh
+    has_retained_origin = any(r.get("execution_source") == "authenticated_nico_postbuild_ci"
+                              for r in completed)
+    if not has_retained_origin:
+        if spanish:
+            return (f"Se completaron {complete} de {len(required)} ejecuciones requeridas de analizadores. "
+                    f"Aplicabilidad establecida: {applicable}; aplicabilidad no comprobada: {unproven}; no aplicables: {excluded}.")
+        return (f"{complete} of {len(required)} required scanner executions completed. "
+                f"Applicability established: {applicable}; applicability unproven: {unproven}; not applicable: {excluded}.")
     if spanish:
-        return (f"Se completaron {complete} de {len(required)} ejecuciones requeridas de analizadores. "
-            f"Aplicabilidad establecida: {applicable}; aplicabilidad no comprobada: {unproven}; no aplicables: {excluded}.")
-    return (f"{complete} of {len(required)} required scanner executions completed. "
-        f"Applicability established: {applicable}; applicability unproven: {unproven}; not applicable: {excluded}.")
+        summary = (f"Se acreditaron {complete} de {len(required)} analizadores requeridos con evidencia de ejecución. "
+                   f"Aplicabilidad establecida: {applicable}; aplicabilidad no comprobada: {unproven}; no aplicables: {excluded}.")
+        return summary + (f" Origen de las ejecuciones acreditadas: {fresh} de esta evaluación; "
+                          f"{retained_ci} de CI autenticada anterior; {unspecified} de origen no especificado."
+                          if retained_ci else "")
+    summary = (f"{complete} of {len(required)} required analyzers have completed execution evidence. "
+               f"Applicability established: {applicable}; applicability unproven: {unproven}; not applicable: {excluded}.")
+    return summary + (f" Completed execution provenance: {fresh} from this assessment; "
+                      f"{retained_ci} from retained authenticated CI; {unspecified} unspecified."
+                      if retained_ci else "")
 
 
 def normalize_scanner_applicability_package(package: Mapping[str, Any]) -> dict[str, Any]:

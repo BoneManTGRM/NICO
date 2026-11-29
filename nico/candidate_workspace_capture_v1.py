@@ -10,7 +10,9 @@ import subprocess
 import time
 
 from nico.candidate_investigation_pipeline_v1 import VERSION, scope_of
-from nico.candidate_source_observations_v1 import candidate_source_path, observe_python_source
+from nico.candidate_source_observations_v1 import (
+    candidate_source_path, observe_python_source, project_candidate_lines,
+)
 from nico.candidate_source_reason_detail_v1 import path_digest
 from nico import dependency_identity_evidence_v1 as dependency_identity
 from nico import exception_handler_evidence_v1 as handler_evidence
@@ -48,6 +50,7 @@ def capture_candidates(rows, scope, inventory, read_blob, *, started=None, clock
               'input_byte_limit': INPUT_LIMIT, 'output_byte_limit': OUTPUT_LIMIT}
     priorities = {}
     handler_lines = {}
+    candidate_lines = {}
     handler_tree = None
     outcomes = {'artifact_schema': OUTCOME_SCHEMA, 'path_sha256_reasons': {}, 'recording_truncated': False}
     result['path_capture_outcomes'] = outcomes
@@ -88,6 +91,9 @@ def capture_candidates(rows, scope, inventory, read_blob, *, started=None, clock
             continue
         priority = int((row.get('rule_id') or row.get('rule')) not in SUPPORTED)
         priorities[path] = min(priority, priorities.get(path, 1))
+        line = row.get('line')
+        if path.endswith('.py') and type(line) is int and line > 0:
+            candidate_lines.setdefault(path, set()).add(line)
         if handler_evidence.eligible(row):
             lines = handler_lines.setdefault(path, set())
             if len(lines) < handler_evidence.MAX_LINES:
@@ -139,6 +145,15 @@ def capture_candidates(rows, scope, inventory, read_blob, *, started=None, clock
                 record(path, 'capture_deadline')
                 break
             size = len(encoded({path: observation}))
+            if path.endswith('.py') and observation.get('status') == 'parsed':
+                projection = project_candidate_lines(observation, candidate_lines.get(path, set()))
+                projected_size = len(encoded({path: projection}))
+                if projected_size < size:
+                    observation, size = projection, projected_size
+            if clock() >= deadline:
+                reasons['source_time_budget'] += len(ordered) - index
+                record(path, 'capture_deadline')
+                break
             # Reserve a bounded envelope allowance; final serialization is checked too.
             if retained + size > OUTPUT_LIMIT - 32768:
                 record(path, 'observation_output_limit')

@@ -3,11 +3,13 @@
 import {useEffect, useMemo, useRef, useState} from "react";
 import type {MouseEvent as ReactMouseEvent} from "react";
 import {downloadPendingReviewPdf} from "../AssessmentReviewPdfDownload";
+import {downloadBlob} from "./downloadBlob";
 import styles from "./assessment.module.css";
 import workspaceStyles from "./engagementWorkspace.module.css";
 import mobileStyles from "./compactMobileAssessment.module.css";
 import scoreStyles from "./scorecard.module.css";
 import {copyFor} from "./assessmentCopy";
+import {assessmentPackagePresentation} from "./assessmentPackagePresentation";
 import {
   apiUrl,
   assessmentFor,
@@ -281,16 +283,6 @@ function restoreArtifactScroll(scrollTop: number): void {
   });
 }
 
-function downloadBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
-}
 
 async function artifactError(response: Response, fallback: string): Promise<Error> {
   const payload = await response.json().catch(() => null) as {detail?: unknown; message?: unknown; error?: unknown} | null;
@@ -439,7 +431,7 @@ export default function AssessmentWorkspace({locale = "en"}: {locale?: Locale}) 
     return {technicalValue, adjustedValue, technicalLabel, adjustedLabel, maturityStatus};
   }
 
-  function deriveArtifactView() {
+  function deriveArtifactView(presentation: ReturnType<typeof assessmentPackagePresentation>, approved: boolean) {
     const immutableCommit = immutableCommitFor(result);
     const scannerRawStatus = scannerStatusFor(service, result, running);
     const scannerUnavailable = String(scannerRawStatus || "").toLowerCase().includes("unavailable");
@@ -450,21 +442,27 @@ export default function AssessmentWorkspace({locale = "en"}: {locale?: Locale}) 
     const reportReady = Boolean(markdownAvailable || pdfAvailable || report?.html || report?.html_available || report?.json || report?.json_available || report?.report_id);
     const finalReportStatus = finalReportLivenessStatus(result, locale);
     const scannerPending = ["running", "queued", "pending", "planned", "starting"].includes(String(scannerRawStatus || "").toLowerCase());
-    const reportStatus = reportReady ? copy.phases.complete : running
-      ? finalReportStatus || (scannerPending ? copy.awaitingScanner : copy.preparingReport)
-      : copy.awaitingStage;
+    const reportStatus = approved && reportReady
+      ? copy.phases.complete
+      : presentation.draftReady
+        ? copy.reviewDraftReady
+        : presentation.finalStatusPending || presentation.finalPackageUnconfirmed
+          ? copy.finalPackageChecking
+          : running ? finalReportStatus || (scannerPending ? copy.awaitingScanner : copy.preparingReport)
+            : copy.awaitingStage;
     return {immutableCommit, scannerStatus, markdownAvailable, pdfAvailable, reportReady, reportStatus};
   }
 
-  function deriveReviewView(reportReady: boolean) {
-    const internalReview = internalReviewStateFor(result);
+  function deriveReviewView(reportReady: boolean, internalReview: ReturnType<typeof internalReviewStateFor>, presentation: ReturnType<typeof assessmentPackagePresentation>) {
     const reviewStatus = internalReview.operatorApprovalCompleted
       ? copy.operatorApproved
       : internalReview.approvalCompleted
       ? copy.internalReviewApproved
       : phase === "review_required"
         ? copy.internalReviewRequired
-        : running ? copy.reviewAfterReport : copy.awaitingStage;
+        : presentation.finalStatusPending
+          ? copy.confirmingFinalStatus
+          : running ? copy.reviewAfterReport : copy.awaitingStage;
     const clientReadyStatus = internalReview.deliveryAllowed
       ? copy.clientReadyYes
       : internalReview.operatorApprovalCompleted || internalReview.approvalCompleted
@@ -482,7 +480,19 @@ export default function AssessmentWorkspace({locale = "en"}: {locale?: Locale}) 
     const scannerReviewNotice = phase === "review_required" && reportReady && !internalReview.operatorApprovalCompleted
       ? draftScannerReviewNoticeFor(result, locale)
       : null;
-    return {internalReview, reviewStatus, clientReadyStatus, internalReviewHref, preflightIssue, runIssue, showStatePanel, scannerReviewNotice};
+    return {reviewStatus, clientReadyStatus, internalReviewHref, preflightIssue, runIssue, showStatePanel, scannerReviewNotice};
+  }
+
+  function deriveReadbackView(stageId: string) {
+    const internalReview = internalReviewStateFor(result);
+    const packagePresentation = assessmentPackagePresentation(result, phase, stageId, internalReview.approvalCompleted);
+    const artifact = deriveArtifactView(packagePresentation, internalReview.approvalCompleted);
+    return {
+      ...artifact,
+      ...deriveReviewView(artifact.reportReady, internalReview, packagePresentation),
+      internalReview,
+      packagePresentation,
+    };
   }
 
   function deriveCopyView() {
@@ -498,8 +508,7 @@ export default function AssessmentWorkspace({locale = "en"}: {locale?: Locale}) 
 
   const {stageId, percent, evidenceCompletion, coverageLabel} = deriveProgressView();
   const {technicalValue, adjustedValue, technicalLabel, adjustedLabel, maturityStatus} = deriveScoreView();
-  const {immutableCommit, scannerStatus, markdownAvailable, pdfAvailable, reportReady, reportStatus} = deriveArtifactView();
-  const {internalReview, reviewStatus, clientReadyStatus, internalReviewHref, preflightIssue, runIssue, showStatePanel, scannerReviewNotice} = deriveReviewView(reportReady);
+  const {immutableCommit, scannerStatus, markdownAvailable, pdfAvailable, reportReady, reportStatus, internalReview, packagePresentation, reviewStatus, clientReadyStatus, internalReviewHref, preflightIssue, runIssue, showStatePanel, scannerReviewNotice} = deriveReadbackView(stageId);
   const {stageHistoryLabel, artifactStatus, terminalView} = deriveCopyView();
   const executivePresentation = localizedExecutivePresentation(assessment?.executive_summary, copy, locale);
   const {acceptedPdfIdentity, acceptedPdfSha256, exactApprovedPdfAvailable, approvedLocaleMismatch} = acceptedPdfView(result, internalReview.approvalCompleted, pdfAvailable, requestedReportLanguage);
@@ -860,7 +869,13 @@ export default function AssessmentWorkspace({locale = "en"}: {locale?: Locale}) 
           <p className="eyebrow">{copy.state}</p>
           <h2 title={result?.run_id}>{result?.run_id ? compactIdentifier(result.run_id, 18, 8) : copy.phases[phase]}</h2>
         </div>
-        <span className={statusClass(phase)}>{internalReview.operatorApprovalCompleted ? copy.operatorApproved : issue?.code === "assessment_poll_budget_exhausted" ? copy.pollingPausedTitle : copy.phases[phase]}</span>
+        <span className={statusClass(phase)}>{internalReview.operatorApprovalCompleted
+          ? copy.operatorApproved
+          : issue?.code === "assessment_poll_budget_exhausted"
+            ? copy.pollingPausedTitle
+            : phase === "review_required" && packagePresentation.draftReady
+              ? copy.reviewDraftReady
+              : packagePresentation.finalStatusPending ? copy.confirmingFinalStatus : copy.phases[phase]}</span>
       </div>
 
       {/* issue ? <div legacy source contract; run-created issues remain in the exact-run panel. */}

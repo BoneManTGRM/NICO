@@ -168,13 +168,31 @@ def test_resolution_accounting_distinguishes_attempts_from_missing_capture_and_d
     rows = [row(), dict(row(), candidate_id='dynamic', line=3),
             dict(row(), candidate_id='missing', source_path='missing.py'),
             dict(row(), candidate_id='unsupported', rule_id='B105')]
-    retained = capture('import subprocess\nsubprocess.run([])\nunknown([])\n', rows[0])
+    # Production derives capture and triage from the same candidate inventory.
+    inventory, read, _ = memory({'app.py': b'import subprocess\nsubprocess.run([])\nunknown([])\n'
+                                 + b'len([])\n' * 20})
+    retained = capture_candidates(rows, SCOPE, inventory, read)
+    assert retained['observations']['app.py']['retained_candidate_lines'] == {'2': True, '3': True}
     result = apply_candidate_technical_triage({'findings': rows}, source_capture=retained, source_scope=SCOPE)
     metrics = result['technical_triage']['source_call_resolution']
     assert {k: metrics[k] for k in ('eligible', 'attempted', 'resolved', 'unresolved', 'not_attempted')} == {
         'eligible': 3, 'attempted': 2, 'resolved': 1, 'unresolved': 2, 'not_attempted': 1}
     assert len(result['findings']) == 4
     assert all(r['disposition'] == 'review_required' for r in result['findings'])
+
+
+def test_projected_out_call_is_unavailable_not_attempted():
+    selected = row()
+    omitted = dict(row(), candidate_id='omitted', line=3)
+    retained = capture('import subprocess\nsubprocess.run([])\nunknown([])\n'
+                       + 'len([])\n' * 20, selected)
+    assert '3' not in retained['observations']['app.py']['retained_candidate_lines']
+    fact = candidate_call_fact(omitted, retained, SCOPE)
+    assert not fact['attempted'] and fact['status'] == 'unresolved'
+    assert fact['reason'] == 'source_parse_unavailable'
+    result = apply_candidate_technical_triage({'findings': [selected, omitted]},
+        source_capture=retained, source_scope=SCOPE)
+    assert result['findings'][1]['disposition'] == 'review_required'
 
 
 def test_source_receipts_do_not_expose_aliases_arguments_or_credentials():
