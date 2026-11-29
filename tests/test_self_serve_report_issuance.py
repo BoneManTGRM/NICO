@@ -9,9 +9,11 @@ from fastapi.testclient import TestClient
 from pypdf import PdfReader
 
 from nico import comprehensive_api_routes as ordinary
+from nico import comprehensive_native_providers_v5 as providers
+from nico.candidate_phase1_workload_refinement_v1 import refine_candidate_review_workload
 from nico.comprehensive_api_controller import ComprehensiveApiController
-from nico.comprehensive_review_decision_v1 import report_package_from_record
-from nico.comprehensive_run_record import FINAL_REPORT_STAGE_ID, _record_hash
+from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
+from nico.comprehensive_run_record import FINAL_REPORT_STAGE_ID, apply_comprehensive_stage_result, create_comprehensive_run_record
 from nico.comprehensive_run_service import ComprehensiveRunService
 from nico.comprehensive_run_store import ComprehensiveRunStore
 from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
@@ -20,21 +22,45 @@ from nico.self_serve_candidate.bilingual_seal import SQLITE_SCHEMA
 from nico.self_serve_candidate.download_binding import Edition, Principal, private_download
 from nico.self_serve_candidate.report_store import GRANT_SCHEMA, RequesterReportStore
 from tests.test_comprehensive_review_decision_v1 import _review_ready_record
+from tests.test_v2_premium_report_renderer import _package
 
 
-def test_sara_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
+def eligible_requester_package(identity, report_id):
+    """Build the ordinary report and its work counts from a clean synthetic scan."""
+    language = identity["report_language"]
+    document = _package(language)["json"]
+    document["report_id"] = report_id
+    document["identity"].update(identity)
+    document["canonical_findings"] = []
+    scanner = document["scanner_execution_records"][0]
+    scanner.update(status="completed_no_findings", state="completed_no_findings", findings=[])
+    register = providers.build_canonical_scanner_finding_register(
+        {"scanner_results": [scanner], "snapshot_commit_sha": identity["commit_sha"]}, identity["commit_sha"],
+    )
+    document["assessment"]["canonical_scanner_finding_register"] = refine_candidate_review_workload(register)
+    return rebuild_client_artifacts({"json": document, "report_id": report_id})
+
+
+def eligible_requester_record(identity, report_id):
+    record = create_comprehensive_run_record(authorized=True, **{k: identity[k] for k in (
+        "run_id", "repository", "commit_sha", "evidence_ledger_id", "customer_id", "project_id",
+        "assessment_depth", "report_language",
+    )})
+    package = eligible_requester_package(record["identity"], report_id)
+    for stage in COMPREHENSIVE_STAGES:
+        result = {"status": "complete"}
+        if stage == FINAL_REPORT_STAGE_ID:
+            result.update(report_package=package, assessment=package["json"]["assessment"])
+        record = apply_comprehensive_stage_result(record, stage_id=stage, result=result)
+    return record
+
+
+def issuer_fixture(tmp_path, monkeypatch):
     run_id = "comprun_5251" + "e" * 28
     record = _review_ready_record()
     identity = record["identity"]
     identity.update(run_id=run_id, customer_id="github-user-12", project_id="github-repository-78")
-    canonical = report_package_from_record(record)["json"]
-    canonical["report_id"] = "synthetic-requester-edition"
-    canonical["identity"].update(identity)
-    canonical["assessment"]["canonical_scanner_finding_register"] = {"findings": [], "candidate_record_count": 0}
-    stage = record["stage_results"][FINAL_REPORT_STAGE_ID]
-    stage["report_package"] = rebuild_client_artifacts({"json": canonical, "report_id": canonical["report_id"]})
-    stage["assessment"] = stage["report_package"]["json"]["assessment"]
-    record["integrity_sha256"] = _record_hash(record)
+    record = eligible_requester_record(identity, "synthetic-requester-edition")
 
     def connect():
         return sqlite3.connect(tmp_path / "issuance.sqlite")
@@ -64,6 +90,12 @@ def test_sara_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
     monkeypatch.setenv("NICO_COMPREHENSIVE_OPERATOR_PASSWORD", generic)
     principal = Principal("https://github.com", "12")
 
+    return app, reports, record, url, sara, generic, principal
+
+
+def test_sara_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
+    app, reports, record, url, sara, generic, principal = issuer_fixture(tmp_path, monkeypatch)
+    run_id = record["identity"]["run_id"]
     with TestClient(app) as client:
         assert client.get(url + "inspect").status_code == 403
         assert client.get(url + "inspect", headers={"x-nico-admin-token": generic}).status_code == 403
@@ -82,7 +114,7 @@ def test_sara_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
         bound = reports.bound_run(run_id, principal)
         assert not reports.available_locales(bound)
         with monkeypatch.context() as blocked:
-            blocked.setattr(ordinary, "_review_queue_projection", lambda _: {"human_review_work_units": 1})
+            blocked.setattr(ordinary, "_canonical_review_queue_register", lambda _: ({}, {}))
             assert client.post(url + "activate", json=intent | {"editions": seals}).status_code == 409
             assert not reports.available_locales(bound)
 

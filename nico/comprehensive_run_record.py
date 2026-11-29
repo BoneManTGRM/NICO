@@ -595,6 +595,17 @@ def apply_comprehensive_stage_result(
     normalized["report_language"] = identity["report_language"]
     normalized["human_review_required"] = True
     normalized["client_delivery_allowed"] = False
+    if stage_id == FINAL_REPORT_STAGE_ID:
+        # Only the original final-stage write records these counts. A later
+        # localization, restoration or read cannot qualify an older report.
+        from nico.review_workload_truth_v1 import canonical_review_work_counts
+
+        normalized.pop("automated_review_workload", None)
+        package = normalized.get("report_package")
+        if status in SUCCESS_STAGE_STATUSES and isinstance(package, Mapping):
+            measured = canonical_review_work_counts(package.get("json"))
+            if measured is not None:
+                normalized["automated_review_workload"] = measured
     updated["stage_results"][stage_id] = normalized
     updated["current_stage"] = stage_id
 

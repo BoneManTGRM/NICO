@@ -214,6 +214,155 @@ def review_workload_summary(
     }
 
 
+_WORK_COUNTS = (
+    "scanner_candidate_review_work_units", "exact_source_review_work_units",
+    "operational_context_review_work_units", "total_unresolved_human_review_work_units",
+)
+
+_STATE_FIELDS = ("status", "disposition", "review_status", "human_review_status", "remediation_status")
+
+
+def _count_matches(source, field, value):
+    count = source.get(field)
+    return type(count) is int and count == value
+
+
+def _valid_review_row(row):
+    if not isinstance(row, Mapping):
+        return False
+    sources = row.get("record_sources", [])
+    if not isinstance(sources, list) or any(type(source) is not str for source in sources):
+        return False
+    states = set()
+    for key in _STATE_FIELDS:
+        value = row.get(key)
+        if value is not None:
+            if type(value) is not str:
+                return False
+            if value:
+                states.add(_token(value))
+    open_states = {"open", "pending", "review_required", "needs_review", "unresolved", "in_progress"}
+    return not (states & _RESOLVED_STATES and states & open_states)
+
+
+def _scanner_work_count(register):
+    if not isinstance(register, Mapping):
+        return None
+    rows = register.get("findings")
+    if not isinstance(rows, list) or not _count_matches(register, "candidate_record_count", len(rows)):
+        return None
+    from nico.candidate_phase1_workload_refinement_v1 import _HUMAN_ROUTES
+    from nico.candidate_technical_triage_v1 import _ROUTING_CLASSES
+
+    individual = 0
+    grouped = set()
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return None
+        route = row.get("review_routing_class")
+        if type(route) is not str or route not in _ROUTING_CLASSES:
+            return None
+        if route in _HUMAN_ROUTES:
+            if row.get("grouped_review_eligible") is True:
+                cluster = row.get("cluster_id")
+                if type(cluster) is not str or not cluster:
+                    return None
+                grouped.add(cluster)
+            else:
+                individual += 1
+    expected = individual + len(grouped)
+    triage = register.get("technical_triage")
+    if not isinstance(triage, Mapping):
+        return None
+    for source in (triage, triage.get("workload_metrics", triage)):
+        if not isinstance(source, Mapping) or not _count_matches(source, "human_review_work_units", expected):
+            return None
+        for field, count in (("individual_human_review_record_count", individual),
+                             ("grouped_review_cluster_count", len(grouped)), ("technical_triage_pending", 0)):
+            if field in source and not _count_matches(source, field, count):
+                return None
+        if expected == 0:
+            for field in ("candidates_requiring_individual_human_attention", "grouped_human_review_candidate_count"):
+                if field in source and not _count_matches(source, field, 0):
+                    return None
+    return expected
+
+
+def _finding_work_counts(register):
+    if not isinstance(register, Mapping) or not isinstance(register.get("summary"), Mapping):
+        return None
+    summary = register["summary"]
+    counts = []
+    for group, count in (("code_findings", "exact_source_code_finding_count"),
+                         ("operational_findings", "operational_or_context_finding_count")):
+        rows = register.get(group)
+        if not isinstance(rows, list) or not _count_matches(summary, count, len(rows)):
+            return None
+        if any(not _valid_review_row(row) or (group == "code_findings" and not _is_exact_source(row))
+               for row in rows):
+            return None
+        counts.append(len(rows))
+    total = sum(counts)
+    if not _count_matches(summary, "decision_finding_count", total):
+        return None
+    if any(key in summary and not _count_matches(summary, key, total)
+           for key in ("canonical_finding_count", "finding_register_count")):
+        return None
+    return (counts, len(exact_source_review_findings({}, finding_register=register)),
+            len(operational_review_findings({}, finding_register=register)))
+
+
+def canonical_review_work_counts(canonical):
+    """Measure work only when the immutable report explicitly accounts for each population."""
+    if not isinstance(canonical, Mapping) or not isinstance(canonical.get("assessment"), Mapping):
+        return None
+    assessment = canonical["assessment"]
+    scanner_register = assessment.get("canonical_scanner_finding_register")
+    scanner = _scanner_work_count(scanner_register)
+    register = _finding_register(canonical, None)
+    finding_counts = _finding_work_counts(register)
+    if scanner is None or finding_counts is None:
+        return None
+    (code_rows, operational_rows), exact, operational = finding_counts
+    counts = dict(zip(_WORK_COUNTS, (scanner, exact, operational, scanner + exact + operational)))
+    for owner in (canonical, assessment):
+        other_scanner = owner.get("canonical_scanner_finding_register", scanner_register)
+        if other_scanner is not scanner_register and _scanner_work_count(other_scanner) != scanner:
+            return None
+        other_register = owner.get("client_finding_remediation_register", register)
+        if other_register is not register and _finding_work_counts(other_register) != finding_counts:
+            return None
+        if "technical_triage" in owner:
+            triage = owner["technical_triage"]
+            if not isinstance(triage, Mapping):
+                return None
+            for source in (triage, triage.get("workload_metrics", triage)):
+                if not isinstance(source, Mapping) or not _count_matches(source, "human_review_work_units", scanner):
+                    return None
+        for field, count in (("exact_source_finding_count", code_rows), ("operational_finding_count", operational_rows),
+                             ("canonical_finding_count", code_rows + operational_rows)):
+            if field in owner and not _count_matches(owner, field, count):
+                return None
+        for key, size, work in (("canonical_findings", code_rows + operational_rows, exact + operational),
+                                ("operational_findings", operational_rows, operational)):
+            if key in owner:
+                rows = owner[key]
+                if not isinstance(rows, list) or len(rows) != size or any(not _valid_review_row(row) for row in rows):
+                    return None
+                if work == 0 and any(_is_unresolved(row) and not _is_scanner_derived(row) for row in rows):
+                    return None
+    for source in (canonical, assessment, register["summary"]):
+        if any(field in source and not _count_matches(source, field, value) for field, value in counts.items()):
+            return None
+    return counts
+
+
+def verified_zero_review_work(canonical, retained):
+    if not isinstance(retained, Mapping) or not all(_count_matches(retained, field, 0) for field in _WORK_COUNTS):
+        return False
+    return canonical_review_work_counts(canonical) == {field: 0 for field in _WORK_COUNTS}
+
+
 def report_review_workload_display(
     canonical: Mapping[str, Any],
     *,

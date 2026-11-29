@@ -988,17 +988,17 @@ def _approved_delivery_response(record: dict[str, Any]) -> Response:
 
 
 def require_automated_delivery_authorization(record: dict[str, Any], payload: Mapping[str, Any]) -> None:
-    queue = _review_queue_projection(record)
-    if int(queue.get("human_review_work_units") or 0) != 0:
+    from nico.review_workload_truth_v1 import verified_zero_review_work
+
+    _, canonical = _canonical_review_queue_register(record)
+    retained = record["stage_results"][_FINAL_REPORT_STAGE_ID].get("automated_review_workload")
+    if not verified_zero_review_work(canonical, retained):
         raise HTTPException(
             status_code=409,
             detail={
                 "code": "automated_delivery_unresolved_review_work",
-                "message": (
-                    "Automated delivery requires zero unresolved human-review work units. "
-                    "This job stopped safely and must not be represented as authorized."
-                ),
-                "human_review_required": False,
+                "message": "Automated delivery requires verified zero scanner, exact-source, and operational review work.",
+                "human_review_required": True,
                 "client_delivery_allowed": False,
             },
         )
