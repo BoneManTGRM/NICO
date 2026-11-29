@@ -193,7 +193,7 @@ def install_requester_prefill(app, *, pilot=False):
         return False
     app.state.requester_pilot_scope = None
     if pilot:
-        policy = current_native_policy()
+        policy = current_native_policy(pilot=True)
         if (os.getenv("NICO_REQUESTER_HANDOFF_ENABLED") != "1" or policy is None
                 or str(policy.app_id) != os.getenv("NICO_REQUESTER_GITHUB_APP_ID")):
             return False

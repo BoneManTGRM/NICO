@@ -183,7 +183,7 @@ class _PrivatePilotRoutes:
 
 def create_app():
     """Verify preprovisioned pilot storage and mount only the existing scoped requester endpoints."""
-    policy = current_native_policy()
+    policy = current_native_policy(pilot=True)
     if os.getenv("NICO_REQUESTER_PILOT_ONLY") != "1" or policy is None:
         raise RuntimeError("requester_pilot_not_configured")
     try:

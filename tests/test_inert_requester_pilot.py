@@ -89,6 +89,25 @@ def test_private_namespace_excludes_ordinary_endpoints_and_wire_issuer():
             assert client.get(path).status_code == 404
 
 
+def test_private_rehearsal_requires_a_pinned_commit_before_opening_storage(tmp_path, monkeypatch):
+    policy_file = tmp_path / "policy.json"
+    scope = {"recipient_actor_id": 12, "app_id": 56, "installation_id": 34, "repository_id": 78}
+    monkeypatch.setenv("NICO_REQUESTER_PILOT_ONLY", "1")
+    monkeypatch.setenv("NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED", "1")
+    monkeypatch.setenv("NICO_REQUESTER_ISSUER_POLICY_FILE", str(policy_file))
+    monkeypatch.setattr("scripts.requester_pilot._IsolatedPilotDatabase", lambda: pytest.fail("opened pilot storage"))
+
+    policy_file.write_text(json.dumps({**scope, "policy": "ordinary-zero-review-en-es-MX-v2",
+                                      "commit_source": "accepted_request"}))
+    assert current_native_policy().commit_source == "accepted_request"
+    with pytest.raises(RuntimeError, match="pilot_not_configured"):
+        create_app()
+
+    policy_file.write_text(json.dumps({**scope, "policy": "ordinary-zero-review-en-es-MX-v1", "commit_sha": "a" * 40}))
+    assert current_native_policy(pilot=True).commit_sha == "a" * 40
+    assert current_native_policy() == current_native_policy(pilot=True)
+
+
 def test_dedicated_database_never_falls_back_to_ambient_connection(monkeypatch):
     import psycopg
 

@@ -90,8 +90,8 @@ class RuntimeMount(unittest.TestCase):
                 self.assertFalse(install_requester_prefill(self.app, pilot=True))
         from nico.comprehensive_api_controller import ComprehensiveApiController
         from nico.self_serve_candidate.issuer_policy import IssuerPolicy
-        scope = IssuerPolicy(policy="ordinary-zero-review-en-es-MX-v2", recipient_actor_id=12, app_id=56,
-                             installation_id=34, repository_id=78, commit_source="accepted_request")
+        scope = IssuerPolicy(policy="ordinary-zero-review-en-es-MX-v1", recipient_actor_id=12, app_id=56,
+                             installation_id=34, repository_id=78, commit_sha="a" * 40)
         policy_file = Path(self.path).with_suffix(".json")
         policy_file.write_text(scope.model_dump_json())
         self.app.state.comprehensive_api_controller = ComprehensiveApiController(

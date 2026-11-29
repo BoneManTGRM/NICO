@@ -44,14 +44,14 @@ class IssuerPolicy(BaseModel):
 
     def allows_pilot_request(self, actor_id, scope, commit):
         # A replacement configuration cannot silently expand an already mounted pilot.
-        return self.matches_scope(actor_id, scope, commit) and current_native_policy() == self
+        return self.matches_scope(actor_id, scope, commit) and current_native_policy(pilot=True) == self
 
 
 # A request header, cookie or API parameter cannot supply this process-local object.
 _NATIVE_ISSUER = object()
 
 
-def current_native_policy():
+def current_native_policy(*, pilot=False):
     if os.getenv("NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED") != "1":
         return None
     path = Path(os.getenv("NICO_REQUESTER_ISSUER_POLICY_FILE", ""))
@@ -67,7 +67,9 @@ def current_native_policy():
         finally:
             os.close(descriptor)
         if len(data) <= 4096:
-            return IssuerPolicy.model_validate_json(data)
+            policy = IssuerPolicy.model_validate_json(data)
+            if not pilot or policy.commit_sha is not None:
+                return policy
     except (OSError, ValueError):
         return None
     return None
@@ -82,4 +84,4 @@ def bound_native_policy(request, policy):
     if type(policy) is not IssuerPolicy or not native_issuer_origin(request):
         return False
     pilot_scope = getattr(request.app.state, "requester_pilot_scope", None)
-    return (pilot_scope is None or pilot_scope == policy) and current_native_policy() == policy
+    return (pilot_scope is None or pilot_scope == policy) and current_native_policy(pilot=pilot_scope is not None) == policy
