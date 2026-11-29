@@ -240,32 +240,30 @@ def test_exclusion_probe_verifies_rendered_view_after_field_unmounting() -> None
     assert '"exclusion_ui": exclusion_ui' in commercial
 
 
-def test_release_browser_matrix_reuses_one_public_gitlab_snapshot() -> None:
-    fixture = "https://gitlab.com/gitlab-org/gitlab-test"
-    workflows = [
-        ROOT / ".github/workflows/spanish-comprehensive-production-proof.yml",
-        ROOT / ".github/workflows/two-service-production-acceptance.yml",
-        ROOT / ".github/workflows/mobile-restart-production-proof.yml",
-        ROOT / ".github/workflows/ios-webkit-paint-proof.yml",
+def test_release_proofs_bind_the_same_checked_in_fixture() -> None:
+    producer, *consumers = [
+        (ROOT / ".github/workflows" / filename).read_text(encoding="utf-8")
+        for filename in (
+            "spanish-comprehensive-production-proof.yml",
+            "mobile-restart-production-proof.yml",
+            "ios-webkit-paint-proof.yml",
+            "two-service-production-acceptance.yml",
+        )
     ]
-    sources = [path.read_text(encoding="utf-8") for path in workflows]
+    load_fixture = 'python3 scripts/nico_production_ci_fixture.py --github-env "$GITHUB_ENV"'
+    for workflow in (producer, *consumers):
+        assert workflow.index("Check out exact release commit") < workflow.index(load_fixture)
+        assert "NICO_PRODUCTION_SMOKE_REPOSITORY:" not in workflow
+        assert 'payload["repository"] == os.environ["NICO_PRODUCTION_SMOKE_REPOSITORY"]' in workflow
+        assert 'payload["assessed_commit_sha"] == os.environ["NICO_PRODUCTION_FIXTURE_SHA"]' in workflow
 
-    assert all(
-        f"NICO_PRODUCTION_SMOKE_REPOSITORY: {fixture}" in source
-        for source in sources
-    )
-    assert all("NICO_PRODUCTION_SMOKE_REPOSITORY" in source for source in sources)
-    assert (
-        f'test "${{NICO_PRODUCTION_SMOKE_REPOSITORY}}" = "{fixture}"'
-        in sources[0]
-    )
-    assert (
-        f'test "${{NICO_PRODUCTION_SMOKE_REPOSITORY}}" = "{fixture}"'
-        in sources[1]
-    )
-    assert "Spanish Comprehensive Production Proof" in sources[1]
-    assert "Spanish Comprehensive Production Proof" in sources[2]
-    assert "Spanish Comprehensive Production Proof" in sources[3]
+    assert producer.index(load_fixture) < producer.index("id: spanish_proof")
+    assert 'exclusion["assessed_commit_sha"] == os.environ["NICO_PRODUCTION_FIXTURE_SHA"]' in producer
+    assert 'cell["assessed_commit_sha"] == os.environ["NICO_PRODUCTION_FIXTURE_SHA"]' in producer
+    for workflow in consumers:
+        assert "Spanish Comprehensive Production Proof" in workflow
+        assert workflow.index(load_fixture) < workflow.index("Download sole Comprehensive run handoff")
+        assert '--expected-assessed-commit "${NICO_PRODUCTION_FIXTURE_SHA}"' in workflow
 
 
 def test_production_workflow_uses_v3_and_exact_terminal_assertions() -> None:

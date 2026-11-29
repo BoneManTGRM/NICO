@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import io
 import json
+import re
 import signal
 import time
 from pathlib import Path
@@ -109,7 +110,9 @@ def _wait_for_spanish_hydration(page: Any, timeout_ms: int) -> None:
     )
 
 
-def _install_reserved_proof_scope(page: Any) -> None:
+def _install_reserved_proof_scope(
+    page: Any, *, fixture: tuple[str, str] | None = None,
+) -> None:
     """Keep browser behavior real while reserving server-side synthetic proof scope."""
 
     def rewrite_intake(route: Any, request: Any) -> None:
@@ -119,8 +122,18 @@ def _install_reserved_proof_scope(page: Any) -> None:
         try:
             payload = json.loads(request.post_data or "{}")
         except json.JSONDecodeError:
-            route.continue_()
-            return
+            payload = None
+        if fixture is not None:
+            repository_url, commit = fixture
+            if not (
+                request.url == "https://app.nicoaudit.com/api/nico/assessment/comprehensive-intake"
+                and isinstance(payload, dict)
+                and payload.get("provider") == "github"
+                and payload.get("repository") == repository_url.removeprefix("https://github.com/")
+                and payload.get("expected_commit_sha") == commit
+            ):
+                route.abort("blockedbyclient")
+                return
         if not isinstance(payload, dict):
             route.continue_()
             return
@@ -134,7 +147,7 @@ def _install_reserved_proof_scope(page: Any) -> None:
             post_data=json.dumps(payload, separators=(",", ":")),
         )
 
-    page.route("**/api/nico/assessment/comprehensive-intake", rewrite_intake)
+    page.route(re.compile(r"/api/nico/assessment/comprehensive-intake/?(?:\?.*)?$"), rewrite_intake)
 
 
 def _verify_proof_scope(page: Any, frontend_origin: str, run_id: str) -> dict[str, Any]:

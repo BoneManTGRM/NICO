@@ -210,14 +210,30 @@ def test_real_binaries_use_final_bootstrap_on_synthetic_dependency(tmp_path):
     _assert_actual_scanners(tmp_path, expected_osv='completed')
 
 
-@pytest.mark.skipif(os.getenv('NICO_LIVE_SCANNER_CONTRACTS') != '1', reason='requires pinned binaries and bounded network fixture')
-def test_real_gitlab_checkout_and_scanners_use_complete_immutable_ancestry(tmp_path):
+@pytest.mark.skipif(os.getenv('NICO_LIVE_GITLAB_SCANNER_CONTRACT') != '1', reason='separate approved GitLab integration')
+def test_real_gitlab_checkout_and_scanners_use_complete_immutable_ancestry(tmp_path, record_testsuite_property):
     from nico.hosted_provider_comprehensive_runtime_v1 import checkout_hosted_provider_snapshot
-    sha='ddd0f15ae83993f5cb66a927a28673882e99100b'
-    repo, actual, notes=checkout_hosted_provider_snapshot('gitlab.com/gitlab-org/gitlab-test',sha,tmp_path,
-        {'PATH':os.environ['PATH'],'HOME':str(tmp_path),'LANG':'C.UTF-8'},access_mode='anonymous_public',credential_used=False)
-    assert repo is not None and actual == sha and not notes, notes
-    assert _git(repo,'rev-parse','--is-shallow-repository') == 'false'
-    assert _git(repo,'for-each-ref','--format=%(refname)') == ''
-    assert _git(repo,'remote') == ''
-    _assert_actual_scanners(tmp_path, expected_osv='not_applicable')
+    from scripts.approved_gitlab_scanner_fixture import (
+        CONFIG, approval_state, verify_project,
+    )
+
+    state, fixture = approval_state(CONFIG, Path('.protected-gitlab-approval') / CONFIG)
+    assert state == "approved" and fixture is not None, "Live GitLab integration requires approved fixture coordinates"
+    verify_project(fixture)
+    repo, actual, notes = checkout_hosted_provider_snapshot(
+        fixture.repository, fixture.commit_sha, tmp_path,
+        {'PATH': os.environ['PATH'], 'HOME': str(tmp_path), 'LANG': 'C.UTF-8'},
+        access_mode='anonymous_public', credential_used=False,
+    )
+    assert repo is not None and actual == fixture.commit_sha and not notes, notes
+    assert _git(repo, 'rev-parse', '--is-shallow-repository') == 'false'
+    assert _git(repo, 'rev-list', '--parents', 'HEAD').splitlines() == [
+        f'{fixture.commit_sha} {fixture.root_sha}', fixture.root_sha,
+    ]
+    assert _git(repo, 'for-each-ref', '--format=%(refname)') == ''
+    assert _git(repo, 'remote') == ''
+    record_testsuite_property('gitlab_fixture_repository', fixture.repository)
+    record_testsuite_property('gitlab_fixture_commit', fixture.commit_sha)
+    record_testsuite_property('gitlab_fixture_root', fixture.root_sha)
+    scanner_records = _assert_actual_scanners(tmp_path, expected_osv='not_applicable')
+    record_testsuite_property('scanner_results', json.dumps(scanner_records, sort_keys=True))

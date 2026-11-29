@@ -43,7 +43,7 @@ jobs:
     timeout-minutes: 300
     env:
       NICO_PRODUCTION_FRONTEND_URL: ${{ vars.NICO_PRODUCTION_FRONTEND_URL || 'https://app.nicoaudit.com' }}
-      NICO_PRODUCTION_SMOKE_REPOSITORY: https://gitlab.com/gitlab-org/gitlab-test
+      NICO_REQUIRE_PINNED_PRODUCTION_FIXTURE: "1"
       NICO_PRODUCTION_BACKEND_STATUS_CONTEXT: ${{ vars.NICO_PRODUCTION_BACKEND_STATUS_CONTEXT || 'successful-cat - NICO' }}
       NICO_GITHUB_ACTIONS_OIDC_AUDIENCE: https://app.nicoaudit.com/nico-production-proof
       GITHUB_TOKEN: ${{ github.token }}
@@ -63,6 +63,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 1
+
+      - name: Load the authorized production fixture from the release commit
+        run: python3 scripts/nico_production_ci_fixture.py --github-env "$GITHUB_ENV"
 
       - name: Publish pending Spanish proof status
         run: |
@@ -87,7 +90,6 @@ jobs:
         run: |
           set -euo pipefail
           test "${NICO_PRODUCTION_FRONTEND_URL}" = "https://app.nicoaudit.com"
-          test "${NICO_PRODUCTION_SMOKE_REPOSITORY}" = "https://gitlab.com/gitlab-org/gitlab-test"
           test -n "${NICO_PRODUCTION_BACKEND_STATUS_CONTEXT}"
           test "${GITHUB_REF}" = "refs/heads/main"
           test "$(git rev-parse HEAD)" = "${RELEASE_SHA}"
@@ -435,6 +437,8 @@ jobs:
           }
           assert all(cell["status"] == "passed" and cell["intake_request_count"] == 1
                      for cell in matrix["cells"])
+          assert all(cell["assessed_commit_sha"] == os.environ["NICO_PRODUCTION_FIXTURE_SHA"]
+                     for cell in matrix["cells"])
           assert len({cell["run_id"] for cell in matrix["cells"]}) == 3
           proof_path = Path("audit-results/spanish-comprehensive-live-proof.json")
           payload = json.loads(proof_path.read_text(encoding="utf-8"))
@@ -450,6 +454,8 @@ jobs:
           assert source_exit == ("0" if mode == "fresh" else "1")
           assert payload["status"] == "passed"
           assert payload["expected_sha"] == os.environ["RELEASE_SHA"]
+          assert payload["repository"] == os.environ["NICO_PRODUCTION_SMOKE_REPOSITORY"]
+          assert payload["assessed_commit_sha"] == os.environ["NICO_PRODUCTION_FIXTURE_SHA"]
           assert payload["source_workflow_run_id"] == os.environ["SOURCE_RUN_ID"]
           assert payload["source_workflow_run_attempt"] == os.environ["SOURCE_RUN_ATTEMPT"]
           assert payload["source_binding"] == f"{os.environ['SOURCE_RUN_ID']}:{os.environ['SOURCE_RUN_ATTEMPT']}"
@@ -484,6 +490,7 @@ jobs:
               handoff = load_source_proof(
                   proof_path,
                   expected_sha=os.environ["RELEASE_SHA"],
+                  expected_assessed_commit=os.environ["NICO_PRODUCTION_FIXTURE_SHA"],
                   repository=os.environ["NICO_PRODUCTION_SMOKE_REPOSITORY"],
                   source_workflow_run_id=os.environ["SOURCE_RUN_ID"],
                   source_workflow_run_attempt=os.environ["SOURCE_RUN_ATTEMPT"],
@@ -612,6 +619,8 @@ jobs:
           assert exclusion["artifact_schema"] == fresh_schema
           assert exclusion["status"] == "passed"
           assert exclusion["expected_sha"] == os.environ["RELEASE_SHA"]
+          assert exclusion["repository"] == os.environ["NICO_PRODUCTION_SMOKE_REPOSITORY"]
+          assert exclusion["assessed_commit_sha"] == os.environ["NICO_PRODUCTION_FIXTURE_SHA"]
           assert exclusion["source_workflow_run_id"] == os.environ["SOURCE_RUN_ID"]
           assert exclusion["source_workflow_run_attempt"] == os.environ["SOURCE_RUN_ATTEMPT"]
           assert exclusion["github_actions_oidc_session_verified"] is True

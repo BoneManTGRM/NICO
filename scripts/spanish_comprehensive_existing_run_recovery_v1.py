@@ -19,7 +19,7 @@ _REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPOSITORY_ROOT))
 
-from comprehensive_production_run_handoff_v1 import source_binding_marker
+from comprehensive_production_run_handoff_v1 import same_proof_repository, source_binding_marker
 import spanish_comprehensive_live_acceptance_v1 as base
 import spanish_comprehensive_live_acceptance_v3 as spanish
 
@@ -346,7 +346,7 @@ def _get_exact_run(
         raise AssertionError("Exact recovery run did not return a JSON object")
     view = _projection(payload)
     assert view["run_id"] == run_id, view
-    assert view["repository"].casefold() == repository.casefold(), view
+    assert same_proof_repository(view["repository"], repository), view
     observed_commit_sha = _require_git_sha(
         view["commit_sha"],
         code="recovery_snapshot_commit_sha_invalid",
@@ -444,6 +444,7 @@ def _wait_existing_run_to_terminal(
 
 
 def run_recovery(browser: Any, args: argparse.Namespace) -> dict[str, Any]:
+    fixture = spanish._production_fixture(args.repository)
     spanish._configure_proof_repository(args.repository)
     origin = args.frontend_url.rstrip("/")
     release_sha = _require_git_sha(
@@ -520,6 +521,7 @@ def run_recovery(browser: Any, args: argparse.Namespace) -> dict[str, Any]:
             origin=origin,
             run_id=run_id,
             repository=args.repository,
+            expected_commit_sha=fixture[1] if fixture else "",
         )
         snapshot_commit_sha = initial_view["commit_sha"]
         evidence_ledger_id = initial_view["evidence_ledger_id"]
