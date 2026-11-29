@@ -8,6 +8,8 @@ import re
 from time import monotonic, time
 
 import httpx
+from fastapi import APIRouter
+from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from .github_oauth_exchange import exchange_github_actor
@@ -60,8 +62,9 @@ def _exchange(client_id, secret, redirect, code, pending):
                                      code=code, pending=pending, configured_redirect=redirect)
 
 
-def _configured_handoff(_app, store):
+def _configured_handoff(app, store):
     from .ordinary_intake import accept_ordinary_request
+    from .requester_reports import configured_reports
 
     app_id = os.getenv("NICO_REQUESTER_GITHUB_APP_ID", "")
     if not re.fullmatch(r"[1-9][0-9]{0,18}", app_id):
@@ -73,8 +76,14 @@ def _configured_handoff(_app, store):
 
     secret = os.environ["NICO_REQUESTER_GITHUB_CLIENT_SECRET"].encode("ascii")
     key = hmac.digest(secret, b"nico ordinary requester run identity v1", "sha256")
+    try:
+        reports = configured_reports(app, _configured_factory(app))
+    except Exception:
+        # Leave the existing handoff available when canonical storage fails
+        # its read probe. No private read can rely on an unverified store.
+        reports = None
     return OrdinaryRequesterHandoff(
-        resolve_target=resolve, accept=accept_ordinary_request, clock=monotonic, key=key, store=store,
+        resolve_target=resolve, accept=accept_ordinary_request, clock=monotonic, key=key, store=store, reports=reports,
     )
 
 
@@ -143,6 +152,8 @@ def install_requester_prefill(app):
         return True
     app.state.requester_prefill_enabled = False
     app.state.requester_handoff_enabled = False
+    app.state.requester_progress_enabled = False
+    app.state.requester_reports_enabled = False
     if (os.getenv("NICO_REQUESTER_PREFILL_ENABLED") != "1"
             or os.getenv("NICO_REQUESTER_PREFILL_RETENTION_VERIFIED") != "1"):
         return False
@@ -170,11 +181,32 @@ def install_requester_prefill(app):
             sessions=PrefillBrowserReceipts(store), store=store, handoff=handoff,
         )
         _verify_tables(connect)
+        mounted = [router]
+        if handoff is not None:
+            if handoff.reports is None:
+                unavailable = APIRouter(prefix="/requester/self-serve", include_in_schema=False)
+
+                @unavailable.post("/progress")
+                @unavailable.post("/download")
+                def storage_unavailable():
+                    return JSONResponse({"reason": "requester_report_storage_unavailable"}, status_code=503,
+                                        headers={"Cache-Control": "private, no-store"})
+
+                mounted.append(unavailable)
+            else:
+                from .report_issuance import requester_issuance_router
+
+                mounted.append(handoff.reports.router(handoff, browser_origin=origin))
+                if handoff.reports.delivery_ready:
+                    mounted.append(requester_issuance_router(handoff.reports.store))
     except Exception:
         # Provider, DSN, or schema errors must not leak or disturb ordinary boot.
         return False
-    app.include_router(router)
+    for part in mounted:
+        app.include_router(part)
     retention.attach(app)
     app.state.requester_prefill_enabled = True
     app.state.requester_handoff_enabled = handoff is not None
+    app.state.requester_progress_enabled = handoff is not None and handoff.reports is not None
+    app.state.requester_reports_enabled = app.state.requester_progress_enabled and handoff.reports.delivery_ready
     return True

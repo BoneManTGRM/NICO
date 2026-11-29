@@ -6,7 +6,7 @@ from typing import Callable
 from urllib.parse import urlencode
 
 from .oauth_state import GithubAppFlow, Pending, TOKEN, TTL_SECONDS
-from .pending_intake import PendingIntake
+from .pending_intake import PendingIntake, PendingRecovery
 from .provider_download import VerifiedSession
 
 _COOKIE = "__Host-nico_requester_oauth"
@@ -22,7 +22,7 @@ class AuthorizationStart:
 
 
 def begin_authorization(flow: GithubAppFlow, *, client_id: str,
-                        intake: PendingIntake | None = None) -> AuthorizationStart:
+                        intake: PendingIntake | PendingRecovery | None = None) -> AuthorizationStart:
     if type(client_id) is not str or _CLIENT_ID.fullmatch(client_id) is None:
         raise ValueError("invalid GitHub App client ID")
     # Mint at the trusted app origin, never take binding from a form or query.
@@ -38,7 +38,7 @@ def begin_authorization(flow: GithubAppFlow, *, client_id: str,
 @dataclass(frozen=True)
 class ResumedIntake:
     session: VerifiedSession = field(repr=False)
-    intake: PendingIntake = field(repr=False)
+    intake: PendingIntake | PendingRecovery = field(repr=False)
 
 
 def _complete(
@@ -79,6 +79,8 @@ def resume_intake(flow: GithubAppFlow, *, codes: list[str], states: list[str],
     session, pending = result
     if pending.intake is None:
         return None
+    if type(pending.intake) is PendingRecovery:
+        return ResumedIntake(session, pending.intake)
     return ResumedIntake(session, pending.intake.with_current_terms(current_terms))
 
 

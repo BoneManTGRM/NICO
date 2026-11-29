@@ -102,6 +102,7 @@ class RequesterReportStore:
         with self._transaction() as cur:
             for check in REPORT_SCHEMA_CHECKS:
                 cur.execute(check)
+                cur.fetchall()
 
     def verify_run_schema(self):
         with self._transaction() as cur:

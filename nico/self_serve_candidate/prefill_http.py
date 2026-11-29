@@ -12,9 +12,10 @@ from .oauth_callback import (
     ResumedIntake, begin_authorization, clear_binding_cookie, resume_intake,
 )
 from .oauth_state import GithubAppFlow, Pending
-from .pending_intake import PendingIntake
+from .download_binding import DownloadUnavailable
+from .pending_intake import PendingIntake, PendingRecovery
 from .provider_download import VerifiedSession
-from .requester_handoff import OrdinaryRequesterHandoff
+from .requester_handoff import FreshSignInRequired, OrdinaryRequesterHandoff
 
 _PRIVATE = {"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"}
 _RECEIPT_COOKIE_NAME = "__Host-nico_requester_oauth"
@@ -36,6 +37,15 @@ class AcceptForm(BaseModel):
     handoff_id: Annotated[str, Field(min_length=43, max_length=43, pattern=r"^[A-Za-z0-9_-]+$")]
     terms_shown: Annotated[str, Field(min_length=1, max_length=64)]
     locale: Literal["en", "es-MX"]
+
+
+class RecoveryForm(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    action: Literal["accept", "resume", "progress", "download"]
+    run_id: Annotated[str, Field(pattern=r"^comprun_5251[0-9a-f]{28}$", min_length=40, max_length=40)]
+    locale: Literal["en", "es-MX"]
+    handoff_id: Annotated[str, Field(min_length=43, max_length=43, pattern=r"^[A-Za-z0-9_-]+$")] | None = None
+    terms_shown: Annotated[str, Field(min_length=1, max_length=64)] | None = None
 
 
 @dataclass(frozen=True)
@@ -134,7 +144,17 @@ def requester_prefill_router(
         if result is None:
             # An invalid or old tab must not clear the current tab's binding.
             return _error(403, "sign_in_unavailable")
-        if ordinary is None:
+        if isinstance(result.intake, PendingRecovery):
+            if ordinary is None:
+                return _error(404, "handoff_unavailable")
+            try:
+                ordinary.rotate(request)
+                response = ordinary.finish_recovery(request, result, deps.terms_revision)
+            except (PermissionError, DownloadUnavailable):
+                response = _error(404, "requester_recovery_unavailable")
+            except Exception:
+                response = _error(503, "requester_recovery_unavailable")
+        elif ordinary is None:
             response = deps.handoff(result)
         else:
             try:
@@ -184,6 +204,30 @@ def requester_prefill_router(
         }, headers=_PRIVATE)
 
     if ordinary is not None:
+        @router.post("/recover", include_in_schema=False)
+        async def recover(request: Request):
+            if request.headers.getlist("origin") != [deps.browser_origin]:
+                return _error(403, "origin_not_allowed")
+            if request.url.query:
+                return _error(400, "invalid_recovery")
+            if deps.accept_new_intake is not None and not deps.accept_new_intake():
+                return _error(503, "requester_retention_unavailable")
+            form = await _read_form(request, RecoveryForm)
+            if isinstance(form, Response):
+                return form
+            if (form.action == "accept") != (form.handoff_id is not None and form.terms_shown is not None):
+                return _error(400, "invalid_recovery")
+            try:
+                action = await run_in_threadpool(ordinary.recovery_action, request, form)
+                start = await run_in_threadpool(begin_authorization, deps.flow, client_id=deps.client_id, intake=action)
+            except ValueError:
+                return _error(400, "invalid_recovery")
+            except PermissionError:
+                return _error(404, "requester_recovery_unavailable")
+            except Exception:
+                return _error(503, "requester_recovery_unavailable")
+            return JSONResponse({"authorization_url": start.location}, headers={**_PRIVATE, "Set-Cookie": start.cookie})
+
         @router.post("/accept", include_in_schema=False)
         async def accept(request: Request):
             if request.headers.getlist("origin") != [deps.browser_origin]:
@@ -197,6 +241,8 @@ def requester_prefill_router(
                 return form
             try:
                 run_id = await run_in_threadpool(ordinary.submit, request, form, deps.terms_revision)
+            except FreshSignInRequired:
+                return _error(401, "fresh_github_sign_in_required")
             except PermissionError:
                 return _error(403, "requester_authority_required")
             except Exception:

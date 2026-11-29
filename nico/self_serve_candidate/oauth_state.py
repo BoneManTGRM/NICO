@@ -8,7 +8,7 @@ from secrets import token_urlsafe
 from typing import Protocol
 from urllib.parse import urlsplit
 
-from .pending_intake import PendingIntake
+from .pending_intake import PendingIntake, PendingRecovery
 
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 TTL_SECONDS = 300
@@ -20,7 +20,7 @@ class Pending:
     redirect_uri: str
     expires_at: float
     verifier: str = field(repr=False)
-    intake: PendingIntake | None = field(default=None, repr=False)
+    intake: PendingIntake | PendingRecovery | None = field(default=None, repr=False)
 
 
 class Store(Protocol):
@@ -64,8 +64,8 @@ class GithubAppFlow:
         return self._redirect
 
     def begin(self, *, trusted_browser_binding: str,
-              intake: PendingIntake | None = None) -> dict[str, str]:
-        if intake is not None and type(intake) is not PendingIntake:
+              intake: PendingIntake | PendingRecovery | None = None) -> dict[str, str]:
+        if intake is not None and type(intake) not in (PendingIntake, PendingRecovery):
             raise ValueError("invalid pending intake")
         state, verifier = token_urlsafe(32), token_urlsafe(32)
         pending = Pending(_binding(trusted_browser_binding), self._redirect,

@@ -37,6 +37,8 @@ class RuntimeMount(unittest.TestCase):
 
         class Cursor(sqlite3.Cursor):
             def execute(self, statement, parameters=()):
+                if statement == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY":
+                    statement = "BEGIN"
                 return super().execute(statement.replace("%s", "?"), parameters)
 
         class Connection(sqlite3.Connection):
@@ -97,6 +99,46 @@ class RuntimeMount(unittest.TestCase):
         paths = {PREFIX + suffix for suffix in ("/sign-in", "/callback", "/prefill")}
         self.assertEqual(self.routes(), paths)
         self.assertEqual(TestClient(self.app, base_url=ORIGIN).get(PREFIX + "/prefill").status_code, 204)
+
+    def _commission_reports(self, *, prepared):
+        from nico.comprehensive_run_store import ComprehensiveRunStore
+        from nico.self_serve_candidate.bilingual_seal import SQLITE_SCHEMA as EDITIONS_SCHEMA
+        from nico.self_serve_candidate.report_store import GRANT_SCHEMA
+        with closing(sqlite3.connect(self.path)) as connection:
+            connection.execute(STATE_SCHEMA)
+            connection.execute(PREFILL_SCHEMA)
+            if prepared:
+                connection.execute(GRANT_SCHEMA)
+                connection.execute(EDITIONS_SCHEMA)
+        ComprehensiveRunStore(lambda: sqlite3.connect(self.path), dialect="sqlite").ensure_schema()
+        self.assertTrue(self.install({**CONFIG, "NICO_REQUESTER_HANDOFF_ENABLED": "1",
+                                      "NICO_REQUESTER_GITHUB_APP_ID": "56"}))
+        self.assertTrue(self.app.state.requester_handoff_enabled)
+        self.assertTrue(self.app.state.requester_progress_enabled)
+        self.assertEqual(self.app.state.requester_reports_enabled, prepared)
+
+    def test_missing_report_tables_preserve_intake_and_fail_private_reads_closed(self):
+        self._commission_reports(prepared=False)
+        client = TestClient(self.app, base_url=ORIGIN)
+        run_id = "comprun_5251" + "e" * 28
+        progress = client.post(PREFIX + "/progress", json={"run_id": run_id}, headers={"origin": ORIGIN})
+        self.assertEqual(progress.status_code, 401)
+        self.assertIn("no-store", progress.headers["cache-control"])
+        self.assertEqual(client.post("/internal/requester-reports/" + run_id + "/activate").status_code, 404)
+        with closing(sqlite3.connect(self.path)) as connection:
+            self.assertIsNone(connection.execute(
+                "SELECT name FROM sqlite_master WHERE name='nico_self_serve_report_grants'").fetchone())
+
+    def test_prepared_report_tables_mount_private_and_internal_paths(self):
+        self._commission_reports(prepared=True)
+        client = TestClient(self.app, base_url=ORIGIN)
+        run_id = "comprun_5251" + "e" * 28
+        for suffix, extra in (("progress", {}), ("download", {"locale": "en"})):
+            response = client.post(PREFIX + "/" + suffix, json={"run_id": run_id, **extra},
+                                   headers={"origin": ORIGIN})
+            self.assertEqual(response.status_code, 401)
+        self.assertEqual(client.post("/internal/requester-reports/" + run_id + "/activate").status_code, 403)
+        self.assertEqual(client.post(PREFIX + "/internal/requester-reports/" + run_id + "/activate").status_code, 404)
 
     def test_expiry_worker_sweeps_both_tables_then_preserves_live_rows(self):
         from nico.self_serve_candidate.runtime_mount import _Retention
