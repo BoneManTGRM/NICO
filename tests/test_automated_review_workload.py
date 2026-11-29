@@ -103,3 +103,18 @@ def test_hidden_scanner_work_and_nonzero_or_conflicting_finding_dispositions_blo
     assert canonical_review_work_counts(canonical) is None
     finding["record_sources"] = 12
     assert canonical_review_work_counts(canonical) is None
+
+
+def test_scanner_derived_human_finding_cannot_disappear_from_both_counts():
+    _, _, canonical = clean_report()
+    row = {"path": "owned.py", "record_source": "scanner_finding", "status": "open",
+           "finding_id": "decision-A", "human_disposition_required": True}
+    register = canonical["client_finding_remediation_register"]
+    register["code_findings"] = [row]
+    register["summary"].update(exact_source_code_finding_count=1, decision_finding_count=1)
+    canonical["canonical_findings"] = [row]
+    assert canonical_review_work_counts(canonical) is None
+    scanner = canonical["assessment"]["canonical_scanner_finding_register"]
+    scanner.update(candidate_record_count=1, findings=[{"candidate_id": "scanner-B",
+                                                       "review_routing_class": "AUTOMATED_TRIAGE_COMPLETE"}])
+    assert not verified_zero_review_work(canonical, COUNTS)

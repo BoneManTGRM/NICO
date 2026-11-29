@@ -288,7 +288,7 @@ def _scanner_work_count(register):
     return expected
 
 
-def _finding_work_counts(register):
+def _finding_work_counts(register, scanner_rows):
     if not isinstance(register, Mapping) or not isinstance(register.get("summary"), Mapping):
         return None
     summary = register["summary"]
@@ -301,6 +301,16 @@ def _finding_work_counts(register):
         if any(not _valid_review_row(row) or (group == "code_findings" and not _is_exact_source(row))
                for row in rows):
             return None
+        # The display queue excludes scanner-derived rows to avoid double
+        # counting. Issuance requires an actual corresponding scanner record.
+        for row in rows:
+            if _is_unresolved(row) and _is_scanner_derived(row):
+                aliases = row.get("finding_aliases", [])
+                if not isinstance(aliases, list):
+                    return None
+                identities = [row.get("finding_id"), row.get("candidate_id"), *aliases]
+                if not any(type(key) is str and key in scanner_rows for key in identities):
+                    return None
         counts.append(len(rows))
     total = sum(counts)
     if not _count_matches(summary, "decision_finding_count", total):
@@ -319,9 +329,13 @@ def canonical_review_work_counts(canonical):
     assessment = canonical["assessment"]
     scanner_register = assessment.get("canonical_scanner_finding_register")
     scanner = _scanner_work_count(scanner_register)
+    if scanner is None:
+        return None
+    scanner_rows = {row[key] for row in scanner_register["findings"] for key in ("finding_id", "candidate_id")
+                    if type(row.get(key)) is str and row[key]}
     register = _finding_register(canonical, None)
-    finding_counts = _finding_work_counts(register)
-    if scanner is None or finding_counts is None:
+    finding_counts = _finding_work_counts(register, scanner_rows)
+    if finding_counts is None:
         return None
     (code_rows, operational_rows), exact, operational = finding_counts
     counts = dict(zip(_WORK_COUNTS, (scanner, exact, operational, scanner + exact + operational)))
@@ -330,7 +344,7 @@ def canonical_review_work_counts(canonical):
         if other_scanner is not scanner_register and _scanner_work_count(other_scanner) != scanner:
             return None
         other_register = owner.get("client_finding_remediation_register", register)
-        if other_register is not register and _finding_work_counts(other_register) != finding_counts:
+        if other_register is not register and _finding_work_counts(other_register, scanner_rows) != finding_counts:
             return None
         if "technical_triage" in owner:
             triage = owner["technical_triage"]
