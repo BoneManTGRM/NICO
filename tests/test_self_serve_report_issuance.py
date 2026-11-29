@@ -1,0 +1,106 @@
+"""SARA seals two synthetic authorized editions. Requester reads never prepare or authorize them."""
+from hashlib import sha256
+from io import BytesIO
+from secrets import token_urlsafe
+import sqlite3
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from pypdf import PdfReader
+
+from nico import comprehensive_api_routes as ordinary
+from nico.comprehensive_api_controller import ComprehensiveApiController
+from nico.comprehensive_review_decision_v1 import report_package_from_record
+from nico.comprehensive_run_record import FINAL_REPORT_STAGE_ID, _record_hash
+from nico.comprehensive_run_service import ComprehensiveRunService
+from nico.comprehensive_run_store import ComprehensiveRunStore
+from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
+from nico.self_serve_candidate import report_issuance
+from nico.self_serve_candidate.bilingual_seal import SQLITE_SCHEMA
+from nico.self_serve_candidate.download_binding import Edition, Principal, private_download
+from nico.self_serve_candidate.report_store import GRANT_SCHEMA, RequesterReportStore
+from tests.test_comprehensive_review_decision_v1 import _review_ready_record
+
+
+def test_sara_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
+    run_id = "comprun_5251" + "e" * 28
+    record = _review_ready_record()
+    identity = record["identity"]
+    identity.update(run_id=run_id, customer_id="github-user-12", project_id="github-repository-78")
+    canonical = report_package_from_record(record)["json"]
+    canonical["report_id"] = "synthetic-requester-edition"
+    canonical["identity"].update(identity)
+    canonical["assessment"]["canonical_scanner_finding_register"] = {"findings": [], "candidate_record_count": 0}
+    stage = record["stage_results"][FINAL_REPORT_STAGE_ID]
+    stage["report_package"] = rebuild_client_artifacts({"json": canonical, "report_id": canonical["report_id"]})
+    stage["assessment"] = stage["report_package"]["json"]["assessment"]
+    record["integrity_sha256"] = _record_hash(record)
+
+    def connect():
+        return sqlite3.connect(tmp_path / "issuance.sqlite")
+
+    storage = ComprehensiveRunStore(connect, dialect="sqlite")
+    storage.ensure_schema()
+    with connect() as db:
+        db.execute(SQLITE_SCHEMA)
+        db.execute(GRANT_SCHEMA)
+    service = ComprehensiveRunService(storage, {})
+    service._store.create(record)
+    reservation = {"run_id": run_id, "provider": "github", "repository": identity["repository"],
+                   "project_id": identity["project_id"], "customer_id": identity["customer_id"],
+                   "requester_binding": {"actor_id": 12, "app_id": 56, "installation_id": 34,
+                                         "repository_id": 78, "source_commit": identity["commit_sha"],
+                                         "request_sha256": "sha256:" + "a" * 64}}
+    lease = service.reserve_public_intake(run_id=run_id, request_sha256=ordinary._public_intake_request_sha256(reservation),
+                                          payload=reservation)
+    assert service.complete_public_intake(run_id=run_id, lease_id=lease["lease_id"], commit_sha=identity["commit_sha"])
+    reports = RequesterReportStore(connect, dialect="sqlite")
+    app = FastAPI()
+    app.state.comprehensive_api_controller = ComprehensiveApiController(service)
+    app.include_router(report_issuance.requester_issuance_router(reports))
+    url = "/internal/requester-reports/" + run_id + "/"
+    sara, generic = token_urlsafe(24), token_urlsafe(24)
+    monkeypatch.setenv("NICO_SARA_OPERATOR_PASSWORD", sara)
+    monkeypatch.setenv("NICO_COMPREHENSIVE_OPERATOR_PASSWORD", generic)
+    principal = Principal("https://github.com", "12")
+
+    with TestClient(app) as client:
+        assert client.get(url + "inspect").status_code == 403
+        assert client.get(url + "inspect", headers={"x-nico-admin-token": generic}).status_code == 403
+        client.headers.update({"x-nico-admin-token": sara})
+        selected = client.get(url + "inspect")
+        assert selected.status_code == 200
+        intent = {**selected.json(), "automated_authorization_confirmed": True,
+                  "exact_artifact_confirmed": True, "automated_disclosure_confirmed": True}
+        for changed in ({"recipient_actor_id": 99}, {"exact_artifact_confirmed": False},
+                        {"expected_artifact_identity": {"revision": 0}}):
+            assert client.post(url + "prepare", json=intent | changed).status_code == 409
+        prepared = client.post(url + "prepare", json=intent)
+        assert prepared.status_code == 200, prepared.text
+        seals = prepared.json()["editions"]
+        assert set(seals) == {"en", "es-MX"}
+        bound = reports.bound_run(run_id, principal)
+        assert not reports.available_locales(bound)
+        with monkeypatch.context() as blocked:
+            blocked.setattr(ordinary, "_review_queue_projection", lambda _: {"human_review_work_units": 1})
+            assert client.post(url + "activate", json=intent | {"editions": seals}).status_code == 409
+            assert not reports.available_locales(bound)
+
+        def no_render(*args, **kwargs):
+            raise AssertionError("Existing approved bytes must be reused")
+
+        monkeypatch.setattr(report_issuance, "_sealed_pair", no_render)
+        assert client.post(url + "prepare", json=intent).json()["editions"] == seals
+        wrong = {**seals, "en": seals["es-MX"]}
+        assert client.post(url + "activate", json=intent | {"editions": wrong}).status_code == 409
+        approved = client.post(url + "activate", json=intent | {"editions": seals})
+        assert approved.json() == {"state": "active", "human_reviewed": False}
+        for locale, label in (("en", "Human reviewed NO"), ("es-MX", "Revisión humana NO")):
+            blob = private_download(principal, Edition(run_id, locale), store=reports.for_authorized_run(bound))
+            assert blob.headers["Content-Language"] == locale
+            assert sha256(blob.content).hexdigest() == seals[locale]["sha256"]
+            text = " ".join(PdfReader(BytesIO(blob.content)).pages[0].extract_text().split())
+            assert label in text
+        assert client.post(url + "revoke", json={"revision": record["revision"]}).status_code == 200
+        assert client.post(url + "activate", json=intent | {"editions": seals}).status_code == 409
+        assert not reports.available_locales(bound)

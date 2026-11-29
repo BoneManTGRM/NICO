@@ -987,10 +987,7 @@ def _approved_delivery_response(record: dict[str, Any]) -> Response:
     )
 
 
-def _automated_delivery_response(
-    record: dict[str, Any],
-    payload: Mapping[str, Any],
-) -> Response:
+def require_automated_delivery_authorization(record: dict[str, Any], payload: Mapping[str, Any]) -> None:
     queue = _review_queue_projection(record)
     if int(queue.get("human_review_work_units") or 0) != 0:
         raise HTTPException(
@@ -1011,6 +1008,13 @@ def _automated_delivery_response(
         or payload.get("automated_disclosure_confirmed") is not True
     ):
         raise ValueError("explicit_automated_delivery_authorization_required")
+
+
+def _automated_delivery_response(
+    record: dict[str, Any],
+    payload: Mapping[str, Any],
+) -> Response:
+    require_automated_delivery_authorization(record, payload)
     candidate = build_automated_delivery_package(
         record,
         expected_artifact_identity=payload.get("expected_artifact_identity"),
