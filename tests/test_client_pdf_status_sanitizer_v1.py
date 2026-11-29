@@ -123,6 +123,19 @@ def test_spanish_internal_immutable_snapshot_appendix_stage_is_dropped() -> None
     ) is True
 
 
+def test_english_internal_immutable_snapshot_appendix_stage_is_dropped() -> None:
+    assert _drop_internal_page(
+        "\n".join(
+            (
+                "Immutable Repository Snapshot",
+                "Stage ID: immutable_repository_snapshot · Status: COMPLETE",
+                "Substantive summary for immutable repository snapshot.",
+                "Immutable Repository Snapshot — Retained Evidence",
+            )
+        )
+    ) is True
+
+
 def test_english_executive_summary_survives_snapshot_prose_without_retaining_internal_paths() -> None:
     heading = "Executive Decision Brief"
     count = "7 client-review section(s) disclose unavailable or limited evidence."

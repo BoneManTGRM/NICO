@@ -97,10 +97,22 @@ def _drop_internal_page(text: str) -> bool:
     normalized = _normalized(text)
     if any(marker in normalized for marker in _PRESERVED_CLIENT_MARKERS):
         return False
-    if (
-        "instantanea inmutable del repositorio" in normalized
-        and "evidencia conservada" in normalized
-        and "id de etapa: immutable_repository_snapshot" in normalized
+    # Keep the internal stage-only appendix out in both locales. Its
+    # translated twin must not depend on English sentence punctuation.
+    if any(
+        all(marker in normalized for marker in markers)
+        for markers in (
+            (
+                "immutable repository snapshot",
+                "retained evidence",
+                "stage id: immutable_repository_snapshot",
+            ),
+            (
+                "instantanea inmutable del repositorio",
+                "evidencia conservada",
+                "id de etapa: immutable_repository_snapshot",
+            ),
+        )
     ):
         return True
     if "evidence appendix" in normalized or "apendice de evidencia" in normalized:
