@@ -124,18 +124,66 @@ def _repository_path_strings(value: Any, *, key: str = "", depth: int = 0,
     return [text if exact_identity else text.strip("`'\" ,.;:()[]{}")]
 
 
+def cppcheck_receipt_matches_report(canonical: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
+    """Match a retained worker receipt to its report, independently of build or test results."""
+    identity = canonical.get("identity")
+    worker = row.get("worker_provenance")
+    if not isinstance(identity, Mapping) or not isinstance(worker, Mapping):
+        return False
+    binding = worker.get("identity")
+    digest = row.get("raw_artifact_sha256")
+    if (not isinstance(binding, Mapping) or not isinstance(digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None or digest != worker.get("receipt_sha256")):
+        return False
+    # Older reports contain only run and revision. Require the receipt's full scope
+    # and reject a conflict with any scope explicitly supplied by the report or row.
+    for field, receipt_field in (("repository", "repository_id"), ("project_id", "project_id"), ("customer_id", "customer_id")):
+        expected = binding.get(receipt_field)
+        if not expected or any(field in source and source[field] != expected for source in (identity, row)):
+            return False
+    child = canonical.get("cpp_worker_child")
+    child_identity = child.get("identity") if isinstance(child, Mapping) else None
+    expected_scans = (identity.get("scan_id"), child_identity.get("scan_id") if isinstance(child_identity, Mapping) else None)
+    return (
+        (row.get("scanner_name") or row.get("tool")) == "cppcheck"
+        and all(row.get(field) is True for field in (
+            "current_run", "exact_commit_match", "execution_observed_for_this_report", "raw_artifact_retention_complete",
+        ))
+        and bool(identity.get("run_id")) and identity["run_id"] == row.get("run_id") == binding.get("run_id")
+        and bool(identity.get("commit_sha")) and identity["commit_sha"] == row.get("commit_sha") == binding.get("revision")
+        and bool(row.get("scan_id")) and row["scan_id"] == binding.get("scan_id")
+        and all(not expected or expected == row["scan_id"] for expected in expected_scans)
+    )
+
+
+def _bound_cppcheck_targets(canonical: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
+    from nico.assessment_cpp_full_project_report import SUPPORTED_PROFILES
+
+    coverage = row.get("cppcheck_source_coverage")
+    count = coverage.get("observed_target_count") if isinstance(coverage, Mapping) else None
+    revision = row.get("commit_sha")
+    if type(count) is not int or count <= 0 or not cppcheck_receipt_matches_report(canonical, row):
+        return False
+    profile = row["worker_provenance"].get("profile")
+    return (isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{40}", revision) is not None
+            and isinstance(profile, str) and profile in SUPPORTED_PROFILES)
+
+
 def _repository_signals(canonical: Mapping[str, Any]) -> dict[str, bool]:
     paths = [item.replace("\\", "/") for item in _repository_path_strings(canonical, preserve_identity=True)]
     # A complete, source-bound inventory may establish that a .ts path is Qt XML.
     # Exclude only those exact observed paths; unknown TypeScript still conflicts
     # with a claimed empty inventory and remains required/unproven.
     from nico.node_scanner_applicability_v1 import valid_input_inventory
+    cpp_targets = False
     translations: set[str] = set()
     for record in _record_list(canonical):
         inventory = record.get('applicability_evidence')
         commit = str(record.get('commit_sha') or record.get('target_commit_sha') or '')
-        if (_scanner_name(record.get('scanner_name') or record.get('tool')) == 'typescript'
-                and valid_input_inventory(inventory, commit)):
+        name = _scanner_name(record.get('scanner_name') or record.get('tool'))
+        if name == "cppcheck" and _bound_cppcheck_targets(canonical, record):
+            cpp_targets = True
+        if name == 'typescript' and valid_input_inventory(inventory, commit):
             translations.update(item['path'].replace('\\', '/')
                                 for item in inventory.get('qt_translation_files', []))
     # Git path identity is case-sensitive; classify names only after exact exclusion.
@@ -170,7 +218,7 @@ def _repository_signals(canonical: Mapping[str, Any]) -> dict[str, bool]:
         "typescript_config": any(name.startswith(("tsconfig", "jsconfig")) and name.endswith(".json") for name in basenames),
         "python_manifest": python_manifest,
         "python_source": python_source,
-        "cpp_source": any(path.endswith(('.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx')) for path in paths),
+        "cpp_source": cpp_targets or any(path.endswith(('.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx')) for path in paths),
     }
 
 
