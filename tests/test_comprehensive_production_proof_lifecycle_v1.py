@@ -81,7 +81,8 @@ def test_spanish_proof_queues_releases_and_preserves_reserved_scope() -> None:
     assert "cancel-in-progress: false" in workflow
     assert "cancel-in-progress: true" not in workflow
     assert "scripts/spanish_comprehensive_live_acceptance_v3.py" in workflow
-    assert "spanish-comprehensive-live-proof.progress.json" in workflow
+    assert "spanish-comprehensive-live-proof.progress.json" not in workflow
+    assert "nico-source-receipt/spanish-comprehensive-receipt.json" in workflow
     assert "SPANISH_PROOF_PROGRESS" in telemetry
     assert 'SPANISH_TERMINAL_PHASE = SPANISH_PENDING_DRAFT' in terminal_boundary
     assert 'SPANISH_TERMINAL_REVIEW = "Revisión interna requerida"' in terminal_boundary

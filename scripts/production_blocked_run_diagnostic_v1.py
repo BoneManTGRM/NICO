@@ -158,11 +158,27 @@ def diagnose(*, client: Any, run_id: str, expected_commit: str,
             "payload_sha256": hashlib.sha256(raw).hexdigest(), "failure": safe_failure}
 
 
+def diagnostic_summary(failure: dict[str, Any], codes: set[str]) -> str:
+    worker = _mapping(failure.get("worker"))
+    labels = {"stage_reason": failure.get("reason"), "stage_code": failure.get("error_code"),
+              "worker_code": worker.get("error_code")}
+    summary = {
+        key: code if isinstance(code, str) and _CODE.fullmatch(code) and code in codes else "unrecognized"
+        for key, code in labels.items()
+    }
+    error_type = worker.get("error_type")
+    summary["worker_type"] = error_type if isinstance(error_type, str) and error_type in _WORKER_ERROR_TYPES else "unrecognized"
+    return "Blocked synthetic run, recognized diagnostic codes only.\n\n" + "\n".join(
+        f"- {key}: `{value}`" for key, value in summary.items()
+    ) + "\n"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--expected-commit", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--summary", type=Path)
     args = parser.parse_args()
     if (os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("GITHUB_REF") != "refs/heads/main"
             or not _RUN.fullmatch(args.run_id) or not _SHA.fullmatch(args.expected_commit)):
@@ -178,7 +194,9 @@ def main() -> None:
                           codes=codes, fragments=fragments)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(result, sort_keys=True), flush=True)
+    if args.summary:
+        with args.summary.open("a", encoding="utf-8") as summary_file:
+            summary_file.write(diagnostic_summary(result["failure"], codes))
 
 
 if __name__ == "__main__":

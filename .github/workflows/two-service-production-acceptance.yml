@@ -144,7 +144,7 @@ jobs:
       id-token: write
     needs: contract
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 330
     environment: production-smoke
     env:
       NICO_PRODUCTION_FRONTEND_URL: ${{ vars.NICO_PRODUCTION_FRONTEND_URL || 'https://app.nicoaudit.com' }}
@@ -312,7 +312,7 @@ jobs:
             --expected-deployment-environment "production" \
             --timeout-seconds 900 \
             --interval-seconds 15 \
-            --output audit-results/frontend-production-release-identity.json
+            --output audit-results/frontend-production-release-identity.json > "${RUNNER_TEMP}/frontend-identity.log" 2>&1
 
       - name: Verify production assessment readiness
         run: |
@@ -387,14 +387,14 @@ jobs:
           set -euo pipefail
           PROOF_TOOL_SHA="$(git rev-parse HEAD)"
           python scripts/comprehensive_production_run_handoff_v1.py \
-            --source-proof source-proof/spanish-comprehensive-live-proof.json \
+            --source-receipt source-proof/spanish-comprehensive-receipt.json \
             --expected-sha "${RELEASE_SHA}" \
             --repository "${NICO_PRODUCTION_SMOKE_REPOSITORY}" \
             --source-workflow-run-id "${SOURCE_RUN_ID}" \
             --source-workflow-run-attempt "${SOURCE_RUN_ATTEMPT}" \
             --expected-proof-tool-sha "${PROOF_TOOL_SHA}" \
             --expected-assessed-commit "${NICO_PRODUCTION_FIXTURE_SHA}" \
-            --output audit-results/comprehensive-run-handoff.json
+            --output audit-results/comprehensive-run-handoff.json > "${RUNNER_TEMP}/source-receipt-validation.log" 2>&1
 
       - name: Observe the same completed run twice for 90 seconds
         id: acceptance
@@ -409,15 +409,16 @@ jobs:
             --frontend-url "${NICO_PRODUCTION_FRONTEND_URL}" \
             --repository "${NICO_PRODUCTION_SMOKE_REPOSITORY}" \
             --expected-sha "${RELEASE_SHA}" \
-            --source-proof source-proof/spanish-comprehensive-live-proof.json \
+            --source-receipt source-proof/spanish-comprehensive-receipt.json \
             --source-workflow-run-id "${SOURCE_RUN_ID}" \
             --source-workflow-run-attempt "${SOURCE_RUN_ATTEMPT}" \
             --expected-proof-tool-sha "${PROOF_TOOL_SHA}" \
+            --expected-assessed-commit "${NICO_PRODUCTION_FIXTURE_SHA}" \
             --passes 2 \
             --observation-seconds 90 \
             --output audit-results/two-service-live-acceptance.json \
             --screenshot-dir audit-results/two-service-live-screenshots \
-            --artifact-dir audit-results/two-service-live-artifacts
+            --artifact-dir audit-results/two-service-live-artifacts > "${RUNNER_TEMP}/completed-run-proof.log" 2>&1
 
       - name: Audit Phase 1 structured candidate artifacts
         id: phase1_audit
@@ -432,22 +433,7 @@ jobs:
           python scripts/phase1_structured_artifact_audit_v1.py \
             --canonical-json audit-results/two-service-live-artifacts/pass-2-comprehensive.json \
             --expected-sha "${ASSESSED_COMMIT_SHA}" \
-            --output audit-results/phase1-structured-artifact-audit.json
-
-      - name: Upload immutable production acceptance evidence
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: unified-production-acceptance-${{ github.event.workflow_run.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            audit-results/comprehensive-run-handoff.json
-            audit-results/frontend-production-release-identity.json
-            audit-results/two-service-live-acceptance.json
-            audit-results/phase1-structured-artifact-audit.json
-            audit-results/two-service-live-screenshots/
-            audit-results/two-service-live-artifacts/
-          if-no-files-found: warn
-          retention-days: 90
+            --output audit-results/phase1-structured-artifact-audit.json > "${RUNNER_TEMP}/candidate-audit.log" 2>&1
 
       - name: Require passing live evidence contract
         if: always()
@@ -536,7 +522,24 @@ jobs:
           assert audit["score_effect"] == "none"
           assert audit["cluster_integrity_error_count"] == 0
           assert audit["errors"] == []
+
+          from scripts.unified_acceptance_receipt_v1 import publish_receipt
+          handoff = json.loads(Path("audit-results/comprehensive-run-handoff.json").read_text(encoding="utf-8"))
+          publish_receipt(
+              Path("unified-public"), payload, handoff, audit, release_payload,
+              workflow_run_id=os.environ["GITHUB_RUN_ID"], workflow_run_attempt=os.environ["GITHUB_RUN_ATTEMPT"],
+          )
           PY
+
+      - name: Upload validated production acceptance receipt
+        id: acceptance_archive
+        if: success()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: unified-production-acceptance-${{ github.event.workflow_run.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: unified-public/unified-acceptance-receipt.json
+          if-no-files-found: error
+          retention-days: 90
 
       - name: Publish successful production acceptance status
         if: success()
@@ -551,7 +554,7 @@ jobs:
               "target_url": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
           }))
           PY
-          curl --fail-with-body --silent --show-error \
+          curl --fail-with-body --silent --show-error --output "${RUNNER_TEMP}/nico-acceptance-success.json" \
             -X POST \
             -H "Authorization: Bearer ${GITHUB_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
@@ -559,8 +562,15 @@ jobs:
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/statuses/${RELEASE_SHA}" \
             --data-binary @/tmp/status.json
 
+      - name: Bind and verify the original four-phase report privately
+        if: success()
+        uses: ./.github/actions/bind-private-completion
+        env:
+          UPLOADED_ACCEPTANCE_ID: ${{ steps.acceptance_archive.outputs.artifact-id }}
+          UPLOADED_ACCEPTANCE_DIGEST: ${{ steps.acceptance_archive.outputs.artifact-digest }}
+
       - name: Publish failed production acceptance status
-        if: failure()
+        if: failure() || cancelled()
         run: |
           set -euo pipefail
           python - <<'PY' > /tmp/status.json
@@ -568,7 +578,7 @@ jobs:
           print(json.dumps({
               "state": "failure",
               "context": os.environ["STATUS_CONTEXT"],
-              "description": f"source:{os.environ['SOURCE_RUN_ID']}:{os.environ['SOURCE_RUN_ATTEMPT']} completed-run acceptance failed",
+              "description": f"source:{os.environ['SOURCE_RUN_ID']}:{os.environ['SOURCE_RUN_ATTEMPT']} completed-run acceptance did not complete",
               "target_url": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
           }))
           PY

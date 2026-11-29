@@ -1,0 +1,180 @@
+name: Bind private Comprehensive completion report
+description: Verify the original report and its four-phase appendix on the producing runner.
+runs:
+  using: composite
+  steps:
+    - name: Prepare the isolated completion-report runtime
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -m venv "${RUNNER_TEMP}/nico-private-closure-python"
+        "${RUNNER_TEMP}/nico-private-closure-python/bin/python" -m pip install --disable-pip-version-check --no-cache-dir \
+          "pypdf>=6.21.4,<7" "reportlab>=4,<5"
+    - name: Wait for and capture every exact-current-head production context
+      id: current_head
+      shell: bash
+      run: python scripts/phase1_closure_receipt.py capture
+
+    - name: Bind Phase 1 and Phase 2 completion truth into the existing Comprehensive report
+      env:
+        NICO_BOUND_STEPS_CURRENT_HEAD_OUTPUTS_MOBILE_RUN_ID: ${{ steps.current_head.outputs.mobile_run_id }}
+        NICO_BOUND_STEPS_CURRENT_HEAD_OUTPUTS_IOS_RUN_ID: ${{ steps.current_head.outputs.ios_run_id }}
+        NICO_BOUND_STEPS_CURRENT_HEAD_OUTPUTS_ARTIFACT_ID: ${{ steps.current_head.outputs.artifact_id }}
+        NICO_BOUND_STEPS_CURRENT_HEAD_OUTPUTS_ARTIFACT_NAME: ${{ steps.current_head.outputs.artifact_name }}
+        NICO_BOUND_STEPS_CURRENT_HEAD_OUTPUTS_ARTIFACT_DIGEST: ${{ steps.current_head.outputs.artifact_digest }}
+        NICO_BOUND_ACCEPTANCE_CHECKS_PASSED_AT: ${{ steps.current_head.outputs.checks_passed_at }}
+      shell: bash
+      run: |
+        exec > "${RUNNER_TEMP}/nico-private-binding-${GITHUB_ACTION}.log" 2>&1
+        set -euo pipefail
+        "${RUNNER_TEMP}/nico-private-closure-python/bin/python" scripts/phase1_completion_report_binder_v1.py \
+          --source-pdf audit-results/two-service-live-artifacts/pass-2-comprehensive.pdf \
+          --source-json audit-results/two-service-live-artifacts/pass-2-comprehensive.json \
+          --acceptance-json audit-results/two-service-live-acceptance.json \
+          --audit-json audit-results/phase1-structured-artifact-audit.json \
+          --release-json audit-results/frontend-production-release-identity.json \
+          --status-json bound-report/current-head-status.json \
+          --expected-sha "${RELEASE_SHA}" \
+          --workflow-run-id "${GITHUB_RUN_ID}" \
+          --mobile-run-id "${NICO_BOUND_STEPS_CURRENT_HEAD_OUTPUTS_MOBILE_RUN_ID}" \
+          --ios-run-id "${NICO_BOUND_STEPS_CURRENT_HEAD_OUTPUTS_IOS_RUN_ID}" \
+          --artifact-id "${NICO_BOUND_STEPS_CURRENT_HEAD_OUTPUTS_ARTIFACT_ID}" \
+          --artifact-name "${NICO_BOUND_STEPS_CURRENT_HEAD_OUTPUTS_ARTIFACT_NAME}" \
+          --artifact-digest "${NICO_BOUND_STEPS_CURRENT_HEAD_OUTPUTS_ARTIFACT_DIGEST}" \
+          --acceptance-checks-passed-at "${NICO_BOUND_ACCEPTANCE_CHECKS_PASSED_AT}" \
+          --output-pdf bound-report/NICO-COMPREHENSIVE-PHASE-1-COMPLETE.pdf \
+          --output-manifest bound-report/NICO-COMPREHENSIVE-PHASE-1-COMPLETE.manifest.json
+
+    - name: Verify one-report product, Phase 1 closure, and Phase 2 software closure
+      shell: bash
+      run: |
+        exec > "${RUNNER_TEMP}/nico-private-binding-${GITHUB_ACTION}.log" 2>&1
+        set -euo pipefail
+        "${RUNNER_TEMP}/nico-private-closure-python/bin/python" - <<'PY'
+        import hashlib
+        import os
+        import json
+        from pathlib import Path
+        from pypdf import PdfReader
+
+        root = Path("bound-report")
+        pdf_path = root / "NICO-COMPREHENSIVE-PHASE-1-COMPLETE.pdf"
+        manifest_path = root / "NICO-COMPREHENSIVE-PHASE-1-COMPLETE.manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        pdf_bytes = pdf_path.read_bytes()
+        pdf = PdfReader(str(pdf_path))
+        appended_page_count = len(pdf.pages) - manifest["source_report_page_count"]
+        assert appended_page_count >= 3
+        text = "\n".join(page.extract_text() or "" for page in pdf.pages[-appended_page_count:])
+
+        assert manifest["artifact_schema"] == "nico.phase1-completion-bound-report.v1"
+        assert manifest["status"] == "passed"
+        assert manifest["report_product"] == "NICO COMPREHENSIVE"
+        assert manifest["additional_report_product_created"] is False
+        assert manifest["source_report_preserved"] is True
+        assert manifest["commit_sha"] == os.environ["RELEASE_SHA"]
+        assert manifest["release_sha"] == os.environ["RELEASE_SHA"]
+        assert manifest["assessed_commit_sha"] == manifest["source_report_commit_sha"]
+        assert manifest["assessed_commit_sha"] == manifest["structured_audit"]["commit_sha"]
+        assert len(manifest["phase1_definition_of_done"]) == 9
+        assert all(item["status"] == "passed" for item in manifest["phase1_definition_of_done"])
+        assert manifest["phase1_definition_of_done"][8]["status"] == "passed"
+        phase2 = manifest["phase2_completion"]
+        assert phase2["software_status"] == "complete"
+        assert phase2["empirical_specialist_effort_status"] == "not_yet_measured"
+        assert phase2["empirical_specialist_effort_tracking_issue"] == 1169
+        assert [item["pull_request"] for item in phase2["implementation_pull_requests"]] == [1166, 1170]
+        assert all(phase2["software_definition_of_done"].values())
+        assert phase2["automation_can_create_human_disposition"] is False
+        assert phase2["automation_can_create_final_approval"] is False
+        assert phase2["automation_can_authorize_client_delivery"] is False
+        assert manifest["human_review_required"] is True
+        assert manifest["human_approval_status"] == "pending"
+        assert manifest["client_delivery_allowed"] is False
+        assert manifest["final_report_page_count"] == len(pdf.pages)
+        assert len(pdf.pages) > manifest["source_report_page_count"]
+        assert manifest["final_report_sha256"] == hashlib.sha256(pdf_bytes).hexdigest()
+        assert "Phase 1 Definition-of-Done Closure" in text
+        assert "9. Required current-head checks pass" in text
+        assert "PHASE 1 COMPLETE" in text
+        assert "Phase 2 Human Review by Exception Closure" in text
+        assert "#1166" in text and "#1170" in text
+        assert "Issue #1169" in text
+        assert "not_yet_measured" in text
+        assert "PHASE 2 SOFTWARE COMPLETE" in text
+        assert "HUMAN APPROVAL PENDING" in text
+        assert "CLIENT DELIVERY BLOCKED" in text
+        PY
+
+    - name: Extend the same Comprehensive report with Phase 3 and Phase 4 Engineering closure
+      env:
+        NICO_BOUND_STEPS_CURRENT_HEAD_OUTPUTS_SPANISH_RUN_ID: ${{ steps.current_head.outputs.spanish_run_id }}
+        NICO_BOUND_STEPS_CURRENT_HEAD_OUTPUTS_GREEN_WATCH_RUN_ID: ${{ steps.current_head.outputs.green_watch_run_id }}
+      shell: bash
+      run: |
+        exec > "${RUNNER_TEMP}/nico-private-binding-${GITHUB_ACTION}.log" 2>&1
+        set -euo pipefail
+        "${RUNNER_TEMP}/nico-private-closure-python/bin/python" scripts/four_phase_completion_report_extender_v1.py \
+          --source-pdf bound-report/NICO-COMPREHENSIVE-PHASE-1-COMPLETE.pdf \
+          --source-manifest bound-report/NICO-COMPREHENSIVE-PHASE-1-COMPLETE.manifest.json \
+          --phase3-json docs/phase3-completion-observation.json \
+          --phase4-json docs/phase4-controlled-pilot-readiness-observation.json \
+          --status-json bound-report/current-head-status.json \
+          --expected-sha "${RELEASE_SHA}" \
+          --spanish-run-id "${NICO_BOUND_STEPS_CURRENT_HEAD_OUTPUTS_SPANISH_RUN_ID}" \
+          --green-watch-run-id "${NICO_BOUND_STEPS_CURRENT_HEAD_OUTPUTS_GREEN_WATCH_RUN_ID}" \
+          --output-pdf bound-report/NICO-COMPREHENSIVE-FOUR-PHASE-ENGINEERING-COMPLETE.pdf \
+          --output-manifest bound-report/NICO-COMPREHENSIVE-FOUR-PHASE-ENGINEERING-COMPLETE.manifest.json
+
+    - name: Verify all four engineering phases, durability, and truthful pilot boundary
+      shell: bash
+      run: |
+        exec > "${RUNNER_TEMP}/nico-private-binding-${GITHUB_ACTION}.log" 2>&1
+        set -euo pipefail
+        "${RUNNER_TEMP}/nico-private-closure-python/bin/python" - <<'PY'
+        import hashlib
+        import os
+        import json
+        from pathlib import Path
+        from pypdf import PdfReader
+
+        root = Path("bound-report")
+        pdf_path = root / "NICO-COMPREHENSIVE-FOUR-PHASE-ENGINEERING-COMPLETE.pdf"
+        manifest_path = root / "NICO-COMPREHENSIVE-FOUR-PHASE-ENGINEERING-COMPLETE.manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        pdf_bytes = pdf_path.read_bytes()
+        pdf = PdfReader(str(pdf_path))
+        text = "\n".join(page.extract_text() or "" for page in pdf.pages[-4:])
+
+        assert manifest["artifact_schema"] == "nico.four-phase-completion-bound-report.v1"
+        assert manifest["status"] == "passed"
+        assert manifest["report_product"] == "NICO COMPREHENSIVE"
+        assert manifest["additional_report_product_created"] is False
+        assert manifest["commit_sha"] == os.environ["RELEASE_SHA"]
+        assert manifest["phase3_completion"]["status"] == "satisfied"
+        assert manifest["phase4_engineering_completion"]["engineering_status"] == "satisfied"
+        assert manifest["production_operability_durability_status"] == "satisfied"
+        assert manifest["controlled_outside_repository_pilot_status"] == "not_executed"
+        assert manifest["human_review_required"] is True
+        assert manifest["human_approval_status"] == "pending"
+        assert manifest["client_delivery_allowed"] is False
+        assert manifest["final_report_sha256"] == hashlib.sha256(pdf_bytes).hexdigest()
+        assert "PHASE 3 ENGINEERING SATISFIED" in text
+        assert "PHASE 4 ENGINEERING: SATISFIED" in text
+        assert "REAL OUTSIDE-REPOSITORY PILOT NOT EXECUTED" in text
+        assert "HUMAN APPROVAL PENDING" in text
+        assert "CLIENT DELIVERY BLOCKED" in text
+        PY
+
+    - name: Measure the verified private PDF outputs
+      shell: bash
+      run: |
+        "${RUNNER_TEMP}/nico-private-closure-python/bin/python" scripts/phase1_closure_receipt.py receipt > "${RUNNER_TEMP}/nico-private-receipt.log" 2>&1
+
+    - name: Upload immutable private-binding receipt
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: private-four-phase-binding-${{ env.RELEASE_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/nico-four-phase-receipt/private-binding-receipt.json
+        if-no-files-found: error
+        retention-days: 90

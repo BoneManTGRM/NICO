@@ -15,9 +15,9 @@ from playwright.sync_api import Browser, Page, sync_playwright
 
 from github_actions_nico_proof_auth_v1 import redact_proof_secrets
 
+from comprehensive_source_receipt_v1 import load_source_receipt
 from comprehensive_production_run_handoff_v1 import (
     draft_ready_ui,
-    load_source_proof,
     require_canonical_json_digest,
     require_matching_canonical_truth_digest,
     source_binding_marker,
@@ -1309,7 +1309,7 @@ def _observe_terminal_stability(
 
 def run_existing_proof(browser: Browser, args: argparse.Namespace) -> dict[str, Any]:
     source_marker = _require_existing_source_args(args)
-    handoff = load_source_proof(
+    handoff = load_source_receipt(
         args.source_proof,
         expected_sha=args.expected_sha,
         repository=args.repository,

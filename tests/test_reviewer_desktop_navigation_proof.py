@@ -106,18 +106,12 @@ def test_complete_requires_both_full_unique_case_matrices_and_successful_return(
         assert not base.proof_complete(failed, True)
 
 
-@pytest.mark.parametrize('name,allowed', [
-    ('en-desktop-navigation.png', True), ('es-MX-desktop-navigation.png', True),
-    ('en-mobile-navigation.png', False), ('fr-desktop-navigation.png', False),
-    ('en-desktop-navigation-extra.png', False),
-])
-def test_only_two_named_desktop_screenshots_are_staged(tmp_path, name, allowed):
+def test_navigation_images_remain_private(tmp_path):
     publish = tmp_path / 'reviewer-binding-webkit-proof' / 'publish'
     publish.mkdir(parents=True)
-    (publish / name).write_bytes(b'synthetic-test-image')
-    if allowed:
-        staged = diagnostics.stage_upload(tmp_path)
-        assert (staged / name).read_bytes() == b'synthetic-test-image'
-    else:
-        with pytest.raises(ValueError, match='unexpected proof artifact'):
-            diagnostics.stage_upload(tmp_path)
+    for name in ('en-desktop-navigation.png', 'es-MX-desktop-navigation.png'):
+        (publish / name).write_bytes(b'synthetic-test-image')
+    diagnostics.set_stage('proof-setup')
+    diagnostics.write_record(tmp_path, 'proof', None)
+    staged = diagnostics.stage_upload(tmp_path)
+    assert [file.name for file in staged.iterdir()] == ['reviewer-receipt.json']

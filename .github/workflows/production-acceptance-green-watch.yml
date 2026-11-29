@@ -2,7 +2,7 @@ name: NICO Production Acceptance Green Watch
 
 on:
   workflow_run:
-    workflows: ["Unified Production Acceptance"]
+    workflows: ["Unified Production Acceptance", "Spanish Comprehensive Production Proof"]
     types: [completed]
     branches: [main]
   schedule:
@@ -14,15 +14,21 @@ permissions:
   statuses: write
 
 concurrency:
-  group: nico-production-acceptance-green-watch
+  group: nico-production-acceptance-green-watch-${{ github.event.workflow_run.name == 'Spanish Comprehensive Production Proof' && format('{0}-{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt) || 'reconcile' }}
   cancel-in-progress: true
 
 jobs:
   verify-exact-main:
     name: Derive exact-main production acceptance status
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.name != 'Spanish Comprehensive Production Proof' || github.event.workflow_run.conclusion == 'success'
+    timeout-minutes: ${{ github.event.workflow_run.name == 'Spanish Comprehensive Production Proof' && 280 || 5 }}
     env:
+      SOURCE_WORKFLOW: ${{ github.event.workflow_run.name }}
+      SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+      SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
+      SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      SOURCE_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
       STATUS_CONTEXT: NICO Production Acceptance Green Watch
       REQUIRED_STATUS_CONTEXTS: >-
         ["Vercel","successful-cat - NICO","NICO Two-Service Production Acceptance","NICO Mobile Restart Production Proof","NICO iOS WebKit Paint Proof","NICO Spanish Comprehensive Production Proof"]
@@ -38,6 +44,7 @@ jobs:
           import json
           import os
           import re
+          import time
           import urllib.error
           import urllib.request
 
@@ -74,20 +81,24 @@ jobs:
                   ) from exc
               return json.loads(raw) if raw else {}
 
-          main_commit = request("GET", f"/repos/{repository}/commits/main")
-          sha = str(main_commit.get("sha") or "").strip()
-          if len(sha) != 40:
-              raise RuntimeError("Unable to resolve the exact current main SHA.")
+          targeted = os.environ["SOURCE_WORKFLOW"] == "Spanish Comprehensive Production Proof"
+          expected_marker = ""
+          if targeted:
+              expected_sha = os.environ["SOURCE_SHA"]
+              run_id = os.environ["SOURCE_RUN_ID"]
+              attempt = os.environ["SOURCE_ATTEMPT"]
+              if (os.environ["SOURCE_REPOSITORY"] != repository
+                      or not re.fullmatch(r"[0-9a-f]{40}", expected_sha)
+                      or not re.fullmatch(r"[1-9][0-9]*", run_id)
+                      or not re.fullmatch(r"[1-9][0-9]*", attempt)):
+                  raise RuntimeError("Invalid same-repository Spanish source identity.")
+              expected_marker = f"source:{run_id}:{attempt}"
 
-          status_payload = request(
-              "GET",
-              f"/repos/{repository}/commits/{sha}/status?per_page=100",
-          )
-          statuses = [
-              item
-              for item in status_payload.get("statuses") or []
-              if isinstance(item, dict)
-          ]
+          def main_sha():
+              value = request("GET", f"/repos/{repository}/commits/main").get("sha")
+              if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
+                  raise RuntimeError("Unable to resolve the exact current main SHA.")
+              return value
 
           def latest(values: list[dict]) -> dict:
               return max(
@@ -99,65 +110,103 @@ jobs:
                   default={},
               )
 
-          spanish_context = "NICO Spanish Comprehensive Production Proof"
-          spanish = latest([
-              item
-              for item in statuses
-              if str(item.get("context") or "").strip() == spanish_context
-          ])
-          spanish_description = str(spanish.get("description") or "").strip()
-          marker_match = re.match(r"^(source:\d+:\d+) ", spanish_description)
-          source_marker = marker_match.group(1) if marker_match else ""
-          source_bound_contexts = {
-              spanish_context,
-              "NICO Two-Service Production Acceptance",
-              "NICO Mobile Restart Production Proof",
-              "NICO iOS WebKit Paint Proof",
-          }
+          def derive(sha):
+              status_payload = request(
+                  "GET",
+                  f"/repos/{repository}/commits/{sha}/status?per_page=100",
+              )
+              if status_payload.get("sha") != sha:
+                  raise RuntimeError("Status API returned a different release.")
+              statuses = [
+                  item
+                  for item in status_payload.get("statuses") or []
+                  if isinstance(item, dict)
+              ]
 
-          latest_by_context: dict[str, dict] = {}
-          for context in required_contexts:
-              latest_by_context[context] = latest([
+              spanish_context = "NICO Spanish Comprehensive Production Proof"
+              spanish = latest([
                   item
                   for item in statuses
-                  if str(item.get("context") or "").strip() == context
-                  and (
-                      context not in source_bound_contexts
-                      or (
-                          bool(source_marker)
-                          and str(item.get("description") or "").strip().startswith(
-                              source_marker + " "
+                  if str(item.get("context") or "").strip() == spanish_context
+              ])
+              spanish_description = str(spanish.get("description") or "").strip()
+              marker_match = re.match(r"^(source:\d+:\d+) ", spanish_description)
+              source_marker = marker_match.group(1) if marker_match else ""
+              source_bound_contexts = {
+                  spanish_context,
+                  "NICO Two-Service Production Acceptance",
+                  "NICO Mobile Restart Production Proof",
+                  "NICO iOS WebKit Paint Proof",
+              }
+
+              latest_by_context: dict[str, dict] = {}
+              for context in required_contexts:
+                  latest_by_context[context] = latest([
+                      item
+                      for item in statuses
+                      if str(item.get("context") or "").strip() == context
+                      and (
+                          context not in source_bound_contexts
+                          or (
+                              bool(source_marker)
+                              and str(item.get("description") or "").strip().startswith(
+                                  source_marker + " "
+                              )
                           )
                       )
-                  )
-              ])
+                  ])
 
-          observed = {
-              context: str((latest_by_context.get(context) or {}).get("state") or "missing").lower()
-              for context in required_contexts
-          }
-          blocking = {
-              context: state
-              for context, state in observed.items()
-              if state != "success"
-          }
-          hard_failures = {
-              context: state
-              for context, state in blocking.items()
-              if state in {"error", "failure"}
-          }
-          if not source_marker:
-              derived_state = "pending"
-              description = "Waiting for a source-bound Spanish production proof"
-          elif not blocking:
-              derived_state = "success"
-              description = f"{source_marker} all exact-main production acceptance contexts succeeded"
-          elif hard_failures:
-              derived_state = "failure"
-              description = f"{source_marker} one or more exact-main production contexts failed"
-          else:
-              derived_state = "pending"
-              description = f"{source_marker} waiting for exact-main production contexts"
+              observed = {
+                  context: str((latest_by_context.get(context) or {}).get("state") or "missing").lower()
+                  for context in required_contexts
+              }
+              blocking = {
+                  context: state
+                  for context, state in observed.items()
+                  if state != "success"
+              }
+              hard_failures = {
+                  context: state
+                  for context, state in blocking.items()
+                  if state in {"error", "failure"}
+              }
+              if not source_marker:
+                  derived_state = "pending"
+                  description = "Waiting for a source-bound Spanish production proof"
+              elif not blocking:
+                  derived_state = "success"
+                  description = f"{source_marker} all exact-main production acceptance contexts succeeded"
+              elif hard_failures:
+                  derived_state = "failure"
+                  description = f"{source_marker} one or more exact-main production contexts failed"
+              else:
+                  derived_state = "pending"
+                  description = f"{source_marker} waiting for exact-main production contexts"
+
+              return source_marker, derived_state, description, observed, blocking
+
+          sha = main_sha()
+          if targeted and sha != expected_sha:
+              print("Spanish source is no longer current main; no status written.")
+              raise SystemExit(0)
+          deadline = time.monotonic() + 275 * 60
+          while True:
+              if targeted and main_sha() != sha:
+                  print("Main moved while awaiting acceptance; no status written.")
+                  raise SystemExit(0)
+              source_marker, derived_state, description, observed, blocking = derive(sha)
+              if not targeted or (source_marker == expected_marker and derived_state != "pending"):
+                  break
+              if time.monotonic() >= deadline:
+                  raise SystemExit("Timed out waiting for this Spanish attempt; no status written.")
+              time.sleep(30)
+          if main_sha() != sha:
+              print("Main moved before publication; no status written.")
+              raise SystemExit(0)
+          if targeted:
+              source_marker, derived_state, description, observed, blocking = derive(sha)
+              if source_marker != expected_marker or derived_state == "pending":
+                  raise SystemExit("Spanish source or acceptance state changed before publication.")
 
           target_url = f"https://github.com/{repository}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
           request(

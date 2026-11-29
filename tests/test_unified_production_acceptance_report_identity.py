@@ -194,7 +194,7 @@ def test_workflow_uses_semantic_identity_runner_and_requires_proof() -> None:
     assert 'item["observation"]["pdf_ui_action_anchor_click_count"] == 2' in source
     assert 'len(item["observation"]["pdf_ui_action_proofs"]) == 2' in source
     assert 'item["professional_review_locale_preserved"] is True' in source
-    assert "--source-proof source-proof/spanish-comprehensive-live-proof.json" in source
+    assert "--source-receipt source-proof/spanish-comprehensive-receipt.json" in source
     assert '--source-workflow-run-attempt "${SOURCE_RUN_ATTEMPT}"' in source
     assert "unified-production-acceptance-${{ github.event.workflow_run.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}" in source
     assert "Wait for exact frontend and backend deployments" in source

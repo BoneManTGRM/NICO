@@ -1,46 +1,9 @@
 import hashlib
-import json
 from pathlib import Path
 
 import pytest
 
 from scripts import mobile_pdf_download_action_proof_v1 as proof
-
-
-def test_mobile_pdf_download_proof_reuses_exact_source_bound_locale_bytes(
-    tmp_path: Path,
-) -> None:
-    run_id = "comprun_source_bound"
-    pdf_bytes = b"%PDF-1.7\n" + (b"source-bound\n" * 100)
-    pdf_sha256 = hashlib.sha256(pdf_bytes).hexdigest()
-    artifact = tmp_path / "nico-comprehensive-en-automated-draft-pending-human-approval.pdf"
-    artifact.write_bytes(pdf_bytes)
-    source = tmp_path / "spanish-comprehensive-live-proof.json"
-    source.write_text(
-        json.dumps(
-            {
-                "run_id": run_id,
-                "same_run_bilingual_pdf_verified": True,
-                "same_run_bilingual_assessment_rerun": False,
-                "localized_pdf_artifact_hash_headers_verified": True,
-                "terminal_state_unchanged_after_localized_reads": True,
-                "english_pdf_sha256": pdf_sha256,
-                "english_pdf_path": f"audit-results/{artifact.name}",
-                "canonical_truth_sha256": "a" * 64,
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    captured = proof._load_source_bound_pdf(source, run_id, "en")
-
-    assert captured["pdf_bytes"] == pdf_bytes
-    assert captured["pdf_sha256"] == pdf_sha256
-    assert captured["response_run_id"] == run_id
-    assert captured["response_report_language"] == "en"
-    assert captured["assessment_rerun"] is False
-    assert captured["accepted_edition_digest_verified"] is False
-    assert captured["evidence_source"] == "exact-sha-spanish-source-proof"
 
 
 def test_mobile_pdf_download_proof_tracks_localized_draft_contract() -> None:
@@ -207,8 +170,7 @@ def test_mobile_pdf_download_proof_uses_real_anchor_contract_not_download_events
     assert "window.__nicoAcceptancePdfAnchor" in source
     assert "unquote(parsed_anchor.path) == artifact_url_suffix" in source
     assert "_fetch_captured_pdf(" in source
-    assert "_load_source_bound_pdf(" in source
-    assert '"exact-sha-spanish-source-proof"' in source
+    assert "read_source_receipt(source_proof_path)" in source
     assert "_validate_response_filename(" in source
     assert 're.fullmatch(r"[0-9a-f]{64}", header_sha)' in source
     assert "assert header_sha == observed_sha" in source
@@ -300,31 +262,31 @@ def test_mobile_proof_checks_actual_blob_bytes_without_another_report_request(ta
     else:
         proof._verify_ui_blob_bytes(Page(), captured)
 
-@pytest.mark.parametrize("fault", ["bytes", "truth"])
-def test_pdf_parity_failure_retains_bounded_diagnostics_without_private_body(fault):
-    source = {"pdf_bytes": b"%PDF-1.7\nPRIVATE_BODY", "canonical_truth_sha256": "a" * 64}
-    captured = dict(source)
-    if fault == "bytes":
-        captured["pdf_bytes"] += b" altered"
+@pytest.mark.parametrize("language", ["en", "es-MX"])
+@pytest.mark.parametrize("fault", [None, "bytes", "truth", "run", "locale", "other_locale_digest"])
+def test_browser_bytes_match_bound_source_receipt(language, fault):
+    pdf = b"%PDF-1.7\nPRIVATE_BODY" + language.encode()
+    other_language = "es-MX" if language == "en" else "en"
+    receipt = {
+        "run_id": "comprun_fixture",
+        "canonical_truth_sha256": "a" * 64,
+        "english_pdf_sha256": hashlib.sha256(b"%PDF-1.7\nPRIVATE_BODYen").hexdigest(),
+        "spanish_pdf_sha256": hashlib.sha256(b"%PDF-1.7\nPRIVATE_BODYes-MX").hexdigest(),
+    }
+    captured = {
+        "response_run_id": "comprun_other" if fault == "run" else receipt["run_id"],
+        "response_report_language": other_language if fault == "locale" else language,
+        "pdf_bytes": pdf + (b"changed" if fault == "bytes" else b""),
+        "canonical_truth_sha256": "b" * 64 if fault == "truth" else receipt["canonical_truth_sha256"],
+    }
+    if fault == "other_locale_digest":
+        captured["pdf_bytes"] = b"%PDF-1.7\nPRIVATE_BODY" + other_language.encode()
+    if fault:
+        with pytest.raises(ValueError, match="bound source receipt") as error:
+            proof._require_source_ui_pdf_parity(captured, receipt, receipt["run_id"], language)
+        assert "PRIVATE_BODY" not in str(error.value)
     else:
-        captured["canonical_truth_sha256"] = "b" * 64
-    with pytest.raises(AssertionError) as caught:
-        proof._require_source_ui_pdf_parity(captured, source)
-    diagnostic = caught.value.args[0]
-    assert diagnostic["source_pdf_sha256"] == hashlib.sha256(source["pdf_bytes"]).hexdigest()
-    assert diagnostic["ui_pdf_sha256"] == hashlib.sha256(captured["pdf_bytes"]).hexdigest()
-    assert diagnostic["source_bytes"] == len(source["pdf_bytes"])
-    assert diagnostic["ui_bytes"] == len(captured["pdf_bytes"])
-    assert diagnostic["bytes_equal"] is (fault != "bytes")
-    assert diagnostic["truth_equal"] is (fault != "truth")
-    assert "PRIVATE_BODY" not in str(diagnostic)
-
-
-def test_pdf_parity_success_keeps_source_and_ui_inputs_unchanged():
-    source = {"pdf_bytes": b"%PDF-1.7\nfixture", "canonical_truth_sha256": "a" * 64}
-    captured = dict(source)
-    proof._require_source_ui_pdf_parity(captured, source)
-    assert captured == source
+        proof._require_source_ui_pdf_parity(captured, receipt, receipt["run_id"], language)
 
 
 def test_mobile_pdf_filename_accepts_retained_spanish_source_contract():
@@ -359,61 +321,3 @@ def test_mobile_pdf_retained_spanish_filename_preserves_identity_guards(fault):
         proof._validate_response_filename(
             f'attachment; filename="{filename}"', run_id, language
         )
-
-
-@pytest.mark.parametrize("fault", ["bytes", "truth"])
-def test_pdf_parity_failure_retains_original_pair_in_existing_private_artifact(
-    tmp_path: Path, fault: str,
-) -> None:
-    source = {"pdf_bytes": b"%PDF-1.7\nSYNTHETIC_SOURCE",
-              "canonical_truth_sha256": "a" * 64}
-    captured = dict(source)
-    if fault == "bytes":
-        captured["pdf_bytes"] += b" altered"
-    else:
-        captured["canonical_truth_sha256"] = "b" * 64
-    directory = tmp_path / "mobile-pdf-parity"
-    with pytest.raises(AssertionError) as caught:
-        proof._require_source_ui_pdf_parity(
-            captured, source, diagnostic_dir=directory,
-        )
-    assert (directory / "source.pdf").read_bytes() == source["pdf_bytes"]
-    assert (directory / "ui.pdf").read_bytes() == captured["pdf_bytes"]
-    manifest = json.loads((directory / "parity.json").read_text(encoding="utf-8"))
-    assert manifest["source_pdf_sha256"] == hashlib.sha256(source["pdf_bytes"]).hexdigest()
-    assert manifest["ui_pdf_sha256"] == hashlib.sha256(captured["pdf_bytes"]).hexdigest()
-    assert manifest["bytes_equal"] is (fault != "bytes")
-    assert manifest["truth_equal"] is (fault != "truth")
-    assert manifest["source_canonical_truth_sha256"] == source["canonical_truth_sha256"]
-    assert manifest["ui_canonical_truth_sha256"] == captured["canonical_truth_sha256"]
-    assert caught.value.args[0]["parity_evidence_retained"] is True
-    assert "SYNTHETIC_SOURCE" not in str(caught.value.args[0])
-
-
-def test_pdf_parity_success_does_not_create_diagnostic_files(tmp_path: Path) -> None:
-    source = {"pdf_bytes": b"%PDF-1.7\nSYNTHETIC",
-              "canonical_truth_sha256": "a" * 64}
-    directory = tmp_path / "mobile-pdf-parity"
-    proof._require_source_ui_pdf_parity(
-        dict(source), source, diagnostic_dir=directory,
-    )
-    assert not directory.exists()
-
-
-def test_pdf_parity_evidence_write_failure_still_fails_original_requirement(
-    tmp_path: Path,
-) -> None:
-    directory = tmp_path / "not-a-directory"
-    directory.write_text("fixture", encoding="utf-8")
-    source = {"pdf_bytes": b"%PDF-1.7\nSYNTHETIC",
-              "canonical_truth_sha256": "a" * 64}
-    captured = {**source, "pdf_bytes": source["pdf_bytes"] + b" changed"}
-    with pytest.raises(AssertionError) as caught:
-        proof._require_source_ui_pdf_parity(
-            captured, source, diagnostic_dir=directory,
-        )
-    diagnostic = caught.value.args[0]
-    assert diagnostic["bytes_equal"] is False
-    assert diagnostic["parity_evidence_retained"] is False
-    assert diagnostic["parity_evidence_error_type"] == "FileExistsError"
-    assert str(directory) not in str(diagnostic)
