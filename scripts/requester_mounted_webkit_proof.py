@@ -1,12 +1,15 @@
 """Loopback-only form proof against the locked Next build and real API router."""
 from contextlib import ExitStack, closing
 from http import HTTPStatus
+from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from select import select
+import json
 import os
 import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -146,6 +149,48 @@ def _stop(process):
             process.wait(timeout=5)
 
 
+def _wire_proof(front, cert, path, locale):
+    """Inspect TLS wire headers from Next on a fresh synthetic flow."""
+    context = ssl.create_default_context(cafile=str(cert))
+
+    def request(method, target, *, body=None, headers=None):
+        with closing(HTTPSConnection("127.0.0.1", front, context=context, timeout=8)) as connection:
+            connection.request(method, target, body=body, headers={"Host": "nico.front.test", **(headers or {})})
+            with closing(connection.getresponse()) as response:
+                return response.status, response.headers, response.read(16384)
+
+    status, headers, body = request(
+        "POST", "/requester/self-serve/sign-in",
+        body=json.dumps({"repository": "Example/Wire", "full_name": "Fixture Wire",
+                         "permission_attested": True, "terms_shown": "ordinary-v1", "locale": locale}),
+        headers={"Origin": _ORIGIN, "Content-Type": "application/json"},
+    )
+    assert status == 200, "wire_sign_in_failed"
+    authorization = urlsplit(json.loads(body)["authorization_url"])
+    assert authorization.scheme == "https" and authorization.hostname == "github.com"
+    states = parse_qs(authorization.query)
+    assert states["redirect_uri"] == [_ORIGIN + _CALLBACK]
+    start_cookie, = headers.get_all("Set-Cookie", [])
+    status, headers, _ = request(
+        "GET", _CALLBACK + "?" + urlencode({"code": "fixture-code", "state": states["state"][0]}),
+        headers={"Cookie": start_cookie.split(";", 1)[0]},
+    )
+    assert status == 303 and headers.get("Location") == path, "wire_callback_failed"
+    cookies = headers.get_all("Set-Cookie", [])
+    assert len(cookies) == 2, "wire_callback_requires_two_set_cookie_fields"
+    issued = [c for c in cookies if c.startswith("__Host-nico_requester_prefill=")]
+    cleared = [c for c in cookies if c.startswith("__Host-nico_requester_oauth=;")]
+    assert len(issued) == len(cleared) == 1, "wire_callback_cookie_roles_missing"
+    for raw, age, mode in ((issued[0], "120", "strict"), (cleared[0], "0", "lax")):
+        attributes = {part.strip().lower() for part in raw.split(";")[1:]}
+        assert attributes == {"path=/", "secure", "httponly", f"max-age={age}", f"samesite={mode}"}
+    status, _, _ = request("GET", _PREFILL, headers={
+        "Cookie": issued[0].split(";", 1)[0], "Sec-Fetch-Site": "same-origin",
+    })
+    assert status == 200, "wire_fixture_not_consumed"
+    print(f"Two distinct Next callback cookie headers verified for {locale}", flush=True)
+
+
 def _prove(browser, proxy, path, locale):
     # Ignore only the ephemeral test certificate. The proxy has no route to the internet.
     with browser.new_context(proxy={"server": proxy}, ignore_https_errors=True, service_workers="block") as context:
@@ -176,12 +221,22 @@ def _prove(browser, proxy, path, locale):
         fields.nth(1).fill(full_name)
         box.check()
         submit.click()
+        page.wait_for_url(_PROVIDER + "**")
+        before = {cookie["name"] for cookie in context.cookies(_ORIGIN)}
+        assert "__Host-nico_requester_oauth" in before, "browser_binding_cookie_not_received"
         with page.expect_response(lambda r: r.url.startswith(_ORIGIN + _CALLBACK + "?")) as redirect:
             page.locator("#fixture-return").click()
         response = redirect.value
         assert response.status == 303
-        assert len([item for item in response.headers_array() if item["name"].lower() == "set-cookie"]) == 2
+        reported = sum(item["name"].lower() == "set-cookie" for item in response.headers_array())
+        print(f"WebKit protocol reported {reported} callback cookie field(s) for {locale}", flush=True)
         page.wait_for_url(_ORIGIN + path)
+        jar = {cookie["name"]: cookie for cookie in context.cookies(_ORIGIN)}
+        assert "__Host-nico_requester_oauth" not in jar, "browser_oauth_binding_not_cleared"
+        receipt = jar.get("__Host-nico_requester_prefill")
+        assert receipt and receipt["secure"] and receipt["httpOnly"] and receipt["sameSite"] == "Strict", (
+            "browser_prefill_cookie_not_accepted"
+        )
         expect(fields.nth(0)).to_have_value(repo)
         expect(fields.nth(1)).to_have_value(full_name)
         expect(box).to_be_checked()
@@ -235,6 +290,7 @@ def main():
         with sync_playwright() as playwright:
             with playwright.webkit.launch() as browser:
                 for path, locale in (("/es/requester/assessment", "es-MX"), ("/requester/assessment", "en")):
+                    _wire_proof(front, directory / "cert", path, locale)
                     _prove(browser, address, path, locale)
 
 
