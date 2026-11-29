@@ -43,6 +43,10 @@ _CALLBACK = "/requester/self-serve/callback"
 _PROVIDER = "https://github.com/login/oauth/authorize?"
 _PREFILL = "/requester/self-serve/prefill"
 _ACCEPT = "/requester/self-serve/accept"
+# The Next relay has a 15 s upstream deadline. The synthetic CONNECT tunnel
+# and observer must let that bounded HTTP result reach the test first.
+_FIXTURE_TUNNEL_IDLE_SECONDS = 20
+_ACCEPT_RESPONSE_TIMEOUT_MS = 20_000
 
 
 _FRONT = r"""
@@ -221,7 +225,7 @@ def _proxy(front):
                 self.end_headers()
                 peers = self.connection, app
                 try:
-                    while readable := select(peers, (), (), 12)[0]:
+                    while readable := select(peers, (), (), _FIXTURE_TUNNEL_IDLE_SECONDS)[0]:
                         for source in readable:
                             data = source.recv(65536)
                             if not data:
@@ -365,9 +369,16 @@ def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_co
             return None
 
         label = "Solicitar evaluación" if locale == "es-MX" else "Request assessment"
-        with page.expect_response(_ORIGIN + _ACCEPT) as submitted:
-            page.get_by_role("button", name=label, exact=True).click()
-        assert submitted.value.status == 200, "ordinary_request_refused"
+        def is_accept(request):
+            return request.url == _ORIGIN + _ACCEPT and request.method == "POST"
+
+        # Verify an actual browser POST separately from its bounded relay result.
+        # A stalled click must not be misreported as a slow backend response.
+        with page.expect_response(lambda result: is_accept(result.request),
+                                  timeout=_ACCEPT_RESPONSE_TIMEOUT_MS) as submitted:
+            with page.expect_request(is_accept, timeout=6000):
+                page.get_by_role("button", name=label, exact=True).click()
+        assert submitted.value.status == 200, f"ordinary_request_refused:{submitted.value.status}"
         run_id = submitted.value.json()["run_id"]
         assert is_canonical_run_id(run_id)
         receipt_text = page.get_by_role("status").locator("code")
