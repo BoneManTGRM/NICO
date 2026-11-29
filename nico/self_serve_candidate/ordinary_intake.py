@@ -7,6 +7,7 @@ from starlette.responses import JSONResponse
 
 from .github_requester_standing import Standing
 from .intake_binding import IntakeBinding, bind_verified_intake, normalized_requester_name
+from .issuer_policy import pinned_request_scope
 from .pending_intake import PendingIntake
 from .run_identity import is_requester_run_id
 
@@ -49,6 +50,19 @@ class VerifiedOrdinaryRequest:
         return fields
 
 
+class RequesterContinuation:
+    """Recheck requester authority after the ordinary dispatcher acquires its run lock."""
+
+    def __init__(self, controller, can_continue):
+        self._controller = controller
+        self._service = controller._service
+        self._can_continue = can_continue
+
+    def continue_run(self, run_id, payload, *, browser_projection):
+        if self._can_continue(run_id):
+            return self._controller.continue_run(run_id, payload, browser_projection=browser_projection)
+
+
 def accept_ordinary_request(request: Request, *, run_id: str, authority: Standing,
                             source_commit: str, intake: PendingIntake) -> str:
     from nico import comprehensive_api_routes as ordinary
@@ -62,7 +76,8 @@ def accept_ordinary_request(request: Request, *, run_id: str, authority: Standin
     )
     repository = intake.repository.removeprefix("https://github.com/").rstrip("/")
     pilot_scope = getattr(request.app.state, "requester_pilot_scope", None)
-    if pilot_scope is not None and not pilot_scope.allows_pilot_request(authority.actor_id, authority, source_commit):
+    scope = pinned_request_scope(request.app)
+    if scope is not None and not scope.allows_pinned_request(authority.actor_id, authority, source_commit):
         raise OrdinaryIntakeDenied("requester_authority_required")
     verified = VerifiedOrdinaryRequest(binding, authority, source_commit, repository, intake.locale,
                                        pilot=pilot_scope is not None)
@@ -118,6 +133,13 @@ def accept_ordinary_request(request: Request, *, run_id: str, authority: Standin
     if result.get("terminal") is not True:
         # Resume the admitted run using the ordinary dispatcher. Its per-run
         # exclusions include the cross-worker advisory lock in PostgreSQL.
+        if scope is not None:
+            def still_authorized(candidate):
+                return candidate == run_id and scope.allows_pinned_request(authority.actor_id, authority, source_commit)
+
+            if not still_authorized(run_id):
+                raise OrdinaryIntakeDenied("requester_authority_required")
+            controller = RequesterContinuation(controller, still_authorized)
         dispatch = ordinary.dispatch_browser_continuation(controller, run_id=run_id, payload={})
         if dispatch.get("run_id") != run_id or dispatch.get("status") not in ("dispatched", "already_active"):
             raise RuntimeError("requester_dispatch_unconfirmed")

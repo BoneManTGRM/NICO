@@ -56,7 +56,7 @@ class OrdinaryRequesterHandoff:
     The existing ordinary reservation owns the durable actor/target/run binding.
     """
     def __init__(self, *, resolve_target, accept, clock, key: bytes, store: SqlRequesterPrefill, reports=None,
-                 pilot_scope=None):
+                 pilot_scope=None, pinned_scope=None):
         if type(key) is not bytes or len(key) < 32:
             raise ValueError("invalid requester handoff key")
         self._key = hmac.digest(key, b"nico private requester pilot v1", "sha256") if pilot_scope else key
@@ -65,7 +65,8 @@ class OrdinaryRequesterHandoff:
         self._accept = accept
         self._clock = clock
         self.reports = reports
-        self._pilot_scope = pilot_scope
+        self._pilot = pilot_scope is not None
+        self._pinned_scope = pilot_scope or pinned_scope
         self._credentials = {}
         self._guard = Lock()
 
@@ -91,7 +92,7 @@ class OrdinaryRequesterHandoff:
 
     def _issue(self, session, record, destination, *, response=None):
         self.prune_expired()
-        if self._pilot_scope is not None:
+        if self._pilot:
             record = dict(record, pilot=True)
         handle = token_urlsafe(32)
         key = _session_key(handle)
@@ -108,9 +109,9 @@ class OrdinaryRequesterHandoff:
 
     def _authorized_target(self, session, intake):
         target = self._resolve(session, intake)
-        if self._pilot_scope is not None and (
+        if self._pinned_scope is not None and (
             target is None or target.standing.actor_id != session.actor_id
-            or not self._pilot_scope.allows_pilot_request(session.actor_id, target.standing, target.commit)
+            or not self._pinned_scope.allows_pinned_request(session.actor_id, target.standing, target.commit)
         ):
             return None
         return target
@@ -144,9 +145,9 @@ class OrdinaryRequesterHandoff:
         if shared is None:
             return None
         actor, record = shared
-        if record.get("pilot", False) is not (self._pilot_scope is not None):
+        if record.get("pilot", False) is not self._pilot:
             return None
-        if self._pilot_scope is None:
+        if self._pinned_scope is None:
             return shared
         if "intake" in record:
             target = record["target"]
@@ -161,7 +162,7 @@ class OrdinaryRequesterHandoff:
             except DownloadUnavailable:
                 return None
             scope, commit = run.scope, run.commit
-        return shared if self._pilot_scope.allows_pilot_request(actor, scope, commit) else None
+        return shared if self._pinned_scope.allows_pinned_request(actor, scope, commit) else None
 
     def restore(self, request, terms_revision):
         key = _key(request)

@@ -13,6 +13,8 @@ from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
 
 from .download_binding import DownloadUnavailable, Edition, Principal, private_download
 from .github_standing_client import check_requester
+from .issuer_policy import pinned_request_scope
+from .ordinary_intake import RequesterContinuation
 from .prefill_http import _PRIVATE, _error, _read_form
 from .provider_download import VerifiedSession
 from .report_store import RequesterReportStore
@@ -27,29 +29,12 @@ class _PdfForm(_RunForm):
     locale: Literal["en", "es-MX"]
 
 
-class _NonterminalContinuation:
-    """Recheck the durable run after the ordinary dispatcher acquires its per-run lock."""
-    def __init__(self, controller, store, run, pilot_scope):
-        self.controller, self.store, self.run = controller, store, run
-        self._service = controller._service
-        self._pilot_scope = pilot_scope
-
-    def continue_run(self, run_id, payload, *, browser_projection):
-        current = self.store.bound_run(run_id, self.run.principal)
-        if current != self.run or current.terminal or current.status not in ("ready", "running"):
-            return
-        if self._pilot_scope is not None and not self._pilot_scope.allows_pilot_request(
-                current.actor_id, current.scope, current.commit):
-            return
-        return self.controller.continue_run(run_id, payload, browser_projection=browser_projection)
-
-
 class RequesterReports:
-    def __init__(self, store, *, client_factory, delivery_ready=True, pilot_scope=None):
+    def __init__(self, store, *, client_factory, delivery_ready=True, pilot_scope=None, pinned_scope=None):
         self.store = store
         self._client = client_factory
         self.delivery_ready = delivery_ready
-        self._pilot_scope = pilot_scope
+        self._pinned_scope = pilot_scope or pinned_scope
 
     def _authorized(self, run_id, session):
         if type(session) is not VerifiedSession:
@@ -60,13 +45,20 @@ class RequesterReports:
             current = check_requester(client, user_token=session.token, actor_id=session.actor_id,
                                       app_id=run.scope.app_id, installation_id=run.scope.installation_id,
                                       repository_id=run.scope.repository_id)
-        if current is None or (self._pilot_scope is not None and not self._pilot_scope.allows_pilot_request(
+        if current is None or (self._pinned_scope is not None and not self._pinned_scope.allows_pinned_request(
                 session.actor_id, current, run.commit)):
             raise DownloadUnavailable()
         return run
 
     def authorized_resume(self, request, run_id, session):
         self._authorized(run_id, session)
+
+    def _can_continue(self, expected, run_id):
+        current = self.store.bound_run(run_id, expected.principal)
+        if current != expected or current.terminal or current.status not in ("ready", "running"):
+            return False
+        return self._pinned_scope is None or self._pinned_scope.allows_pinned_request(
+            current.actor_id, current.scope, current.commit)
 
     def _progress(self, request, run):
         controller = ordinary_routes._controller(request)
@@ -88,7 +80,7 @@ class RequesterReports:
             status = "completed" if run.status == "review_required" else "blocked" if run.status == "blocked" else "failed"
         elif run.status in ("ready", "running"):
             status = "queued" if run.status == "ready" else "running"
-            guarded = _NonterminalContinuation(controller, self.store, run, self._pilot_scope)
+            guarded = RequesterContinuation(controller, partial(self._can_continue, run))
             ordinary_routes.dispatch_browser_continuation(guarded, run_id=run.run_id, payload={})
         else:
             status = "blocked"
@@ -111,7 +103,7 @@ class RequesterReports:
             response = self._progress(request, run)
         else:
             raise DownloadUnavailable()
-        if self._pilot_scope is not None and not self._pilot_scope.allows_pilot_request(
+        if self._pinned_scope is not None and not self._pinned_scope.allows_pinned_request(
                 run.actor_id, run.scope, run.commit):
             raise DownloadUnavailable()
         if check_session:
@@ -174,4 +166,4 @@ def configured_reports(app, connect, *, pilot_scope=None):
     else:
         delivery_ready = True
     return RequesterReports(store, client_factory=partial(httpx.Client, trust_env=False),
-                            delivery_ready=delivery_ready, pilot_scope=pilot_scope)
+                            delivery_ready=delivery_ready, pilot_scope=pilot_scope, pinned_scope=pinned_request_scope(app))

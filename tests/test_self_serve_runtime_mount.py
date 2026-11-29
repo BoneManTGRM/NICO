@@ -131,7 +131,7 @@ class RuntimeMount(unittest.TestCase):
         self.assertEqual(self.routes(), paths)
         self.assertEqual(TestClient(self.app, base_url=ORIGIN).get(PREFIX + "/prefill").status_code, 204)
 
-    def _commission_reports(self, *, prepared):
+    def _commission_reports(self, *, prepared, extra_config=None):
         from nico.comprehensive_run_store import ComprehensiveRunStore
         from nico.self_serve_candidate.bilingual_seal import SQLITE_SCHEMA as EDITIONS_SCHEMA
         from nico.self_serve_candidate.report_store import GRANT_SCHEMA
@@ -143,10 +143,37 @@ class RuntimeMount(unittest.TestCase):
                 connection.execute(EDITIONS_SCHEMA)
         ComprehensiveRunStore(lambda: sqlite3.connect(self.path), dialect="sqlite").ensure_schema()
         self.assertTrue(self.install({**CONFIG, "NICO_REQUESTER_HANDOFF_ENABLED": "1",
-                                      "NICO_REQUESTER_GITHUB_APP_ID": "56"}))
+                                      "NICO_REQUESTER_GITHUB_APP_ID": "56", **(extra_config or {})}))
         self.assertTrue(self.app.state.requester_handoff_enabled)
         self.assertTrue(self.app.state.requester_progress_enabled)
         self.assertEqual(self.app.state.requester_reports_enabled, prepared)
+
+    def test_ordinary_pinned_mode_requires_an_exact_policy_before_mounting(self):
+        from nico.self_serve_candidate.issuer_policy import IssuerPolicy
+
+        policy_file = Path(self.path).with_suffix(".json")
+        mode = {"NICO_REQUESTER_REQUIRE_PINNED_ADMISSION": "1", "NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED": "1",
+                "NICO_REQUESTER_ISSUER_POLICY_FILE": str(policy_file)}
+        config = {**CONFIG, **mode, "NICO_REQUESTER_HANDOFF_ENABLED": "1", "NICO_REQUESTER_GITHUB_APP_ID": "56"}
+        scope = IssuerPolicy(policy="ordinary-zero-review-en-es-MX-v1", recipient_actor_id=12, app_id=56,
+                             installation_id=34, repository_id=78, commit_sha="a" * 40)
+        self.assertFalse(self.install(config))
+        policy_file.write_text("invalid")
+        self.assertFalse(self.install(config))
+        standing = scope.model_copy(update={"policy": "ordinary-zero-review-en-es-MX-v2", "commit_sha": None,
+                                            "commit_source": "accepted_request"})
+        policy_file.write_text(standing.model_dump_json())
+        self.assertFalse(self.install(config))
+        policy_file.write_text(scope.model_dump_json())
+        for invalid in ({"NICO_REQUESTER_GITHUB_APP_ID": "57"}, {"NICO_REQUESTER_HANDOFF_ENABLED": "0"},
+                        {"NICO_REQUESTER_REQUIRE_PINNED_ADMISSION": "yes"}):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(self.install({**config, **invalid}))
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(self.routes(), set())
+        self._commission_reports(prepared=True, extra_config=mode)
+        self.assertEqual(self.app.state.requester_pinned_scope, scope)
+        self.assertIsNone(self.app.state.requester_pilot_scope)
 
     def test_missing_report_tables_preserve_intake_and_fail_private_reads_closed(self):
         self._commission_reports(prepared=False)

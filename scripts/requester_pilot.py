@@ -145,7 +145,7 @@ class InertPilotController(ComprehensiveApiController):
         run = self._reports.bound_run(run_id, Principal("https://github.com", str(policy.recipient_actor_id)))
         record = self._service.load_read_only(run_id)
         if (run.integrity != record["integrity_sha256"] or run.revision != record["revision"]
-                or not policy.allows_pilot_request(run.actor_id, run.scope, run.commit)):
+                or not policy.allows_pinned_request(run.actor_id, run.scope, run.commit)):
             raise ValueError("requester_pilot_binding_changed")
         if run.terminal:
             return
@@ -159,7 +159,7 @@ class InertPilotController(ComprehensiveApiController):
                 package = _fixture_package(record["identity"], record["created_at"])
                 result.update(report_package=package, assessment=package["json"]["assessment"])
             updated = apply_comprehensive_stage_result(record, stage_id=stage, result=result)
-            if not policy.allows_pilot_request(run.actor_id, run.scope, run.commit):
+            if not policy.allows_pinned_request(run.actor_id, run.scope, run.commit):
                 raise ValueError("requester_pilot_binding_changed")
             record = self._service._store.save(updated, expected_revision=record["revision"])
 
