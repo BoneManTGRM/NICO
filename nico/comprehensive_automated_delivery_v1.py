@@ -14,6 +14,7 @@ from typing import Any
 from nico.comprehensive_authorized_report_v1 import (
     AUTOMATED_AUTHORIZATION_REASON,
     AUTOMATED_AUTHORIZER_ROLE,
+    REQUESTER_AUTHORIZATION_REASON,
     authorized_text,
     build_authorized_report_pdf,
 )
@@ -60,6 +61,7 @@ def _prepare_automated_delivery_pdf(
     *,
     expected_artifact_identity: Mapping[str, Any],
     authorized_at: str | None = None,
+    native_requester: bool = False,
 ) -> _PreparedAutomatedPdf:
     """Prepare exact authorized bytes only after the caller's review/eligibility gates.
 
@@ -111,10 +113,10 @@ def _prepare_automated_delivery_pdf(
         "status": "authorized",
         "human_reviewed": False,
         "security_certification": False,
-        "authorizer_identity": "SARA",
+        "authorizer_identity": "NICO" if native_requester else "SARA",
         "authorizer_role": AUTOMATED_AUTHORIZER_ROLE,
         "authorized_at": timestamp,
-        "authorization_reason": AUTOMATED_AUTHORIZATION_REASON,
+        "authorization_reason": REQUESTER_AUTHORIZATION_REASON if native_requester else AUTOMATED_AUTHORIZATION_REASON,
         "source_report_artifact_digest": exact_identity["report_artifact_digest"],
         "source_pdf_sha256": source_pdf_sha,
         "run_id": str(identity.get("run_id") or ""),
