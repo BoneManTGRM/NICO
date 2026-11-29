@@ -166,22 +166,49 @@ export function checkedProgress(data: RequesterProgress, expectedRun: string): R
 async function readBound(request: typeof fetch, endpoint: string, body: {run_id: string; locale?: RequesterLocale},
                          signal?: AbortSignal): Promise<Response> {
   if (!runId.test(body.run_id)) throw new Error("invalid_requester_run");
-  const response = await request(path + endpoint, {
+  return request(path + endpoint, {
     method: "POST", credentials: "same-origin", redirect: "error", cache: "no-store", signal,
     headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
   });
+}
+
+function checkRead(response: Response) {
   if (response.status === 401) throw new RequesterAuthenticationRequired();
   if (!response.ok) throw new Error("requester_read_unavailable");
-  return response;
+}
+
+function waitForProgressRetry(delay: number, signal?: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    function cancel() {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", cancel);
+      resolve();
+    }, delay);
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener("abort", cancel, {once: true});
+  });
 }
 
 export async function readRequesterProgress(request: typeof fetch, id: string, signal?: AbortSignal) {
-  const response = await readBound(request, "/progress", {run_id: id}, signal);
+  let response = await readBound(request, "/progress", {run_id: id}, signal);
+  // A worker can move the bound revision between authorized reads. Only poll
+  // this run again; the panel aborts both the wait and fetch when it is hidden.
+  for (const delay of [500, 1000]) {
+    if (response.status !== 503) break;
+    await response.body?.cancel();
+    await waitForProgressRetry(delay, signal);
+    response = await readBound(request, "/progress", {run_id: id}, signal);
+  }
+  checkRead(response);
   return checkedProgress(await response.json(), id);
 }
 
 export async function readRequesterPdf(request: typeof fetch, id: string, locale: RequesterLocale, signal?: AbortSignal) {
   const response = await readBound(request, "/download", {run_id: id, locale}, signal);
+  checkRead(response);
   const filename = `nico-${id}-${locale}.pdf`;
   if (response.headers.get("Content-Type") !== "application/pdf" ||
       response.headers.get("Content-Language") !== locale ||

@@ -202,6 +202,7 @@ async function requesterTransport(request: Request): Promise<Response> {
         `<a href="/es/requester/assessment">${mode === "pilot" ? "Volver a la prueba de descarga" : "Volver a la evaluación"}</a>` +
         '</div></main></html>', {status: upstream.status < 500 ? upstream.status : 502, headers: out});
     }
+    if (step === "progress" && upstream.status === 503) return unavailable(503);
     if (upstream.status >= 400 && upstream.status <= 499) return unavailable(upstream.status);
     if (upstream.status !== 200 || step === "callback" || step === "download" ||
         upstream.headers.get("content-type")?.split(";")[0].trim() !== "application/json" ||

@@ -135,3 +135,37 @@ test("callback progress can be consumed once in its tab for the freshly restored
   save();
   assert.equal(consumeCallbackProgress(storage, "comprun_" + "b".repeat(32), "en"), undefined);
 });
+
+test("progress retries only transient 503 reads of the same run, at most twice", async () => {
+  async function scenario(statuses, permittedAttempts) {
+    let hits = 0;
+    const result = readRequesterProgress(async (url, init) => {
+      assert.equal(url, "/requester/self-serve/progress");
+      assert.deepEqual(JSON.parse(init.body), {run_id: run});
+      return Response.json(report, {status: statuses[hits++]});
+    }, run);
+    if (statuses[permittedAttempts - 1] === 200) assert.deepEqual(await result, report);
+    else await assert.rejects(result);
+    assert.equal(hits, permittedAttempts);
+  }
+  await Promise.all([
+    scenario([503, 503, 200], 3), scenario([503, 503, 503, 200], 3),
+    ...[401, 403, 404, 500, 502].map(status => scenario([status, 200], 1)),
+  ]);
+});
+
+test("hiding the page cancels a pending progress retry and a download 503 is single-attempt", async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const transient = async () => {
+    calls++;
+    return new Response(null, {status: 503});
+  };
+  const reading = readRequesterProgress(transient, run, controller.signal);
+  await new Promise(resolve => setImmediate(resolve));
+  controller.abort();
+  await assert.rejects(reading, {name: "AbortError"});
+  assert.equal(calls, 1);
+  await assert.rejects(readRequesterPdf(transient, run, "en"), /requester_read_unavailable/);
+  assert.equal(calls, 2);
+});

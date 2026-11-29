@@ -191,6 +191,11 @@ globalThis.fetch=async (url,options)=>{hits.push([String(url),options]); return 
   assert.match(spanishPanel, /Revisión humana: No/);
 
   const pilotUpstream = "https://backend.example.test/internal/requester-pilot/self-serve/";
+  response = Response.json({reason: "private revision"}, {status: 503});
+  r = await privatePost("progress", {run_id: run});
+  assert.equal(r.status, 503);
+  assert.doesNotMatch(await r.text(), /private revision/);
+  assert.equal((await privatePost("download", edition)).status, 502);
   response = Response.json({reason: "denied"}, {status: 403});
   r = await GET(new Request(root + "callback?code=fixture&state=fixture"));
   assert.equal(r.status, 403);
@@ -212,6 +217,14 @@ globalThis.fetch=async (url,options)=>{hits.push([String(url),options]); return 
     assert.equal((await GET(new Request(root + "callback"))).status, 503);
   }
   assert.equal(hits.length, beforeInvalid);
+  const configPath = require.resolve("../next.config.js");
+  for (const [serving, built, prefix] of [["1", "1", "/requester/pilot-assets"], ["0", "0", ""], ["typo", "invalid", ""]]) {
+    process.env.NICO_REQUESTER_PILOT_ONLY = serving;
+    delete require.cache[configPath];
+    const config = require(configPath);
+    assert.equal(config.env.NICO_REQUESTER_PILOT_BUILD, built);
+    assert.equal(config.assetPrefix, prefix);
+  }
   delete process.env.NICO_REQUESTER_PILOT_ONLY;
   delete process.env.NICO_REQUESTER_PILOT_BUILD;
   delete process.env.NICO_REQUESTER_HANDOFF_ENABLED;
