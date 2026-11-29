@@ -26,7 +26,7 @@ from scripts.comprehensive_production_run_handoff_v1 import (
     load_source_proof, require_canonical_json_digest, require_matching_canonical_truth_digest,
 )
 from scripts.github_actions_nico_proof_auth_v1 import AuthenticatedBrowser, acquire_production_proof_session
-from scripts.nico_production_ci_fixture import fixture_identity
+from scripts.nico_production_ci_fixture import fixture_identity, pinned_snapshot_receipt
 from scripts.production_proof_repository_scope_v1 import proof_repository_scope
 
 VERSION = "nico.comprehensive_fresh_browser_matrix.v1"
@@ -100,7 +100,7 @@ def read_status(page, run_id: str, *, allow_visibility_pending: bool = False):
 
 
 def wait_for_immutable_capture(page, run_id: str, commit: str) -> dict:
-    """Wait for this accepted intake to become visible; never submit another one."""
+    """Wait for the native snapshot to attach to this accepted intake."""
     deadline = time.monotonic() + 180
     counts = {"visibility_read_attempts": 0, "visibility_404_reads": 0,
               "visibility_reserved_reads": 0}
@@ -118,11 +118,9 @@ def wait_for_immutable_capture(page, run_id: str, commit: str) -> dict:
                 )
                 counts["visibility_reserved_reads"] += 1
             else:
-                assert captured.get("run_id") == run_id, "Wrong visible run identity"
-                if captured.get("commit_sha"):
-                    assert captured["commit_sha"] == commit, "Assessed source changed from fixed producer commit"
-                    return counts
-                assert not captured.get("terminal"), "Source acquisition failed before immutable capture"
+                receipt = pinned_snapshot_receipt(captured, run_id, commit)
+                if receipt is not None:
+                    return {**counts, "immutable_snapshot_receipt": receipt}
         page.wait_for_timeout(500)
     raise AssertionError("Immutable source capture was not retained within 180 seconds")
 
@@ -207,6 +205,9 @@ def run_cell(playwright, session: str, cell: tuple, args, fixture: tuple[str, st
         evidence["stages_exercised"].append("assessment execution through terminal UI")
         status = read_status(page, run_id)
         payload = status.json()
+        assert pinned_snapshot_receipt(payload, run_id, commit) == evidence["immutable_snapshot_receipt"], (
+            "Native source snapshot changed after the same-run reload"
+        )
         report = page.request.get(f"{ORIGIN}/api/nico/assessment/comprehensive-run/{run_id}/report/json", timeout=120_000)
         assert report.ok, f"Canonical JSON returned HTTP {report.status}"
         canonical = report.json()

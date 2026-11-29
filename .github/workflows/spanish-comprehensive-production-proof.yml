@@ -428,6 +428,7 @@ jobs:
           from pathlib import Path
 
           from scripts.comprehensive_production_run_handoff_v1 import SOURCE_SCHEMA, SPANISH_PENDING_DRAFT, load_source_proof
+          from scripts.nico_production_ci_fixture import FIXTURE_TREE_SHA, fixture_identity
 
           matrix = json.loads(Path("audit-results/fresh-browser-matrix/matrix.json").read_text())
           assert matrix["status"] == "passed"
@@ -643,6 +644,16 @@ jobs:
           assert exclusion["approval_status"] == "pending_human_approval"
           assert exclusion["client_delivery_allowed"] is False
           assert exclusion["delivery_status"] == "blocked"
+          fixture_url, fixture_commit, _ = fixture_identity()
+          reports = [payload, exclusion, *matrix["cells"]]
+          assert len({report["run_id"] for report in reports}) == 5
+          for report in reports:
+              receipt = report["immutable_snapshot_receipt"]
+              assert receipt["run_id"] == report["run_id"]
+              assert receipt["repository"] in (fixture_url, fixture_url.removeprefix("https://github.com/"))
+              assert receipt["commit_sha"] == report["assessed_commit_sha"] == fixture_commit
+              assert receipt["tree_sha"] == FIXTURE_TREE_SHA
+              assert receipt["snapshot_id"] and receipt["captured_at"]
           PY
 
       - name: Publish successful Spanish proof status

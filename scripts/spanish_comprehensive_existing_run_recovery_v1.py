@@ -619,6 +619,7 @@ def run_recovery(browser: Any, args: argparse.Namespace) -> dict[str, Any]:
             frontend_origin=origin,
             run_id=run_id,
             expected_commit_sha=snapshot_commit_sha,
+            fixture=fixture,
         )
         assert len(guarded_requests) == guarded_before_artifacts, guarded_requests
         terminal_engagement = spanish._fetch_and_verify_durable_engagement(

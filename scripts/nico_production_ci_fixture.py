@@ -4,12 +4,52 @@ import argparse
 from pathlib import Path
 
 
+FIXTURE_TREE_SHA = "5694cc965cf4f1fb94a234cf4d29e23915c85a7b"
+
+
 def fixture_identity() -> tuple[str, str, str]:
     """Return the canonical URL, tested commit and sole root of the fixture."""
     repository = "https://github.com/BoneManTGRM/tgrm-sim-demo"
     revision = "397116eee5d9d837c1963cbd01297ccec5698c02"
     root = "45844ea26825512419e3133745bb7011ec44352c"
     return repository, revision, root
+
+
+def pinned_snapshot_receipt(status: dict, run_id: str, commit: str) -> dict | None:
+    """Read the completed native GitHub snapshot from the exact run's browser projection."""
+    from nico.comprehensive_run_record import ACTIVE_STAGE_STATUSES
+    from nico.repository_snapshot import repository_snapshot_id
+
+    fixture_url, fixture_commit, _ = fixture_identity()
+    assert run_id and commit == fixture_commit, "Unreviewed production fixture identity"
+    assert status.get("run_id") == run_id, "Wrong visible run identity"
+    if status.get("commit_sha"):
+        assert status["commit_sha"] == fixture_commit, "Wrong visible fixture commit"
+    record = status.get("record") or {}
+    stage_id = "immutable_repository_snapshot"
+    stage = (record.get("stage_results") or {}).get(stage_id)
+    completed = stage_id in (record.get("completed_stages") or [])
+    if stage is None or stage.get("status") in ACTIVE_STAGE_STATUSES:
+        assert not completed and not status.get("terminal"), "Immutable source snapshot was never attached"
+        return None
+
+    assert completed and stage.get("status") == "complete", "Immutable source snapshot did not complete"
+    assert stage.get("stage_id") == stage_id, "Incorrect snapshot stage"
+    assert status.get("commit_sha") == stage.get("commit_sha") == fixture_commit, "Wrong snapshot stage commit"
+    assert stage.get("run_id") == run_id, "Snapshot stage belongs to another run"
+    repository = stage.get("repository")
+    assert repository in (fixture_url, fixture_url.removeprefix("https://github.com/")), "Wrong snapshot repository"
+    assert status.get("repository") == repository, "Snapshot stage and run repository differ"
+    evidence = stage.get("evidence") or {}
+    assert evidence.get("snapshot_id") == repository_snapshot_id(run_id, repository), "Wrong native GitHub snapshot ID"
+    assert evidence.get("commit_sha") == fixture_commit, "Attached snapshot commit differs from the fixture"
+    assert evidence.get("tree_sha") == FIXTURE_TREE_SHA, "Attached snapshot tree differs from the fixture"
+    assert isinstance(evidence.get("captured_at"), str) and evidence["captured_at"], "Missing snapshot capture time"
+    return {
+        "run_id": stage["run_id"], "repository": repository,
+        "snapshot_id": evidence["snapshot_id"], "commit_sha": evidence["commit_sha"],
+        "tree_sha": evidence["tree_sha"], "captured_at": evidence["captured_at"],
+    }
 
 
 def main() -> None:
