@@ -1,10 +1,11 @@
-// Only form continuation. This boundary cannot start an assessment or deliver a report.
+// Forward only requester-specific cookies to the pinned backend.
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 const prefix = "/requester/self-serve/";
 const oauth = "__Host-nico_requester_oauth";
 const prefill = "__Host-nico_requester_prefill";
+const session = "__Host-nico_requester_session";
 const handle = /^[A-Za-z0-9_-]{43}$/;
 const maxFormBytes = 4096;
 const privateHeaders = {"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"};
@@ -67,29 +68,38 @@ async function requesterTransport(request: Request): Promise<Response> {
   if (!front || !backend || backend === front || url.origin !== front) return unavailable(503);
 
   const step = url.pathname.slice(prefix.length);
-  if (!url.pathname.startsWith(prefix) || !["sign-in", "callback", "prefill"].includes(step)) {
+  const commissioned = process.env.NICO_REQUESTER_HANDOFF_ENABLED === "1";
+  const accept = commissioned && step === "accept";
+  if (!url.pathname.startsWith(prefix) || (!accept && !["sign-in", "callback", "prefill"].includes(step))) {
     return unavailable(404);
   }
   const start = step === "sign-in";
-  if (request.method !== (start ? "POST" : "GET")) return unavailable(405);
+  const post = start || accept;
+  if (request.method !== (post ? "POST" : "GET")) return unavailable(405);
   if (step !== "callback" && url.search) return unavailable(400);
   if (url.search.length > 4096) return unavailable(400);
 
   const origin = request.headers.get("origin");
   const fetchSite = request.headers.get("sec-fetch-site");
-  if ((origin !== null && origin !== front) || (start && origin !== front) ||
-      (step === "prefill" && fetchSite !== null && fetchSite !== "same-origin")) return unavailable(403);
+  if ((origin !== null && origin !== front) || (post && origin !== front) ||
+      ((step === "prefill" || accept) && fetchSite !== null && fetchSite !== "same-origin")) return unavailable(403);
 
   const headers = new Headers({Accept: "application/json"});
   if (origin) headers.set("Origin", origin);
   if (fetchSite) headers.set("Sec-Fetch-Site", fetchSite);
-  if (!start) {
-    const cookie = filterReceipt(request.headers.get("cookie"), step === "callback" ? oauth : prefill);
-    if (cookie) headers.set("Cookie", cookie);
+  const receipt = commissioned ? session : prefill;
+  if (!start || commissioned) {
+    const raw = request.headers.get("cookie");
+    const cookie = filterReceipt(raw, step === "callback" ? oauth : receipt);
+    if (accept && !cookie) return unavailable(403);
+    if (cookie) {
+      const previous = commissioned && step === "callback" ? filterReceipt(raw, session) : null;
+      headers.set("Cookie", previous ? cookie + "; " + previous : cookie);
+    }
   }
   try {
     let body: Uint8Array<ArrayBuffer> | undefined;
-    if (start) {
+    if (post) {
       if (request.headers.get("content-type")?.split(";")[0].trim() !== "application/json") return unavailable(415);
       const form = await formBody(request);
       if (!form) return unavailable(413);
@@ -104,7 +114,7 @@ async function requesterTransport(request: Request): Promise<Response> {
     if (upstream.status === 303 && step === "callback") {
       const location = upstream.headers.get("location");
       if (!location || !destinations.has(location) || cookies.length !== 2 ||
-          cookies.filter((cookie) => checkedCookie(cookie, prefill, 120, "strict")).length !== 1 ||
+          cookies.filter((cookie) => checkedCookie(cookie, receipt, 120, "strict")).length !== 1 ||
           cookies.filter((cookie) => checkedCookie(cookie, oauth, 0, "lax")).length !== 1) return unavailable(502);
       out.set("Location", location);
       for (const cookie of cookies) out.append("Set-Cookie", cookie);

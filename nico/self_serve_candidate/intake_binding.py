@@ -49,15 +49,13 @@ def _valid(binding: IntakeBinding) -> bool:
     )
 
 
-def bind_verified_intake(run_id: str, *, authority: Standing, source_commit: str,
-                         full_name: str, permission_attested: bool,
-                         terms_revision: str) -> IntakeBinding:
-    """Bind a reservation to exact intent after independently verifying authority.
+def normalized_requester_name(value: str) -> str:
+    return " ".join(normalize("NFC", value).split())
 
-    The caller supplies fresh verified commissioning authority, the resolved
-    commit, and the version of the attestation shown; never hydrate those from
-    the submitted form. This does not start an assessment or grant delivery.
-    """
+
+def verified_request_digest(*, authority: Standing, source_commit: str, full_name: str,
+                            permission_attested: bool, terms_revision: str) -> str:
+    """Canonical intent for reservation and subsequent requester-bound retries."""
     if (
         type(authority) is not Standing
         or any(type(value) is not int or value <= 0 for value in (
@@ -71,7 +69,7 @@ def bind_verified_intake(run_id: str, *, authority: Standing, source_commit: str
         or any(category(char) in {"Cc", "Cs"} for char in full_name)
     ):
         raise ValueError("invalid self-serve intake")
-    name = " ".join(normalize("NFC", full_name).split())
+    name = normalized_requester_name(full_name)
     if not name:
         raise ValueError("invalid self-serve intake")
     encoded = json.dumps(
@@ -80,9 +78,25 @@ def bind_verified_intake(run_id: str, *, authority: Standing, source_commit: str
          name, True, terms_revision],
         ensure_ascii=False, separators=(",", ":"),
     ).encode("utf-8")
+    return "sha256:" + sha256(encoded).hexdigest()
+
+
+def bind_verified_intake(run_id: str, *, authority: Standing, source_commit: str,
+                         full_name: str, permission_attested: bool,
+                         terms_revision: str) -> IntakeBinding:
+    """Bind a reservation to exact intent after independently verifying authority.
+
+    The caller supplies fresh verified commissioning authority, the resolved
+    commit, and the version of the attestation shown; never hydrate those from
+    the submitted form. This does not start an assessment or grant delivery.
+    """
+    digest = verified_request_digest(
+        authority=authority, source_commit=source_commit, full_name=full_name,
+        permission_attested=permission_attested, terms_revision=terms_revision,
+    )
     binding = IntakeBinding(
         run_id, Principal("https://github.com", str(authority.actor_id)),
-        authority.repository_id, "sha256:" + sha256(encoded).hexdigest(),
+        authority.repository_id, digest,
     )
     if not _valid(binding):
         raise ValueError("invalid self-serve intake")

@@ -1095,6 +1095,11 @@ def _reserve_prepared_public_intake(
     request: Request,
     payload: Mapping[str, Any],
 ) -> Mapping[str, Any]:
+    from nico.self_serve_candidate.ordinary_intake import VerifiedOrdinaryRequest
+
+    verified = getattr(request, "scope", {}).get("nico.verified_ordinary_request")
+    if isinstance(verified, VerifiedOrdinaryRequest):
+        payload = verified.reservation_payload(payload)
     controller = _controller(request)
     service = getattr(controller, "_service", None)
     request_hash = _public_intake_request_sha256(payload)
@@ -1344,6 +1349,10 @@ def register_comprehensive_api_routes(
             )
         return app
 
+    from nico.self_serve_candidate.ordinary_intake import ProtectRequesterRuns
+
+    app.add_middleware(ProtectRequesterRuns)
+
     @app.post("/assessment/comprehensive-intake")
     async def start_comprehensive_intake(request: Request) -> dict[str, Any]:
         try:
@@ -1358,6 +1367,14 @@ def register_comprehensive_api_routes(
     async def start_comprehensive(request: Request) -> dict[str, Any]:
         try:
             payload = await request.json()
+            from nico.self_serve_candidate.run_identity import is_requester_run_id
+
+            run_id = str(payload.get("run_id") or "").strip() if isinstance(payload, dict) else ""
+            if is_requester_run_id(run_id):
+                service = _service(_controller(request))
+                row = await run_in_threadpool(service.load_public_intake, run_id)
+                if row and "requester_binding" in row["payload"]:
+                    raise HTTPException(status_code=404, detail="not_found")
             return _with_runtime_truth(
                 request,
                 _controller(request).start(payload),

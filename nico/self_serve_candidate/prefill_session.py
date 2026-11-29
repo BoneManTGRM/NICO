@@ -11,6 +11,7 @@ from .pending_intake import PendingIntake
 from .prefill_http import PrefillDependencies, requester_prefill_router
 from .prefill_store import SqlRequesterPrefill
 from .provider_download import VerifiedSession
+from .requester_handoff import OrdinaryRequesterHandoff
 
 
 @dataclass(frozen=True)
@@ -41,9 +42,10 @@ def _valid(binding: object) -> bool:
 
 def compose_requester_prefill(
     deps: PrefillDependencies, *, sessions: RequesterBrowserSessions, store: SqlRequesterPrefill,
+    handoff: OrdinaryRequesterHandoff | None = None,
 ) -> APIRouter:
     """Compose the routes without enabling them on an app or starting any assessment."""
-    def handoff(resumed: ResumedIntake) -> Response:
+    def stage_prefill(resumed: ResumedIntake) -> Response:
         response = RedirectResponse(resumed.intake.assessment_path, status_code=303)
         binding = sessions.issue(resumed.session, response)
         if (not _valid(binding) or binding.actor_id != resumed.session.actor_id
@@ -63,4 +65,6 @@ def compose_requester_prefill(
             return None
         return store.consume(actor_id=binding.actor_id, trusted_session=binding.handle)
 
-    return requester_prefill_router(replace(deps, handoff=handoff, consume_prefill=consume))
+    return requester_prefill_router(
+        replace(deps, handoff=stage_prefill, consume_prefill=consume), ordinary=handoff,
+    )

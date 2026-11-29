@@ -14,6 +14,7 @@ from .oauth_callback import (
 from .oauth_state import GithubAppFlow, Pending
 from .pending_intake import PendingIntake
 from .provider_download import VerifiedSession
+from .requester_handoff import OrdinaryRequesterHandoff
 
 _PRIVATE = {"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"}
 _RECEIPT_COOKIE_NAME = "__Host-nico_requester_oauth"
@@ -28,6 +29,13 @@ class IntakeForm(BaseModel):
     permission_attested: bool
     terms_shown: Annotated[str, Field(min_length=1, max_length=64)]
     locale: Literal["en", "es-MX"] = "en"
+
+
+class AcceptForm(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    handoff_id: Annotated[str, Field(min_length=43, max_length=43, pattern=r"^[A-Za-z0-9_-]+$")]
+    terms_shown: Annotated[str, Field(min_length=1, max_length=64)]
+    locale: Literal["en", "es-MX"]
 
 
 @dataclass(frozen=True)
@@ -61,7 +69,23 @@ def _binding_values(request):
     return matches
 
 
-def requester_prefill_router(deps: PrefillDependencies) -> APIRouter:
+async def _read_form(request, model):
+    if request.headers.get("content-type", "").split(";", 1)[0].strip() != "application/json":
+        return _error(415, "json_required")
+    data = bytearray()
+    async for piece in request.stream():
+        if len(piece) > _LIMIT - len(data):
+            return _error(413, "intake_too_large")
+        data.extend(piece)
+    try:
+        return model.model_validate_json(bytes(data))
+    except ValidationError:
+        return _error(400, "invalid_intake")
+
+
+def requester_prefill_router(
+    deps: PrefillDependencies, *, ordinary: OrdinaryRequesterHandoff | None = None,
+) -> APIRouter:
     origin = urlsplit(deps.browser_origin)
     if (origin.scheme != "https" or not origin.hostname or origin.username is not None
             or origin.password is not None or origin.path or origin.fragment or origin.query
@@ -77,17 +101,9 @@ def requester_prefill_router(deps: PrefillDependencies) -> APIRouter:
             return _error(403, "origin_not_allowed")
         if deps.accept_new_intake is not None and not deps.accept_new_intake():
             return _error(503, "requester_retention_unavailable")
-        if request.headers.get("content-type", "").split(";", 1)[0].strip() != "application/json":
-            return _error(415, "json_required")
-        data = bytearray()
-        async for piece in request.stream():
-            if len(piece) > _LIMIT - len(data):
-                return _error(413, "intake_too_large")
-            data.extend(piece)
-        try:
-            form = IntakeForm.model_validate_json(bytes(data))
-        except ValidationError:
-            return _error(400, "invalid_intake")
+        form = await _read_form(request, IntakeForm)
+        if isinstance(form, Response):
+            return form
         terms = await run_in_threadpool(deps.terms_revision)
         if form.terms_shown != terms:
             return _error(409, "terms_changed")
@@ -98,6 +114,11 @@ def requester_prefill_router(deps: PrefillDependencies) -> APIRouter:
             start = await run_in_threadpool(begin_authorization, deps.flow, client_id=deps.client_id, intake=draft)
         except ValueError:
             return _error(400, "invalid_intake")
+        if ordinary is not None:
+            try:
+                await run_in_threadpool(ordinary.rotate, request)
+            except Exception:
+                return _error(503, "handoff_unavailable")
         return JSONResponse({"authorization_url": start.location}, status_code=200,
                             headers={**_PRIVATE, "Set-Cookie": start.cookie})
 
@@ -113,7 +134,14 @@ def requester_prefill_router(deps: PrefillDependencies) -> APIRouter:
         if result is None:
             # An invalid or old tab must not clear the current tab's binding.
             return _error(403, "sign_in_unavailable")
-        response = deps.handoff(result)
+        if ordinary is None:
+            response = deps.handoff(result)
+        else:
+            try:
+                ordinary.rotate(request)
+                response = ordinary.issue(result)
+            except Exception:
+                response = _error(503, "handoff_unavailable")
         for name, value in _PRIVATE.items():
             response.headers[name] = value
         response.headers.append("Set-Cookie", clear_binding_cookie())
@@ -130,6 +158,14 @@ def requester_prefill_router(deps: PrefillDependencies) -> APIRouter:
             return _error(403, "origin_not_allowed")
         if request.url.query:
             return _error(400, "invalid_prefill")
+        if ordinary is not None:
+            try:
+                payload = ordinary.restore(request, deps.terms_revision)
+            except Exception:
+                return _error(503, "handoff_unavailable")
+            if payload is None:
+                return Response(status_code=204, headers=_PRIVATE)
+            return JSONResponse(payload, headers=_PRIVATE)
         draft = deps.consume_prefill(request)
         if draft is None:
             return Response(status_code=204, headers=_PRIVATE)
@@ -146,5 +182,25 @@ def requester_prefill_router(deps: PrefillDependencies) -> APIRouter:
             "terms_shown": draft.terms_shown,
             "locale": draft.locale,
         }, headers=_PRIVATE)
+
+    if ordinary is not None:
+        @router.post("/accept", include_in_schema=False)
+        async def accept(request: Request):
+            if request.headers.getlist("origin") != [deps.browser_origin]:
+                return _error(403, "origin_not_allowed")
+            if request.url.query:
+                return _error(400, "invalid_intake")
+            if deps.accept_new_intake is not None and not deps.accept_new_intake():
+                return _error(503, "requester_retention_unavailable")
+            form = await _read_form(request, AcceptForm)
+            if isinstance(form, Response):
+                return form
+            try:
+                run_id = await run_in_threadpool(ordinary.submit, request, form, deps.terms_revision)
+            except PermissionError:
+                return _error(403, "requester_authority_required")
+            except Exception:
+                return _error(503, "ordinary_intake_unavailable")
+            return JSONResponse({"run_id": run_id}, headers=_PRIVATE)
 
     return router

@@ -4,6 +4,7 @@ from http import HTTPStatus
 from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from secrets import token_bytes
 from select import select
 import json
 import os
@@ -23,14 +24,22 @@ from playwright.sync_api import expect, sync_playwright
 import uvicorn
 
 from nico.self_serve_candidate import runtime_mount
+from nico.self_serve_candidate.github_requester_standing import Standing
+from nico.self_serve_candidate.github_target import VerifiedTarget
 from nico.self_serve_candidate.oauth_state_store import SQLITE_SCHEMA as STATE_SCHEMA
 from nico.self_serve_candidate.prefill_store import SQLITE_SCHEMA as PREFILL_SCHEMA
 from nico.self_serve_candidate.provider_download import VerifiedSession
+from nico.self_serve_candidate.requester_handoff import OrdinaryRequesterHandoff
+from nico.self_serve_candidate.run_identity import is_canonical_run_id
 
 _ORIGIN = "https://nico.front.test"
 _CALLBACK = "/requester/self-serve/callback"
 _PROVIDER = "https://github.com/login/oauth/authorize?"
 _PREFILL = "/requester/self-serve/prefill"
+_ACCEPT = "/requester/self-serve/accept"
+_FIXTURE_COMMIT = "bc" * 20
+
+
 _FRONT = r"""
 const {createServer} = require('node:https');
 const {readFileSync} = require('node:fs');
@@ -56,6 +65,10 @@ application.prepare().then(() => {
 """
 
 
+def _receipt_name(commissioned):
+    return "__Host-nico_requester_session" if commissioned else "__Host-nico_requester_prefill"
+
+
 def _backend(directory, port):
     db = directory / "synthetic.sqlite"
     with closing(sqlite3.connect(db)) as cn:
@@ -79,6 +92,29 @@ def _backend(directory, port):
             return VerifiedSession(42, "synthetic-access")
         return None
 
+    if os.environ.get("NICO_REQUESTER_HANDOFF_ENABLED") == "1":
+        def target(session, intake):
+            if session.actor_id != 42 or intake.repository not in ("Example/Wire", "Example/Fixture"):
+                return None
+            repo_id = 10 if intake.repository == "Example/Wire" else 11
+            return VerifiedTarget(Standing(42, 7, 8, repo_id), intake.repository, _FIXTURE_COMMIT)
+
+        def inert_job(request, *, run_id, authority, source_commit, intake):
+            assert is_canonical_run_id(run_id)
+            assert authority == Standing(42, 7, 8, 11) and source_commit == _FIXTURE_COMMIT
+            # The browser must submit only the fixture repository after restoring it.
+            assert intake.repository == "Example/Fixture" and intake.permission_attested
+            with closing(connect()) as connection, connection:
+                connection.execute("INSERT INTO fixture_jobs VALUES (?, ?, ?)",
+                                   (run_id, authority.actor_id, intake.locale))
+            return run_id
+
+        with closing(connect()) as connection:
+            connection.execute("CREATE TABLE fixture_jobs(run_id TEXT PRIMARY KEY, actor INTEGER, locale TEXT)")
+            connection.commit()
+        runtime_mount._configured_handoff = lambda app, store: OrdinaryRequesterHandoff(
+            resolve_target=target, accept=inert_job, clock=monotonic, key=token_bytes(32), store=store,
+        )
     runtime_mount._exchange = exchange
     app = FastAPI()
     app.state.comprehensive_api_controller = SimpleNamespace(
@@ -149,7 +185,7 @@ def _stop(process):
             process.wait(timeout=5)
 
 
-def _wire_proof(front, cert, path, locale):
+def _wire_proof(front, cert, path, locale, commissioned):
     """Inspect TLS wire headers from Next on a fresh synthetic flow."""
     context = ssl.create_default_context(cafile=str(cert))
 
@@ -178,7 +214,7 @@ def _wire_proof(front, cert, path, locale):
     assert status == 303 and headers.get("Location") == path, "wire_callback_failed"
     cookies = headers.get_all("Set-Cookie", [])
     assert len(cookies) == 2, "wire_callback_requires_two_set_cookie_fields"
-    issued = [c for c in cookies if c.startswith("__Host-nico_requester_prefill=")]
+    issued = [c for c in cookies if c.startswith(_receipt_name(commissioned) + "=")]
     cleared = [c for c in cookies if c.startswith("__Host-nico_requester_oauth=;")]
     assert len(issued) == len(cleared) == 1, "wire_callback_cookie_roles_missing"
     for raw, age, mode in ((issued[0], "120", "strict"), (cleared[0], "0", "lax")):
@@ -191,7 +227,7 @@ def _wire_proof(front, cert, path, locale):
     print(f"Two distinct Next callback cookie headers verified for {locale}", flush=True)
 
 
-def _prove(browser, proxy, path, locale):
+def _prove(browser, proxy, path, locale, commissioned):
     # Ignore only the ephemeral test certificate. The proxy has no route to the internet.
     with browser.new_context(proxy={"server": proxy}, ignore_https_errors=True, service_workers="block") as context:
         def respond(route):
@@ -216,7 +252,8 @@ def _prove(browser, proxy, path, locale):
         fields = page.locator("form input:not([type=checkbox])")
         box = page.get_by_role("checkbox")
         submit = page.locator("form button[type=submit]")
-        repo, full_name = "Example/Fixture", "María Núñez"
+        repo = "Example/Fixture"
+        full_name = "María Núñez" if locale == "es-MX" else "Morgan Smith"
         fields.nth(0).fill(repo)
         fields.nth(1).fill(full_name)
         box.check()
@@ -233,15 +270,38 @@ def _prove(browser, proxy, path, locale):
         page.wait_for_url(_ORIGIN + path)
         jar = {cookie["name"]: cookie for cookie in context.cookies(_ORIGIN)}
         assert "__Host-nico_requester_oauth" not in jar, "browser_oauth_binding_not_cleared"
-        receipt = jar.get("__Host-nico_requester_prefill")
+        receipt = jar.get(_receipt_name(commissioned))
         assert receipt and receipt["secure"] and receipt["httpOnly"] and receipt["sameSite"] == "Strict", (
             "browser_prefill_cookie_not_accepted"
         )
         expect(fields.nth(0)).to_have_value(repo)
         expect(fields.nth(1)).to_have_value(full_name)
         expect(box).to_be_checked()
-        assert page.evaluate("path => fetch(path, {cache: 'no-store'}).then(r => r.status)", _PREFILL) == 204
-        print(f"Mounted requester form restored once in WebKit: {locale}", flush=True)
+        if not commissioned:
+            assert page.evaluate("path => fetch(path, {cache: 'no-store'}).then(r => r.status)", _PREFILL) == 204
+            print(f"Mounted requester form restored once in WebKit: {locale}", flush=True)
+            return None
+
+        label = "Solicitar evaluación" if locale == "es-MX" else "Request assessment"
+        with page.expect_response(_ORIGIN + _ACCEPT) as submitted:
+            page.get_by_role("button", name=label, exact=True).click()
+        assert submitted.value.status == 200, "ordinary_request_refused"
+        run_id = submitted.value.json()["run_id"]
+        assert is_canonical_run_id(run_id)
+        receipt_text = page.get_by_role("status").locator("code")
+        expect(receipt_text).to_have_text(run_id)
+        retry = page.evaluate(
+            """async ([url, body]) => {
+                const r = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body});
+                return [r.status, await r.json()];
+            }""",
+            [_ACCEPT, submitted.value.request.post_data],
+        )
+        assert retry == [200, {"run_id": run_id}], "request_retry_changed_run"
+        page.reload()
+        expect(receipt_text).to_have_text(run_id)
+        print(f"Mounted ordinary request accepted and recovered in WebKit: {locale}", flush=True)
+        return run_id
 
 
 def main():
@@ -255,6 +315,12 @@ def main():
         raise RuntimeError("mounted_proof_requires_exact_checkout_and_completed_build")
     if any((web / f).exists() for f in (".env", ".env.local", ".env.production", ".env.production.local")):
         raise RuntimeError("fixture_rejects_application_environment_files")
+    with sync_playwright() as playwright, playwright.webkit.launch() as browser:
+        for commissioned in (False, True):
+            _mounted_proof(root, web, browser, commissioned)
+
+
+def _mounted_proof(root, web, browser, commissioned):
     with ExitStack() as stack:
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="nico-requester-mount-")))
         front, back = _port(), _port()
@@ -275,6 +341,8 @@ def main():
             NICO_REQUESTER_BACKEND_ORIGIN=f"https://127.0.0.1:{back}",
             NEXT_TELEMETRY_DISABLED="1", NODE_ENV="production", NODE_EXTRA_CA_CERTS=str(directory / "cert"),
         )
+        if commissioned:
+            env["NICO_REQUESTER_HANDOFF_ENABLED"] = "1"
         for command, cwd, port in (
             ([sys.executable, "-m", "scripts.requester_mounted_webkit_proof", "--backend",
               str(directory), str(back)], root, back),
@@ -287,11 +355,15 @@ def main():
         stack.callback(proxy.server_close)
         stack.callback(proxy.shutdown)
         address = f"http://127.0.0.1:{proxy.server_port}"
-        with sync_playwright() as playwright:
-            with playwright.webkit.launch() as browser:
-                for path, locale in (("/es/requester/assessment", "es-MX"), ("/requester/assessment", "en")):
-                    _wire_proof(front, directory / "cert", path, locale)
-                    _prove(browser, address, path, locale)
+        expected_jobs = []
+        for path, locale in (("/es/requester/assessment", "es-MX"), ("/requester/assessment", "en")):
+            _wire_proof(front, directory / "cert", path, locale, commissioned)
+            run_id = _prove(browser, address, path, locale, commissioned)
+            if commissioned:
+                expected_jobs.append((run_id, 42, locale))
+                with closing(sqlite3.connect(directory / "synthetic.sqlite")) as connection:
+                    jobs = connection.execute("SELECT run_id, actor, locale FROM fixture_jobs").fetchall()
+                assert sorted(jobs) == sorted(expected_jobs), "expected_one_inert_job_per_intake"
 
 
 if __name__ == "__main__":

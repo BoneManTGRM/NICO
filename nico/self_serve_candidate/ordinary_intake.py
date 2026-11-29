@@ -1,0 +1,141 @@
+"""Authenticated requester admission through the existing ordinary assessment intake."""
+from dataclasses import dataclass
+
+from fastapi import Request
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import JSONResponse
+
+from .github_requester_standing import Standing
+from .intake_binding import IntakeBinding, bind_verified_intake, normalized_requester_name
+from .pending_intake import PendingIntake
+from .run_identity import is_requester_run_id
+
+
+class OrdinaryIntakeDenied(PermissionError):
+    """The durable request does not match the verified requester or target."""
+
+
+class OrdinaryIntakePending(RuntimeError):
+    """Another holder of this reservation is still admitting the same request."""
+
+
+@dataclass(frozen=True)
+class VerifiedOrdinaryRequest:
+    binding: IntakeBinding
+    authority: Standing
+    source_commit: str
+    repository: str
+    report_language: str
+
+    def reservation_payload(self, payload):
+        # Refuse a changed target even if a legacy repository normalizer
+        # interprets a provider-confirmed name differently (e.g. a .git infix).
+        if (payload.get("run_id") != self.binding.run_id
+                or payload.get("provider") != "github"
+                or payload.get("repository") != self.repository
+                or payload.get("expected_commit_sha") != self.source_commit
+                or payload.get("report_language") != self.report_language):
+            raise OrdinaryIntakeDenied("requester_intake_mismatch")
+        return {**payload, "requester_binding": self.fields()}
+
+    def fields(self):
+        return dict(actor_id=self.authority.actor_id, app_id=self.authority.app_id,
+                    installation_id=self.authority.installation_id,
+                    repository_id=self.authority.repository_id, source_commit=self.source_commit,
+                    request_sha256=self.binding.request_sha256)
+
+
+def accept_ordinary_request(request: Request, *, run_id: str, authority: Standing,
+                            source_commit: str, intake: PendingIntake) -> str:
+    from nico import comprehensive_api_routes as ordinary
+    from nico.comprehensive_run_store import ComprehensiveRunConflict
+
+    if not is_requester_run_id(run_id):
+        raise OrdinaryIntakeDenied("invalid_requester_run_id")
+    binding = bind_verified_intake(
+        run_id, authority=authority, source_commit=source_commit, full_name=intake.full_name,
+        permission_attested=intake.permission_attested, terms_revision=intake.terms_shown,
+    )
+    repository = intake.repository.removeprefix("https://github.com/").rstrip("/")
+    verified = VerifiedOrdinaryRequest(binding, authority, source_commit, repository, intake.locale)
+    # An internal Request supplies the same app/controller, with no specialist
+    # credentials. The verified object is inaccessible to the public JSON route.
+    internal = Request({**request.scope, "headers": [], "state": {},
+                        "nico.verified_ordinary_request": verified})
+    controller = ordinary._controller(internal)
+    service = ordinary._service(controller)
+    payload = {
+        "run_id": run_id, "repository": repository, "provider": "github",
+        "expected_commit_sha": source_commit, "report_language": intake.locale,
+        "authorized_by": f"github-user-{authority.actor_id}",
+        "authorized": True, "authorization_confirmed": True,
+        "client_name": repository.split("/", 1)[0], "project_name": repository,
+        "customer_id": f"github-user-{authority.actor_id}",
+        "project_id": f"github-repository-{authority.repository_id}",
+        "human_evidence": {"stakeholder_context": {"evidence": {
+            "primary_technical_contact": [normalized_requester_name(intake.full_name)],
+            "access_method": ["Public GitHub source with GitHub App requester verification"],
+            "authorized_scope": [f"{repository} at {source_commit}"],
+        }}},
+    }
+    try:
+        # Use the fully composed intake, including its engagement and language gates.
+        result = ordinary._intake(internal, payload)
+    except ComprehensiveRunConflict as exc:
+        raise OrdinaryIntakeDenied("requester_intake_conflict") from exc
+    reservation = service.load_public_intake(run_id)
+    if (not reservation or reservation["payload"].get("requester_binding") != verified.fields()
+            or result.get("run_id") != run_id):
+        raise OrdinaryIntakeDenied("requester_reservation_mismatch")
+    if reservation["status"] == "acquiring":
+        # The run can commit just before a worker loses its reservation receipt.
+        # Recover it behind fresh requester authorization, using ordinary identity checks.
+        recovered = ordinary._matching_public_intake_response(
+            internal, payload=reservation["payload"], expected_commit_sha_value=source_commit,
+        )
+        if recovered is None:
+            raise OrdinaryIntakePending("requester_intake_pending")
+        service.reconcile_public_intake_accepted(
+            run_id=run_id, request_sha256=reservation["request_sha256"], commit_sha=source_commit,
+        )
+        reservation = service.load_public_intake(run_id)
+        result = recovered
+    elif reservation["status"] == "accepted" and result.get("intake_reserved") is True:
+        # Another holder finished between the pending response and our durable read.
+        result = ordinary._accepted_public_intake_response(internal, reservation)
+    if (not reservation or reservation["status"] != "accepted"
+            or reservation["accepted_commit_sha"] != source_commit
+            or result.get("commit_sha") != source_commit):
+        raise OrdinaryIntakeDenied("requester_intake_unaccepted")
+    if result.get("terminal") is not True:
+        # Resume the admitted run using the ordinary dispatcher. Its per-run
+        # exclusions include the cross-worker advisory lock in PostgreSQL.
+        dispatch = ordinary.dispatch_browser_continuation(controller, run_id=run_id, payload={})
+        if dispatch.get("run_id") != run_id or dispatch.get("status") not in ("dispatched", "already_active"):
+            raise RuntimeError("requester_dispatch_unconfirmed")
+    return run_id
+
+
+class ProtectRequesterRuns:
+    """Keep requester runs off every legacy status, continuation and artifact URL."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            path = scope["path"].partition("/assessment/comprehensive-run/")[2]
+            run_id = path.partition("/")[0].strip()
+            if is_requester_run_id(run_id):
+                service = getattr(getattr(scope["app"].state, "comprehensive_api_controller", None),
+                                  "_service", None)
+                try:
+                    row = await run_in_threadpool(service.load_public_intake, run_id)
+                    private = row is not None and "requester_binding" in row["payload"]
+                except Exception:
+                    private = True
+                if private:
+                    response = JSONResponse({"detail": "not_found"}, status_code=404,
+                                            headers={"Cache-Control": "private, no-store"})
+                    return await response(scope, receive, send)
+        await self.app(scope, receive, send)

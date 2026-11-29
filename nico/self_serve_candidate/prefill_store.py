@@ -17,6 +17,13 @@ _SCHEMA = f"""CREATE TABLE {_TABLE} (
 SQLITE_SCHEMA = _SCHEMA.format(binary="BLOB")
 POSTGRES_SCHEMA = _SCHEMA.format(binary="BYTEA")
 
+_MARK_SESSION = """INSERT INTO nico_self_serve_requester_prefill
+    (session_hash, actor_id, expires_at, intake_json) VALUES (?, ?, ?, 'null')"""
+_CHECK_SESSION = """SELECT 1 FROM nico_self_serve_requester_prefill
+    WHERE session_hash = ? AND actor_id = ? AND expires_at > ? AND intake_json = 'null'"""
+_REVOKE_SESSION = """DELETE FROM nico_self_serve_requester_prefill
+    WHERE session_hash = ? AND intake_json = 'null'"""
+
 
 def _session_hash(session):
     if type(session) is not str or TOKEN.fullmatch(session) is None:
@@ -104,6 +111,22 @@ class SqlRequesterPrefill:
                 return decode_pending(row[0])
             except ValueError:
                 return None
+
+    # A different hash domain keeps these revocation markers unreachable from
+    # the form-only receipt APIs. They contain neither a GitHub token nor intake.
+    def mark_session(self, *, key: bytes, actor_id: int):
+        with self._transaction() as cursor:
+            cursor.execute(_MARK_SESSION.replace("?", self._p),
+                           (key, actor_id, self._now() + PREFILL_TTL_SECONDS))
+
+    def session_is_active(self, *, key: bytes, actor_id: int):
+        with self._transaction() as cursor:
+            cursor.execute(_CHECK_SESSION.replace("?", self._p), (key, actor_id, self._now()))
+            return cursor.fetchone() is not None
+
+    def revoke_session(self, key: bytes):
+        with self._transaction() as cursor:
+            cursor.execute(_REVOKE_SESSION.replace("?", self._p), (key,))
 
     def prune_expired(self) -> int:
         with self._transaction() as cursor:

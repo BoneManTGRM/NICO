@@ -52,5 +52,39 @@ globalThis.fetch=async (url,options)=>{hits.push([String(url),options]); return 
   assert.match(r.headers.get("cache-control"),/no-store/);
   response=new Response(JSON.stringify({ignored:true}),{headers:{"Content-Type":"application/json","Set-Cookie":receipt+"="+id+"; Path=/; Domain=example.test"}});
   assert.equal((await GET(new Request(root+"prefill"))).status,502);
+  const session = "__Host-nico_requester_session";
+  function accept(cookie, extra = {}) {
+    return POST(new Request(root+"accept", {
+      method: "POST", body: "{}", headers: {...formHeaders, Cookie:cookie, ...extra},
+    }));
+  }
+  const validSession = session+"="+id;
+  assert.equal((await accept(validSession)).status,404);
+  process.env.NICO_REQUESTER_HANDOFF_ENABLED="1";
+  const priorHits = hits.length;
+  assert.equal((await accept(receipt+"="+id)).status,403);
+  assert.equal((await accept("nico-specialist-session=inert")).status,403);
+  assert.equal((await accept(validSession+"; "+validSession)).status,403);
+  assert.equal((await accept(validSession, {"Sec-Fetch-Site":"cross-site"})).status,403);
+  assert.equal(hits.length,priorHits);
+  response=Response.json({run_id:"comprun_"+"a".repeat(32)});
+  r=await accept(validSession+"; "+receipt+"="+id+"; nico-specialist-session=inert");
+  assert.equal(r.status,200);
+  assert.equal(hits.at(-1)[1].headers.get("cookie"),validSession);
+  assert.equal(hits.at(-1)[1].redirect,"manual");
+  assert.match(r.headers.get("cache-control"),/no-store/);
+  h = new Headers({Location:"/requester/assessment"});
+  h.append("Set-Cookie",session+"="+id+"; HttpOnly; Max-Age=120; Path=/; SameSite=strict; Secure");
+  h.append("Set-Cookie",browser+"=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax");
+  response = new Response(null,{status:303,headers:h});
+  r=await GET(new Request(root+"callback", {headers:{Cookie:browser+"="+id+"; "+validSession+"; nico-specialist-session=inert"}}));
+  assert.equal(r.status,303);
+  assert.equal(hits.at(-1)[1].headers.get("cookie"),browser+"="+id+"; "+validSession);
+  response = Response.json({authorization_url:"https://github.com/login/oauth/authorize"}, {
+    headers:{"Set-Cookie":browser+"="+id+"; Max-Age=300; Path=/; Secure; HttpOnly; SameSite=Lax"},
+  });
+  r=await POST(new Request(root+"sign-in",{method:"POST",body:"{}",headers:{...formHeaders,Cookie:validSession+"; nico-specialist-session=inert"}}));
+  assert.equal(r.status,200);
+  assert.equal(hits.at(-1)[1].headers.get("cookie"),validSession);
   console.log("requester transport public HTTP contract passed");
 })().catch(e=>{console.error(e);process.exitCode=1});
