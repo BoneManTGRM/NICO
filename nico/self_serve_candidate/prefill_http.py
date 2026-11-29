@@ -44,6 +44,7 @@ class PrefillDependencies:
     # and atomically consume the short-lived continuation tied to that session.
     # This router deliberately cannot derive one from request data.
     consume_prefill: Callable[[Request], PendingIntake | None] | None = None
+    accept_new_intake: Callable[[], bool] | None = None
 
 
 def _error(status, reason):
@@ -74,6 +75,8 @@ def requester_prefill_router(deps: PrefillDependencies) -> APIRouter:
     async def start(request: Request):
         if request.headers.getlist("origin") != [deps.browser_origin]:
             return _error(403, "origin_not_allowed")
+        if deps.accept_new_intake is not None and not deps.accept_new_intake():
+            return _error(503, "requester_retention_unavailable")
         if request.headers.get("content-type", "").split(";", 1)[0].strip() != "application/json":
             return _error(415, "json_required")
         data = bytearray()
@@ -100,6 +103,8 @@ def requester_prefill_router(deps: PrefillDependencies) -> APIRouter:
 
     @router.get("/callback", include_in_schema=False)
     def callback(request: Request):
+        if deps.accept_new_intake is not None and not deps.accept_new_intake():
+            return _error(503, "requester_retention_unavailable")
         result = resume_intake(
             deps.flow, codes=request.query_params.getlist("code"),
             states=request.query_params.getlist("state"), binding_cookies=_binding_values(request),

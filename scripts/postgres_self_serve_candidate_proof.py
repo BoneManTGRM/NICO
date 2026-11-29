@@ -7,12 +7,13 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from threading import Barrier
+from time import time
 from uuid import uuid4
 
 FIXTURE = "postgresql://nico:nico@127.0.0.1:5432/nico"
 RUN = "comprun_" + "1" * 32
 from nico.self_serve_candidate import bilingual_seal, oauth_state, oauth_state_store, sealed_readback, run_identity, pending_intake
-from nico.self_serve_candidate import prefill_store
+from nico.self_serve_candidate import prefill_store, runtime_mount
 
 
 def pin_sources():
@@ -20,7 +21,7 @@ def pin_sources():
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, timeout=5).decode().strip()
     if os.environ.get("GITHUB_ACTIONS") == "true" and revision != os.environ.get("GITHUB_SHA"):
         raise RuntimeError("candidate_checkout_revision_mismatch")
-    for module in (bilingual_seal, oauth_state, oauth_state_store, sealed_readback, run_identity, pending_intake, prefill_store):
+    for module in (bilingual_seal, oauth_state, oauth_state_store, sealed_readback, run_identity, pending_intake, prefill_store, runtime_mount):
         path = Path(module.__file__).resolve()
         relative = path.relative_to(root).as_posix()
         original = subprocess.check_output(["git", "show", f"HEAD:{relative}"], cwd=root, timeout=5)
@@ -97,6 +98,31 @@ class Proof(unittest.TestCase):
             self.assertEqual(winners[0].intake, draft)
         self.assertIsNone(consume(flow(lambda: 103), actor))
 
+
+    def test_requester_runtime_prunes_both_tables_without_removing_live_rows(self):
+        with connect(self.schema) as conn:
+            conn.execute(prefill_store.POSTGRES_SCHEMA)
+        now = time()
+        factory = lambda: connect(self.schema)
+        intake = pending_intake.PendingIntake("Example/Project", "Fixture Author", True, "ordinary-v1")
+        callback = "https://nico.example/requester/self-serve/callback"
+        for stamp, handle in ((now - 600, "a" * 43), (now, "b" * 43)):
+            state = oauth_state.GithubAppFlow(
+                oauth_state_store.SqlOAuthStateStore(factory, dialect="postgres"),
+                configured_redirect=callback, clock=lambda: stamp,
+            )
+            state.begin(trusted_browser_binding=handle, intake=intake)
+            prefill_store.SqlRequesterPrefill(factory, dialect="postgres", clock=lambda: stamp).stage(
+                actor_id=42, trusted_session=handle, intake=intake,
+            )
+        worker = runtime_mount._Retention(oauth_state_store.SqlOAuthStateStore(factory, dialect="postgres"),
+                                          prefill_store.SqlRequesterPrefill(factory, dialect="postgres", clock=time))
+        worker.prune()
+        with connect(self.schema) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM nico_self_serve_oauth_pending").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT count(*) FROM nico_self_serve_requester_prefill").fetchone()[0], 1)
+        self.assertEqual(worker.prefill_store.resolve_prefill_actor(receipt="b" * 43), 42)
+        self.assertIsNone(worker.prefill_store.resolve_prefill_actor(receipt="a" * 43))
 
     def test_prefill_single_read_and_expired_cleanup(self):
         with connect(self.schema) as conn:

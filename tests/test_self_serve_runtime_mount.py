@@ -2,6 +2,7 @@ from contextlib import closing
 import os
 import sqlite3
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep, time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -34,9 +35,18 @@ class RuntimeMount(unittest.TestCase):
         self.path = temporary.name + "/schema.db"
         self.calls = 0
 
+        class Cursor(sqlite3.Cursor):
+            def execute(self, statement, parameters=()):
+                return super().execute(statement.replace("%s", "?"), parameters)
+
+        class Connection(sqlite3.Connection):
+            def cursor(self):
+                return super().cursor(factory=Cursor)
+
         def connect():
             self.calls += 1
-            return sqlite3.connect(self.path)
+            return sqlite3.connect(self.path, factory=Connection)
+
 
         store = SimpleNamespace(_dialect="postgres", _connection_factory=connect)
         self.app.state.comprehensive_api_controller = SimpleNamespace(
@@ -87,6 +97,42 @@ class RuntimeMount(unittest.TestCase):
         paths = {PREFIX + suffix for suffix in ("/sign-in", "/callback", "/prefill")}
         self.assertEqual(self.routes(), paths)
         self.assertEqual(TestClient(self.app, base_url=ORIGIN).get(PREFIX + "/prefill").status_code, 204)
+
+    def test_expiry_worker_sweeps_both_tables_then_preserves_live_rows(self):
+        from nico.self_serve_candidate.runtime_mount import _Retention
+        oauth, prefill = "nico_self_serve_oauth_pending", "nico_self_serve_requester_prefill"
+        def insert(marker, deadline):
+            with closing(sqlite3.connect(self.path)) as con:
+                con.execute("INSERT INTO nico_self_serve_oauth_pending VALUES (?, ?, ?, ?, ?, ?)",
+                            (marker, b"binding", ORIGIN + PREFIX + "/callback", deadline, "fixture", "fixture"))
+                con.execute("INSERT INTO nico_self_serve_requester_prefill VALUES (?, ?, ?, ?)",
+                            (marker, 42, deadline, "fixture"))
+                con.commit()
+
+        def sizes():
+            with closing(sqlite3.connect(self.path)) as con:
+                return tuple(con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in (oauth, prefill))
+
+        with closing(sqlite3.connect(self.path)) as con:
+            con.execute(STATE_SCHEMA)
+            con.execute(PREFILL_SCHEMA)
+        insert(b"expired-before-boot", time() - 1)
+        insert(b"current", time() + 100)
+        self.assertTrue(self.install(CONFIG))
+        form = {"repository": "Example/Fixture", "full_name": "Fixture Author",
+                "permission_attested": True, "terms_shown": "ordinary-v1", "locale": "es-MX"}
+        headers = {"Origin": ORIGIN}
+        client = TestClient(self.app, base_url=ORIGIN)
+        self.assertEqual(client.post(PREFIX + "/sign-in", json=form, headers=headers).status_code, 503)
+        with patch.object(_Retention, "interval", 0.02), client:
+            self.assertEqual(sizes(), (1, 1))
+            insert(b"expired-during-uptime", time() - 1)
+            end = monotonic() + 2
+            while sizes() != (1, 1) and monotonic() < end:
+                sleep(0.02)
+            self.assertEqual(sizes(), (1, 1))
+            self.assertEqual(client.post(PREFIX + "/sign-in", json=form, headers=headers).status_code, 200)
+        self.assertEqual(client.post(PREFIX + "/sign-in", json=form, headers=headers).status_code, 503)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,13 @@
 """Opt-in registration of requester form recovery on the existing NICO API."""
-from contextlib import closing
+from asyncio import Event, create_task, wait_for
+from contextlib import asynccontextmanager, closing
 from functools import partial
 import os
 import re
-from time import time
+from time import monotonic, time
 
 import httpx
+from starlette.concurrency import run_in_threadpool
 
 from .github_oauth_exchange import exchange_github_actor
 from .oauth_state import GithubAppFlow
@@ -59,6 +61,58 @@ def _unmounted_handoff(_resumed):
     raise RuntimeError("requester_prefill_handoff_not_composed")
 
 
+class _Retention:
+    """Own expiry for only the two short-lived requester tables."""
+    interval = 30
+    max_age = 60
+
+    def __init__(self, state_store, prefill_store):
+        self.state_store = state_store
+        self.prefill_store = prefill_store
+        self.last_clean = None
+
+    def ready(self):
+        return self.last_clean is not None and monotonic() - self.last_clean <= self.max_age
+
+    def prune(self):
+        self.state_store.prune_expired(time())
+        self.prefill_store.prune_expired()
+
+    async def sweep(self):
+        try:
+            await run_in_threadpool(self.prune)
+        except Exception:
+            self.last_clean = None  # Fail closed without logging row descriptions.
+        else:
+            self.last_clean = monotonic()
+
+    def attach(self, app):
+        original = app.router.lifespan_context
+
+        @asynccontextmanager
+        async def lifespan(target):
+            async with original(target) as state:
+                halt = Event()
+                await self.sweep()
+
+                async def worker():
+                    while not halt.is_set():
+                        try:
+                            await wait_for(halt.wait(), self.interval)
+                        except TimeoutError:
+                            await self.sweep()
+
+                task = create_task(worker())
+                try:
+                    yield state
+                finally:
+                    halt.set()
+                    await task
+                    self.last_clean = None
+
+        app.router.lifespan_context = lifespan
+
+
 def install_requester_prefill(app):
     """Mount only after explicit commissioning. Never creates storage or jobs."""
     if getattr(app.state, "requester_prefill_enabled", False):
@@ -79,12 +133,13 @@ def install_requester_prefill(app):
     try:
         connect = _configured_factory(app)
         store = SqlRequesterPrefill(connect, dialect="postgres", clock=time)
-        flow = GithubAppFlow(SqlOAuthStateStore(connect, dialect="postgres"),
-                             configured_redirect=redirect, clock=time)
+        state = SqlOAuthStateStore(connect, dialect="postgres")
+        retention = _Retention(state, store)
+        flow = GithubAppFlow(state, configured_redirect=redirect, clock=time)
         router = compose_requester_prefill(
             PrefillDependencies(origin, client_id, flow, lambda: terms,
                                 partial(_exchange, client_id, secret, redirect),
-                                _unmounted_handoff),
+                                _unmounted_handoff, accept_new_intake=retention.ready),
             sessions=PrefillBrowserReceipts(store), store=store,
         )
         _verify_tables(connect)
@@ -92,5 +147,6 @@ def install_requester_prefill(app):
         # Provider, DSN, or schema errors must not leak or disturb ordinary boot.
         return False
     app.include_router(router)
+    retention.attach(app)
     app.state.requester_prefill_enabled = True
     return True
