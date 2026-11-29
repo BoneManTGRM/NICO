@@ -35,3 +35,40 @@ def test_owned_requester_uses_exact_materializer_and_rejects_foreign_job(tmp_pat
     changed["contract"]["image_digest"] = "sha256:" + "f" * 64
     with pytest.raises(ValueError, match="owned_source_job_mismatch"):
         acquire(changed, dest, lambda: None)
+
+
+def test_owned_native_receipt_binds_worker_downloads_and_hosted_attempt():
+    from scripts.qualify_owned_requester_native import _receipt_identity
+
+    run, release = "comprun_5251" + "1" * 28, "a" * 40
+    binding = {"assessment_run_id": run, "application_sha": release, "source_sha": FIXTURE_COMMIT}
+    worker = dict(binding, worker_receipt_sha256="1" * 64, compiler_sha256="2" * 64,
+                  baseline_sha256="3" * 64, runtime_sha256="4" * 64)
+    pdfs = {"en": b"%PDF-owned-en", "es-MX": b"%PDF-owned-es"}
+    environment = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "BoneManTGRM/NICO", "GITHUB_SHA": release,
+                   "GITHUB_RUN_ID": "11", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_EVENT_NAME": "workflow_dispatch",
+                   "GITHUB_REF": "refs/heads/qualification/owned-requester-evidence"}
+    def receipt(evidence=worker, editions=pdfs, env=environment):
+        return _receipt_identity(run, release, evidence, editions, positive=True, environ=env)
+
+    result = receipt()
+    assert result["actions"] == {"run_id": "11", "attempt": "2"}
+    assert result["assessment_run_id"] == run and result["application_sha"] == release
+    assert result["owned_fixture_commit"] == FIXTURE_COMMIT and result["owned_fixture_tree"] == FIXTURE_TREE
+    assert result["pdf_sha256"] == {locale: sha256(raw).hexdigest() for locale, raw in pdfs.items()}
+    assert result["worker_evidence"] == {key: worker[key] for key in worker if key not in binding}
+    for key, wrong in (("assessment_run_id", "comprun_5251" + "2" * 28), ("source_sha", "b" * 40),
+                       ("application_sha", "b" * 40), ("runtime_sha256", "bad"), ("raw_log", "private")):
+        with pytest.raises(ValueError):
+            receipt(evidence=dict(worker, **{key: wrong}))
+    for key, wrong in (("GITHUB_SHA", "b" * 40), ("GITHUB_RUN_ATTEMPT", "0"), ("GITHUB_REF", "refs/heads/main")):
+        with pytest.raises(ValueError):
+            receipt(env=dict(environment, **{key: wrong}))
+    with pytest.raises(ValueError):
+        receipt(editions={"en": pdfs["en"]})
+    with pytest.raises(ValueError):
+        receipt(editions=dict(pdfs, en=b"raw report content"))
+    with pytest.raises(ValueError):
+        receipt(editions=dict(pdfs, en=pdfs["es-MX"]))
+    missing = _receipt_identity(run, release, None, {}, positive=False, environ={})
+    assert missing["worker_evidence"] is None and missing["pdf_sha256"] == {} and missing["actions"] is None

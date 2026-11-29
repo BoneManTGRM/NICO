@@ -1,5 +1,6 @@
 """Exercise the ordinary requester with one frozen NICO CMake fixture on disposable services."""
 from contextlib import ExitStack, closing
+from hashlib import sha256
 from io import BytesIO
 import json
 import os
@@ -9,6 +10,7 @@ import sqlite3
 import ssl
 import subprocess
 import sys
+import traceback
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from urllib.parse import parse_qs, urlsplit
@@ -23,6 +25,45 @@ from scripts.qualify_cppcheck_worker_control import consume_control
 
 DATABASE = "postgresql://nico:nico@127.0.0.1:5432/nico"
 ROUTE = "/requester/self-serve/"
+
+
+_EVIDENCE_DIGESTS = ("worker_receipt_sha256", "compiler_sha256", "baseline_sha256", "runtime_sha256")
+
+
+def _receipt_identity(run, release, worker, pdfs, *, positive, environ):
+    if not is_requester_run_id(run) or re.fullmatch(r"[0-9a-f]{40}", release) is None:
+        raise ValueError("owned_requester_receipt_identity_invalid")
+    actions = None
+    if environ.get("GITHUB_ACTIONS") == "true":
+        run_id = environ.get("GITHUB_RUN_ID", "")
+        attempt = environ.get("GITHUB_RUN_ATTEMPT", "")
+        if (environ.get("GITHUB_REPOSITORY") != "BoneManTGRM/NICO" or environ.get("GITHUB_SHA") != release
+                or environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+                or environ.get("GITHUB_REF") != "refs/heads/qualification/owned-requester-evidence"
+                or not all(re.fullmatch(r"[1-9][0-9]{0,19}", value) for value in (run_id, attempt))):
+            raise ValueError("owned_requester_actions_identity_invalid")
+        actions = {"run_id": run_id, "attempt": attempt}
+    if set(pdfs) != ({"en", "es-MX"} if positive else set()):
+        raise ValueError("owned_requester_pdf_population_invalid")
+    if any(not isinstance(raw, bytes) or not raw.startswith(b"%PDF-") for raw in pdfs.values()):
+        raise ValueError("owned_requester_pdf_invalid")
+    pdf_digests = {locale: sha256(raw).hexdigest() for locale, raw in pdfs.items()}
+    if len(set(pdf_digests.values())) != len(pdfs):
+        raise ValueError("owned_requester_pdf_editions_identical")
+    evidence = None
+    if positive:
+        binding = {"assessment_run_id": run, "application_sha": release, "source_sha": FIXTURE_COMMIT}
+        if (not isinstance(worker, dict) or set(worker) != set(binding).union(_EVIDENCE_DIGESTS)
+                or any(worker[key] != value for key, value in binding.items())
+                or any(not isinstance(worker[key], str) or re.fullmatch(r"[0-9a-f]{64}", worker[key]) is None
+                       for key in _EVIDENCE_DIGESTS)):
+            raise ValueError("owned_requester_worker_binding_invalid")
+        evidence = {key: worker[key] for key in _EVIDENCE_DIGESTS}
+    elif worker is not None:
+        raise ValueError("owned_requester_unexpected_worker")
+    return {"schema": "nico.owned-requester-native-proof.v1", "assessment_run_id": run, "application_sha": release,
+            "owned_fixture_commit": FIXTURE_COMMIT, "owned_fixture_tree": FIXTURE_TREE, "actions": actions,
+            "worker_evidence": evidence, "pdf_sha256": pdf_digests}
 
 
 def _backend(root, port, image):
@@ -75,12 +116,19 @@ def _backend(root, port, image):
                 assert count == 1
             except Exception as exc:
                 # Print only code locations and type. Raw provider, worker and report data stay private.
-                import traceback
                 location = traceback.extract_tb(exc.__traceback__)[-1]
                 code = str(exc) if re.fullmatch(r"worker_[a-z_]{1,76}", str(exc)) else type(exc).__name__
                 (root / "native-failure").write_text(f"{code} {Path(location.filename).name}:{location.lineno}")
                 raise
-            (root / "worker-confirmed").touch()
+            provenance = row["worker_provenance"]
+            binding = provenance["identity"]
+            summary = {"assessment_run_id": binding["run_id"], "application_sha": binding["release_revision"],
+                       "source_sha": binding["revision"], "worker_receipt_sha256": receipt["receipt_sha256"]}
+            for kind in ("compiler", "baseline", "runtime"):
+                summary[kind + "_sha256"] = provenance["native_artifacts"]["project-" + kind + "-evidence"]["sha256"]
+            temporary = root / "worker-confirmed.tmp"
+            temporary.write_text(json.dumps(summary))
+            temporary.replace(root / "worker-confirmed")
         return {"tree": FIXTURE_TREE, "paths": paths, "scanner": row}
 
     mounted._backend(root, port, owned_native_scan=native)
@@ -180,7 +228,10 @@ def qualify(image):
         else:
             for table in ("fixture_renders", "nico_self_serve_report_grants", "nico_self_serve_retained_editions"):
                 assert db.execute("SELECT COUNT(*) FROM " + table).fetchone() == (0,)
-        return {"owned_fixture_commit": FIXTURE_COMMIT, "same_run_after_retry_and_restore": True,
+        release = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        receipt = _receipt_identity(run, release, json.loads(observed.read_text()) if positive else None, retained,
+                                    positive=positive, environ=os.environ)
+        return {**receipt, "same_run_after_retry_and_restore": True,
                 "ordinary_jobs": 1, "authenticated_worker_jobs": int(positive), "retained_editions_verified": len(retained),
                 "missing_evidence_denied": not positive, "wrong_account_denied": True,
                 "revoked_access_tested": positive, "synthetic_provider": True, "production_dispatch": False}
@@ -190,6 +241,12 @@ if __name__ == "__main__":
     if len(sys.argv) == 5 and sys.argv[1] == "--backend":
         _backend(Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4])
     elif len(sys.argv) == 2:
-        print(json.dumps(qualify(sys.argv[1]), sort_keys=True))
+        try:
+            receipt = qualify(sys.argv[1])
+        except Exception as error:
+            location = traceback.extract_tb(error.__traceback__)[-1]
+            raise SystemExit(f"Owned native proof failed at {Path(location.filename).name}:{location.lineno} "
+                             f"({type(error).__name__})") from None
+        print(json.dumps(receipt, sort_keys=True))
     else:
         raise SystemExit("Supply one local image config digest or missing for the denial control.")
