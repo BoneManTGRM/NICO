@@ -1,5 +1,48 @@
 from pathlib import Path
 
+import yaml
+
+
+def test_live_proof_uploads_are_success_only_and_select_one_receipt():
+    workflow_root = Path(".github/workflows")
+    browser_receipt = "${{ runner.temp }}/nico-browser-receipt/browser-receipt.json"
+    expected = {
+        ("spanish-comprehensive-production-proof.yml", "spanish-comprehensive"): [
+            "${{ runner.temp }}/nico-source-receipt/spanish-comprehensive-receipt.json"
+        ],
+        ("spanish-comprehensive-production-proof.yml", "blocked-run-diagnostic"): [],
+        ("mobile-restart-production-proof.yml", "live-production"): [browser_receipt],
+        ("ios-webkit-paint-proof.yml", "live-production"): [browser_receipt],
+        ("two-service-production-acceptance.yml", "live-production"): [
+            "unified-public/unified-acceptance-receipt.json"
+        ],
+        ("phase1-completion-bound-report.yml", "bind"): [],
+    }
+    for (workflow, job), paths in expected.items():
+        steps = yaml.safe_load((workflow_root / workflow).read_text())["jobs"][job]["steps"]
+        _assert_receipt_uploads(steps, paths)
+
+    unified = yaml.safe_load((workflow_root / "two-service-production-acceptance.yml").read_text())
+    steps = unified["jobs"]["live-production"]["steps"]
+    names = [step["name"] for step in steps]
+    failure = names.index("Publish failed production acceptance status")
+    assert failure > names.index("Bind and verify the original four-phase report privately")
+    assert steps[failure]["if"] == "failure() || cancelled()"
+
+    composite = Path(".github/actions/bind-private-completion/action.yml")
+    _assert_receipt_uploads(
+        yaml.safe_load(composite.read_text())["runs"]["steps"],
+        ["${{ runner.temp }}/nico-four-phase-receipt/private-binding-receipt.json"],
+    )
+
+
+def _assert_receipt_uploads(steps, paths):
+    uploads = [step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@")]
+    assert [step["with"]["path"] for step in uploads] == paths
+    for step in uploads:
+        assert step.get("if", "success()") == "success()"
+        assert step["with"]["if-no-files-found"] == "error"
+
 
 def test_default_live_production_proofs_are_serialized() -> None:
     mobile = Path(".github/workflows/mobile-restart-production-proof.yml").read_text(encoding="utf-8")
@@ -11,8 +54,12 @@ def test_default_live_production_proofs_are_serialized() -> None:
         assert "Spanish Comprehensive Production Proof" in header
         assert "push:" not in header
         assert "workflow_dispatch:" not in header
-        assert "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c" in workflow
-        assert "--source-proof source-proof/spanish-comprehensive-live-proof.json" in workflow
+        live = yaml.safe_load(workflow)["jobs"]["live-production"]["steps"]
+        download, = [step for step in live if step.get("uses", "").startswith("actions/download-artifact@")]
+        assert download["with"]["run-id"] == "${{ github.event.workflow_run.id }}"
+        assert download["with"]["path"] == "source-proof"
+        assert "${{ github.event.workflow_run.run_attempt }}" in download["with"]["name"]
+        assert "--source-receipt source-proof/spanish-comprehensive-receipt.json" in workflow
         assert "github.event.workflow_run.run_attempt" in workflow
         assert "${{ github.run_attempt }}" in workflow
     assert "Wait for exact-SHA Mobile production proof" in ios
@@ -82,5 +129,5 @@ def test_closure_chain_has_bounded_fixture_producer_and_consumer_only_downstream
         assert "python scripts/spanish_comprehensive_authenticated_live_acceptance" not in source
         assert "/comprehensive-intake" not in source
         assert "/continue" not in source
-        assert "--source-proof source-proof/spanish-comprehensive-live-proof.json" in source
+        assert "--source-receipt source-proof/spanish-comprehensive-receipt.json" in source
         assert '--source-workflow-run-attempt "${SOURCE_RUN_ATTEMPT}"' in source

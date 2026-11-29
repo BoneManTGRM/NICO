@@ -193,62 +193,23 @@ def test_invalid_encoding_or_duplicate_json_is_rejected(tmp_path, payload):
     assert not list(tmp_path.glob('reviewer-binding-validated-*'))
 
 
-def test_all_produced_screenshot_names_can_be_staged(tmp_path):
-    publish = tmp_path / 'reviewer-binding-webkit-proof/publish'
+@pytest.mark.parametrize('success', [True, False])
+def test_reviewer_receipt_excludes_raw_data_on_success_and_failure(tmp_path, success):
+    publish = tmp_path / 'reviewer-binding-webkit-proof' / 'publish'
     publish.mkdir(parents=True)
-    names = {f'{locale}-{viewport}-{scenario}.png'
-             for locale in ('en', 'es-MX') for viewport in proof.VIEWPORTS
-             for scenario in proof.SCENARIOS}
-    assert len(names) == 20
-    for name in names:
-        (publish / name).write_bytes(b'synthetic artifact bytes')
-    destination = diagnostic.stage_upload(tmp_path)
-    assert {p.name for p in destination.iterdir()} == names
-    assert all(p.read_bytes() == b'synthetic artifact bytes' for p in destination.iterdir())
-
-
-@pytest.mark.parametrize('name', ['en-desktop-dependency-extra.png',
-    'en-desktop-dependency.png.txt', 'en-desktop-unknown.png',
-    'fr-desktop-dependency.png', 'en-tablet-dependency.png'])
-def test_unknown_screenshot_names_cannot_be_staged(tmp_path, name):
-    publish = tmp_path / 'reviewer-binding-webkit-proof/publish'
-    publish.mkdir(parents=True)
-    (publish / name).write_bytes(b'synthetic artifact bytes')
-    with pytest.raises(ValueError, match='unexpected proof artifact'):
-        diagnostic.stage_upload(tmp_path)
-    assert not list(tmp_path.glob('reviewer-binding-validated-*'))
-
-
-def test_aggregate_upload_cap_includes_diagnostics_and_proof(tmp_path, monkeypatch):
-    diagnostic.run_with_diagnostics(tmp_path, 'build', lambda: None)
-    diagnostic.run_with_diagnostics(tmp_path, 'proof', lambda: None)
-    publish = tmp_path / 'reviewer-binding-webkit-proof/publish'; publish.mkdir(parents=True)
-    (publish / 'server.log').write_bytes(b'x' * 100)
-    (publish / 'manifest.json').write_bytes(b'{}')
-    total = sum(p.stat().st_size for p in tmp_path.glob('*diagnostic.json')) + 102
-    monkeypatch.setattr(diagnostic, 'UPLOAD_BYTES', total - 1)
-    with pytest.raises(ValueError): diagnostic.stage_upload(tmp_path)
-    assert not list(tmp_path.glob('reviewer-binding-validated-*'))
-    monkeypatch.setattr(diagnostic, 'UPLOAD_BYTES', total)
-    destination = diagnostic.stage_upload(tmp_path)
-    assert sum(p.stat().st_size for p in destination.iterdir()) == total
-    assert len(list(destination.iterdir())) == 4
-    assert all(p.is_file() and not p.is_symlink() for p in destination.iterdir())
-
-
-@pytest.mark.parametrize('part', ['root', 'publish', 'file'])
-def test_proof_symlinks_cannot_enter_upload(tmp_path, part):
-    target = tmp_path / 'private'; target.mkdir(); (target / 'server.log').write_text('secret')
-    proof_dir = tmp_path / 'reviewer-binding-webkit-proof'
-    if part == 'root': proof_dir.symlink_to(target, target_is_directory=True)
-    else:
-        proof_dir.mkdir()
-        if part == 'publish': (proof_dir / 'publish').symlink_to(target, target_is_directory=True)
-        else:
-            (proof_dir / 'publish').mkdir()
-            (proof_dir / 'publish/server.log').symlink_to(target / 'server.log')
-    with pytest.raises(OSError): diagnostic.stage_upload(tmp_path)
-    assert not list(tmp_path.glob('reviewer-binding-validated-*'))
+    for name in ('en-desktop-navigation.png', 'server.log', 'manifest.json',
+                 'report.pdf', 'export.zip', 'private.json'):
+        (publish / name).write_bytes(b'PRIVATE REPORT BODY')
+    (publish / 'symlink').symlink_to(publish / 'server.log')
+    diagnostic.set_stage('build-setup')
+    diagnostic.write_record(tmp_path, 'build', None)
+    diagnostic.set_stage('proof-setup')
+    diagnostic.write_record(tmp_path, 'proof', None if success else ValueError('PRIVATE REPORT BODY'))
+    staged = diagnostic.stage_upload(tmp_path)
+    assert [file.name for file in staged.iterdir()] == ['reviewer-receipt.json']
+    raw = (staged / 'reviewer-receipt.json').read_bytes()
+    assert len(raw) < 2048 and b'PRIVATE REPORT BODY' not in raw
+    assert json.loads(raw)['records']['proof']['outcome'] == ('returned' if success else 'failed')
 
 
 def test_valid_failure_stages_only_sanitized_diagnostic(tmp_path):
@@ -258,9 +219,9 @@ def test_valid_failure_stages_only_sanitized_diagnostic(tmp_path):
     (tmp_path / 'unrelated-secret').write_text(secret)
     destination = diagnostic.stage_upload(tmp_path)
     files = list(destination.iterdir())
-    assert [p.name for p in files] == ['reviewer-binding-build-diagnostic.json']
+    assert [p.name for p in files] == ['reviewer-receipt.json']
     assert secret.encode() not in files[0].read_bytes()
-    value = json.loads(files[0].read_bytes())
+    value = json.loads(files[0].read_bytes())['records']['build']
     assert value['outcome'] == 'failed' and value['visual_qualification'] is False
 
 

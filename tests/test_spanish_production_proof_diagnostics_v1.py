@@ -18,12 +18,13 @@ def test_running_exact_sha_spanish_proof_is_not_cancelled_by_new_pushes() -> Non
     assert "NICO_SPANISH_PROOF_TELEMETRY_SECONDS" in source
 
 
-def test_workflow_runs_terminal_wrapper_and_uploads_progress_evidence() -> None:
+def test_workflow_runs_terminal_wrapper_and_keeps_progress_evidence_private() -> None:
     source = WORKFLOW.read_text(encoding="utf-8")
     terminal = TERMINAL.read_text(encoding="utf-8")
 
     assert "python scripts/spanish_comprehensive_live_acceptance_v3.py" in source
-    assert "spanish-comprehensive-live-proof.progress.json" in source
+    assert "spanish-comprehensive-live-proof.progress.json" not in source
+    assert "nico-source-receipt/spanish-comprehensive-receipt.json" in source
     assert "if: always()" in source
     # v3 owns exact terminal presentation expectations while delegating the bounded
     # worker/deadline telemetry instrumentation to v2. This preserves one proof run

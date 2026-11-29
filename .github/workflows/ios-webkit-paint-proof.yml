@@ -107,7 +107,7 @@ jobs:
           assert 'recovery._launch_webkit(playwright)' in proof
           assert 'if: failure() || cancelled()' in workflow
           assert 'actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c' in workflow
-          assert '--source-proof source-proof/spanish-comprehensive-live-proof.json' in workflow
+          assert '--source-proof source-proof/spanish-comprehensive-receipt.json' in workflow
           assert '--source-workflow-run-attempt "${SOURCE_RUN_ATTEMPT}"' in workflow
           assert '--observation-seconds 90' in workflow
           PY
@@ -375,7 +375,7 @@ jobs:
             --expected-deployment-environment "production" \
             --timeout-seconds 900 \
             --interval-seconds 15 \
-            --output audit-results/ios-webkit-frontend-release.json
+            --output audit-results/ios-webkit-frontend-release.json > "${RUNNER_TEMP}/browser-frontend-release.log" 2>&1
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -409,14 +409,14 @@ jobs:
           set -euo pipefail
           PROOF_TOOL_SHA="$(git rev-parse HEAD)"
           python scripts/comprehensive_production_run_handoff_v1.py \
-            --source-proof source-proof/spanish-comprehensive-live-proof.json \
+            --source-receipt source-proof/spanish-comprehensive-receipt.json \
             --expected-sha "${RELEASE_SHA}" \
             --repository "${NICO_PRODUCTION_SMOKE_REPOSITORY}" \
             --source-workflow-run-id "${SOURCE_RUN_ID}" \
             --source-workflow-run-attempt "${SOURCE_RUN_ATTEMPT}" \
             --expected-proof-tool-sha "${PROOF_TOOL_SHA}" \
             --expected-assessed-commit "${NICO_PRODUCTION_FIXTURE_SHA}" \
-            --output audit-results/comprehensive-run-handoff.json
+            --output audit-results/comprehensive-run-handoff.json > "${RUNNER_TEMP}/source-receipt-validation.log" 2>&1
 
       - name: Prove WebKit intake, bilingual failure layout, recovery, and review PDF download
         id: ios_proof
@@ -431,29 +431,13 @@ jobs:
             --frontend-url "${NICO_PRODUCTION_FRONTEND_URL}" \
             --repository "${NICO_PRODUCTION_SMOKE_REPOSITORY}" \
             --expected-sha "${RELEASE_SHA}" \
-            --source-proof source-proof/spanish-comprehensive-live-proof.json \
+            --source-proof source-proof/spanish-comprehensive-receipt.json \
             --source-workflow-run-id "${SOURCE_RUN_ID}" \
             --source-workflow-run-attempt "${SOURCE_RUN_ATTEMPT}" \
             --expected-proof-tool-sha "${PROOF_TOOL_SHA}" \
             --observation-seconds 90 \
             --ui-locale es-MX \
-            --output audit-results/ios-webkit-live-proof.json
-
-      - name: Upload immutable iOS proof
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: ios-webkit-paint-proof-${{ github.event.workflow_run.head_sha }}-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            audit-results/comprehensive-run-handoff.json
-            audit-results/ios-webkit-frontend-release.json
-            audit-results/ios-webkit-live-proof.json
-            audit-results/ios-webkit-live-proof.png
-            audit-results/ios-webkit-live-proof-intake-top.png
-            audit-results/ios-webkit-live-proof-intake-bottom.png
-            audit-results/ios-webkit-live-proof-failure-*.png
-          if-no-files-found: warn
-          retention-days: 90
+            --output audit-results/ios-webkit-live-proof.json > "${RUNNER_TEMP}/browser-live-proof.log" 2>&1
 
       - name: Require passing iOS evidence contract
         if: always()
@@ -620,6 +604,23 @@ jobs:
           assert "Awaiting" not in payload["terminal_before_reload"]["score"]
           assert payload["terminal_after_reload"]["pdf_enabled"] == "true"
           PY
+
+      - name: Stage validated browser receipt
+        run: |
+          python -m scripts.mobile_browser_proof_receipt_v1 \
+            --browser webkit \
+            --proof audit-results/ios-webkit-live-proof.json \
+            --source-receipt source-proof/spanish-comprehensive-receipt.json \
+            --output-dir "${RUNNER_TEMP}/nico-browser-receipt"
+
+      - name: Upload validated iOS proof
+        if: success()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ios-webkit-paint-proof-${{ github.event.workflow_run.head_sha }}-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nico-browser-receipt/browser-receipt.json
+          if-no-files-found: error
+          retention-days: 90
 
       - name: Publish successful iOS proof status
         if: success()

@@ -2,7 +2,7 @@ from pathlib import Path
 import json
 import httpx
 import pytest
-from scripts.production_blocked_run_diagnostic_v1 import diagnose, source_catalog
+from scripts.production_blocked_run_diagnostic_v1 import diagnose, diagnostic_summary, source_catalog
 
 RUN = 'comprun_' + 'a' * 32
 COMMIT = 'b' * 40
@@ -95,7 +95,7 @@ def test_diagnostic_workflow_cannot_publish_a_release_success():
     assert job['permissions'] == {'contents': 'read', 'id-token': 'write'}
     assert job['steps'][-1]['if'] == 'always()'
     assert job['steps'][-1]['run'].rstrip().endswith('exit 1')
-    assert 'blocked-run-diagnostic-' in job['steps'][-2]['with']['name']
+    assert all('upload-artifact@' not in step.get('uses', '') for step in job['steps'])
     assert all('/continue' not in str(step) for step in job['steps'])
 
 
@@ -174,3 +174,16 @@ def test_worker_exit_code_is_strictly_bounded(exit_code):
     result, _ = call(data)
     assert result['failure']['worker']['exit_code'] is None
     assert SECRET not in json.dumps(result)
+
+
+
+def test_public_diagnostic_summary_only_contains_recognized_codes():
+    data = {
+        "reason": "final_report_provider_failed", "error_code": SECRET,
+        "worker": {"error_type": "ValueError", "error_code": "`\n" + SECRET},
+        "source_literal_matches": [{"text": SECRET}],
+    }
+    summary = diagnostic_summary(data, {"final_report_provider_failed", "`\n" + SECRET})
+    assert "final_report_provider_failed" in summary and "ValueError" in summary
+    assert SECRET not in summary and "source_literal_matches" not in summary
+    assert summary.count("unrecognized") == 2

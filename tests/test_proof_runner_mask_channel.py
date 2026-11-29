@@ -75,7 +75,7 @@ def test_actual_spanish_tee_blocks_keep_mask_commands_out_of_artifacts(tmp_path,
                     'from pathlib import Path\nimport json\n'
                     f'_register_proof_secret({SECRET!r})\n'
                     f'value=json.dumps(redact_proof_secrets({{"error": {SECRET!r}, "status": "failed"}}))\n'
-                    'Path("failure.json").write_text(value)\nprint(value)\n'
+                    'Path("failure.json").write_text(value)\nprint(value)\nprint("private-report-sentinel")\n'
                     f'raise SystemExit({proof_exit})\n')
     # Keep the workflow's real tee blocks, PIPESTATUS handling and recovery markers.
     # The real-wrapper variant invokes the installed executable unchanged with a
@@ -100,6 +100,9 @@ def test_actual_spanish_tee_blocks_keep_mask_commands_out_of_artifacts(tmp_path,
         assert '::add-mask::' not in file.read_text()
     log = (tmp_path/f'audit-results/{prefix}-source-proof.log').read_text()
     assert 'RELEASE_SHA: '+('a'*40) in log
+    assert 'private-report-sentinel' in log
+    assert 'private-report-sentinel' not in (tmp_path/'ordinary.stdout').read_text()
+    assert 'private-report-sentinel' not in (tmp_path/'ordinary.stderr').read_text()
     assert f'Process completed with exit code {proof_exit}' in log
     if not tee_exit:
         assert (tmp_path/f'audit-results/{prefix}-source-proof.exit-code').read_text().strip() == str(proof_exit)

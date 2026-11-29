@@ -20,9 +20,9 @@ if _REPOSITORY_ROOT not in sys.path:
 from nico.complete_assessment_gate_v1 import require_retained_assessment, ScannerEvidenceBlocked
 from playwright.sync_api import Page, sync_playwright
 
+from comprehensive_source_receipt_v1 import load_source_receipt
 import mobile_restart_live_acceptance_v1 as recovery
 from comprehensive_production_run_handoff_v1 import (
-    load_source_proof,
     retain_unified_english_pdf,
     require_canonical_json_digest,
     require_matching_canonical_truth_digest,
@@ -617,7 +617,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--frontend-url", required=True)
     parser.add_argument("--repository", required=True)
     parser.add_argument("--expected-sha", required=True)
-    parser.add_argument("--source-proof", type=Path, required=True)
+    parser.add_argument("--source-receipt", type=Path, required=True)
+    parser.add_argument("--expected-assessed-commit", required=True)
     parser.add_argument("--source-workflow-run-id", required=True)
     parser.add_argument("--source-workflow-run-attempt", required=True)
     parser.add_argument("--expected-proof-tool-sha", required=True)
@@ -643,15 +644,29 @@ def main(
         args.source_workflow_run_id,
         args.source_workflow_run_attempt,
     )
-    handoff = load_source_proof(
-        args.source_proof,
+    handoff = load_source_receipt(
+        args.source_receipt,
+        expected_assessed_commit=args.expected_assessed_commit,
         expected_sha=args.expected_sha,
         repository=args.repository,
         source_workflow_run_id=args.source_workflow_run_id,
         source_workflow_run_attempt=args.source_workflow_run_attempt,
         expected_proof_tool_sha=args.expected_proof_tool_sha,
     )
-    install_ui_pdf_download_proof(recovery, source_proof_path=args.source_proof)
+    english_pdf = b""
+
+    def capture_verified_pdf(run_id: str, language: str, content: bytes) -> None:
+        nonlocal english_pdf
+        if run_id != handoff["run_id"]:
+            raise ValueError("unified_browser_pdf_run_mismatch")
+        if language == "en":
+            if english_pdf and english_pdf != content:
+                raise ValueError("unified_browser_english_pdf_bytes_changed")
+            english_pdf = content
+
+    install_ui_pdf_download_proof(
+        recovery, source_proof_path=args.source_receipt, on_verified_pdf=capture_verified_pdf
+    )
     with sync_playwright() as playwright:
         raw_browser = playwright.chromium.launch(headless=True)
         try:
@@ -701,12 +716,10 @@ def main(
     canonical_path = args.artifact_dir / "pass-2-comprehensive.json"
     _write(canonical_path, canonical)
     retained_pdf = retain_unified_english_pdf(
-        args.source_proof,
+        handoff,
         args.artifact_dir,
-        run_id=handoff["run_id"],
-        expected_sha=args.expected_sha,
-        repository=args.repository,
-        expected_download_sha256=second_pass["ui_review_pdf_download_sha256"],
+        pdf_bytes=english_pdf,
+        browser_observations=second_pass["observation"]["pdf_ui_action_proofs"],
     )
     unique_run_ids = sorted({str(item["run_id"]) for item in runs})
     result = {
@@ -789,7 +802,7 @@ def main(
     }
     assert all(result["proof"].values())
     _write(args.output, result)
-    print(json.dumps(result, sort_keys=True))
+    print("Two authenticated completed-run browser passes verified.")
     return 0
 
 

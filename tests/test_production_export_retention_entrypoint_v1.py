@@ -334,8 +334,13 @@ def test_repeated_read_only_capture_preserves_previous_receipt_and_bytes(accepta
     assert first["canonical_truth_sha256"] == second["canonical_truth_sha256"]
 
 
-def test_receipt_upload_is_in_existing_always_upload_step():
-    workflow = (ROOT / ".github/workflows/spanish-comprehensive-production-proof.yml").read_text()
-    upload = workflow.split("- name: Upload immutable Spanish proof", 1)[1].split("# Legacy contract locator", 1)[0]
-    assert "if: always()" in upload
-    assert "audit-results/export-retention/**" in upload
+def test_private_exports_stay_in_source_job():
+    import yaml
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/spanish-comprehensive-production-proof.yml").read_text())
+    steps = workflow["jobs"]["spanish-comprehensive"]["steps"]
+    uploads = [step for step in steps if "upload-artifact@" in step.get("uses", "")]
+    assert len(uploads) == 1
+    assert uploads[0]["if"] == "success()"
+    assert uploads[0]["with"]["path"] == "${{ runner.temp }}/nico-source-receipt/spanish-comprehensive-receipt.json"
+    assert uploads[0]["with"]["if-no-files-found"] == "error"

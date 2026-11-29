@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import unquote, urljoin, urlparse
+
+if __package__:
+    from .comprehensive_source_receipt_v1 import read_source_receipt
+else:
+    from comprehensive_source_receipt_v1 import read_source_receipt
 
 # Keep the established evidence-schema identifier: production Chromium/WebKit
 # workflows consume this version and the stronger lifecycle fields are additive.
@@ -301,54 +305,6 @@ def _verify_ui_blob_bytes(
     assert hashlib.sha256(blob_bytes).hexdigest() == captured["pdf_sha256"]
 
 
-def _load_source_bound_pdf(
-    source_proof_path: Path,
-    run_id: str,
-    report_language: str,
-) -> dict[str, Any]:
-    """Reuse exact-SHA bilingual bytes already certified by the source proof."""
-
-    payload = json.loads(source_proof_path.read_text(encoding="utf-8"))
-    assert isinstance(payload, dict), "Source proof must be a JSON object"
-    assert str(payload.get("run_id") or "") == run_id
-    assert payload.get("same_run_bilingual_pdf_verified") is True
-    assert payload.get("same_run_bilingual_assessment_rerun") is False
-    assert payload.get("localized_pdf_artifact_hash_headers_verified") is True
-    assert payload.get("terminal_state_unchanged_after_localized_reads") is True
-    prefix = "spanish" if report_language == "es-MX" else "english"
-    expected_sha = str(payload.get(f"{prefix}_pdf_sha256") or "").lower()
-    assert re.fullmatch(r"[0-9a-f]{64}", expected_sha), expected_sha
-    artifact_name = Path(str(payload.get(f"{prefix}_pdf_path") or "")).name
-    assert artifact_name, f"Source {report_language} PDF path is missing"
-    artifact_path = source_proof_path.parent / artifact_name
-    pdf_bytes = artifact_path.read_bytes()
-    assert pdf_bytes.startswith(b"%PDF"), f"Source {report_language} artifact was not a PDF"
-    assert len(pdf_bytes) > 1_000, f"Source {report_language} PDF was unexpectedly small"
-    observed_sha = hashlib.sha256(pdf_bytes).hexdigest()
-    assert observed_sha == expected_sha, {
-        "source_pdf_sha256": observed_sha,
-        "source_proof_pdf_sha256": expected_sha,
-    }
-    canonical_truth_sha256 = str(
-        payload.get("canonical_truth_sha256") or ""
-    ).lower()
-    assert re.fullmatch(r"[0-9a-f]{64}", canonical_truth_sha256)
-    return {
-        "pdf_bytes": pdf_bytes,
-        "pdf_sha256": observed_sha,
-        "content_disposition": "",
-        "response_run_id": run_id,
-        "artifact_hash_header_verified": True,
-        "canonical_truth_sha256": canonical_truth_sha256,
-        "accepted_pdf_sha256": "",
-        "accepted_edition_digest_verified": False,
-        "response_report_language": report_language,
-        "assessment_rerun": False,
-        "localized_draft_identity_verified": True,
-        "evidence_source": "exact-sha-spanish-source-proof",
-    }
-
-
 def _reuse_direct_verification(
     cache: dict[tuple[int, str, str], dict[str, Any]],
     current: Any,
@@ -374,61 +330,27 @@ def _reuse_direct_verification(
 
 def _require_source_ui_pdf_parity(
     captured: dict[str, Any],
-    source_captured: dict[str, Any],
-    *,
-    diagnostic_dir: Path | None = None,
+    receipt: dict[str, Any],
+    run_id: str,
+    report_language: str,
 ) -> None:
-    """Keep strict comparisons and retain an already-validated failure pair.
-
-    The caller validates the live response's run, source, locale, artifact digest
-    and draft lifecycle before this boundary. Files stay in the existing private
-    workflow artifact; response bodies and authentication data never enter logs.
-    """
-    diagnostic = {
-        "requirement": "ui_source_pdf_parity",
-        "source_pdf_sha256": hashlib.sha256(source_captured["pdf_bytes"]).hexdigest(),
-        "ui_pdf_sha256": hashlib.sha256(captured["pdf_bytes"]).hexdigest(),
-        "source_bytes": len(source_captured["pdf_bytes"]),
-        "ui_bytes": len(captured["pdf_bytes"]),
-        "bytes_equal": captured["pdf_bytes"] == source_captured["pdf_bytes"],
-        "truth_equal": captured["canonical_truth_sha256"] == source_captured["canonical_truth_sha256"],
-    }
-    if diagnostic_dir is not None and not (
-        diagnostic["bytes_equal"] and diagnostic["truth_equal"]
+    """Bind authenticated browser bytes to the source's independently verified digest."""
+    digest_field = {"en": "english_pdf_sha256", "es-MX": "spanish_pdf_sha256"}[report_language]
+    if (
+        captured["response_run_id"] != run_id
+        or receipt["run_id"] != run_id
+        or captured["response_report_language"] != report_language
+        or hashlib.sha256(captured["pdf_bytes"]).hexdigest() != receipt[digest_field]
+        or captured["canonical_truth_sha256"] != receipt["canonical_truth_sha256"]
     ):
-        manifest = {
-            **diagnostic,
-            "artifact_schema": "nico.ui_source_pdf_parity_failure.v1",
-            "source_canonical_truth_sha256": source_captured["canonical_truth_sha256"],
-            "ui_canonical_truth_sha256": captured["canonical_truth_sha256"],
-            "source_run_id": str(source_captured.get("response_run_id") or ""),
-            "ui_run_id": str(captured.get("response_run_id") or ""),
-            "source_report_language": str(source_captured.get("response_report_language") or ""),
-            "ui_report_language": str(captured.get("response_report_language") or ""),
-            "source_pdf_path": "source.pdf",
-            "ui_pdf_path": "ui.pdf",
-        }
-        try:
-            diagnostic_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            (diagnostic_dir / "source.pdf").write_bytes(source_captured["pdf_bytes"])
-            (diagnostic_dir / "ui.pdf").write_bytes(captured["pdf_bytes"])
-            (diagnostic_dir / "parity.json").write_text(
-                json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
-        except OSError as exc:
-            diagnostic["parity_evidence_retained"] = False
-            diagnostic["parity_evidence_error_type"] = type(exc).__name__
-        else:
-            diagnostic["parity_evidence_retained"] = True
-    assert captured["pdf_bytes"] == source_captured["pdf_bytes"], diagnostic
-    assert captured["canonical_truth_sha256"] == source_captured["canonical_truth_sha256"], diagnostic
+        raise ValueError("Browser PDF differs from the bound source receipt")
 
 
 def install_ui_pdf_download_proof(
     recovery: Any,
     *,
     source_proof_path: Path | None = None,
+    on_verified_pdf: Callable[[str, str, bytes], None] | None = None,
 ) -> None:
     current = recovery._verify_manifest_and_pdf
     if getattr(current, "_nico_ui_pdf_download_proof_v1", False):
@@ -658,32 +580,20 @@ def install_ui_pdf_download_proof(
 
         if action_kind == DRAFT_PDF_KIND:
             assert source_proof_path is not None, "Exact-SHA source proof is required"
-            source_captured = _load_source_bound_pdf(
-                source_proof_path,
+            receipt = read_source_receipt(source_proof_path)
+            assert uses_blob, "Draft PDF must have an authenticated UI response and browser blob"
+            assert len(report_responses) == 1, "Expected a single browser PDF response"
+            assert actions.get_attribute("data-commit-sha") == receipt["assessed_commit_sha"]
+            captured = _validate_captured_pdf_response(
+                report_responses[0],
                 run_id,
-                action_report_language,
+                action_kind=action_kind,
+                report_language=action_report_language,
+                expected_commit_sha=receipt["assessed_commit_sha"],
             )
-            if uses_blob:
-                assert len(report_responses) == 1, {
-                    "expected_ui_artifact_response_count": 1,
-                    "observed_ui_artifact_response_count": len(report_responses),
-                }
-                captured = _validate_captured_pdf_response(
-                    report_responses[0],
-                    run_id,
-                    action_kind=action_kind,
-                    report_language=action_report_language,
-                    expected_commit_sha=str(actions.get_attribute("data-commit-sha") or ""),
-                )
-                _require_source_ui_pdf_parity(
-                    captured,
-                    source_captured,
-                    diagnostic_dir=source_proof_path.parent / "mobile-pdf-parity",
-                )
-                _verify_ui_blob_bytes(page, captured)
-                captured["evidence_source"] = "observed-ui-response-and-verified-blob"
-            else:
-                captured = source_captured
+            _require_source_ui_pdf_parity(captured, receipt, run_id, action_report_language)
+            _verify_ui_blob_bytes(page, captured)
+            captured["evidence_source"] = "observed-ui-response-and-verified-blob"
         else:
             captured = _fetch_captured_pdf(
                 page,
@@ -732,6 +642,9 @@ def install_ui_pdf_download_proof(
             "observed_page_url": page.url,
         }
         assert _artifact_status_cleared(page), "Review PDF action remained stuck on Preparing file"
+
+        if on_verified_pdf is not None and action_kind == DRAFT_PDF_KIND:
+            on_verified_pdf(run_id, action_report_language, pdf_bytes)
 
         return {
             **direct,

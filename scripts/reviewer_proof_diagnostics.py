@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import stat
 import subprocess
@@ -10,7 +9,6 @@ import tempfile
 
 DIAGNOSTIC_BYTES = 2048
 RESERVED_BYTES = 2 * DIAGNOSTIC_BYTES
-UPLOAD_BYTES = 20 * 1024 * 1024
 STAGES = frozenset({'build-setup', 'environment', 'npm-install', 'frontend-build',
                     'proof-setup', 'playwright-import', 'server-start', 'browser-proof'})
 _stage = 'unknown'
@@ -130,12 +128,11 @@ def _read_regular(directory, name, limit):
 
 
 def stage_upload(root):
-    """Copy validated bytes into a fresh private directory; expose no raw paths."""
+    """Stage a bounded receipt from the two validated records, including on failure."""
     root = Path(root).absolute()
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     root_fd = os.open(root, flags)
-    files = {}
-    total = 0
+    records = {}
     try:
         for kind in ('build', 'proof'):
             name = f'reviewer-binding-{kind}-diagnostic.json'
@@ -146,41 +143,16 @@ def stage_upload(root):
             data = validate_record(data, kind)
             if len(data) > DIAGNOSTIC_BYTES:
                 raise ValueError('diagnostic budget exceeded')
-            files[name] = data
-            total += len(data)
-        try:
-            proof_fd = os.open('reviewer-binding-webkit-proof', flags, dir_fd=root_fd)
-        except FileNotFoundError:
-            proof_fd = None
-        if proof_fd is not None:
-            try:
-                try:
-                    publish_fd = os.open('publish', flags, dir_fd=proof_fd)
-                except FileNotFoundError:
-                    publish_fd = None
-                if publish_fd is not None:
-                    try:
-                        for name in sorted(os.listdir(publish_fd)):
-                            if name not in {'server.log', 'manifest.json'} and not re.fullmatch(
-                                r'(en|es-MX)-(desktop|mobile)-(qualified|unqualified|duplicate|stale|dependency)\.png', name
-                            ) and name not in {'en-desktop-navigation.png', 'es-MX-desktop-navigation.png'}:
-                                raise ValueError('unexpected proof artifact')
-                            data = _read_regular(publish_fd, name, UPLOAD_BYTES - total)
-                            total += len(data)
-                            files[name] = data
-                    finally:
-                        os.close(publish_fd)
-            finally:
-                os.close(proof_fd)
+            records[kind] = json.loads(data)
     finally:
         os.close(root_fd)
-    if not files or total > UPLOAD_BYTES:
-        raise ValueError('missing or over-budget upload')
+    if not records:
+        raise ValueError('missing validated reviewer diagnostics')
     destination = Path(tempfile.mkdtemp(prefix='reviewer-binding-validated-', dir=root))
     try:
-        for name, data in files.items():
-            with (destination / name).open('xb') as stream:
-                stream.write(data)
+        with (destination / 'reviewer-receipt.json').open('x', encoding='ascii') as stream:
+            json.dump({'schema': 'nico.reviewer-diagnostics-receipt.v1', 'records': records},
+                      stream, sort_keys=True, separators=(',', ':'))
     except BaseException:
         shutil.rmtree(destination)
         raise
@@ -189,4 +161,4 @@ def stage_upload(root):
 
 if __name__ == '__main__':
     # Called only by the always-run validation step; emit an output on success only.
-    print('upload_path=' + str(stage_upload(Path(__file__).resolve().parents[1])))
+    print('upload_path=' + str(stage_upload(Path(__file__).resolve().parents[1]) / "reviewer-receipt.json"))
