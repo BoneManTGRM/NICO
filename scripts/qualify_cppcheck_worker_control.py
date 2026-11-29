@@ -189,7 +189,7 @@ def owned_tls_api(client, calls):
             session.close(); server.shutdown(); server.server_close(); thread.join(timeout=2)
 
 
-def consume_control(plan, git_dir, tree, revision, source_sha, evidence):
+def consume_control(plan, git_dir, tree, revision, source_sha, evidence, *, requester_scope=None, acquire=None):
     """Real consumer, authenticated local HTTP and PostgreSQL; synthetic issuer.
 
     Only the existing disposable CI database and owned source are used. The
@@ -214,10 +214,10 @@ def consume_control(plan, git_dir, tree, revision, source_sha, evidence):
     signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     auth._jwk_client = lambda: SimpleNamespace(get_signing_key_from_jwt=lambda _: SimpleNamespace(key=signing_key.public_key()))
     app = FastAPI(); install_assessment_worker_api(app)
-    scan = start_snapshot_scan({'authorized': True, 'authorized_by': 'owned_native_control',
+    scope = requester_scope or {'repository': 'owned/in-memory-control', 'customer_id': 'owned-ci-control',
+        'project_id': 'cppcheck-smoke', 'run_id': 'owned-control-' + uuid4().hex}
+    scan = start_snapshot_scan({**scope, 'authorized': True, 'authorized_by': 'owned_native_control',
         'authorization_scope': 'owned C/C++ native control with frozen source and configuration',
-        'repository': 'owned/in-memory-control', 'customer_id': 'owned-ci-control',
-        'project_id': 'cppcheck-smoke', 'run_id': 'owned-control-' + uuid4().hex,
         'snapshot_id': 'owned-snapshot', 'snapshot_commit_sha': revision,
         'provider_access_mode': 'anonymous_public', 'provider_credential_used': False}, worker_contract=plan)
     job_id = scan['worker_job_id']
@@ -232,7 +232,7 @@ def consume_control(plan, git_dir, tree, revision, source_sha, evidence):
             evidence['controller'] = result
             return result
 
-        result = consume_one_job(WorkerTransport(backend, job_id, source_sha, token, session=session), acquire=local_git_inputs(git_dir, tree), execute=execute)
+        result = consume_one_job(WorkerTransport(backend, job_id, source_sha, token, session=session), acquire=acquire or local_git_inputs(git_dir, tree), execute=execute)
     retained = get_scan(scan['scan_id'])
     record = retained['scanner_results'][0]
     binding = {key: record[key] for key in ('run_id', 'scan_id', 'customer_id', 'project_id', 'repository', 'commit_sha', 'scanner_name')}
@@ -247,6 +247,8 @@ def consume_control(plan, git_dir, tree, revision, source_sha, evidence):
     assert job['attempts'] == 1 and job['status'] == 'completed'
     assert set(retained['tools_requested']) == {row['tool'] for row in retained['scanner_results']}
     assert all(row['completed'] is False for row in retained['scanner_results'] if row['tool'] != 'cppcheck')
+    if requester_scope is not None:
+        evidence['published_scanner_record'] = record
     evidence['consumer_proof'] = {'authenticated_loopback_tls': True, 'spawned_bounded_transport': True, 'synthetic_issuer': True,
         'real_postgres': True, 'lost_receipt_response_idempotent': True,
         'same_bytes_retrieved_twice': True, 'claim_attempts': 1, 'job_id': job_id,

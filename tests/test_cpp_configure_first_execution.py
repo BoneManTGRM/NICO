@@ -364,3 +364,35 @@ def test_real_configure_first_enforces_supplied_remaining_time_during_build(tmp_
     state = _run_real_configure_first_with_build_polls(tmp_path, monkeypatch, expire=True)
     assert not any('ctest' in argv for argv in state['calls'])
     assert any(argv[1:3] == ['rm', '--force'] for argv in state['calls'])
+
+
+def test_ctest_scope_keeps_partial_configuration_when_execution_stops_before_sanitizers(tmp_path, monkeypatch):
+    import base64
+    from nico.assessment_cpp_configure_first_execution import run_configure_first
+    from scripts.qualify_cpp_full_project_integration import fixture
+    from tests.test_cpp_configure_first_contract import owned_ctest_contract
+
+    files = fixture()
+    targets = {}
+    for name, content in files.items():
+        raw = content.encode()
+        (tmp_path / name).write_bytes(raw)
+        targets[name] = hashlib.sha256(raw).hexdigest()
+    contract = owned_ctest_contract()
+    acquisition = {'schema':'nico.github_https_tree_materialization.v2',
+        'tree_sha':contract['configuration']['expected_tree_sha'], 'inputs':targets, 'population_sha256':_digest(targets)}
+    def failed_probe(source, observed, image, **kwargs):
+        assert observed == targets
+        assert kwargs['runtime_plan']['source_population_sha256'] == _digest(targets)
+        assert kwargs['unit_test_data'] is None
+        return {**proof(), 'status':'UNPROVEN', 'error':'worker_configuration_probe_compiler_failed',
+                'compilation_database':base64.b64encode(b'[]').decode(),
+                'compilation_database_sha256':hashlib.sha256(b'[]').hexdigest()}
+
+    monkeypatch.setattr('nico.assessment_cpp_configuration_probe.probe_project_configuration', failed_probe)
+    outcome = run_configure_first(contract, tmp_path, acquisition, checkpoint=lambda:None,
+                                  timeout_seconds=60, retain_artifact=ref)
+    native = outcome['native']
+    assert native['error'] == 'worker_configuration_probe_compiler_failed'
+    assert native['runtime_complete'] is False and native['complete_execution'] is False
+    assert set(native['artifacts']) == {'project-compilation-database'}

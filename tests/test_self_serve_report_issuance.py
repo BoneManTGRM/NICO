@@ -6,7 +6,8 @@ import json
 from secrets import token_urlsafe
 import sqlite3
 
-from fastapi import FastAPI
+import pytest
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from pypdf import PdfReader
 
@@ -20,6 +21,7 @@ from nico.comprehensive_run_service import ComprehensiveRunService
 from nico.comprehensive_run_store import ComprehensiveRunStore
 from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
 from nico.self_serve_candidate import report_issuance
+from nico.self_serve_candidate.issuer_policy import IssuerPolicy
 from nico.self_serve_candidate.issuer_worker import native_issuer_client
 from nico.self_serve_candidate.bilingual_seal import SQLITE_SCHEMA
 from nico.self_serve_candidate.download_binding import Edition, Principal, private_download
@@ -28,7 +30,7 @@ from tests.test_comprehensive_review_decision_v1 import _review_ready_record
 from tests.test_v2_premium_report_renderer import _package
 
 
-def eligible_requester_package(identity, report_id):
+def eligible_requester_package(identity, report_id, *, native=None):
     """Build the ordinary report and its work counts from a clean synthetic scan."""
     language = identity["report_language"]
     document = _package(language)["json"]
@@ -37,6 +39,12 @@ def eligible_requester_package(identity, report_id):
     document["canonical_findings"] = []
     scanner = document["scanner_execution_records"][0]
     scanner.update(status="completed_no_findings", state="completed_no_findings", findings=[])
+    if native:
+        document["repository_evidence"] = {"inventory_paths": native["paths"]}
+        if native["scanner"]:
+            scanner = native["scanner"]
+            document["scanner_execution_records"] = [scanner]
+            document["identity"]["scan_id"] = scanner["scan_id"]
     register = providers.build_canonical_scanner_finding_register(
         {"scanner_results": [scanner], "snapshot_commit_sha": identity["commit_sha"]}, identity["commit_sha"],
     )
@@ -107,17 +115,55 @@ def test_disabled_native_issuer_denies_even_former_operator_credentials(tmp_path
     assert not store.available_locales(store.bound_run(record["identity"]["run_id"], principal))
 
 
-def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
-    app, reports, record, url, _, _, principal = issuer_fixture(tmp_path, monkeypatch, automatic=True)
-    for name in ("NICO_SARA_OPERATOR_PASSWORD", "NICO_COMPREHENSIVE_OPERATOR_PASSWORD", "NICO_ADMIN_TOKEN"):
-        monkeypatch.delenv(name, raising=False)
-    run_id = record["identity"]["run_id"]
+def _enable_issuer(tmp_path, monkeypatch, record):
     policy = {"policy": "ordinary-zero-review-en-es-MX-v1", "recipient_actor_id": 12,
               "app_id": 56, "installation_id": 34, "repository_id": 78, "commit_sha": record["identity"]["commit_sha"]}
     policy_file = tmp_path / "delegation.json"
     policy_file.write_text(json.dumps(policy))
     monkeypatch.setenv("NICO_REQUESTER_ISSUER_POLICY_FILE", str(policy_file))
     monkeypatch.setenv("NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED", "1")
+    return policy
+
+
+def test_missing_cpp_native_evidence_blocks_requester_prepare(tmp_path, monkeypatch):
+    from scripts.qualify_cpp_full_project_control import FIXTURE
+
+    ordinary_package = _package
+
+    def owned_source_package(language):
+        package = ordinary_package(language)
+        package["json"]["repository_evidence"] = {"inventory_paths": sorted(FIXTURE)}
+        return package
+
+    monkeypatch.setattr(__name__ + "._package", owned_source_package)
+    app, reports, record, url, _, _, principal = issuer_fixture(tmp_path, monkeypatch, automatic=True)
+    policy = _enable_issuer(tmp_path, monkeypatch, record)
+
+    async def scenario():
+        async with native_issuer_client(app) as client:
+            selected = await client.get(url + "inspect")
+            assert selected.status_code == 200
+            intent = {key: selected.json()[key] for key in ("recipient_actor_id", "expected_artifact_identity")}
+            intent.update(policy_scope=policy, automated_authorization_confirmed=True,
+                          exact_artifact_confirmed=True, automated_disclosure_confirmed=True)
+            reply = await client.post(url + "prepare", json=intent)
+            assert reply.status_code == 409
+            assert reply.json() == {"reason": "issuance_unavailable"}
+            with pytest.raises(HTTPException) as denied:
+                ordinary.require_automated_delivery_authorization(record, intent)
+            assert denied.value.detail["code"] == "automated_delivery_cpp_native_evidence_incomplete"
+
+    asyncio.run(scenario())
+    assert not reports.prepared_pair(record=record, recipient=principal, policy=IssuerPolicy.model_validate(policy))
+    assert not reports.available_locales(reports.bound_run(record["identity"]["run_id"], principal))
+
+
+def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
+    app, reports, record, url, _, _, principal = issuer_fixture(tmp_path, monkeypatch, automatic=True)
+    for name in ("NICO_SARA_OPERATOR_PASSWORD", "NICO_COMPREHENSIVE_OPERATOR_PASSWORD", "NICO_ADMIN_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    run_id = record["identity"]["run_id"]
+    policy = _enable_issuer(tmp_path, monkeypatch, record)
 
     async def scenario():
         async with native_issuer_client(app) as client:

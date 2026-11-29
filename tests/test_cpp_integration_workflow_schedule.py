@@ -125,3 +125,28 @@ def test_native_queue_remains_serial_and_preserves_existing_execution_boundaries
     assert 'test "$status" = completed' in guard["run"]
     assert "success) echo 'required=false'" in guard["run"]
     assert "failure) echo 'required=true'" in guard["run"]
+
+
+def test_owned_requester_dispatch_restricts_execution_to_existing_owned_jobs():
+    workflow = yaml.safe_load((ROOT / '.github/workflows/cpp-full-project-integration.yml').read_text())
+    jobs = workflow['jobs']
+    ref = "refs/heads/qualification/owned-requester-evidence"
+    normal = f"github.event_name != 'workflow_dispatch' || github.ref != '{ref}'"
+    owned = f"github.event_name == 'workflow_dispatch' && github.ref == '{ref}'"
+    assert set(workflow[True]) == {'pull_request', 'workflow_dispatch'}
+    for name in ('exact-source', 'project-baseline-qualification', 'llvm-toolchain-inventory'):
+        assert jobs[name]['if'] == normal
+    native = jobs['owned-project-integration']
+    assert native['env']['OWNED_REQUESTER_ONLY'] == '${{ ' + owned + ' }}'
+    fixture = next(step for step in native['steps'] if 'qualify_owned_requester_native' in step.get('run', ''))
+    assert fixture['if'] == "env.OWNED_REQUESTER_ONLY == 'true'"
+    assert fixture['run'].splitlines() == [
+        'python -m scripts.qualify_owned_requester_native missing',
+        'python -m scripts.qualify_owned_requester_native "$(cat full-project-image-id.txt)"']
+    setup = native['steps'][:native['steps'].index(fixture)]
+    assert all('upload-artifact' not in s.get('uses', '') and
+               s.get('with', {}).get('repository') in (None, 'cppcheck-opensource/cppcheck') for s in setup)
+    for step in native['steps'][native['steps'].index(fixture) + 1:]:
+        assert step['if'] in ("env.OWNED_REQUESTER_ONLY != 'true'", "always() && env.OWNED_REQUESTER_ONLY != 'true'")
+    commands = [s for s in jobs['contract-regressions']['steps'] if 'run' in s]
+    assert {s['if'] for s in commands} == {normal, owned}

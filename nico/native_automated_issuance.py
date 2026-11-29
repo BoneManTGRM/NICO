@@ -1,0 +1,173 @@
+"""Require retained, same-run C/C++ evidence before automated report issuance."""
+from hashlib import sha256
+from itertools import chain
+
+from nico.assessment_cpp_configure_first_contract import PROFILE
+from nico.configure_first_report import _bound_ctest_summary
+from nico.full_assessment_complexity_evidence import CPP_SOURCE_SUFFIXES
+from nico.native_build_report_status import (
+    _bound_build, _digest, _mapping, _names, _observed_build, _replay_outcomes_valid, _source_present,
+)
+from nico.scanner_applicability_v1 import _repository_signals
+
+
+def _native_rows(section, key="scanner_execution_records"):
+    return [row for row in section.get(key) or [] if isinstance(row, dict)
+            and (row.get("scanner_name") or row.get("tool")) == "cppcheck"]
+
+
+def _native_inputs(stages, canonical, commit):
+    repository = _mapping(_mapping(stages.get("repository_and_delivery_evidence")).get("repository_evidence"))
+    manifest = _mapping(repository.get("execution_input_manifest"))
+    lists = (manifest.get(key) for key in ("inventory_paths", "selected_paths", "unverified_paths"))
+    paths = chain(_mapping(manifest.get("members")), *(items for items in lists if isinstance(items, list)))
+    if any(isinstance(path, str) and path.lower().endswith(CPP_SOURCE_SUFFIXES) for path in paths):
+        return True
+    if _source_present(canonical, commit) or _repository_signals(canonical)["cpp_source"]:
+        return True
+    scanner = _mapping(stages.get("dependency_security_static_analysis"))
+    if canonical.get("cpp_worker_child") or scanner.get("cpp_worker_child") or _source_present(scanner, commit):
+        return True
+    for section in (scanner, canonical, _mapping(canonical.get("assessment"))):
+        for key in ("requested_scanner_records", "scanner_execution_records", "not_applicable_scanner_records"):
+            for row in _native_rows(section, key):
+                count = _mapping(row.get("cppcheck_source_coverage")).get("requested_target_count")
+                if (row.get("cpp_build_evidence") or row.get("worker_provenance")
+                        or row.get("applicable") is True or row.get("applicability_state") == "applicable"
+                        or row.get("completed") is True or type(count) is int and count > 0):
+                    return True
+    return False
+
+
+def _all_tests_passed(result, required):
+    return (bool(required) and _names(result.get("required")) == required
+            and _names(result.get("executed")) == required and _names(result.get("passed")) == required
+            and result.get("failed", []) == [] and result.get("skipped") == [])
+
+
+def _qualified(row, canonical, identity):
+    build = _mapping(row.get("cpp_build_evidence"))
+    provenance = _mapping(row.get("worker_provenance"))
+    if (build.get("profile") != PROFILE or not _bound_build(canonical, row) or not _observed_build(row)
+            or not all(identity.get(key) for key in ("customer_id", "project_id", "repository"))
+            or not _bound_build({"identity": identity}, row)
+            or not all(row.get(key) is True for key in ("completed", "verified_for_this_report", "verified_complete"))):
+        return False
+    projection = _mapping(provenance.get("canonical_projection"))
+    artifacts = _mapping(provenance.get("native_artifacts"))
+    # Reconstruction only emits these fields after checking that the compiler
+    # completed every requested context against the source and compilation DB.
+    coverage = _mapping(row.get("cppcheck_source_coverage"))
+    contexts = coverage.get("required_context_count")
+    if (coverage.get("all_repository_configurations_analyzed") is not True
+            or type(contexts) is not int or contexts <= 0 or type(coverage.get("analyzed_context_count")) is not int
+            or coverage["analyzed_context_count"] != contexts
+            or not _digest(coverage.get("population_sha256"))
+            or not _digest(coverage.get("required_contexts_sha256"))
+            or coverage["required_contexts_sha256"] != coverage.get("analyzed_contexts_sha256")):
+        return False
+    for kind in ("compiler", "baseline", "runtime"):
+        key = f"project-{kind}-evidence"
+        ref = _mapping(artifacts.get(key))
+        digest = projection.get(f"{kind}_native_sha256")
+        if (not _digest(digest) or ref.get("key") != key or ref.get("sha256") != digest
+                or ref.get("storage_backend") != "postgres"
+                or not isinstance(ref.get("artifact_id"), str) or not ref["artifact_id"].startswith("scanartifact_")):
+            return False
+
+    baseline = _mapping(build.get("baseline_native_evidence"))
+    required = _names(baseline.get("required"))
+    scope = _mapping(build.get("runtime_scope"))
+    counts = [build.get(key) for key in ("tests_discovered_count", "tests_executed_count", "tests_passed_count")]
+    if (not required or any(type(count) is not int or count != len(required) for count in counts)
+            or type(build.get("tests_skipped_count")) is not int or build["tests_skipped_count"] != 0
+            or not _all_tests_passed(baseline, required) or baseline.get("tests_passed") is not True
+            or baseline.get("failed") != [] or baseline.get("collection_complete") is not True
+            or type(baseline.get("native_exit_code")) is not int or baseline["native_exit_code"] != 0
+            or not _digest(baseline.get("junit_sha256")) or not _digest(baseline.get("ctest_log_sha256"))
+            or baseline.get("native_evidence_sha256") != projection["baseline_native_sha256"]
+            or build.get("tests_executed") is not True or build.get("tests_passed") is not True
+            or build.get("compilation_database_sha256") != projection.get("compilation_database_sha256")
+            or scope.get("schema") != "nico.cpp-ctest-sanitizer-summary.v1"
+            or scope.get("complete") is not True or scope.get("error") is not None
+            or scope.get("sanitizers_not_executed") != [] or not _bound_ctest_summary(build, scope, provenance)):
+        return False
+    results = scope.get("sanitizers")
+    if not isinstance(results, list) or len(results) != 2:
+        return False
+    kinds = set()
+    for item in results:
+        result = _mapping(item)
+        kind = result.get("kind")
+        replay = _mapping(result.get("binary_replay"))
+        if (kind not in ("address", "undefined") or kind in kinds or not _all_tests_passed(result, required)
+                or result.get("state") != "complete" or type(result.get("ctest_exit_code")) is not int
+                or result["ctest_exit_code"] != 0 or not _digest(result.get("junit_sha256"))
+                or not _digest(result.get("compilation_database_sha256"))
+                or result.get("binary_instrumentation_verified") is not True or replay.get("tests_passed") is not True
+                or replay.get("binary_instrumentation_verified") is not True
+                or not _replay_outcomes_valid(kind, replay, baseline["required"])):
+            return False
+        kinds.add(kind)
+    return True
+
+
+def _confirmed_worker_result(row):
+    """Read the exact completed job and server-published scanner result. Never dispatch."""
+    from nico.assessment_worker_jobs import JobConflict, JobIdentity, WorkerJobs
+    from nico.assessment_worker_receipts import canonical_bytes, validate_contract
+    from nico.storage import STORE, PostgresAdapter
+
+    if not isinstance(STORE.adapter, PostgresAdapter):
+        return False
+    provenance = row["worker_provenance"]
+    try:
+        identity = JobIdentity(**provenance["identity"])
+        if provenance.get("job_id") != identity.job_id:
+            return False
+        job = WorkerJobs(STORE.adapter).get(identity)
+        if (not job or job.get("status") != "completed" or job.get("receipt_sha256") != row["raw_artifact_sha256"]
+                or job.get("native_artifacts") != provenance["native_artifacts"]):
+            return False
+        # Validate with this release's worker contract parser. A report cannot
+        # opt itself into a producer/schema that the installed worker lacks.
+        contract = validate_contract(job["contract"])
+        if (sha256(canonical_bytes(contract)).hexdigest() != identity.contract_sha256
+                or contract["profile"] != PROFILE
+                or _mapping(contract["configuration"].get("runtime_scope")).get("schema")
+                != "nico.cpp-ctest-sanitizer-scope.v1"):
+            return False
+        scan = STORE.adapter.get("scanner_runs", identity.scan_id)
+        if (not scan or scan.get("worker_job_id") != identity.job_id
+                or scan.get("receipt_sha256") != job["receipt_sha256"] or scan.get("actual_commit_sha") != identity.revision):
+            return False
+        original = _native_rows(scan, "scanner_results")
+        if len(original) != 1:
+            return False
+        # publish_receipt writes this row in the transaction that completes the
+        # job, after recomputing compiler, CTest and replay data from stored artifacts.
+        return (all(original[0].get(key) == row.get(key) for key in (
+            "scan_id", "run_id", "commit_sha", "raw_artifact_sha256", "worker_provenance",
+            "cppcheck_source_coverage", "cpp_build_evidence"))
+            and original[0].get("raw_artifact_retention_complete") is True
+            and original[0].get("verified_complete") is True)
+    except (JobConflict, KeyError, TypeError, ValueError):
+        return False
+
+
+def native_evidence_allows_issuance(record, canonical):
+    stages = record["stage_results"]
+    identity = record["identity"]
+    if not _native_inputs(stages, canonical, identity["commit_sha"]):
+        return True
+    retained = _native_rows(_mapping(stages.get("dependency_security_static_analysis")))
+    reported = _native_rows(canonical)
+    if len(retained) != 1 or len(reported) != 1:
+        return False
+    # Presentation-only fields can differ across editions; qualification inputs cannot.
+    fields = ("run_id", "commit_sha", "scan_id", "repository", "customer_id", "project_id",
+              "completed", "verified_for_this_report", "verified_complete", "current_run", "exact_commit_match",
+              "execution_observed_for_this_report", "raw_artifact_retention_complete", "raw_artifact_sha256",
+              "cpp_build_evidence", "cppcheck_source_coverage", "worker_provenance")
+    return (all(retained[0].get(field) == reported[0].get(field) for field in fields)
+            and _qualified(reported[0], canonical, identity) and _confirmed_worker_result(reported[0]))

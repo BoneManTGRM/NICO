@@ -23,7 +23,7 @@ import requests
 
 from nico.assessment_worker_auth import JOB_ID
 from nico.assessment_worker_container import run_isolated_cppcheck
-from nico.assessment_worker_jobs import JobIdentity, _digest
+from nico.assessment_worker_jobs import CPP_ARTIFACT_KEYS, JobIdentity, _digest
 from nico.assessment_worker_receipts import canonical_bytes, validate_contract, validate_receipt
 
 TRANSPORT_SECONDS = 12
@@ -119,8 +119,7 @@ class WorkerTransport:
 
     def put_artifact(self, lease_id, key, raw):
         if (not isinstance(lease_id, str) or re.fullmatch(r"[0-9a-f]{32}", lease_id) is None
-                or key not in {"project-compilation-database", "project-generated-context", "project-compiler-evidence",
-                    "project-static-environment", "project-static-evidence", "project-static-clang-fallback", "project-runtime-evidence"}
+                or key not in CPP_ARTIFACT_KEYS
                 or not isinstance(raw, bytes) or not 1 <= len(raw) <= 64 * 1024 * 1024):
             raise ValueError("worker_artifact_request_invalid")
         compressed = gzip.compress(raw, compresslevel=9, mtime=0)

@@ -19,6 +19,7 @@ import re
 from pathlib import PurePosixPath
 import xml.etree.ElementTree as ET
 
+from nico.assessment_cpp_configure_first_contract import RUNTIME_SCHEMAS, maximum_wall_seconds
 from nico.assessment_worker_jobs import JobConflict, JobIdentity, JobLimits, WorkerJobs, _digest
 from nico.cppcheck_native_output import NativeOutputRedactionRequired, parse_native
 from nico.scanner_raw_artifact_storage_v1 import ScannerArtifactStore
@@ -88,8 +89,7 @@ def validate_contract(contract: dict) -> dict:
     if configure_first:
         from nico.assessment_cpp_configure_first_contract import validate_configuration
         validate_configuration(contract['configuration'])
-        runtime = contract['configuration'].get('schema') == 'nico.cpp-configure-first-contract.v3'
-        maximum_wall = 9000 if runtime else 2420
+        maximum_wall = maximum_wall_seconds(contract['configuration']['schema'])
         if (not isinstance(contract['limits'], dict) or type(contract['limits'].get('wall_seconds')) is not int
                 or not 1 <= contract['limits']['wall_seconds'] <= maximum_wall
                 or contract['limits'].get('max_attempts') != 1):
@@ -301,7 +301,7 @@ def validate_receipt(identity: JobIdentity, contract: dict, lease: str, worker: 
 
 def _configure_first_record(identity, contract, receipt, encoded):
     native=receipt['native']; config=contract['configuration']
-    runtime_contract=config.get('schema')=='nico.cpp-configure-first-contract.v3'
+    runtime_contract=config.get('schema') in RUNTIME_SCHEMAS
     required={'schema','status','complete_execution','error','source_population_sha256',
         'source_count','compilation_database_sha256','configured_invocations','baseline_execution_frozen','compiled',
         'tests_executed','tests_passed','tests_discovered_count','tests_discovered_sha256','tests_executed_count',
@@ -488,8 +488,8 @@ def publish_receipt(jobs: WorkerJobs, identity: JobIdentity, lease: str, worker:
     if job["contract"].get("profile") == "cpp-configure-first-v2":
         native=receipt["native"]
         required={"project-compilation-database","project-generated-context","project-compiler-evidence",
-                  "project-static-environment","project-static-evidence"}
-        if job["contract"]["configuration"].get("schema") == "nico.cpp-configure-first-contract.v3":
+                  "project-static-environment","project-static-evidence","project-baseline-evidence"}
+        if job["contract"]["configuration"].get("schema") in RUNTIME_SCHEMAS:
             required.add("project-runtime-evidence")
         # Complete retained populations are reconstructed before publication.
         # A bounded incomplete producer result may legitimately stop before a

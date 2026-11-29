@@ -66,3 +66,30 @@ def test_configure_first_v3_freezes_required_runtime_scope_before_execution():
         broken['configuration']['runtime_scope'][field]=replacement
         with pytest.raises(ValueError):
             validate_contract(broken)
+
+
+def owned_ctest_contract():
+    from nico.assessment_cpp_configure_first_contract import SCHEMA_V4, ctest_sanitizer_scope
+    from nico.assessment_cpp_cmake_policy import POLICY
+
+    value = contract()
+    value['configuration'].pop('project_options')
+    value['configuration'].update(schema=SCHEMA_V4, project_option_policy=POLICY, runtime_scope=ctest_sanitizer_scope())
+    value['limits']['wall_seconds'] = 6620
+    return value
+
+
+def test_explicit_ctest_scope_only_accepts_bounded_address_and_undefined_lanes():
+    value = owned_ctest_contract()
+    assert validate_contract(value) == value
+    for field, replacement in (
+        ('sanitizers', ['address']), ('extra_operation', 'additional-test'),
+        ('sanitizer_test_seconds', 901), ('parallel', 4.0),
+    ):
+        broken = deepcopy(value)
+        broken['configuration']['runtime_scope'][field] = replacement
+        with pytest.raises(ValueError):
+            validate_contract(broken)
+    value['limits']['wall_seconds'] += 1
+    with pytest.raises(ValueError):
+        validate_contract(value)

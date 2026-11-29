@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import io
 
+from nico.assessment_cpp_configure_first_contract import RUNTIME_SCHEMAS, SCHEMA_V4
 from nico.assessment_worker_jobs import _digest
 from nico.assessment_worker_receipts import canonical_bytes
 
@@ -62,7 +63,7 @@ def reconstruct_configure_first(identity, contract, receipt, store):
     native=receipt["native"]; refs=native["artifacts"]; targets=receipt["target_hashes"]
     required={"project-compilation-database","project-generated-context","project-compiler-evidence",
               "project-static-environment","project-static-evidence","project-baseline-evidence"}
-    runtime_contract=contract["configuration"].get("schema")=="nico.cpp-configure-first-contract.v3"
+    runtime_contract=contract["configuration"].get("schema") in RUNTIME_SCHEMAS
     if runtime_contract:
         required.add("project-runtime-evidence")
     if not required<=set(refs):
@@ -119,9 +120,15 @@ def reconstruct_configure_first(identity, contract, receipt, store):
         raise ValueError("worker_configure_first_summary_mismatch")
     runtime=None
     if runtime_contract:
-        from nico.assessment_cpp_runtime_scope import validate_retained_runtime
-        runtime_raw=_read_artifact(store,identity,refs["project-runtime-evidence"],"project-runtime-evidence")
-        runtime=validate_retained_runtime(runtime_raw,targets,native["project_options"],contract["configuration"]["runtime_scope"])
+        runtime_raw = _read_artifact(store, identity, refs["project-runtime-evidence"], "project-runtime-evidence")
+        scope = contract["configuration"]["runtime_scope"]
+        if contract["configuration"]["schema"] == SCHEMA_V4:
+            from nico.assessment_cpp_ctest_sanitizer_evidence import validate_retained_ctest_sanitizers
+            runtime = validate_retained_ctest_sanitizers(
+                runtime_raw, targets, native["project_options"], scope, baseline["required"], baseline_contexts=contexts)
+        else:
+            from nico.assessment_cpp_runtime_scope import validate_retained_runtime
+            runtime = validate_retained_runtime(runtime_raw, targets, native["project_options"], scope)
         if (native.get("runtime_complete") is not runtime["summary"]["complete"]
                 or native.get("runtime_plan_sha256")!=hashlib.sha256(canonical_bytes(runtime["plan"])).hexdigest()
                 or native.get("runtime_summary_sha256")!=hashlib.sha256(canonical_bytes(runtime["summary"])).hexdigest()

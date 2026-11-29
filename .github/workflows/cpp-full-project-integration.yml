@@ -24,6 +24,7 @@ concurrency:
 
 jobs:
   exact-source:
+    if: github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/qualification/owned-requester-evidence'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -57,7 +58,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.11'
+      - name: Verify the fixed owned requester qualification contracts
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/qualification/owned-requester-evidence'
+        run: |
+          python -m pip install --disable-pip-version-check -r requirements.txt
+          python -m pytest -q tests/test_owned_requester_cpp_source.py tests/test_cpp_ctest_sanitizer_evidence.py tests/test_cpp_ctest_sanitizer_execution.py tests/test_cpp_integration_workflow_schedule.py tests/test_native_automated_issuance.py
       - name: Test every existing contract and report boundary
+        if: github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/qualification/owned-requester-evidence'
         run: |
           python -m pip install --disable-pip-version-check -r requirements.txt
           python -m pytest -q tests/test_cpp_fixture_tree.py tests/test_cpp_bounded_fuzz.py tests/test_cpp_fuzz_tool_provisioning.py tests/test_cpp_generated_context.py tests/test_cpp_combined_configuration.py tests/test_cpp_compiler_evidence.py tests/test_assessment_cpp_full_project.py tests/test_cpp_analysis_phase_boundary.py tests/test_cpp_native_test_binding.py tests/test_cpp_native_test_timing.py tests/test_cpp_nested_cmake.py tests/test_cpp_project_compiler_options.py tests/test_cpp_project_dependencies.py tests/test_cpp_dependency_retention.py tests/test_assessment_worker_archive.py tests/test_assessment_worker_capacity_v1.py tests/test_assessment_worker_jobs.py tests/test_assessment_worker_consumer.py tests/test_assessment_worker_http_boundary.py tests/test_cpp_cmake_policy.py tests/test_cpp_configure_first_contract.py tests/test_cpp_configure_first_execution.py tests/test_cpp_configure_first_projection.py tests/test_cpp_production_selection.py tests/test_cpp_runtime_scope.py tests/test_cpp_contention_scheduling.py tests/test_cpp_completed_sanitizer_failure_collection.py tests/test_cpp_runtime_collection.py tests/test_cpp_assessment_collection.py tests/test_cpp_runtime_execution.py tests/test_cpp_fuzz_abort_retention.py tests/test_cpp_fuzz_build_scheduling.py tests/test_cpp_sanitizer_ordering.py tests/test_cpp_fuzz_workspace.py tests/test_cpp_integration_workflow_schedule.py tests/test_cpp_full_project_capture_budget.py tests/test_cpp_mixed_language_activation.py tests/test_cpp_configuration_qualification.py tests/test_cpp_compilation_contexts.py tests/test_cpp_project_snapshot.py tests/test_cpp_project_compiler.py tests/test_cpp_project_compiler_budget.py tests/test_cpp_compiler_budget_v2.py tests/test_cpp_generated_capacity.py tests/test_cpp_project_static.py tests/test_cpp_native_preprocessing_truth.py tests/test_cpp_static_environment.py tests/test_cpp_static_environment_integration.py tests/test_cpp_clang_fallback.py tests/test_cpp_placement_tool_repair.py tests/test_cpp_project_static_stage.py tests/test_cpp_project_snapshot_diagnostics.py tests/test_cpp_capnp_provisioning.py tests/test_cpp_runtime_toolchain.py tests/test_cpp_runtime_dependency_provisioning.py tests/test_cpp_baseline_execution.py tests/test_cpp_baseline_evidence.py tests/test_cpp_full_project_release.py tests/test_cpp_worker_image_handoff.py tests/test_cpp_worker_image_promotion.py tests/test_cpp_worker_image_release.py
@@ -81,6 +88,7 @@ jobs:
           --health-timeout=5s
           --health-retries=12
     env:
+      OWNED_REQUESTER_ONLY: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/qualification/owned-requester-evidence' }}
       NICO_TEST_DATABASE_URL: postgresql://nico:nico@127.0.0.1:5432/nico
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -120,7 +128,13 @@ jobs:
           toolchain_container="$(docker create --network=none --read-only --entrypoint=/bin/true "$(cat full-project-image-id.txt)")"
           trap 'docker rm --force "$toolchain_container" >/dev/null' EXIT
           docker cp "$toolchain_container:/opt/nico-cpp-runtime-toolchain.json" cpp-runtime-toolchain.json
+      - name: Verify private issuance for the fixed owned CTest fixture
+        if: env.OWNED_REQUESTER_ONLY == 'true'
+        run: |
+          python -m scripts.qualify_owned_requester_native missing
+          python -m scripts.qualify_owned_requester_native "$(cat full-project-image-id.txt)"
       - name: Retain the exact analyzer for bounded owned diagnostic reproduction
+        if: env.OWNED_REQUESTER_ONLY != 'true'
         run: |
           set -euo pipefail
           mkdir -p cpp-analyzer-toolchain
@@ -139,12 +153,16 @@ jobs:
           test "$(stat -c %s cpp-analyzer-toolchain/cppcheck)" -le 33554432
           (cd cpp-analyzer-toolchain && find . -type f -print0 | sort -z | xargs -0 sha256sum) > cpp-analyzer-toolchain-SHA256SUMS
       - name: Verify standalone worker compatibility on the same full-project image
+        if: env.OWNED_REQUESTER_ONLY != 'true'
         run: python -m scripts.qualify_cppcheck_worker_control --image "$(cat full-project-image-id.txt)"
       - name: Exercise owned project through worker lease, receipt and report
+        if: env.OWNED_REQUESTER_ONLY != 'true'
         run: python -m scripts.qualify_cpp_full_project_integration --generated-headers --bounded-fuzz --project-dependencies --project-compiler-options --image "$(cat full-project-image-id.txt)"
       - name: Verify immutable generated-source snapshots on owned positive and negative controls
+        if: env.OWNED_REQUESTER_ONLY != 'true'
         run: python -m scripts.qualify_cpp_project_generated_context --project-static-analysis --extended-compiler-budget --compiler-environment --image "$(cat full-project-image-id.txt)"
       - name: Acquire pinned public qualification source without execution
+        if: env.OWNED_REQUESTER_ONLY != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: bitcoin/bitcoin
@@ -154,6 +172,7 @@ jobs:
           submodules: false
           lfs: false
       - name: Freeze the complete source and capture its isolated CMake configuration
+        if: env.OWNED_REQUESTER_ONLY != 'true'
         run: >-
           python -m scripts.qualify_cpp_project_configuration
           --qualification-source qualification-input
@@ -161,7 +180,7 @@ jobs:
           --output cpp-configuration-qualification
           --image "$(cat full-project-image-id.txt)"
       - name: Retain native success and failure evidence
-        if: always()
+        if: always() && env.OWNED_REQUESTER_ONLY != 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: cpp-project-integration-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -187,6 +206,7 @@ jobs:
           retention-days: 30
 
   project-baseline-qualification:
+    if: github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/qualification/owned-requester-evidence'
     needs: [owned-project-integration]
     runs-on: ubuntu-24.04
     # 7,800s baseline+runtime + 1,030s combined static + bounded setup/artifact margin.
@@ -282,6 +302,7 @@ jobs:
           retention-days: 30
 
   llvm-toolchain-inventory:
+    if: github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/qualification/owned-requester-evidence'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
