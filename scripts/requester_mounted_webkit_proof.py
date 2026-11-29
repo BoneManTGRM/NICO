@@ -156,12 +156,16 @@ def _backend(directory, port):
 
         report_issuance._prepare_automated_delivery_pdf = counted_render
 
-        def inert_job(_controller, *, run_id, payload):
+        def inert_job(run_id, payload, *, browser_projection):
+            assert browser_projection is True and payload == {}
             # Persist only synthetic stage results in the ordinary run admitted by
             # the real requester. No source checkout, scanner, or published report.
             record = service.load_read_only(run_id)
             identity = record["identity"]
-            assert identity["repository"] == FORM["repository"] and identity["commit_sha"] == github.commit
+            reservation = service.load_public_intake(run_id)
+            assert reservation and reservation["status"] == "accepted"
+            assert identity["repository"] == FORM["repository"]
+            assert identity["commit_sha"] == reservation["accepted_commit_sha"] == reservation["payload"]["requester_binding"]["source_commit"]
             assert identity["customer_id"] == f"github-user-{OWNER}"
             with closing(connect()) as connection, connection:
                 connection.execute("INSERT INTO fixture_jobs VALUES (?, ?, ?)", (run_id, OWNER, identity["report_language"]))
@@ -178,12 +182,23 @@ def _backend(directory, port):
                     result["status"] = "review_required"
                 updated = apply_comprehensive_stage_result(record, stage_id=stage, result=result)
                 record = storage.save(updated, expected_revision=record["revision"])
-            return {"run_id": run_id, "status": "dispatched"}
 
         def no_acquisition(*args, **kwargs):
             raise AssertionError("the synthetic dispatcher must never acquire source")
 
-        ordinary.dispatch_browser_continuation = inert_job
+        # Keep the real admission/acknowledgment boundary. Replacing the
+        # dispatcher itself runs the entire synthetic report inside POST /accept.
+        # Only this dedicated controller can receive the local continuation.
+        def observed_job(run_id, payload, *, browser_projection):
+            try:
+                return inert_job(run_id, payload, browser_projection=browser_projection)
+            except Exception:
+                # The real dispatcher contains worker failures. Surface a safe
+                # fixture-only signal without disclosing request or report bytes.
+                (directory / f"fixture-worker-failed-{run_id}").touch()
+                raise
+
+        controller.continue_run = observed_job
         ordinary.capture_repository_snapshot = no_acquisition
         class ObservedStore(RequesterReportStore):
             def candidate_page(self, policy, after):
@@ -396,6 +411,7 @@ def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_co
         if initially_unapproved:
             deadline = monotonic() + 20
             while not (directory / "wrong-actor-scan-observed").is_file():
+                _require_fixture_worker(directory, run_id)
                 if monotonic() >= deadline:
                     raise AssertionError("NICO did not scan the terminal run under the nonmatching policy")
                 sleep(0.1)
@@ -502,10 +518,16 @@ def _write_policy(directory, actor):
     temp.replace(directory / "issuer-policy.json")
 
 
+def _require_fixture_worker(directory, run_id):
+    if (directory / f"fixture-worker-failed-{run_id}").is_file():
+        raise AssertionError("owned synthetic continuation failed")
+
+
 def _wait_for_approved(directory, run_id, expected_commit):
     deadline = monotonic() + 60
     with closing(sqlite3.connect(f"file:{directory / 'synthetic.sqlite'}?mode=ro", uri=True)) as db:
         while monotonic() < deadline:
+            _require_fixture_worker(directory, run_id)
             active = db.execute("SELECT 1 FROM nico_self_serve_report_grants WHERE run_id=? AND state='active'",
                                 (run_id,)).fetchone()
             if active:
