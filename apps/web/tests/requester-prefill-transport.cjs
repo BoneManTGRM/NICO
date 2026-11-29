@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const ts = require("typescript");
+const { Headers, Request, Response } = globalThis;
 const path = require("node:path").join(__dirname, "../app/requester/self-serve/[step]/route.ts");
 const js = ts.transpileModule(fs.readFileSync(path,"utf8"), {compilerOptions:{module: ts.ModuleKind.CommonJS, target:ts.ScriptTarget.ES2022}, reportDiagnostics:true});
 assert.deepEqual(js.diagnostics, []);
@@ -15,7 +16,7 @@ const receipt="__Host-nico_requester_prefill";
 const id="a".repeat(43);
 let hits=[];
 let response;
-global.fetch=async (url,options)=>{hits.push([String(url),options]); return response};
+globalThis.fetch=async (url,options)=>{hits.push([String(url),options]); return response};
 (async()=>{
   assert.equal((await GET(new Request(root+"prefill"))).status,404);
   process.env.NICO_REQUESTER_ENTRY_ENABLED="1";
