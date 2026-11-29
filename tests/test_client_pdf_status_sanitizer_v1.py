@@ -121,3 +121,27 @@ def test_spanish_internal_immutable_snapshot_appendix_stage_is_dropped() -> None
             )
         )
     ) is True
+
+
+def test_english_executive_summary_survives_snapshot_prose_without_retaining_internal_paths() -> None:
+    heading = "Executive Decision Brief"
+    count = "7 client-review section(s) disclose unavailable or limited evidence."
+    real_page = [
+        heading,
+        count,
+        "No lockfile evidence was retained in the captured snapshot.",
+        "No workflow files were present in the captured repository snapshot.",
+    ]
+    raw_name = "snapshot.tree_sha"
+    raw_page = ["Evidence Foundation", "Retained Evidence", f"{raw_name}: internal metadata"]
+    source = _pdf(["NICO Automated Draft"], real_page, raw_page)
+
+    sanitized = sanitize_client_pdf_status(source)
+    pages = [
+        page.extract_text() or "" for page in PdfReader(io.BytesIO(sanitized)).pages
+    ]
+
+    assert len(pages) == 2
+    assert heading in pages[1] and count in pages[1]
+    assert "captured repository snapshot." in pages[1]
+    assert all(raw_name not in page for page in pages)
