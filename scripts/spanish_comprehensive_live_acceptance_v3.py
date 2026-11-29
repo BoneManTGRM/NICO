@@ -38,7 +38,7 @@ import spanish_comprehensive_live_acceptance_v1 as base
 import spanish_comprehensive_live_acceptance_v2 as telemetry
 from provider_neutral_repository_locator_contract_v1 import SPANISH_REPOSITORY_LABEL
 from production_proof_repository_scope_v1 import proof_repository_scope
-from scripts.nico_production_ci_fixture import fixture_identity
+from scripts.nico_production_ci_fixture import fixture_identity, pinned_snapshot_receipt
 from comprehensive_production_export_retention_v1 import (
     capture_terminal_exports,
     collect_supported_exports,
@@ -408,6 +408,7 @@ def _fetch_and_verify_durable_engagement(
     frontend_origin: str,
     run_id: str,
     boundary: str,
+    fixture: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     url = f"{frontend_origin}/api/nico/assessment/comprehensive-run/{run_id}"
     headers = {
@@ -468,6 +469,15 @@ def _fetch_and_verify_durable_engagement(
     record_identity = (
         record.get("identity") if isinstance(record.get("identity"), dict) else {}
     )
+    if fixture is not None:
+        fixture_url, pin = fixture
+        repository = fixture_url.removeprefix("https://github.com/")
+        assert (
+            payload.get("repository") == repository and record_identity.get("repository") == repository
+            and record_identity.get("run_id") == run_id and snapshot_commit_sha == pin
+            and payload.get("customer_id") == base.PROOF_CUSTOMER_ID
+            and payload.get("project_id") == base.PROOF_PROJECT_ID
+        ), "durable run does not match the pinned production fixture and proof scope"
     record_commit_sha = str(
         record_identity.get("commit_sha") or record.get("commit_sha") or ""
     ).strip().lower()
@@ -719,6 +729,7 @@ def _verify_localized_spanish_terminal_artifacts(
     frontend_origin: str,
     run_id: str,
     expected_commit_sha: str,
+    fixture: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Verify one exact run across canonical truth and both client PDF locales."""
 
@@ -744,6 +755,11 @@ def _verify_localized_spanish_terminal_artifacts(
     assert payload.get("run_id") == run_id
     assert str(payload.get("commit_sha") or "").lower() == expected_commit_sha
     assert payload.get("terminal") is True
+    snapshot_receipt = None
+    if fixture is not None:
+        assert expected_commit_sha == fixture[1], "terminal run differs from the pinned fixture"
+        snapshot_receipt = pinned_snapshot_receipt(payload, run_id, expected_commit_sha)
+        assert snapshot_receipt is not None, "terminal run lacks verified immutable snapshot evidence"
     pending_human_review = _assert_pending_human_review_state(
         payload,
         boundary="terminal_status_before_localized_reads",
@@ -890,6 +906,7 @@ def _verify_localized_spanish_terminal_artifacts(
         "terminal_manifest_bounded": True,
         "report_artifact_delivery": reports.get("artifact_delivery"),
         "artifact_route": "same_run_bilingual_localized_pdf",
+        **({"immutable_snapshot_receipt": snapshot_receipt} if fixture is not None else {}),
         "pdf_size_bytes": spanish_pdf["size_bytes"],
         "pdf_sha256": spanish_pdf["sha256"],
         "pdf_signature_verified": True,
@@ -1005,7 +1022,9 @@ def _verify_excluded_engagement_ui(page: Any) -> dict[str, Any]:
     }
 
 
-def _submit_and_verify_spanish_intake(page: Any, *, frontend_origin: str) -> str:
+def _submit_and_verify_spanish_intake(
+    page: Any, *, frontend_origin: str, fixture: tuple[str, str] | None = None,
+) -> str:
     """Observe acceptance; a browser-persisted pending ID is not a backend run."""
     expected_url = f"{frontend_origin}/api/nico/assessment/comprehensive-intake"
     with page.expect_response(
@@ -1034,12 +1053,15 @@ def _submit_and_verify_spanish_intake(page: Any, *, frontend_origin: str) -> str
             f"Spanish intake rejected: HTTP {int(response.status)} "
             f"(code={safe_code}); backend acceptance not established"
         )
-    operation = payload.get("operation") if isinstance(payload, dict) else None
-    assert (operation in ("intake_started", "intake_idempotent_reuse")
-            and payload.get("intake_reserved") is not True), (
+    assert isinstance(payload, dict) and payload.get("intake_reserved", False) is False, (
         "intake response does not establish backend acceptance"
     )
-    run_id = payload.get("run_id") if isinstance(payload, dict) else None
+    operation = payload.get("operation")
+    durable_github_start = operation == "started" and fixture is not None
+    assert durable_github_start or operation in ("intake_started", "intake_idempotent_reuse"), (
+        "intake response does not establish backend acceptance"
+    )
+    run_id = payload.get("run_id")
     valid_identity = (
         isinstance(run_id, str)
         and run_id.startswith("comprun_")
@@ -1047,6 +1069,41 @@ def _submit_and_verify_spanish_intake(page: Any, *, frontend_origin: str) -> str
         and all(character in "0123456789abcdef" for character in run_id[8:])
     )
     assert valid_identity, "accepted intake response lacks a valid run identity"
+    if fixture is not None:
+        fixture_url, pin = fixture
+        repository = fixture_url.removeprefix("https://github.com/")
+        try:
+            posted = json.loads(response.request.post_data or "")
+        except (ValueError, TypeError):
+            posted = None
+        assert isinstance(posted, dict) and (
+            posted.get("run_id") == run_id and posted.get("provider") == "github"
+            and posted.get("repository") == repository and posted.get("expected_commit_sha") == pin
+            and posted.get("authorized") is True and posted.get("authorization_confirmed") is True
+            and posted.get("report_language") == "es-MX"
+        ), "accepted response does not match the pinned authorized browser request"
+        assert (
+            payload.get("repository") == repository and payload.get("commit_sha") == pin
+            and payload.get("customer_id") == base.PROOF_CUSTOMER_ID
+            and payload.get("project_id") == base.PROOF_PROJECT_ID
+            and payload.get("report_language") == "es-MX"
+            and payload.get("human_review_required") is True and payload.get("client_delivery_allowed") is False
+        ), "accepted response does not match the production fixture and proof scope"
+        if durable_github_start or any(
+            field in payload for field in (
+                "explicit_commit_sha_bound", "repository_snapshot_verification", "repository_processing_begun",
+            )
+        ):
+            # This receipt records the requested commit. Acquisition is independently
+            # verified by the backend's immutable snapshot stage before report evidence.
+            assert (
+                payload.get("explicit_commit_sha_bound") == pin
+                and payload.get("repository_snapshot_verification") == "required_next_stage"
+                and payload.get("repository_processing_begun") is False
+                and payload.get("repository_provider") == "github"
+                and payload.get("provider_access_mode") == "anonymous_public"
+                and payload.get("provider_credential_used") is False
+            ), "intake response does not establish a pinned public GitHub start"
     return run_id
 
 
@@ -1133,7 +1190,7 @@ def _commercial_spanish_run_proof(browser: Any, args: Any) -> dict[str, Any]:
             )
         page.locator(base.recovery.AUTHORIZATION_SELECTOR).check()
         accepted_run_id = _submit_and_verify_spanish_intake(
-            page, frontend_origin=origin,
+            page, frontend_origin=origin, fixture=fixture,
         )
 
         run_id = accepted_run_id
@@ -1150,10 +1207,9 @@ def _commercial_spanish_run_proof(browser: Any, args: Any) -> dict[str, Any]:
             page,
             frontend_origin=origin,
             run_id=run_id,
+            fixture=fixture,
             boundary="immediately_after_intake",
         )
-        if fixture and initial_engagement["snapshot_commit_sha"] != fixture[1]:
-            raise ValueError("Captured production source differs from the reviewed fixture commit")
         proof_scope = base._verify_proof_scope(page, origin, run_id)
 
         running_reload = base.recovery._reload_and_restore(
@@ -1192,6 +1248,7 @@ def _commercial_spanish_run_proof(browser: Any, args: Any) -> dict[str, Any]:
             frontend_origin=origin,
             run_id=run_id,
             expected_commit_sha=initial_engagement["snapshot_commit_sha"],
+            fixture=fixture,
         )
         screenshot_path = args.output.with_suffix(".png")
         screenshot_error = ""
