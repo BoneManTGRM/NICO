@@ -24,9 +24,9 @@ def test_queued_release_policy_does_not_weaken_exact_release_or_delivery_gates()
     assert "scripts/spanish_comprehensive_live_acceptance_v3.py" in source
     assert "spanish-comprehensive-live-proof.progress.json" in source
     assert 'payload["production_proof_scope_verified"] is True' in source
-    assert 'payload["terminal"]["phase"] == "Se requiere revisión experta"' in source
+    assert 'payload["terminal"]["phase"] == SPANISH_PENDING_DRAFT' in source
     assert 'payload["terminal"]["review"] == "Revisión interna requerida"' in source
-    assert 'payload["terminal"]["report"] == "Completa"' in source
+    assert 'payload["terminal"]["report"] == SPANISH_PENDING_DRAFT' in source
     assert 'payload["spanish_pdf_presentation_verified"] is True' in source
     assert 'payload["human_review_required"] is True' in source
     assert 'payload["client_delivery_allowed"] is False' in source

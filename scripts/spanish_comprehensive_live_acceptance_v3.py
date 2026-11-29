@@ -26,6 +26,7 @@ if str(_REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPOSITORY_ROOT))
 
 from comprehensive_production_run_handoff_v1 import (
+    SPANISH_PENDING_DRAFT,
     require_canonical_json_digest,
     require_matching_canonical_truth_digest,
     source_binding_marker,
@@ -45,9 +46,9 @@ from comprehensive_production_export_retention_v1 import (
 )
 
 VERSION = "nico.spanish_comprehensive_live_acceptance.v3.3"
-SPANISH_TERMINAL_PHASE = "Se requiere revisión experta"
+SPANISH_TERMINAL_PHASE = SPANISH_PENDING_DRAFT
 SPANISH_TERMINAL_REVIEW = "Revisión interna requerida"
-SPANISH_TERMINAL_REPORT = "Completa"
+SPANISH_TERMINAL_REPORT = SPANISH_PENDING_DRAFT
 SPANISH_MATURITY_LABELS = {"Excepcional", "Sólido", "Moderado", "Débil", "Crítico"}
 FORBIDDEN_ENGLISH_MATURITY_LABELS = {"Exceptional", "Strong", "Moderate", "Weak", "Critical"}
 LOCALIZED_PDF_CONNECT_TIMEOUT_SECONDS = 300.0

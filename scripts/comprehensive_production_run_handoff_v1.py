@@ -16,7 +16,11 @@ else:
 VERSION = "nico.comprehensive-production-run-handoff.v1"
 SOURCE_SCHEMA = "nico.spanish_comprehensive_live_acceptance.v3.3"
 RECOVERED_SOURCE_SCHEMA = "nico.spanish_comprehensive_existing_run_recovery.v1"
-TERMINAL_PHASES = {"Se requiere revisión experta", "Revisión interna requerida"}
+SPANISH_PENDING_DRAFT = "Borrador listo para revisión · Aprobación pendiente"
+_DRAFT_REVIEW_BY_PHASE = {
+    SPANISH_PENDING_DRAFT: "Revisión interna requerida",
+    "Review draft ready · Approval pending": "Internal review required",
+}
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _GIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 _HUMAN_AUTHORITY_KEYS = (
@@ -29,6 +33,28 @@ _HUMAN_AUTHORITY_KEYS = (
 
 def _text(value: Any) -> str:
     return str(value or "").strip()
+
+
+def draft_ready_ui(state: Mapping[str, Any]) -> bool:
+    phase = _text(state.get("phase"))
+    return (
+        phase in _DRAFT_REVIEW_BY_PHASE
+        and state.get("report") == phase
+        and state.get("review") == _DRAFT_REVIEW_BY_PHASE[phase]
+    )
+
+
+def _valid_spanish_artifact_terminal(terminal: Mapping[str, Any]) -> bool:
+    phase = _text(terminal.get("phase"))
+    if phase == SPANISH_PENDING_DRAFT:
+        return draft_ready_ui(terminal)
+    # Earlier completed source artifacts could retain only the phase. When
+    # present, their extra UI fields must agree with the historical producer.
+    return (
+        phase in {"Se requiere revisión experta", "Revisión interna requerida"}
+        and ("report" not in terminal or terminal["report"] == "Completa")
+        and ("review" not in terminal or terminal["review"] == "Revisión interna requerida")
+    )
 
 
 def same_proof_repository(observed: str, expected: str) -> bool:
@@ -206,8 +232,7 @@ def load_source_proof(
         ),
         "source_proof_terminal_commit_mismatch": _text(terminal.get("commit_sha"))
         == assessed_commit_sha,
-        "source_proof_terminal_state_invalid": _text(terminal.get("phase"))
-        in TERMINAL_PHASES,
+        "source_proof_terminal_state_invalid": _valid_spanish_artifact_terminal(terminal),
         "source_proof_terminal_authority_boundary_invalid": (
             _human_authority_objects_absent(terminal)
         ),

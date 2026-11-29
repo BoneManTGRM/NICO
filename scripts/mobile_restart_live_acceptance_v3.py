@@ -257,7 +257,7 @@ def run_proof(browser: Any, args: Any) -> dict[str, Any]:
 
     def capture_on_terminal(page: Any) -> dict[str, str]:
         state = _ORIGINAL_UI_STATE(page)
-        if state.get("phase") in recovery.TERMINAL_PHASES and hasattr(page, "capture_terminal_metrics"):
+        if recovery.draft_ready_ui(state) and hasattr(page, "capture_terminal_metrics"):
             page.capture_terminal_metrics()
         return state
 

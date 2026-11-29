@@ -48,7 +48,15 @@ def _producer_schema() -> str:
 
 def test_workflow_uses_the_shared_current_source_schema() -> None:
     workflow = Path(".github/workflows/spanish-comprehensive-production-proof.yml").read_text()
-    assert "from scripts.comprehensive_production_run_handoff_v1 import SOURCE_SCHEMA, load_source_proof" in workflow
+    statement = next(
+        line.strip() for line in workflow.splitlines()
+        if line.strip().startswith("from scripts.comprehensive_production_run_handoff_v1 import ")
+    )
+    imported = ast.parse(statement).body[0]
+    assert isinstance(imported, ast.ImportFrom)
+    assert {"SOURCE_SCHEMA", "load_source_proof", "SPANISH_PENDING_DRAFT"} <= {
+        name.name for name in imported.names
+    }
     assert "fresh_schema = SOURCE_SCHEMA" in workflow
 
 
@@ -201,6 +209,27 @@ def _write(tmp_path: Path, payload: dict) -> Path:
     path = tmp_path / "spanish-comprehensive-live-proof.json"
     path.write_text(json.dumps(payload), encoding="utf-8")
     return path
+
+
+@pytest.mark.parametrize("make_proof", [_proof, _recovered_proof])
+@pytest.mark.parametrize("change,valid", [
+    ({}, True), ({"review": "Aprobada"}, False), ({"report": "Completa"}, False),
+    ({"phase": "Review draft ready · Approval pending"}, False),
+])
+def test_source_draft_ui_requires_all_three_spanish_fields(tmp_path, make_proof, change, valid):
+    payload = make_proof()
+    phase = "Borrador listo para revisión · Aprobación pendiente"
+    payload["terminal"].update(phase=phase, report=phase, review="Revisión interna requerida")
+    payload["terminal"].update(change)
+    path = _write(tmp_path, payload)
+    arguments = dict(expected_sha=SHA, repository=REPOSITORY, source_workflow_run_id=SOURCE_RUN_ID,
+                     source_workflow_run_attempt=SOURCE_RUN_ATTEMPT, expected_proof_tool_sha=PROOF_TOOL_SHA,
+                     expected_assessed_commit=ASSESSED_SHA)
+    if valid:
+        assert load_source_proof(path, **arguments)["terminal_phase"] == phase
+    else:
+        with pytest.raises(ValueError, match="source_proof_terminal_state_invalid"):
+            load_source_proof(path, **arguments)
 
 
 def test_valid_source_proof_binds_exact_run_sha_and_workflow(tmp_path: Path) -> None:

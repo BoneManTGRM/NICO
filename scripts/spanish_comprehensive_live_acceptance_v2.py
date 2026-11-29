@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Mapping
@@ -194,13 +195,12 @@ def _active_execution(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _snapshot(
     *,
-    page: Any,
+    ui: dict[str, str],
     run_id: str,
     payload: dict[str, Any],
     started_monotonic: float,
     terminal: bool,
 ) -> dict[str, Any]:
-    ui = recovery._ui_state(page)
     run_record = _record(payload.get("record"))
     return {
         "artifact_schema": VERSION,
@@ -235,8 +235,8 @@ def _snapshot(
         ),
         "telemetry_http_status": _number(payload.get("telemetry_http_status")),
         "telemetry_error": _text(payload.get("telemetry_error"), 400),
-        "human_review_required": True,
-        "client_delivery_allowed": False,
+        "human_review_required": payload.get("human_review_required"),
+        "client_delivery_allowed": payload.get("client_delivery_allowed"),
     }
 
 
@@ -289,6 +289,22 @@ def _emit(snapshot: dict[str, Any]) -> None:
     )
 
 
+def _pending_terminal_manifest(payload: Mapping[str, Any], ui: Mapping[str, str], run_id: str) -> bool:
+    commit = ui.get("commit_sha") or ""
+    return (
+        payload.get("run_id") == run_id
+        and re.fullmatch(r"[0-9a-f]{40}", commit) is not None
+        and payload.get("commit_sha") == commit
+        and payload.get("terminal") is True
+        and payload.get("status") == "review_required"
+        and payload.get("approval_status") == "pending_human_approval"
+        and payload.get("human_review_required") is True
+        and payload.get("human_review_completed") is False
+        and payload.get("client_delivery_allowed") is False
+        and payload.get("delivery_status") == "blocked"
+    )
+
+
 def _wait_for_terminal_with_telemetry(
     page: Any,
     run_id: str,
@@ -299,20 +315,19 @@ def _wait_for_terminal_with_telemetry(
     next_telemetry = 0.0
     last_payload: dict[str, Any] = {}
     last_ui: dict[str, str] = {}
+    previously_ready = False
 
     while time.monotonic() < deadline:
         now = time.monotonic()
         last_ui = recovery._ui_state(page)
-        terminal = bool(
-            last_ui.get("run_id") == run_id
-            and last_ui.get("phase") in recovery.TERMINAL_PHASES
-        )
+        ui_ready = last_ui.get("run_id") == run_id and recovery.draft_ready_ui(last_ui)
         failed = last_ui.get("phase") in _FAILURE_PHASES
 
-        if now >= next_telemetry or terminal or failed:
+        if now >= next_telemetry or (ui_ready and not previously_ready) or failed:
             last_payload = _fetch_run_payload(page, run_id)
+            terminal = ui_ready and _pending_terminal_manifest(last_payload, last_ui, run_id)
             snapshot = _snapshot(
-                page=page,
+                ui=last_ui,
                 run_id=run_id,
                 payload=last_payload,
                 started_monotonic=started,
@@ -329,8 +344,10 @@ def _wait_for_terminal_with_telemetry(
                     f"{backend_failure}; snapshot={_text(snapshot, 1_500)}"
                 )
 
-        if terminal:
-            return last_ui
+            if terminal:
+                return last_ui
+
+        previously_ready = ui_ready
         if failed:
             raise AssertionError(
                 "Assessment failed before terminal Spanish proof: "
@@ -346,7 +363,7 @@ def _wait_for_terminal_with_telemetry(
 
     last_payload = _fetch_run_payload(page, run_id)
     snapshot = _snapshot(
-        page=page,
+        ui=recovery._ui_state(page),
         run_id=run_id,
         payload=last_payload,
         started_monotonic=started,
