@@ -13,7 +13,7 @@ from uuid import uuid4
 FIXTURE = "postgresql://nico:nico@127.0.0.1:5432/nico"
 RUN = "comprun_" + "1" * 32
 from nico.self_serve_candidate import bilingual_seal, oauth_state, oauth_state_store, sealed_readback, run_identity, pending_intake
-from nico.self_serve_candidate import prefill_store, report_store, runtime_mount
+from nico.self_serve_candidate import issuer_policy, prefill_store, report_store, runtime_mount
 from scripts import requester_report_schema
 
 
@@ -23,7 +23,7 @@ def pin_sources():
     if os.environ.get("GITHUB_ACTIONS") == "true" and revision != os.environ.get("GITHUB_SHA"):
         raise RuntimeError("candidate_checkout_revision_mismatch")
     for module in (bilingual_seal, oauth_state, oauth_state_store, sealed_readback, run_identity, pending_intake,
-                   prefill_store, report_store, runtime_mount, requester_report_schema):
+                   issuer_policy, prefill_store, report_store, runtime_mount, requester_report_schema):
         path = Path(module.__file__).resolve()
         relative = path.relative_to(root).as_posix()
         original = subprocess.check_output(["git", "show", f"HEAD:{relative}"], cwd=root, timeout=5)
@@ -99,6 +99,78 @@ class Proof(unittest.TestCase):
                 conn.execute(requester_report_schema.migration_sql())
             conn.execute("ROLLBACK")
             self.assertEqual(conn.execute("SELECT to_regclass('nico_self_serve_report_grants')").fetchone(), (None,))
+
+    def test_authorized_issuer_discovery_and_retained_pair_retry(self):
+        from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
+        from nico.comprehensive_run_record import apply_comprehensive_stage_result, create_comprehensive_run_record
+        from nico.comprehensive_run_store import ComprehensiveRunStore, _public_intake_payload_sha256
+        from nico.self_serve_candidate.download_binding import DownloadUnavailable, Principal
+
+        def connection():
+            return connect(self.schema)
+
+        canonical = ComprehensiveRunStore(connection, dialect="postgres")
+        canonical.ensure_schema()
+        with connection() as conn:
+            conn.execute(report_store.GRANT_SCHEMA)
+        reports = report_store.RequesterReportStore(connection, dialect="postgres")
+        policy = issuer_policy.IssuerPolicy(policy="ordinary-zero-review-en-es-MX-v1", app_id=2,
+                                           installation_id=3, repository_id=4, recipient_actor_id=1, commit_sha="a" * 40)
+
+        def reserve(index, *, actor=1, installation=3, terminal=True, accept=True, namespace="5251"):
+            run_id = f"comprun_{namespace}{index:028x}"
+            identity = dict(run_id=run_id, repository="Fixture/Repository", customer_id=f"github-user-{actor}",
+                            project_id="github-repository-4")
+            record = create_comprehensive_run_record(**identity, authorized=True, commit_sha=policy.commit_sha,
+                                                     evidence_ledger_id=f"fixture-{index}")
+            if terminal:
+                for stage in COMPREHENSIVE_STAGES:
+                    record = apply_comprehensive_stage_result(record, stage_id=stage, result={"status": "complete"})
+            canonical.create(record)
+            binding = dict(actor_id=actor, app_id=2, installation_id=installation, repository_id=4,
+                           source_commit=policy.commit_sha, request_sha256="sha256:" + "a" * 64)
+            payload = dict(**identity, provider="github", requester_binding=binding)
+            lease = canonical.reserve_public_intake(run_id=run_id, request_sha256=_public_intake_payload_sha256(payload),
+                                                    payload=payload, updated_at=record["updated_at"])
+            if accept:
+                self.assertTrue(canonical.complete_public_intake(run_id=run_id, lease_id=lease["lease_id"],
+                                commit_sha=policy.commit_sha, updated_at=record["updated_at"]))
+            return record
+
+        eligible = [reserve(i) for i in range(17)]
+        for index in range(17):
+            reserve(index, namespace="0000")
+        reserve(17, actor=9)
+        reserve(18, installation=9)
+        reserve(19, terminal=False)
+        reserve(20, accept=False)
+        run_ids = [record["identity"]["run_id"] for record in eligible]
+
+        def discover():
+            first = reports.candidate_page(policy, None)
+            items = first["runs"]
+            if first["next_after"]:
+                second = reports.candidate_page(policy, first["next_after"])
+                self.assertIsNone(second["next_after"])
+                items += second["runs"]
+            return [item["run_id"] for item in items]
+
+        self.assertEqual(discover(), run_ids)
+        principal = Principal("https://github.com", str(policy.recipient_actor_id))
+        issuer = dict(record=eligible[0], recipient=principal, policy=policy)
+        editions = fixture()
+        seals = {edition.locale: edition.binding for edition in editions}
+        reports.prepare_pair(**issuer, editions=editions)
+        self.assertEqual(discover(), run_ids)
+        for edition in editions:
+            self.assertEqual(reports.read_prepared(**issuer, locale=edition.locale), edition)
+        reports.activate_pair(**issuer, expected=seals)
+        reports.activate_pair(**issuer, expected=seals)
+        self.assertEqual(discover(), run_ids[1:])
+        self.assertTrue(reports.revoke_pair(run_id=run_ids[0], revision=eligible[0]["revision"]))
+        self.assertEqual(discover(), run_ids[1:])
+        with self.assertRaises(DownloadUnavailable):
+            reports.activate_pair(**issuer, expected=seals)
 
     def test_bilingual_rollback_restart_readback_and_duplicate(self):
         def stage(conn):

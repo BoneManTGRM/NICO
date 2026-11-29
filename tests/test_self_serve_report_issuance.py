@@ -55,7 +55,7 @@ def eligible_requester_record(identity, report_id):
     return record
 
 
-def issuer_fixture(tmp_path, monkeypatch):
+def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
     run_id = "comprun_5251" + "e" * 28
     record = _review_ready_record()
     identity = record["identity"]
@@ -83,7 +83,7 @@ def issuer_fixture(tmp_path, monkeypatch):
     reports = RequesterReportStore(connect, dialect="sqlite")
     app = FastAPI()
     app.state.comprehensive_api_controller = ComprehensiveApiController(service)
-    app.include_router(report_issuance.requester_issuance_router(reports))
+    app.include_router(report_issuance.requester_issuance_router(reports, automatic=automatic))
     url = "/internal/requester-reports/" + run_id + "/"
     sara, generic = token_urlsafe(24), token_urlsafe(24)
     monkeypatch.setenv("NICO_SARA_OPERATOR_PASSWORD", sara)

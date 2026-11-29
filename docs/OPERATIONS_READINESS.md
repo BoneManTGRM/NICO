@@ -74,3 +74,19 @@ When readiness is blocked:
 5. Do not generate or deliver a client-facing report from a blocked deployment.
 
 Readiness success proves operational prerequisites only. It does not prove a repository is clean, a scanner finding is resolved, or a report is approved for delivery.
+
+## Ordinary requester PDF issuance
+
+The existing SARA service can issue private English and Mexican Spanish PDFs for an explicitly delegated requester, installation, repository and commit. The backend checks the accepted run and its retained review counts. An absent, conflicting or positive count blocks issuance. The requester page can read an active edition and has no issuer credential.
+
+After rollout approval, provision the report tables through the existing migration connection using the SQL emitted by `python -m scripts.requester_report_schema`. Commission the backend and the SARA process with `NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED=1`. Supply SARA's existing scoped credential through its approved secret store. Keep that credential outside the frontend and the delegation file.
+
+In SARA's operator-controlled configuration, set `policy` to `ordinary-zero-review-en-es-MX-v1`. Supply numeric `recipient_actor_id`, `app_id`, `installation_id`, and `repository_id`, plus the full `commit_sha` authorized for assessment. A repository name, a browser receipt or the current branch tip cannot substitute for these values.
+
+Run the reconciler in the existing SARA environment using its delegation file.
+
+```sh
+python -m nico.self_serve_candidate.issuer_worker --policy-file /path/to/delegation.json --watch
+```
+
+SARA discovers terminal runs in scope and checks both retained editions against their expected size, SHA-256, and automated disclosure before activating the pair. A restart can resume a prepared pair. Revoked grants remain closed. The separate human-reviewed Comprehensive process keeps its existing approval path.

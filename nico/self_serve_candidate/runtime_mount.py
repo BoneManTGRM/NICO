@@ -198,7 +198,9 @@ def install_requester_prefill(app):
 
                 mounted.append(handoff.reports.router(handoff, browser_origin=origin))
                 if handoff.reports.delivery_ready:
-                    mounted.append(requester_issuance_router(handoff.reports.store))
+                    mounted.append(requester_issuance_router(
+                        handoff.reports.store, automatic=os.getenv("NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED") == "1",
+                    ))
     except Exception:
         # Provider, DSN, or schema errors must not leak or disturb ordinary boot.
         return False

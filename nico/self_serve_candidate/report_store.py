@@ -142,10 +142,43 @@ class RequesterReportStore:
                 raise DownloadUnavailable()
             return run
 
-    def _issuer_run(self, cur, record, recipient):
+    def candidate_page(self, policy, after):
+        # Enumerate only terminal accepted runs in the issuer's delegated scope.
+        # Prepared rows need retry after a crash. Active and revoked rows are final.
+        statement = """SELECT r.run_id FROM nico_comprehensive_runs r
+                       JOIN nico_comprehensive_intake_reservations i
+                         ON i.run_id=r.run_id AND i.accepted_commit_sha=r.commit_sha
+                       LEFT JOIN nico_self_serve_report_grants g
+                         ON g.run_id=r.run_id AND g.revision=r.revision
+                       WHERE i.status='accepted' AND r.status='review_required' AND r.terminal
+                         AND r.customer_id=? AND r.project_id=? AND r.commit_sha=? AND r.run_id>?
+                         AND r.run_id MATCHES ? AND (g.state IS NULL OR g.state='prepared')
+                       ORDER BY r.run_id LIMIT 17"""
+        with self._transaction() as cur:
+            # Filter the cursor population in SQL, before LIMIT. An unrelated
+            # legacy or malformed run must never become the next requester cursor.
+            comparison, pattern = (("~", r"^comprun_5251[0-9a-f]{28}$") if self.dialect == "postgres"
+                                   else ("GLOB", "comprun_5251" + "[0-9a-f]" * 28))
+            cur.execute(statement.replace("MATCHES", comparison).replace("?", self.p), (
+                f"github-user-{policy.recipient_actor_id}", f"github-repository-{policy.repository_id}",
+                policy.commit_sha, after or "", pattern))
+            ids = [row[0] for row in cur.fetchall()]
+            candidates = []
+            for run_id in ids[:16]:
+                try:
+                    run = self._bound(cur, run_id)
+                except DownloadUnavailable:
+                    continue
+                if policy.matches(run):
+                    candidates.append({"run_id": run_id, "repository": run.repository,
+                                       "revision": run.revision})
+            return {"runs": candidates, "next_after": ids[15] if len(ids) > 16 else None}
+
+    def _issuer_run(self, cur, record, recipient, policy=None):
         identity = record["identity"]
         run = self._bound(cur, identity.get("run_id"), lock=True)
-        if (run.principal != recipient or run.status != "review_required" or not run.terminal
+        if (run.principal != recipient or (policy is not None and not policy.matches(run))
+                or run.status != "review_required" or not run.terminal
                 or record.get("status") != run.status or record.get("terminal") is not True
                 or record.get("human_review_completed") is not False or record.get("client_delivery_allowed") is not False
                 or identity.get("commit_sha") != run.commit or identity.get("repository") != run.repository
@@ -173,15 +206,15 @@ class RequesterReportStore:
             raise DownloadUnavailable()
         return RetainedEdition(locale, seal, content)
 
-    def prepared_pair(self, *, record, recipient):
+    def prepared_pair(self, *, record, recipient, policy=None):
         with self._transaction(write=True) as cur:
-            run = self._issuer_run(cur, record, recipient)
+            run = self._issuer_run(cur, record, recipient, policy)
             grant = self._grant(cur, run, lock=True)
             return tuple(self._retained(cur, run, lang, grant[1][lang]) for lang in LOCALES) if grant else ()
 
-    def prepare_pair(self, *, record, recipient, editions):
+    def prepare_pair(self, *, record, recipient, editions, policy=None):
         with self._transaction(write=True) as cur:
-            run = self._issuer_run(cur, record, recipient)
+            run = self._issuer_run(cur, record, recipient, policy)
             existing = self._grant(cur, run, lock=True)
             if existing:
                 editions = tuple(self._retained(cur, run, lang, existing[1][lang]) for lang in LOCALES)
@@ -193,15 +226,23 @@ class RequesterReportStore:
                             (run.run_id, run.revision, json.dumps(asdict(run)), json.dumps(seals)))
             return seals
 
-    def activate_pair(self, *, record, recipient, expected):
+    def activate_pair(self, *, record, recipient, expected, policy=None):
         with self._transaction(write=True) as cur:
-            run = self._issuer_run(cur, record, recipient)
+            run = self._issuer_run(cur, record, recipient, policy)
             grant = self._grant(cur, run, lock=True)
             if grant is None or grant[1] != expected:
                 raise DownloadUnavailable()
             for locale, seal in expected.items():
                 self._retained(cur, run, locale, seal)
             cur.execute(_ACTIVATE.replace("?", self.p), (run.run_id, run.revision))
+
+    def read_prepared(self, *, record, recipient, policy, locale):
+        with self._transaction(write=True) as cur:
+            run = self._issuer_run(cur, record, recipient, policy)
+            grant = self._grant(cur, run, lock=True)
+            if grant is None or grant[0] != "prepared":
+                raise DownloadUnavailable()
+            return self._retained(cur, run, locale, grant[1][locale])
 
     def revoke_pair(self, *, run_id, revision):
         with self._transaction(write=True) as cur:

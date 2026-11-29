@@ -3,7 +3,7 @@ from hashlib import sha256
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -18,6 +18,7 @@ from nico.comprehensive_same_run_locale_report_v1 import _assemble_target, _vali
 
 from .bilingual_seal import RetainedEdition
 from .download_binding import DownloadUnavailable, Principal
+from .issuer_policy import IssuerPolicy
 from .prefill_http import _read_form
 from .run_identity import is_requester_run_id
 from .sealed_readback import SealedPdf
@@ -29,10 +30,17 @@ _LANGUAGES = ("en", "es-MX")
 class _Issuance(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     recipient_actor_id: Annotated[int, Field(gt=0, lt=2**63)]
+    policy_scope: IssuerPolicy | None = None
     expected_artifact_identity: dict
     automated_authorization_confirmed: bool
     exact_artifact_confirmed: bool
     automated_disclosure_confirmed: bool
+
+
+class _Discovery(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    policy_scope: IssuerPolicy
+    after: Annotated[str, Field(pattern=r"^comprun_5251[0-9a-f]{28}$", max_length=40)] | None = None
 
 
 class _Seal(BaseModel):
@@ -86,7 +94,7 @@ def _sealed_pair(record, payload):
     return tuple(pair)
 
 
-def requester_issuance_router(store) -> APIRouter:
+def requester_issuance_router(store, *, automatic=False) -> APIRouter:
     router = APIRouter(prefix="/internal/requester-reports", include_in_schema=False)
 
     def authorized(request):
@@ -119,35 +127,57 @@ def requester_issuance_router(store) -> APIRouter:
         recipient = Principal("https://github.com", str(actor))
         if operation == "inspect":
             return {"recipient_actor_id": actor, "expected_artifact_identity": review_artifact_identity(record)}
-        if actor != form.recipient_actor_id:
+        if actor != form.recipient_actor_id or (form.policy_scope is not None and not automatic):
             raise DownloadUnavailable()
         payload = form.model_dump()
         assert_expected_review_artifact_identity(record, form.expected_artifact_identity)
         ordinary.require_automated_delivery_authorization(record, payload)
+        if operation.startswith("read-"):
+            locale = operation.removeprefix("read-")
+            if form.policy_scope is None or locale not in _LANGUAGES:
+                raise DownloadUnavailable()
+            edition = store.read_prepared(record=record, recipient=recipient, policy=form.policy_scope, locale=locale)
+            return Response(edition.content, media_type="application/pdf",
+                            headers={**_PRIVATE, "Content-Language": locale, "X-Content-Type-Options": "nosniff"})
         if operation == "activate":
             if set(form.editions) != set(_LANGUAGES):
                 raise DownloadUnavailable()
             expected = {lang: SealedPdf(seal.sha256, seal.size) for lang, seal in form.editions.items()}
-            store.activate_pair(record=record, recipient=recipient, expected=expected)
+            store.activate_pair(record=record, recipient=recipient, expected=expected, policy=form.policy_scope)
             return {"state": "active", "human_reviewed": False}
-        previous = store.prepared_pair(record=record, recipient=recipient)
+        previous = store.prepared_pair(record=record, recipient=recipient, policy=form.policy_scope)
         if previous:
             seals = {ed.locale: {"sha256": ed.binding.sha256_hex, "size": ed.binding.size} for ed in previous}
         else:
-            seals = store.prepare_pair(record=record, recipient=recipient, editions=_sealed_pair(record, payload))
+            seals = store.prepare_pair(record=record, recipient=recipient, editions=_sealed_pair(record, payload),
+                                       policy=form.policy_scope)
         return {"editions": seals, "human_reviewed": False}
 
+    if automatic:
+        @router.post("/candidates")
+        async def candidates(request: Request):
+            if not authorized(request) or request.url.query:
+                return JSONResponse({"reason": "issuer_required"}, status_code=403, headers=_PRIVATE)
+            form = await _read_form(request, _Discovery)
+            if isinstance(form, Response):
+                return form
+            try:
+                page = await run_in_threadpool(store.candidate_page, form.policy_scope, form.after)
+            except Exception:
+                return JSONResponse({"reason": "candidates_unavailable"}, status_code=503, headers=_PRIVATE)
+            return JSONResponse(page, headers=_PRIVATE)
+
     @router.api_route("/{run_id}/{operation}", methods=["GET", "POST"])
-    async def issuance(request: Request, run_id: str, operation: Literal["inspect", "prepare", "activate", "revoke"]):
+    async def issuance(request: Request, run_id: str, operation: Literal["inspect", "prepare", "activate", "revoke", "read-en", "read-es-MX"]):
         if not authorized(request):
             return JSONResponse({"reason": "issuer_required"}, status_code=403, headers=_PRIVATE)
-        if not is_requester_run_id(run_id) or request.url.query:
+        if not is_requester_run_id(run_id) or request.url.query or (operation.startswith("read-") and not automatic):
             return JSONResponse({"reason": "unavailable"}, status_code=404, headers=_PRIVATE)
         if (request.method == "GET") != (operation == "inspect"):
             return JSONResponse({"reason": "method_not_allowed"}, status_code=405, headers=_PRIVATE)
         form = None
         if operation != "inspect":
-            model = {"prepare": _Issuance, "activate": _Activation, "revoke": _Revocation}[operation]
+            model = {"activate": _Activation, "revoke": _Revocation}.get(operation, _Issuance)
             form = await _read_form(request, model)
             if isinstance(form, JSONResponse):
                 return form
@@ -156,6 +186,6 @@ def requester_issuance_router(store) -> APIRouter:
         except Exception:
             # Never expose private run contents or database/provider diagnostics.
             return JSONResponse({"reason": "issuance_unavailable"}, status_code=409, headers=_PRIVATE)
-        return JSONResponse(result, headers=_PRIVATE)
+        return result if isinstance(result, Response) else JSONResponse(result, headers=_PRIVATE)
 
     return router
