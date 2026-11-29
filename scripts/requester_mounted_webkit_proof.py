@@ -81,6 +81,10 @@ def _receipt_name(commissioned):
 def _backend(directory, port):
     db = directory / "synthetic.sqlite"
     with closing(sqlite3.connect(db)) as cn:
+        # The real dispatcher writes while the accepted requester reads its
+        # receipt. Use the same SQLite journal as the multiworker recovery proof.
+        journal = cn.execute("PRAGMA journal_mode=WAL").fetchone()
+        assert journal == ("wal",), "fixture_concurrent_reader_journal_unavailable"
         cn.execute(STATE_SCHEMA)
         cn.execute(PREFILL_SCHEMA)
         cn.commit()
