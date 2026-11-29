@@ -190,6 +190,10 @@ def describe_native_build(canonical, stage):
     if len(bound_projects) != 1 or not _observed_build(bound_projects[0]):
         summary = ("No se ha verificado si esta evaluación incluye entradas de compilación nativa."
                    if spanish else "Native build input is unverified for this assessment.")
+        if projects and not bound_projects:
+            reason = ("La evidencia de ejecución del proyecto C/C++ no está vinculada a un comprobante conservado y verificado de esta evaluación."
+                      if spanish else "C/C++ project execution evidence is not bound to a verified retained receipt for this assessment.")
+            stage = {**stage, "unavailable": [*stage["unavailable"], reason]}
         return {**stage, "summary": f"{stage['summary']} {summary}",
                 "status": "review_required" if projects else stage["status"]}
 
