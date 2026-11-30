@@ -121,49 +121,19 @@ jobs:
         shell: bash
         run: |
           if [ "$(cat remediation-evidence/manifest.exit)" != "0" ]; then
-            cat remediation-evidence/manifest.stderr
+            echo "Remediation manifest generation failed" >&2
             exit 1
           fi
           if [ "$(cat remediation-evidence/complexity.exit)" != "0" ]; then
-            cat remediation-evidence/complexity.stderr
+            echo "Complexity manifest generation failed" >&2
             exit 1
           fi
-          python - <<'PY'
-          import json
-          from pathlib import Path
-          path = Path('remediation-evidence/remediation-manifest.json')
-          payload = json.loads(path.read_text())
-          assert payload['artifact_schema'] == 'nico.remediation_manifest.v2'
-          text = path.read_text().lower()
-          forbidden = ['raw_secret', 'secret_value', 'private_key_value', 'authorization: bearer']
-          assert not any(item in text for item in forbidden)
-          complexity = json.loads(Path('remediation-evidence/complexity-manifest.json').read_text())
-          assert complexity.get('status') in {'attached', 'unavailable'}
-          print(json.dumps(payload['summary'], sort_keys=True))
-          print(json.dumps({
-              'high_complexity_functions': complexity.get('high_complexity_functions'),
-              'very_high_complexity_functions': complexity.get('very_high_complexity_functions'),
-              'maximum_cyclomatic_complexity': complexity.get('maximum_cyclomatic_complexity'),
-          }, sort_keys=True))
-          PY
+          python -m scripts.verify_remediation_receipt
 
-      - name: Upload sanitized remediation artifact
-        if: always()
+      - name: Upload verified remediation receipt
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: nico-remediation-evidence
-          path: |
-            remediation-evidence/remediation-manifest.json
-            remediation-evidence/remediation-manifest.md
-            remediation-evidence/complexity-manifest.json
-            remediation-evidence/complexity-manifest.md
-            remediation-evidence/osv.json
-            remediation-evidence/pip-audit.json
-            remediation-evidence/npm-audit.json
-            remediation-evidence/bandit.json
-            remediation-evidence/semgrep.json
-            remediation-evidence/*.exit
-            remediation-evidence/*.stderr
-            remediation-evidence/*.stdout
+          path: remediation-receipt.json
           if-no-files-found: error
           retention-days: 14

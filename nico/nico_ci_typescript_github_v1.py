@@ -192,7 +192,7 @@ def _collect_and_import(client,archive,target_sha,run_id,run_attempt,artifact_id
         workflow_ref=f'{REPOSITORY}/{WORKFLOW}@refs/heads/main',run_id=run_id,run_attempt=run_attempt,
         event=run['event'],head_branch='main',run_status='completed',build_outcome=build,check_outcome=check,
         artifact_name=expected,artifact_run_id=run_id,artifact_digest=artifact['digest'],artifact_expired=False,
-        source_inventory=source)
+        source_inventory=source,source_tree=tree_sha)
     result=import_nico_ci_evidence(archive,authenticated=authenticated,target_sha=target_sha)
     result.update(build_outcome=build,check_outcome=check,artifact_id=artifact_id,workflow_id=workflow_id,
                   metadata_authenticated=True,observed_at=now.isoformat())

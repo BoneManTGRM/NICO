@@ -1,5 +1,7 @@
 """Authenticated requester admission through the existing ordinary assessment intake."""
 from dataclasses import dataclass
+from hashlib import sha256
+import logging
 
 from fastapi import Request
 from starlette.concurrency import run_in_threadpool
@@ -53,13 +55,18 @@ class VerifiedOrdinaryRequest:
 class RequesterContinuation:
     """Recheck requester authority after the ordinary dispatcher acquires its run lock."""
 
-    def __init__(self, controller, can_continue):
+    def __init__(self, controller, can_continue, *, record_pinned_start=False):
         self._controller = controller
         self._service = controller._service
         self._can_continue = can_continue
+        self._record_pinned_start = record_pinned_start
 
     def continue_run(self, run_id, payload, *, browser_projection):
         if self._can_continue(run_id):
+            if self._record_pinned_start:
+                # Count starts after the distributed lock and authorization check.
+                logging.getLogger("uvicorn.error").info(
+                    "NICO_REQUESTER_WORKER_START_V1 run_sha256=%s", sha256(run_id.encode("ascii")).hexdigest())
             return self._controller.continue_run(run_id, payload, browser_projection=browser_projection)
 
 
@@ -141,7 +148,7 @@ def accept_ordinary_request(request: Request, *, run_id: str, authority: Standin
 
             if not scope.allows_pinned_request(authority.actor_id, authority, source_commit):
                 raise OrdinaryIntakeDenied("requester_authority_required")
-            controller = RequesterContinuation(controller, still_authorized)
+            controller = RequesterContinuation(controller, still_authorized, record_pinned_start=True)
         dispatch = ordinary.dispatch_browser_continuation(controller, run_id=run_id, payload={})
         if dispatch.get("run_id") != run_id or dispatch.get("status") not in ("dispatched", "already_active"):
             raise RuntimeError("requester_dispatch_unconfirmed")

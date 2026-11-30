@@ -6,6 +6,8 @@ Direct tests for github_token_health module and integration.
 from nico.modules.github_token_health import check_github_token_health
 from nico.assessment import run_assessment
 
+from unittest.mock import Mock
+
 import json
 from pathlib import Path
 
@@ -16,9 +18,10 @@ def test_token_health_local_path():
     assert result["is_github_target"] is False
 
 
-def test_token_health_missing_token():
+def test_token_health_missing_token(monkeypatch):
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     # Force no token by using a non-existent env var
-    result = check_github_token_health("https://github.com/octocat/Hello-World", github_token_env="NON_EXISTENT_TOKEN_VAR_12345")
+    result = check_github_token_health("https://github.com/BoneManTGRM/NICO", github_token_env="NON_EXISTENT_TOKEN_VAR_12345")
     assert result["status"] in ("limited", "unavailable")
     assert result["token_present"] is False
 
@@ -29,10 +32,18 @@ def test_token_health_bad_url():
     assert result["is_github_target"] is False
 
 
-def test_token_health_result_never_contains_token():
-    result = check_github_token_health("https://github.com/octocat/Hello-World")
-    result_str = json.dumps(result)
-    assert "token" not in result_str.lower() or "token_present" in result_str.lower()
+def test_token_health_result_never_contains_token(monkeypatch):
+    marker = "private-test-value"
+    monkeypatch.setenv("GITHUB_TOKEN", marker)
+    get = Mock(return_value=Mock(status_code=200, headers={}))
+    monkeypatch.setattr("nico.modules.github_token_health.requests.get", get)
+    result = check_github_token_health("https://github.com/BoneManTGRM/NICO")
+    assert result["status"] == "completed" and result["token_present"]
+    assert [request.args[0] for request in get.call_args_list] == [
+        "https://api.github.com/repos/BoneManTGRM/NICO" + suffix
+        for suffix in ("", "/contents?per_page=1", "/pulls?per_page=1&state=all", "/actions/runs?per_page=1")
+    ]
+    assert marker not in json.dumps(result)
 
 
 def test_assessment_includes_token_health():

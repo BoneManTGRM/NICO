@@ -110,7 +110,7 @@ def _bandit(root: Path) -> dict[str, Any]:
     data, error = _read_json(root, "bandit.json")
     results = data.get("results") if isinstance(data, dict) else None
     triage, triage_error = _read_json(root, "bandit-triage.json")
-    if error or not isinstance(results, list) or triage_error or not isinstance(triage, dict):
+    if error or not isinstance(results, list) or data.get("errors") or triage_error or not isinstance(triage, dict):
         return _record(
             root,
             "bandit.json",

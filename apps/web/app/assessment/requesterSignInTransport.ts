@@ -131,7 +131,8 @@ export async function acceptRequesterAssessment(
   return data.run_id;
 }
 
-export class RequesterAuthenticationRequired extends Error {}
+export class RequesterReadDenied extends Error {}
+export class RequesterAuthenticationRequired extends RequesterReadDenied {}
 
 export const callbackProgressKey = "nico.requester.callbackProgress";
 
@@ -174,6 +175,7 @@ async function readBound(request: typeof fetch, endpoint: string, body: {run_id:
 
 function checkRead(response: Response) {
   if (response.status === 401) throw new RequesterAuthenticationRequired();
+  if (response.status === 403 || response.status === 404) throw new RequesterReadDenied("requester_read_unavailable");
   if (!response.ok) throw new Error("requester_read_unavailable");
 }
 

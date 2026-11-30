@@ -1,5 +1,6 @@
 from copy import deepcopy
 import hashlib
+from pathlib import Path
 
 import pytest
 
@@ -10,6 +11,21 @@ from nico.complete_assessment_gate_v1 import complete_assessment_evidence
 from tests.test_scanner_completion_gate import SHA, RUN
 
 QT = '<?xml version="1.0"?><!DOCTYPE TS><TS version="2.1" language="en"><context><name>Main</name><message><source>Bitcoin</source><translation>Bitcoin</translation></message></context></TS>'
+
+
+def test_owned_qt_classification_rejects_untracked_ignored_input(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'scripts'))
+    from verify_owned_qt_translation_corpus import generate, verify_owned
+
+    manifest = generate(tmp_path)
+    source = tmp_path / 'corpus'
+    assert verify_owned(source, manifest)['verified_original_blobs'] == 3043
+    exclude = source / '.git/info/exclude'
+    exclude.parent.mkdir(exist_ok=True)
+    exclude.write_text('local-note.txt\n', encoding='utf-8')
+    (source / 'local-note.txt').write_text('NICO fixture\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='owned Qt classification inventory mismatch'):
+        verify_owned(source, manifest)
 
 
 def test_qt_translation_retains_content_identity_and_is_not_typescript(tmp_path, monkeypatch):

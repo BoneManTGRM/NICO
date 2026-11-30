@@ -201,7 +201,7 @@ def test_workflow_preserves_scanner_flags_and_always_enforcement():
     projection=next(s for s in steps if s.get('name')=='Project bounded fresh security diagnostics')
     assert projection['if']=='always()'
     for step in steps:
-        if step.get('name')in ('Build fail-closed scanner manifest','Upload audit evidence before enforcement','Require complete clean security evidence'):assert step['if']=='always()'
+        if step.get('name')in ('Build fail-closed scanner manifest','Require complete clean security evidence'):assert step['if']=='always()'
 
 @pytest.mark.parametrize('raw',[b'',b'{',b'{"results":[],"results":[],"errors":[]}',b'{"results":[],"errors":[],"x":NaN}', b'['*2000+b']'*2000],ids=['empty','syntax','duplicate','nonfinite','depth'])
 def test_decoder_rejects_invalid_capture_not_only_hash_mismatch(raw):

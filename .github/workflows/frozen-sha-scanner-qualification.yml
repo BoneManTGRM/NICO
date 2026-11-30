@@ -67,35 +67,29 @@ jobs:
       - name: Build independently verifiable manifest
         run: |
           python - <<'PY'
-          from hashlib import sha256
           from pathlib import Path
           import json
           import os
-          import subprocess
+
+          from nico.ci_audit_receipt import component, workflow_identity
+          from xml.etree import ElementTree
 
           root = Path("qualification-evidence")
           files = {}
-          for path in sorted(root.glob("pass-*.xml")):
-              files[path.name] = {
-                  "sha256": sha256(path.read_bytes()).hexdigest(),
-                  "bytes": path.stat().st_size,
-              }
-          actual = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-          expected = os.environ["FROZEN_SHA"]
-          payload = {
-              "status": "qualified",
-              "expected_commit_sha": expected,
-              "actual_commit_sha": actual,
-              "snapshot_match": actual == expected,
-              "repeatability": {
-                  "status": "verified",
-                  "passes": 2,
-                  "both_passed": len(files) == 2,
-              },
-              "evidence": files,
-          }
-          assert payload["snapshot_match"]
-          assert payload["repeatability"]["both_passed"]
+          cases = []
+          for name in ("pass-1.xml", "pass-2.xml"):
+              path = root / name
+              suite = ElementTree.parse(path).getroot()
+              tests = suite.findall(".//testcase")
+              if not tests or any(t.find(k) is not None for t in tests for k in ("skipped", "failure", "error")):
+                  raise SystemExit("qualification pass did not execute every test successfully")
+              identities = sorted((t.attrib["classname"], t.attrib["name"]) for t in tests)
+              cases.append(identities)
+              files[name] = dict(component(path), executed=len(tests))
+          if cases[0] != cases[1] or len(set(cases[0])) != len(cases[0]):
+              raise SystemExit("two clean passes must cover identical, distinct test cases")
+          payload = {"schema": "nico.frozen_scanner_qualification.v2", "status": "qualified",
+                     "identity": workflow_identity(os.environ["FROZEN_SHA"]), "passes": files}
           Path("frozen-sha-scanner-qualification.json").write_text(
               json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
           )
@@ -107,7 +101,4 @@ jobs:
           name: frozen-sha-scanner-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
           retention-days: 90
-          include-hidden-files: true
-          path: |
-            frozen-sha-scanner-qualification.json
-            qualification-evidence/**
+          path: frozen-sha-scanner-qualification.json
