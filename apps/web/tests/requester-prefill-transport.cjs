@@ -27,7 +27,14 @@ const receipt="__Host-nico_requester_prefill";
 const id="a".repeat(43);
 let hits=[];
 let response;
-globalThis.fetch=async (url,options)=>{hits.push([String(url),options]); return response};
+globalThis.fetch=async (url,options)=>{
+  const destination = new URL(url);
+  assert.equal(destination.origin, process.env.NICO_REQUESTER_BACKEND_ORIGIN);
+  assert.match(destination.pathname, /^\/(?:requester|internal\/requester-pilot)\/self-serve\/(?:sign-in|callback|prefill|accept|progress|download|recover)$/);
+  assert.equal(options.redirect, "manual");
+  hits.push([String(url),options]);
+  return response;
+};
 (async()=>{
   assert.equal((await GET(new Request(root+"prefill"))).status,404);
   process.env.NICO_REQUESTER_ENTRY_ENABLED="1";
