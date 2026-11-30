@@ -198,3 +198,29 @@ def test_exact_post_squash_main_range_and_unverifiable_event(tmp_path, path, exp
             assert result.returncode != 0 and result.stdout == ""
         else:
             assert result.returncode == 0 and result.stdout.strip() == expected
+
+
+
+def test_staged_semgrep_is_provisioned_on_its_actual_shards_before_isolation():
+    import yaml
+    from scripts.nico_ci_shards import assign_shards, needs_semgrep
+
+    jobs = yaml.safe_load((ROOT / ".github/workflows/nico-ci.yml").read_bytes())["jobs"]
+    shards = jobs["test_shards"]
+    steps = shards["steps"]
+    index = next(i for i, step in enumerate(steps) if step.get("name") == "Run isolated test files")
+    provision, execute = steps[index - 1:index + 1]
+    assert provision["name"] == "Provision pinned Semgrep for selected test files"
+    assert provision["env"]["NICO_TEST_SHARDS"] == execute["env"]["NICO_TEST_SHARDS"]
+    assert "assign_shards(" in provision["run"] and "assign_shards(" in execute["run"]
+    assert "semgrep==1.185.0" in provision["run"] and "GITHUB_PATH" in provision["run"]
+    assert 'ln -s "$venv/bin/semgrep" "$tool_bin/semgrep"' in provision["run"]
+    assert '"$tool_bin" >>' in provision["run"]
+    assert execute["shell"] == "bash scripts/run_owned_ci_offline.sh {0}"
+    paths = [p.relative_to(ROOT) for p in (ROOT / "tests").rglob("test_*.py")]
+    from pathlib import Path
+    buckets, _ = assign_shards(paths, len(shards["strategy"]["matrix"]["shard"]))
+    enabled = [p for bucket in buckets if needs_semgrep(bucket) for p in bucket]
+    assert Path("tests/test_staged_semgrep_rules.py") in enabled
+    assert Path("tests/test_staged_semgrep_workflow.py") in enabled
+    assert any(not needs_semgrep(bucket) for bucket in buckets)

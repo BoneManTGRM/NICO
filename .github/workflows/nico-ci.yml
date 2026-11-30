@@ -369,6 +369,36 @@ jobs:
         node -e "if(require('./apps/web/node_modules/typescript').version !== '6.0.3') process.exit(1)"
         python -c "from importlib.metadata import version; assert version('Pillow') == '13.0.0'; print('PDF regression runtime: Pillow', version('Pillow'))"
 
+    - name: Provision pinned Semgrep for selected test files
+      shell: bash
+      env:
+        NICO_TEST_SHARD: ${{ matrix.shard }}
+        NICO_TEST_SHARDS: "12"
+      run: |
+        set -euo pipefail
+        needs_semgrep=$(python - <<'PYTHON'
+        import os
+        from pathlib import Path
+        from scripts.nico_ci_shards import assign_shards, needs_semgrep
+
+        buckets, _ = assign_shards(Path("tests").rglob("test_*.py"), int(os.environ["NICO_TEST_SHARDS"]))
+        print("yes" if needs_semgrep(buckets[int(os.environ["NICO_TEST_SHARD"])]) else "no")
+        PYTHON
+        )
+        case "$needs_semgrep" in
+          no) exit 0 ;;
+          yes) ;;
+          *) exit 1 ;;
+        esac
+        venv="${RUNNER_TEMP:?}/nico-ci-semgrep"
+        python -m venv "$venv"
+        "$venv/bin/python" -m pip install --disable-pip-version-check "semgrep==1.185.0" >/dev/null
+        test "$(SEMGREP_SEND_METRICS=off SEMGREP_ENABLE_VERSION_CHECK=0 "$venv/bin/semgrep" scan --disable-version-check --version)" = "1.185.0"
+        tool_bin="$RUNNER_TEMP/nico-ci-semgrep-bin"
+        mkdir -p "$tool_bin"
+        ln -s "$venv/bin/semgrep" "$tool_bin/semgrep"
+        printf '%s\n' "$tool_bin" >> "${GITHUB_PATH:?}"
+
     - name: Run isolated test files
       env:
         NICO_TEST_SHARD: ${{ matrix.shard }}
@@ -393,19 +423,15 @@ jobs:
 
         shard = int(os.environ["NICO_TEST_SHARD"])
         total = int(os.environ["NICO_TEST_SHARDS"])
-        files = sorted(
-            Path("tests").rglob("test_*.py"),
-            key=lambda path: (-path.stat().st_size, str(path)),
-        )
+        from scripts.nico_ci_shards import assign_shards
+
+        files = list(Path("tests").rglob("test_*.py"))
         if not files:
             raise SystemExit("No NICO test files were discovered")
 
-        buckets: list[list[Path]] = [[] for _ in range(total)]
-        loads = [0 for _ in range(total)]
-        for path in files:
-            target = min(range(total), key=lambda index: (loads[index], index))
-            buckets[target].append(path)
-            loads[target] += path.stat().st_size
+        buckets, loads = assign_shards(files, total)
+        os.environ["SEMGREP_ENABLE_VERSION_CHECK"] = "0"
+        os.environ["SEMGREP_SEND_METRICS"] = "off"
 
         assigned = [path for bucket in buckets for path in bucket]
         if len(assigned) != len(files) or len(set(assigned)) != len(files) or set(assigned) != set(files):
