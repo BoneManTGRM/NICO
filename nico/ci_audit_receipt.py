@@ -21,9 +21,10 @@ def sha(value, length):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{%d}" % length, value) is not None
 
 
-def workflow_identity(expected_commit):
+def workflow_identity(expected_commit, *, repo=None):
     commit, tree = subprocess.check_output(
         ["git", "show", "-s", "--format=%H %T", "HEAD"], text=True,
+        cwd=repo, stderr=subprocess.PIPE if repo is not None else None,
     ).split()
     repository = os.environ["GITHUB_REPOSITORY"]
     run_id = os.environ["GITHUB_RUN_ID"]
