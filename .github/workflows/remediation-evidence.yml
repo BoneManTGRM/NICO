@@ -73,13 +73,36 @@ jobs:
           bandit -r . -f json -o remediation-evidence/bandit.json
           echo "$?" > remediation-evidence/bandit.exit
           capture_dir="${RUNNER_TEMP:?}/nico-remediation-semgrep"
-          if collected=$(python -m scripts.collect_staged_semgrep --repo . --semgrep "$(command -v semgrep)" \
-              --config auto --output-dir "$capture_dir" 2> "$RUNNER_TEMP/nico-remediation-semgrep-collect.log") &&
-              anchored=$(python -m scripts.verify_staged_semgrep "$capture_dir" 2> "$RUNNER_TEMP/nico-remediation-semgrep-verify.log") &&
-              [[ "$anchored" =~ ^[0-9a-f]{64}$ && "$anchored" == "$collected" ]]; then
+          collect_log="$RUNNER_TEMP/nico-remediation-semgrep-collect.log"
+          failure=
+          if ! collected=$(python -m scripts.collect_staged_semgrep --repo . --semgrep "$(command -v semgrep)" \
+              --config auto --output-dir "$capture_dir" 2> "$collect_log"); then
+            # Only publish fixed categories. Never copy scanner output or diagnostics.
+            failure=collector
+            if grep -Eq '^Staged Semgrep collection failed \(registry-rules-unavailable\)$' "$collect_log"; then
+              failure=registry-fetch
+            elif grep -Eq '^Staged Semgrep collection failed \((invalid-requested-rules?|ambiguous-rule-mapping|duplicate-or-missing-requested-rule|empty-requested-rules|requested-rule-(omitted-or-added|changed)|unsupported-rule-languages)\)$' "$collect_log"; then
+              failure=registry-definition
+            elif grep -Eq '^Staged Semgrep collection failed \(stage-(rest|rule-[a-f0-9]{8})-unfinished-[0-9]+\)$' "$collect_log"; then
+              failure=scanner-timeout
+            elif grep -Eq '^Staged Semgrep collection failed \(semgrep-scan-failed\)$' "$collect_log"; then
+              failure=scanner-exit
+            elif grep -Eq '^Staged Semgrep collection failed \((semgrep-plan-failed|unknown-core-(command|binary)|unsupported-rule-sharding|original-rule-scope-drift|stage-(rule|target)-drift|stage-plan-changed|full-plan-changed|stages-do-not-cover-original-plan)\)$' "$collect_log"; then
+              failure=scan-plan
+            elif grep -Eq '^Staged Semgrep collection failed \((snapshot-changed|predicate-target-changed|workflow-identity|target-not-regular)\)$' "$collect_log"; then
+              failure=input-identity
+            elif grep -Eq '^Staged Semgrep collection failed \((unexpected-semgrep-version|scanner-engine-changed|engine-changed|untrusted-cli-path)\)$' "$collect_log"; then
+              failure=scanner-identity
+            fi
+          elif ! anchored=$(python -m scripts.verify_staged_semgrep "$capture_dir" 2> "$RUNNER_TEMP/nico-remediation-semgrep-verify.log"); then
+            failure=bundle-seal
+          elif [[ ! "$anchored" =~ ^[0-9a-f]{64}$ || "$anchored" != "$collected" ]]; then
+            failure=commitment-mismatch
+          fi
+          if [[ -z "$failure" ]]; then
             printf 'NICO_SEMGREP_CAPTURE_SHA256=%s\n' "$anchored" >> "${GITHUB_ENV:?}" || exit 1
           else
-            echo "Staged Semgrep evidence collection failed" >&2
+            printf 'Staged Semgrep evidence collection failed (%s)\n' "$failure" >&2
             printf 'NICO_SEMGREP_CAPTURE_SHA256=incomplete\n' >> "${GITHUB_ENV:?}" || exit 1
           fi
           (cd apps/web && npm run lint) > remediation-evidence/typescript.log 2>&1

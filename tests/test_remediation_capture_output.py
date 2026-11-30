@@ -54,7 +54,19 @@ def static_step(tmp_path):
             assert captured.is_relative_to(temp) and not captured.is_relative_to(checkout)
             captured.mkdir()
             (captured / "test-private-capture").write_text("private scanner diagnostic")
-            if os.environ["FAULT"] == "collector":
+            reasons = {
+                "collector": "unrecognized-private-detail",
+                "registry": "registry-rules-unavailable",
+                "definition": "requested-rule-changed",
+                "timeout": "stage-rule-01234567-unfinished-32",
+                "scan": "semgrep-scan-failed",
+                "plan": "semgrep-plan-failed",
+                "input": "snapshot-changed",
+                "engine": "unexpected-semgrep-version",
+            }
+            if os.environ["FAULT"] in reasons:
+                print("private scanner diagnostic", file=sys.stderr)
+                print(f"Staged Semgrep collection failed ({reasons[os.environ['FAULT']]})", file=sys.stderr)
                 sys.exit(2)
             print("2" * 64)
         elif args[1] == "scripts.verify_staged_semgrep":
@@ -87,8 +99,13 @@ def test_capture_stays_outside_checkout_and_only_commitment_is_exported(static_s
     assert "private scanner diagnostic" not in result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("fault", ["collector", "verifier", "mismatch"])
-def test_incomplete_or_unsealed_capture_cannot_claim_success(static_step, fault):
+@pytest.mark.parametrize(("fault", "category"), [
+    ("collector", "collector"), ("registry", "registry-fetch"), ("definition", "registry-definition"),
+    ("timeout", "scanner-timeout"), ("scan", "scanner-exit"), ("plan", "scan-plan"),
+    ("input", "input-identity"), ("engine", "scanner-identity"), ("verifier", "bundle-seal"),
+    ("mismatch", "commitment-mismatch"),
+])
+def test_incomplete_or_unsealed_capture_cannot_claim_success(static_step, fault, category):
     run, evidence, job_env = static_step
     result = run(fault)
     assert result.returncode == 0  # Other analyzers still run; the receipt rejects this value.
@@ -96,6 +113,8 @@ def test_incomplete_or_unsealed_capture_cannot_claim_success(static_step, fault)
     assert (evidence / "typescript.exit").read_text().strip() == "0"
     assert "private scanner diagnostic" not in result.stdout + result.stderr
     assert not list(evidence.glob("semgrep*"))
+    assert result.stdout == ""
+    assert result.stderr == f"Staged Semgrep evidence collection failed ({category})\n"
 
 
 @pytest.mark.parametrize("code", [0, 1])
