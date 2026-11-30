@@ -65,7 +65,8 @@ def test_auto_fetch_once_then_real_scan_offline(tmp_path, monkeypatch):
         assert headers["Accept"] == "application/json" and timeout > 0
         assert len(headers["X-Semgrep-Scan-ID"]) == 36
         assert not allow_redirects
-        body = json.dumps({"rule_config": {"rules": [rule()]}}).encode()
+        config = {"rules": [dict(rule(), metadata={"inert_number": 1e-8})], "missed": 0}
+        body = json.dumps({"rule_config": config}).encode()
         return nullcontext(SimpleNamespace(content=body, status_code=200))
     monkeypatch.setattr(rules.requests.Session, "get", fetch)
 
@@ -123,3 +124,23 @@ def test_auto_never_freezes_denied_or_unavailable_config(monkeypatch, tmp_path, 
     with pytest.raises(ValueError, match=fr"^registry-http-{code}$"):
         rules.freeze_config("auto", output)
     assert not output.exists()
+
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"rules":[{"id":"fixture"}],"missed":1}',
+    b'{"rules":[{"id":"fixture"}],"missed":false}',
+    b'{"rules":[{"id":"fixture"}],"missed":"0"}',
+])
+def test_reported_missing_registry_rules_fail_closed(raw):
+    with pytest.raises(ValueError, match="^registry-rules-reported-missing$"):
+        rules._configs(raw)
+
+
+def test_json_exponent_keeps_numeric_type():
+    found = rules._configs(b'{"rules":[{"id":"fixture","metadata":{"inert":1e-8}}],"missed":0}')
+    assert type(found["fixture"]["metadata"]["inert"]) is float
+    normalized = {"fixture": dict(found["fixture"], languages=["python"])}
+    rules.verify_rules(normalized, normalized)
+    with pytest.raises(ValueError, match="^requested-rule-changed$"):
+        rules.verify_rules(normalized, {"fixture": dict(normalized["fixture"], metadata={"inert": "1e-8"})})

@@ -62,6 +62,9 @@ def static_step(tmp_path):
                 "registry-upstream": "registry-http-503",
                 "registry-redirect": "registry-redirect-rejected",
                 "definition": "requested-rule-changed",
+                "parse": "invalid-rule-config-root",
+                "membership": "requested-rule-omitted-or-added",
+                "omission": "registry-rules-reported-missing",
                 "timeout": "stage-rule-01234567-unfinished-32",
                 "scan": "semgrep-scan-failed",
                 "plan": "semgrep-plan-failed",
@@ -104,7 +107,8 @@ def test_capture_stays_outside_checkout_and_only_commitment_is_exported(static_s
 
 
 @pytest.mark.parametrize(("fault", "category"), [
-    ("collector", "collector"), ("registry", "registry-fetch"), ("definition", "registry-definition"),
+    ("collector", "collector"), ("registry", "registry-fetch"), ("definition", "registry-plan-definition"),
+    ("parse", "registry-parse"), ("membership", "registry-plan-membership"), ("omission", "registry-omission"),
     ("registry-access", "registry-access"), ("registry-rate-limit", "registry-rate-limit"),
     ("registry-upstream", "registry-upstream"), ("registry-redirect", "registry-redirect"),
     ("timeout", "scanner-timeout"), ("scan", "scanner-exit"), ("plan", "scan-plan"),

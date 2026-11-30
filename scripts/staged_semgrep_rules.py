@@ -32,17 +32,34 @@ class _RulesLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
         return _unique(self.construct_pairs(node, deep=deep))
 
 
+def _bad_json_constant(_value):
+    raise ValueError("invalid-requested-rules")
+
+
 def _configs(raw):
+    # The pinned Semgrep parser selects JSON for documents starting with
+    # an object. YAML 1.1 can silently reinterpret valid JSON scalars,
+    # e.g. exponent-only floats, before the byte-exact rule comparison.
     try:
-        loader = _RulesLoader(raw)
-        try:
-            doc = loader.get_single_data()
-        finally:
-            loader.dispose()
-    except yaml.YAMLError:
+        text = raw.decode("utf-8")
+        if text.lstrip().startswith("{"):
+            doc = json.loads(text, object_pairs_hook=_unique,
+                             parse_constant=_bad_json_constant)
+        else:
+            loader = _RulesLoader(text)
+            try:
+                doc = loader.get_single_data()
+            finally:
+                loader.dispose()
+    except (UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError):
         raise ValueError("invalid-requested-rules") from None
-    if not isinstance(doc, dict) or set(doc) != {"rules"} or not isinstance(doc["rules"], list):
-        raise ValueError("invalid-requested-rules")
+    if not isinstance(doc, dict) or set(doc) - {"rules", "missed"} or not isinstance(doc.get("rules"), list):
+        raise ValueError("invalid-rule-config-root")
+    # ConfigLoader recognizes this top-level count separately from the
+    # rules. Never turn a nonzero or invalid omission signal into a pass.
+    missed = doc.get("missed", 0)
+    if type(missed) is not int or missed != 0:
+        raise ValueError("registry-rules-reported-missing")
     result = {}
     for rule in doc["rules"]:
         if not isinstance(rule, dict):
@@ -103,12 +120,15 @@ def _registry_config():
         raise ValueError("registry-rules-unavailable") from None
     # ConfigLoader accepts both YAML and a JSON response with an embedded rule_config.
     try:
-        envelope = json.loads(raw, object_pairs_hook=_unique)
+        envelope = json.loads(raw, object_pairs_hook=_unique, parse_constant=_bad_json_constant)
     except json.JSONDecodeError:
         return raw
     if isinstance(envelope, dict) and "rules" not in envelope and "rule_config" in envelope:
-        rules = envelope["rule_config"]
-        return rules.encode() if isinstance(rules, str) else json.dumps(rules).encode()
+        config = envelope["rule_config"]
+        outer_missed = envelope.get("missed", 0)
+        if type(outer_missed) is not int or outer_missed != 0:
+            raise ValueError("registry-rules-reported-missing")
+        return config.encode() if isinstance(config, str) else json.dumps(config, allow_nan=False).encode()
     return raw
 
 

@@ -89,8 +89,14 @@ jobs:
               failure=registry-redirect
             elif grep -Eq '^Staged Semgrep collection failed \((registry-rules-unavailable|registry-transport-timeout|registry-http-[45][0-9]{2})\)$' "$collect_log"; then
               failure=registry-fetch
-            elif grep -Eq '^Staged Semgrep collection failed \((invalid-requested-rules?|ambiguous-rule-mapping|duplicate-or-missing-requested-rule|empty-requested-rules|requested-rule-(omitted-or-added|changed)|unsupported-rule-languages)\)$' "$collect_log"; then
-              failure=registry-definition
+            elif grep -Eq '^Staged Semgrep collection failed \((invalid-requested-rules?|invalid-rule-config-root|ambiguous-rule-mapping|duplicate-or-missing-requested-rule|empty-requested-rules)\)$' "$collect_log"; then
+              failure=registry-parse
+            elif grep -Eq '^Staged Semgrep collection failed \(registry-rules-reported-missing\)$' "$collect_log"; then
+              failure=registry-omission
+            elif grep -Eq '^Staged Semgrep collection failed \(requested-rule-omitted-or-added\)$' "$collect_log"; then
+              failure=registry-plan-membership
+            elif grep -Eq '^Staged Semgrep collection failed \((requested-rule-changed|unsupported-rule-languages)\)$' "$collect_log"; then
+              failure=registry-plan-definition
             elif grep -Eq '^Staged Semgrep collection failed \(stage-(rest|rule-[a-f0-9]{8})-unfinished-[0-9]+\)$' "$collect_log"; then
               failure=scanner-timeout
             elif grep -Eq '^Staged Semgrep collection failed \(semgrep-scan-failed\)$' "$collect_log"; then
