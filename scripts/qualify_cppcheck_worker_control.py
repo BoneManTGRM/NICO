@@ -13,9 +13,10 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
 from nico.assessment_worker_container import run_isolated_cppcheck
@@ -189,7 +190,8 @@ def owned_tls_api(client, calls):
             session.close(); server.shutdown(); server.server_close(); thread.join(timeout=2)
 
 
-def consume_control(plan, git_dir, tree, revision, source_sha, evidence, *, requester_scope=None, acquire=None):
+def consume_control(plan, git_dir, tree, revision, source_sha, evidence, *, requester_scope=None, acquire=None,
+                    requester_claim_check=None):
     """Real consumer, authenticated local HTTP and PostgreSQL; synthetic issuer.
 
     Only the existing disposable CI database and owned source are used. The
@@ -214,6 +216,21 @@ def consume_control(plan, git_dir, tree, revision, source_sha, evidence, *, requ
     signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     auth._jwk_client = lambda: SimpleNamespace(get_signing_key_from_jwt=lambda _: SimpleNamespace(key=signing_key.public_key()))
     app = FastAPI(); install_assessment_worker_api(app)
+    # The loopback qualification API uses the owning test's fixed synthetic grant.
+    # The deployed API obtains its checker only from the ordinary requester mount.
+    claim_settings = nullcontext()
+    if requester_claim_check is not None:
+        from nico.self_serve_candidate import native_worker_authority
+        from nico.assessment_cpp_production_selection import REQUESTER_CTEST_MODE
+        app.state.requester_native_worker_authorized = SimpleNamespace(require=requester_claim_check)
+        # Exercise the real claim contract validator with a synthetic qualification.
+        # Replace only this test application's claim settings, never process dispatch.
+        claim_settings = patch.object(native_worker_authority, "environ", {
+            "NICO_CPP_CONFIGURE_FIRST_ENABLED": REQUESTER_CTEST_MODE, "NICO_ASSESSMENT_WORKER_DISPATCH_ENABLED": "1",
+            "NICO_CPP_CONFIGURE_FIRST_QUALIFIED_RELEASE": source_sha, "NICO_CPP_CONFIGURE_FIRST_IMAGE_CONFIG_ID": plan["image_digest"],
+            "NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_RUN_ID": "1",
+            "NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_ARTIFACT_SHA256": hashlib.sha256(canonical_bytes(plan)).hexdigest(),
+        })
     scope = requester_scope or {'repository': 'owned/in-memory-control', 'customer_id': 'owned-ci-control',
         'project_id': 'cppcheck-smoke', 'run_id': 'owned-control-' + uuid4().hex}
     scan = start_snapshot_scan({**scope, 'authorized': True, 'authorized_by': 'owned_native_control',
@@ -225,7 +242,7 @@ def consume_control(plan, git_dir, tree, revision, source_sha, evidence, *, requ
 
     token = ControlToken(job_id, source_sha, signing_key.private_bytes(serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-    with TestClient(app) as client, owned_tls_api(client, calls) as (backend, session):
+    with claim_settings, TestClient(app) as client, owned_tls_api(client, calls) as (backend, session):
         def execute(*args, **kwargs):
             kwargs['timeout_seconds'] = min(30, kwargs['timeout_seconds'])
             result = run_isolated_cppcheck(*args, **kwargs)

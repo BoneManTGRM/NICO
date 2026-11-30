@@ -240,6 +240,13 @@ def main() -> int:
     }
     manifest = {
         "artifact_schema": "nico.remediation_manifest.v2",
+        "input_sha256": {
+            name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for name, path in {"osv": args.osv, "pip-audit": args.pip_audit, "npm-audit": args.npm_audit,
+                               "bandit": args.bandit, "semgrep": args.semgrep, "gitleaks": args.gitleaks,
+                               "trufflehog": args.trufflehog, "typescript": args.typescript}.items()
+            if path is not None and path.is_file()
+        },
         "summary": {
             "dependency_material": len(_list(dependencies.get("material"))),
             "dependency_review": len(_list(dependencies.get("review"))),

@@ -61,19 +61,14 @@ jobs:
           assert "not a live assessment" in payload["guardrail"]
           PY
 
-      - name: Prepare recorded evidence artifact
-        if: always()
+      - name: Prepare verified recorded evidence
         run: |
           mkdir -p audit-results
-          if [ -f first/golden-demonstration.json ]; then
-            cp first/golden-demonstration.json audit-results/golden-demonstration.json
-          fi
-          if [ -f first/golden-demonstration.md ]; then
-            cp first/golden-demonstration.md audit-results/golden-demonstration.md
-          fi
+          cp first/golden-demonstration.json audit-results/golden-demonstration.json
+          cp first/golden-demonstration.md audit-results/golden-demonstration.md
 
       - name: Upload recorded golden demonstration
-        if: always()
+        if: success()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: recorded-golden-demonstration-${{ github.run_id }}-${{ github.run_attempt }}

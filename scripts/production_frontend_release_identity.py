@@ -123,6 +123,8 @@ def probe_release(
     origin: str,
     expected_sha: str,
     attempt: int,
+    expected_ui_contract: str = DEFAULT_UI_CONTRACT,
+    expected_deployment_environment: str = DEFAULT_DEPLOYMENT_ENVIRONMENT,
     fetch: HttpFetcher = _default_fetch,
     request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
     wall_time_ns: Callable[[], int] = time.time_ns,
@@ -145,7 +147,7 @@ def probe_release(
             "ui_contract": "",
             "deployment_environment": "",
             "git_ref": "",
-            "error": f"{type(exc).__name__}: {exc}",
+            "error": type(exc).__name__,
         }
 
     observation: dict[str, Any] = {
@@ -159,22 +161,25 @@ def probe_release(
     }
     try:
         payload = json.loads(result.body)
-    except json.JSONDecodeError as exc:
-        observation["error"] = f"invalid_json: {exc}"
-        observation["body_preview"] = result.body[:240]
+    except json.JSONDecodeError:
+        observation["error"] = "invalid_json"
         return observation
     if not isinstance(payload, dict):
         observation["error"] = "invalid_payload_type"
         return observation
 
-    observation.update(
-        {
-            "release_sha": str(payload.get("release_sha") or "").strip(),
-            "ui_contract": str(payload.get("ui_contract") or "").strip(),
-            "deployment_environment": str(payload.get("deployment_environment") or "").strip(),
-            "git_ref": str(payload.get("git_ref") or "").strip(),
-        }
-    )
+    # Attempts, including intermediate failures, are published in the final receipt.
+    # Copy only a release value known independently of the HTTP response.
+    allowed = {
+        "release_sha": (expected_sha,),
+        "ui_contract": (expected_ui_contract,),
+        "deployment_environment": (expected_deployment_environment, "production", "preview", "development"),
+        "git_ref": ("main", "refs/heads/main"),
+    }
+    for field, values in allowed.items():
+        observed = payload.get(field)
+        if isinstance(observed, str) and observed.strip() in values:
+            observation[field] = observed.strip()
     return observation
 
 
@@ -186,7 +191,8 @@ def _release_matches(
     expected_deployment_environment: str,
 ) -> bool:
     return bool(
-        observation.get("http_status") == 200
+        expected_sha and expected_ui_contract and expected_deployment_environment
+        and observation.get("http_status") == 200
         and observation.get("release_sha") == expected_sha
         and observation.get("ui_contract") == expected_ui_contract
         and observation.get("deployment_environment") == expected_deployment_environment
@@ -216,6 +222,8 @@ def wait_for_release_identity(
             origin=origin,
             expected_sha=expected_sha,
             attempt=attempt,
+            expected_ui_contract=expected_ui_contract,
+            expected_deployment_environment=expected_deployment_environment,
             fetch=fetch,
             request_timeout_seconds=request_timeout_seconds,
             wall_time_ns=wall_time_ns,
@@ -298,7 +306,7 @@ def fetch_assessment_html(
             "url": url,
             "http_status": 0,
             "html": "",
-            "error": f"{type(exc).__name__}: {exc}",
+            "error": type(exc).__name__,
         }
     return {
         "locale": locale,

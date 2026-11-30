@@ -9,7 +9,8 @@ from nico.assessment_cpp_configure_first_contract import ctest_sanitizer_scope
 from nico.assessment_cpp_ctest_sanitizer_evidence import (
     derive_ctest_sanitizer_plan, retained_ctest_sanitizer_bytes, validate_retained_ctest_sanitizers,
 )
-from nico.assessment_cpp_ctest_sanitizers import ctest_operations
+from nico.assessment_cpp_ctest_sanitizers import ctest_operations, instrumentation_flags
+from nico.assessment_cpp_full_project import compilation_contexts
 from nico.assessment_worker_receipts import canonical_bytes
 from scripts.qualify_cpp_full_project_control import FIXTURE
 from tests.test_cpp_native_test_binding import discovery, proof
@@ -29,11 +30,21 @@ def _output(row, raw):
     row.update(output=base64.b64encode(raw).decode(), output_sha256=hashlib.sha256(raw).hexdigest())
 
 
+def _compile_rows(kind, units=UNITS, flags=None):
+    directory = "/work/" + (kind or "build")
+    return [{"file": "/work/source/" + path, "directory": directory,
+             "arguments": ["/usr/local/bin/g++", "-DVARIANT=1", "-I" + directory + "/include",
+                           *(flags if flags is not None else instrumentation_flags(kind) if kind else []),
+                           "-g", "-o", f"CMakeFiles/control.dir/{path}.o", "-c", "/work/source/" + path]}
+            for path in units]
+
+
 def _database(kind, units=UNITS, *, flags=None):
-    directory = "/work/" + kind
-    return _wrapped(canonical_bytes([{"file": "/work/source/" + path, "directory": directory,
-        "arguments": ["/usr/local/bin/g++", *(flags or ["-fsanitize=" + kind]),
-                      "-o", path + ".o", "-c", "/work/source/" + path]} for path in units]))
+    return _wrapped(canonical_bytes(_compile_rows(kind, units, flags)))
+
+
+def _baseline_contexts():
+    return compilation_contexts(canonical_bytes(_compile_rows(None)), TARGETS, "/work/build")
 
 
 @pytest.fixture
@@ -56,7 +67,7 @@ def case():
 
 def _validate(case, *, targets=TARGETS, baseline=NAMES):
     return validate_retained_ctest_sanitizers(retained_ctest_sanitizer_bytes(*case), targets, {},
-        ctest_sanitizer_scope(), baseline, baseline_contexts={"contexts": [{"origin": "original", "path": path} for path in UNITS]})
+        ctest_sanitizer_scope(), baseline, baseline_contexts=_baseline_contexts())
 
 
 def test_both_groups_require_the_full_baseline_population_and_verified_binary_replays(case):
@@ -86,7 +97,7 @@ def test_unbound_or_contradictory_native_operations_are_rejected(case, fault):
     elif fault == "flags":
         _output(rows[3], _database("address", flags=["-O0"]))
     elif fault == "flags_overridden":
-        _output(rows[3], _database("address", flags=["-fsanitize=address", "-fno-sanitize=address"]))
+        _output(rows[3], _database("address", flags=[*instrumentation_flags("address"), "-fno-sanitize=address"]))
     elif fault == "missing_unit":
         _output(rows[3], _database("address", ["main.cpp"]))
     elif fault == "missing_junit_test":
@@ -98,6 +109,32 @@ def test_unbound_or_contradictory_native_operations_are_rejected(case, fault):
         group["binary_replay"] = None
     with pytest.raises(ValueError):
         _validate((plan, evidence), targets=targets)
+
+
+@pytest.mark.parametrize("units", [("owned.c",), ("owned.cpp",), ("owned.c", "owned.cpp")],
+                         ids=["c-only", "cpp-only", "mixed-c-cpp"])
+def test_retained_baseline_and_sanitizers_match_each_language_toolchain(case, units):
+    # Data-only worker observations. The three source populations have separate
+    # digests; neither a compiler nor a scanner is invoked by this test.
+    paths = ["CMakeLists.txt", *units]
+    targets = {path: hashlib.sha256(("owned:" + path).encode()).hexdigest() for path in paths}
+    plan = derive_ctest_sanitizer_plan(targets, ctest_sanitizer_scope())
+    evidence = case[1]
+    evidence["plan_sha256"] = hashlib.sha256(canonical_bytes(plan)).hexdigest()
+    for kind in (None, "address", "undefined"):
+        rows = _compile_rows(kind, units)
+        for row, path in zip(rows, units, strict=True):
+            row["arguments"][0] = "/usr/local/bin/" + ("gcc" if path.endswith(".c") else "g++")
+        raw = canonical_bytes(rows)
+        if kind is None:
+            baseline = compilation_contexts(raw, targets, "/work/build")
+        else:
+            _output(evidence["groups"][kind]["operations"][3], _wrapped(raw))
+    result = validate_retained_ctest_sanitizers(retained_ctest_sanitizer_bytes(plan, evidence), targets, {},
+                                               ctest_sanitizer_scope(), NAMES, baseline_contexts=baseline)
+    assert result["summary"]["complete"] is True
+    for row in result["summary"]["sanitizers"]:
+        assert row["executed"] == row["passed"] == row["binary_replay"]["passed_tests"] == NAMES
 
 
 def test_timeout_retains_unknown_test_outcome_and_unattempted_kind(case):
@@ -149,10 +186,29 @@ def test_target_failure_remains_failed_when_separate_binary_replay_succeeds(case
 
 
 def test_second_compile_context_of_same_source_is_required_in_every_sanitizer_build(case):
+    baseline = _baseline_contexts()
+    baseline["contexts"].append(baseline["contexts"][0])
     with pytest.raises(ValueError, match="worker_ctest_sanitizer_evidence_invalid"):
         validate_retained_ctest_sanitizers(retained_ctest_sanitizer_bytes(*case), TARGETS, {},
-            ctest_sanitizer_scope(), NAMES, baseline_contexts={"contexts": [
-                {"origin": "original", "path": path} for path in [*UNITS, UNITS[0]]]})
+            ctest_sanitizer_scope(), NAMES, baseline_contexts=baseline)
+
+
+@pytest.mark.parametrize(("field", "old", "new"), [
+    ("compiler", "/usr/local/bin/g++", "/usr/local/bin/gcc"),
+    ("target", "CMakeFiles/control.dir/main.cpp.o", "CMakeFiles/unrelated.dir/main.cpp.o"),
+    ("configuration", "-DVARIANT=1", "-DVARIANT=2"),
+    ("generated_include", "-I/work/address/include", "-I/work/address/other"),
+    ("foreign_configuration", "-I/work/address/include", "-I/work/build/include"),
+])
+def test_same_sources_and_test_totals_cannot_replace_build_context(case, field, old, new):
+    rows = _compile_rows("address")
+    args = rows[0]["arguments"]
+    args[args.index(old)] = new
+    op = case[1]["groups"]["address"]["operations"][3]
+    _output(op, _wrapped(canonical_bytes(rows)))
+    with pytest.raises(ValueError, match="worker_ctest_sanitizer_evidence_invalid"):
+        _validate(case)
+
 
 
 @pytest.mark.parametrize("unsupported", ["wrapper", "property", "65_tests", "4096_tests"])

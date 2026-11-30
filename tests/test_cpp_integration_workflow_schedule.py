@@ -140,15 +140,62 @@ def test_owned_requester_dispatch_restricts_execution_to_existing_owned_jobs():
     assert native['env']['OWNED_REQUESTER_ONLY'] == '${{ ' + owned + ' }}'
     fixture = next(step for step in native['steps'] if 'qualify_owned_requester_native' in step.get('run', ''))
     assert fixture['if'] == "env.OWNED_REQUESTER_ONLY == 'true'"
+    choices = workflow[True]['workflow_dispatch']['inputs']['owned_fixture']
+    assert choices['type'] == 'choice' and choices['default'] == 'cpp-only'
+    assert choices['options'] == ['cpp-only', 'c-only', 'mixed']
+    assert fixture['env'] == {'OWNED_FIXTURE': "${{ inputs.owned_fixture || 'cpp-only' }}",
+                              'OWNED_POSTGRES_ID': '${{ job.services.postgres.id }}'}
+    postgres = native['services']['postgres']
+    assert postgres['ports'] == ["${{ " + owned + " && '127.0.0.1:5432:5432' || '5432:5432' }}"]
+    assert "${{ " + owned + " && '--log-driver=none' || '' }}" in postgres['options']
     assert fixture['run'].splitlines() == [
-        'python -m scripts.qualify_owned_requester_native missing',
-        'python -m scripts.qualify_owned_requester_native published']
+        'set -eu',
+        'test "$(docker inspect --format \'{{.HostConfig.LogConfig.Type}}\' "$OWNED_POSTGRES_ID")" = none',
+        'test "$(docker port "$OWNED_POSTGRES_ID" 5432/tcp)" = 127.0.0.1:5432',
+        'case "$OWNED_FIXTURE" in cpp-only|c-only|mixed) ;; *) exit 2 ;; esac',
+        'python -m scripts.qualify_owned_requester_native --workflow-receipt missing "$OWNED_FIXTURE" 3>"$RUNNER_TEMP/nico-owned-missing.json" >/dev/null 2>&1',
+        'python -m scripts.qualify_owned_requester_native --workflow-receipt published "$OWNED_FIXTURE" 3>"$RUNNER_TEMP/nico-owned-published.json" >/dev/null 2>&1']
     setup = native['steps'][:native['steps'].index(fixture)]
-    assert all(step.get('if') == "env.OWNED_REQUESTER_ONLY != 'true'" for step in setup
+    restricted = "env.OWNED_REQUESTER_ONLY != 'true' && env.OWNED_NATIVE_REVIEW != 'true'"
+    assert all(step.get('if') == restricted for step in setup
                if 'docker build' in step.get('run', '') or step.get('with', {}).get('repository'))
     assert all('upload-artifact' not in s.get('uses', '') and
                s.get('with', {}).get('repository') in (None, 'cppcheck-opensource/cppcheck') for s in setup)
-    for step in native['steps'][native['steps'].index(fixture) + 1:]:
-        assert step['if'] in ("env.OWNED_REQUESTER_ONLY != 'true'", "always() && env.OWNED_REQUESTER_ONLY != 'true'")
+    after_fixture = native['steps'][native['steps'].index(fixture) + 1:]
+    producer, header, pdfs = after_fixture[:3]
+    assert producer['id'] == 'retained' and '--export-job-metadata' in producer['run']
+    assert header['name'] == 'Verified owned native receipt ${{ steps.retained.outputs.header }}'
+    assert pdfs['name'] == 'Verified private PDF hashes ${{ steps.retained.outputs.pdfs }}'
+    assert all(step["if"] == "env.OWNED_REQUESTER_ONLY == 'true'" for step in [producer, header, pdfs])
+    for step in after_fixture[3:]:
+        assert step['if'] in (restricted, "always() && " + restricted)
     commands = [s for s in jobs['contract-regressions']['steps'] if 'run' in s]
-    assert {s['if'] for s in commands} == {normal, owned}
+    assert {s['if'] for s in commands} == {normal, owned, "env.OWNED_NATIVE_REVIEW == 'true'"}
+
+
+@pytest.mark.parametrize("body,expected_success", [
+    ("pass", True),
+    ("import pytest; pytest.skip('private-test-payload')", False),
+    ("raise ValueError('private-test-payload')", False),
+    ("print('private-test-payload'); pass", True),
+])
+def test_owned_native_contract_gate_requires_execution_and_keeps_output_private(tmp_path, body, expected_success):
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_private_contract.py").write_text(f"def test_example():\n    {body}\n")
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/verify_owned_native_contracts.py"), "tests/test_private_contract.py"],
+        cwd=tmp_path, capture_output=True, timeout=30, check=False,
+    )
+    assert (result.returncode == 0) == expected_success
+    assert b"private-test-payload" not in result.stdout + result.stderr
+
+
+def test_owned_native_contract_gate_rejects_an_empty_selected_module(tmp_path):
+    (tmp_path / "test_executed.py").write_text("def test_present(): pass\n")
+    (tmp_path / "test_empty.py").write_text("")
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/verify_owned_native_contracts.py"), "test_executed.py", "test_empty.py"],
+        cwd=tmp_path, capture_output=True, timeout=30, check=False,
+    )
+    assert result.returncode and b"incomplete" in result.stderr

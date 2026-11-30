@@ -16,7 +16,7 @@ VERSION = "nico.mobile_restart_live_acceptance.webkit_pdf_download.v6"
 def main(argv: list[str] | None = None) -> int:
     args = recovery.parse_args(argv)
     recovery._require_existing_source_args(args)
-    handoff = recovery.load_source_proof(
+    handoff = recovery.load_source_receipt(
         args.source_proof,
         expected_sha=args.expected_sha,
         repository=args.repository,

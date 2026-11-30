@@ -81,7 +81,8 @@ def test_spanish_production_workflow_is_an_exact_main_release_gate() -> None:
     assert "Wait for exact frontend and backend deployments" in text
     assert "Verify exact frontend release identity" in text
     assert "scripts/spanish_comprehensive_authenticated_live_acceptance_v1.py" in text
-    assert "spanish-comprehensive-live-proof.progress.json" in text
+    assert "spanish-comprehensive-live-proof.progress.json" not in text
+    assert "nico-source-receipt/spanish-comprehensive-receipt.json" in text
     assert "SPANISH_PROOF_PROGRESS" in telemetry
     assert "acquire_production_proof_session" in authenticated
     assert "AuthenticatedBrowser" in authenticated

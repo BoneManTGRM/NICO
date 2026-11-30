@@ -141,6 +141,7 @@ class AuthenticatedRun:
     artifact_digest: str
     artifact_expired: bool
     source_inventory: dict[str,str]
+    source_tree: str | None = None
 
 
 def import_nico_ci_evidence(archive: bytes, *, authenticated: AuthenticatedRun, target_sha: str):
@@ -162,6 +163,12 @@ def import_nico_ci_evidence(archive: bytes, *, authenticated: AuthenticatedRun, 
     try:
         with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
             infos=zipped.infolist()
+            if len(infos) == 1 and infos[0].filename == RECEIPT_FILE:
+                item = infos[0]
+                if (item.file_size > RECEIPT_LIMIT or item.flag_bits & 1
+                        or (item.external_attr >> 16) & 0o170000 == 0o120000):
+                    raise ValueError('receipt_member_boundary')
+                return read_public_receipt(_json(zipped.read(item)), a)
             if len(infos)!=3 or {i.filename for i in infos}!=MEMBERS: raise ValueError('artifact_member_set')
             contents={}
             for item in infos:
@@ -171,6 +178,10 @@ def import_nico_ci_evidence(archive: bytes, *, authenticated: AuthenticatedRun, 
                 if len(raw)>MAX_BYTES or len(raw)!=item.file_size: raise ValueError('artifact_member_capture')
                 contents[item.filename]=raw
     except (zipfile.BadZipFile,RuntimeError) as exc: raise ValueError('artifact_archive_invalid') from exc
+    return _validate_native_members(contents, a, target_sha)
+
+
+def _validate_native_members(contents, a, target_sha):
     manifest=_json(contents['manifest.json']); record=_json(contents['typescript.json'])
     if manifest!={'schema':SCHEMA,'files':{p:_hash(contents[p]) for p in ('typescript.log','typescript.json')}}: raise ValueError('artifact_manifest_mismatch')
     if not isinstance(record,dict): raise ValueError('record_schema_invalid')
@@ -247,3 +258,191 @@ def import_nico_ci_evidence(archive: bytes, *, authenticated: AuthenticatedRun, 
                 'coverage':'Retained TypeScript project configuration only; not full-repository, runtime or ESLint coverage'},
             'artifact_digest':a.artifact_digest,'run_id':a.run_id,'run_attempt':a.run_attempt,
             'production_scanner_integrated':False,'score_override':False}
+
+
+RECEIPT_FILE = 'typescript-receipt.json'
+RECEIPT_SCHEMA = 'nico.ci-typescript-receipt.v1'
+RECEIPT_LIMIT = 64 * 1024
+_BINDINGS = ('repository', 'source_sha', 'source_tree', 'workflow_sha', 'workflow_ref',
+             'run_id', 'run_attempt', 'event', 'build_outcome', 'check_outcome')
+_CATEGORIES = {'Error', 'Warning', 'Suggestion', 'Message'}
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+
+
+def _count(value, maximum):
+    return type(value) is int and 0 <= value <= maximum
+
+
+def _bound_file(path, limit):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
+        raise ValueError('receipt_input_boundary')
+    with path.open('rb') as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError('receipt_input_boundary')
+    return raw
+
+
+def make_public_receipt(contents, context):
+    """Verify the three native members in CI before reducing them to fixed fields."""
+    result = _validate_native_members(contents, context, context.source_sha)
+    receipt = {
+        'schema': RECEIPT_SCHEMA,
+        **{key: getattr(context, key) for key in _BINDINGS},
+        'source_inventory_sha256': _hash(_canonical(context.source_inventory)),
+        'member_sha256': {name: _hash(contents[name]) for name in sorted(MEMBERS)},
+        'status': result['status'],
+    }
+    if result['status'] == 'completed':
+        config = result['effective_configuration']
+        diagnostics = result['diagnostics']
+        if len(diagnostics) > 512:
+            raise ValueError('receipt_diagnostic_limit')
+        receipt.update(
+            clean=result['clean'],
+            diagnostics=[[d['code'], d['category']] for d in diagnostics],
+            skip_lib_check=bool(config.get('skipLibCheck')),
+            check_js=bool(config.get('checkJs')),
+            strict=bool(config.get('strict')),
+            root_count=result['checked_project_scope']['root_file_count'],
+            program_count=result['checked_project_scope']['program_input_count'],
+        )
+    # Validate exactly what will be published even on a non-main CI run.
+    read_public_receipt(receipt, context)
+    return receipt
+
+
+def read_public_receipt(receipt, context):
+    """The caller independently verifies the producer files, run, tree and ZIP digest."""
+    common = {'schema', *_BINDINGS, 'source_inventory_sha256', 'member_sha256', 'status'}
+    completed = {'clean', 'diagnostics', 'skip_lib_check', 'check_js', 'strict', 'root_count', 'program_count'}
+    if (not isinstance(receipt, dict) or len(_canonical(receipt)) > RECEIPT_LIMIT
+            or receipt.get('schema') != RECEIPT_SCHEMA
+            or any(receipt.get(k) != getattr(context, k) for k in _BINDINGS)
+            or context.repository != REPOSITORY
+            or not re.fullmatch('[0-9a-f]{40}', context.source_sha)
+            or context.workflow_sha != context.source_sha
+            or not re.fullmatch('[0-9a-f]{40}', context.source_tree or '')
+            or not re.fullmatch('[1-9][0-9]{0,19}', context.run_id)
+            or not re.fullmatch('[1-9][0-9]{0,19}', context.run_attempt)
+            or context.build_outcome not in {'success', 'failure'}
+            or context.check_outcome not in {'success', 'failure'}
+            or receipt.get('source_inventory_sha256') != _hash(_canonical(context.source_inventory))):
+        raise ValueError('receipt_source_or_run_mismatch')
+    hashes = receipt.get('member_sha256')
+    if (not isinstance(hashes, dict) or set(hashes) != MEMBERS
+            or any(not isinstance(h, str) or not re.fullmatch('[a-f0-9]{64}', h) for h in hashes.values())):
+        raise ValueError('receipt_native_digest_invalid')
+    base = {'scanner': 'typescript', 'receipt_schema': RECEIPT_SCHEMA,
+            'source_sha': context.source_sha, 'source_tree': context.source_tree,
+            'receipt_sha256': _hash(_canonical(receipt)), 'execution_source': 'authenticated_nico_postbuild_ci',
+            'artifact_digest': context.artifact_digest, 'run_id': context.run_id,
+            'run_attempt': context.run_attempt, 'production_scanner_integrated': False, 'score_override': False}
+    if receipt['status'] == 'incomplete' and set(receipt) == common and context.check_outcome == 'failure':
+        return {**base, 'status': 'incomplete', 'clean': False, 'reason': 'retained_check_incomplete'}
+    if (set(receipt) != common | completed or receipt['status'] != 'completed'
+            or any(type(receipt[k]) is not bool for k in ('clean', 'skip_lib_check', 'check_js', 'strict'))
+            or not _count(receipt['program_count'], 10000) or not _count(receipt['root_count'], receipt['program_count'])
+            or not receipt['root_count']):
+        raise ValueError('receipt_result_invalid')
+    diagnostics = receipt['diagnostics']
+    if (not isinstance(diagnostics, list) or len(diagnostics) > 512
+            or any(not isinstance(row, list) or len(row) != 2 or not _count(row[0], 999999)
+                   or not isinstance(row[1], str) or row[1] not in _CATEGORIES for row in diagnostics)
+            or receipt['clean'] != (not any(row[1] == 'Error' for row in diagnostics))
+            or context.check_outcome != ('success' if receipt['clean'] else 'failure')):
+        raise ValueError('receipt_diagnostics_conflict')
+    return {**base, **public_completed_result(receipt)}
+
+
+def public_completed_result(receipt):
+    diagnostics = receipt['diagnostics']
+    return {'status': 'completed', 'clean': receipt['clean'],
+            'raw_exit_code': 0 if receipt['clean'] else 1,
+            'diagnostics': [{'code': code, 'category': category,
+                             'message': f'TS{code} ({category}). Diagnostic text retained only during CI.'}
+                            for code, category in diagnostics],
+            'effective_configuration': {'noEmit': True, 'incremental': False, 'skipLibCheck': receipt['skip_lib_check'],
+                                        'checkJs': receipt['check_js'], 'strict': receipt['strict']},
+            'configuration_limitations': {'declaration_semantics_checked': not receipt['skip_lib_check'],
+                                          'javascript_semantics_checked': receipt['check_js'],
+                                          'strict_mode': receipt['strict']},
+            'checked_project_scope': {'configuration': 'apps/web/tsconfig.json',
+                                      'root_file_count': receipt['root_count'], 'program_input_count': receipt['program_count'],
+                                      'coverage': 'Retained TypeScript project configuration only; diagnostic locations and messages omitted.'}}
+
+
+def _ci_context(root, check_exit):
+    from types import SimpleNamespace
+    env = os.environ
+    source = _git(root, 'rev-parse', 'HEAD')
+    ref = env['GITHUB_REF']
+    event = env['GITHUB_EVENT_NAME']
+    if (env['GITHUB_REPOSITORY'] != REPOSITORY or source != env['GITHUB_SHA']
+            or env['GITHUB_WORKFLOW_REF'] != f'{REPOSITORY}/{WORKFLOW}@{ref}' or check_exit not in (0, 1)
+            or event not in ('pull_request', 'push', 'workflow_dispatch')
+            or (event == 'pull_request' and not re.fullmatch(r'refs/pull/[1-9][0-9]*/merge', ref))
+            or (event == 'push' and ref not in {'refs/heads/main', 'refs/heads/upgrade/repair-first-foundation'})
+            or (event == 'workflow_dispatch' and not re.fullmatch(r'refs/heads/[A-Za-z0-9_./-]{1,160}', ref))
+            or _git(root, 'status', '--porcelain', '--untracked-files=no')):
+        raise ValueError('receipt_producer_context_invalid')
+    return SimpleNamespace(repository=REPOSITORY, source_sha=source, source_tree=_git(root, 'rev-parse', 'HEAD^{tree}'),
+                           workflow_sha=env['GITHUB_WORKFLOW_SHA'], workflow_ref=env['GITHUB_WORKFLOW_REF'],
+                           run_id=env['GITHUB_RUN_ID'], run_attempt=env['GITHUB_RUN_ATTEMPT'], event=event,
+                           build_outcome=env['NICO_BUILD_OUTCOME'], check_outcome='success' if check_exit == 0 else 'failure',
+                           source_inventory=_source_inventory(root), artifact_digest=None)
+
+
+def npm_audit_receipt(raw, code):
+    report = _json(raw)
+    if not isinstance(report, dict) or 'error' in report or report.get('auditReportVersion') != 2:
+        raise ValueError('npm_audit_unavailable')
+    counts = report.get('metadata', {}).get('vulnerabilities', {})
+    advisories = report.get('vulnerabilities')
+    levels = ('info', 'low', 'moderate', 'high', 'critical')
+    if (not isinstance(counts, dict) or set(counts) != {*levels, 'total'}
+            or not all(_count(n, 1000000) for n in counts.values())
+            or not isinstance(advisories, dict) or len(advisories) != counts['total']
+            or any(not isinstance(row, dict) or row.get('severity') not in levels for row in advisories.values())
+            or any(sum(row['severity'] == level for row in advisories.values()) != counts[level] for level in levels)
+            or code != int(bool(counts['high'] or counts['critical']))):
+        raise ValueError('npm_audit_evidence_conflict')
+    return {'schema': 'nico.frontend-npm-audit-receipt.v1', 'audit_level': 'high',
+            'status': 'completed_with_findings' if counts['total'] else 'completed_clean',
+            'exit_code': code, 'metadata': {'vulnerabilities': counts}, 'report_sha256': _hash(raw)}
+
+
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description='Publish only bounded CI evidence')
+    parser.add_argument('mode', choices=['typescript', 'npm'])
+    parser.add_argument('private', type=Path)
+    parser.add_argument('output', type=Path)
+    parser.add_argument('exit_code', type=int)
+    args = parser.parse_args()
+    try:
+        if args.mode == 'npm':
+            result = npm_audit_receipt(_bound_file(args.private, MAX_BYTES), args.exit_code)
+            root = Path(__file__).resolve().parents[1]
+            source = _git(root, 'rev-parse', 'HEAD')
+            run_id = os.environ['GITHUB_RUN_ID']
+            attempt = os.environ['GITHUB_RUN_ATTEMPT']
+            if (os.environ['GITHUB_REPOSITORY'] != REPOSITORY or source != os.environ['GITHUB_SHA']
+                    or not all(re.fullmatch('[1-9][0-9]{0,19}', number) for number in (run_id, attempt))
+                    or _git(root, 'status', '--porcelain', '--untracked-files=no')):
+                raise ValueError('npm_receipt_run_binding')
+            result.update(source_sha=source, source_tree=_git(root, 'rev-parse', 'HEAD^{tree}'),
+                          repository=REPOSITORY, run_id=run_id, run_attempt=attempt,
+                          lockfile_sha256=_hash(_bound_file(root/'apps/web/package-lock.json', MAX_BYTES)))
+        else:
+            context = _ci_context(Path.cwd().resolve(), args.exit_code)
+            members = {name: _bound_file(args.private / name, MAX_BYTES) for name in MEMBERS}
+            result = make_public_receipt(members, context)
+        # Exclusive creation prevents publishing pre-existing files or following links.
+        with args.output.open('xb') as handle:
+            handle.write(_canonical(result))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+        raise SystemExit('CI evidence was absent, invalid or outside its bounds') from None

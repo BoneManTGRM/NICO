@@ -495,7 +495,7 @@ def publish_receipt(jobs: WorkerJobs, identity: JobIdentity, lease: str, worker:
         # A bounded incomplete producer result may legitimately stop before a
         # later artifact exists; retain that truthful failure record without
         # converting it into canonical findings or completion credit.
-        if required <= set(native["artifacts"]):
+        if "project-baseline-evidence" in native["artifacts"] or required <= set(native["artifacts"]):
             from nico.assessment_cpp_configure_first_projection import reconstruct_configure_first, project_configure_first_record
             reconstruction=reconstruct_configure_first(identity,job["contract"],receipt,store)
             record=project_configure_first_record(record,identity,job["contract"],receipt,reconstruction)

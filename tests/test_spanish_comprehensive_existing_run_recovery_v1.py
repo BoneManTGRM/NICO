@@ -528,7 +528,7 @@ def test_production_workflow_recovers_only_the_existing_failed_run() -> None:
     recovery_step = workflow.index("Recover visibility-only failure without new intake")
     upload_step = workflow.index("Upload immutable Spanish proof")
     require_step = workflow.index("Require passing Spanish final-report evidence")
-    assert source_step < recovery_step < upload_step < require_step
+    assert source_step < recovery_step < require_step < upload_step
 
     assert 'SOURCE_PROOF_LOG="audit-results/spanish-comprehensive-source-proof.log"' in workflow
     assert 'SOURCE_PIPE_STATUS=("${PIPESTATUS[@]}")' in workflow

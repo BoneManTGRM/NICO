@@ -8,6 +8,7 @@ from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
 from nico.comprehensive_run_record import FINAL_REPORT_STAGE_ID, apply_comprehensive_stage_result, create_comprehensive_run_record
 from nico.review_workload_truth_v1 import canonical_review_work_counts, verified_zero_review_work
 from tests.test_exception_first_reviewer_api_v1 import _record
+from tests.test_self_serve_report_issuance import owned_source_stages
 
 
 COUNTS = {"scanner_candidate_review_work_units": 0, "exact_source_review_work_units": 0,
@@ -18,6 +19,7 @@ INTENT = {"automated_authorization_confirmed": True, "exact_artifact_confirmed":
 
 def clean_report():
     record = _record(empty=True)
+    record["stage_results"].update(owned_source_stages(record["identity"]["commit_sha"]))
     final = record["stage_results"][FINAL_REPORT_STAGE_ID]
     return record, final, final["report_package"]["json"]
 

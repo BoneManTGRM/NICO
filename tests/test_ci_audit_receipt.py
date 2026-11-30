@@ -1,0 +1,145 @@
+import copy
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from nico import ci_audit_receipt as receipt
+from nico import scanner_artifact_scoring as scoring
+
+ROOT = Path(__file__).resolve().parents[1]
+IDENTITY = {"repository": "BoneManTGRM/NICO", "commit": "a"*40, "tree": "b"*40, "run_id": "123", "attempt": "2"}
+
+
+def workflow_steps(name):
+    workflow = yaml.safe_load((ROOT / ".github/workflows" / (name + ".yml")).read_text())
+    return next(iter(workflow["jobs"].values()))["steps"]
+
+
+def run_step(tmp, workflow, name, extra_env):
+    step = next(s for s in workflow_steps(workflow) if s["name"] == name)
+    env = dict(os.environ, PATH=str(Path(sys.executable).parent) + ":" + os.environ["PATH"],
+               PYTHONPATH=str(ROOT), GITHUB_REPOSITORY=IDENTITY["repository"],
+               GITHUB_RUN_ID=IDENTITY["run_id"], GITHUB_RUN_ATTEMPT=IDENTITY["attempt"])
+    return subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], cwd=tmp,
+                          env={**env, **extra_env}, capture_output=True)
+
+
+def test_verified_audit_counts_bind_to_observed_run_metadata(tmp_path, monkeypatch):
+    (tmp_path / "pip-audit-results.json").write_text(json.dumps({"dependencies": [{"name": "private", "vulns": []}]}))
+    (tmp_path / "npm-audit-results.json").write_text(json.dumps({"metadata": {"vulnerabilities": {"total": 3}}}))
+    bounded = receipt.build("audit-evidence", tmp_path, IDENTITY)
+    assert "private" not in json.dumps(bounded)
+    assert bounded["tools"]["npm-audit"]["finding_count"] == 3
+    run = {"head_sha": IDENTITY["commit"], "head_commit": {"id": IDENTITY["commit"], "tree_id": IDENTITY["tree"]},
+           "run_attempt": 2, "id": 123, "conclusion": "success", "path": ".github/workflows/audit-evidence.yml"}
+    artifact = {"name": "audit-evidence-results", "id": 1}
+    monkeypatch.setattr(scoring, "_token", lambda: "synthetic")
+    monkeypatch.setattr(scoring, "_get_json", lambda url, params=None: {"workflow_runs":[run]} if params else {"artifacts":[artifact]})
+    monkeypatch.setattr(scoring, "_artifact_files", lambda *args: {receipt.RECEIPT: bounded})
+    bounded["identity"] = dict(IDENTITY)
+    def fetch():
+        return scoring._fetch_recent_artifacts(IDENTITY["repository"], IDENTITY["commit"])
+    assert fetch()[artifact["name"]]["receipt_tools"] == bounded["tools"]
+    for field in IDENTITY:
+        original = bounded["identity"][field]
+        bounded["identity"][field] = "mismatch"
+        assert fetch() == {}
+        bounded["identity"][field] = original
+    run["conclusion"] = "failure"
+    assert fetch() == {}
+    (tmp_path / "pip-audit-results.json").write_text('{"status":"unavailable"}')
+    with pytest.raises((KeyError, ValueError)):
+        receipt.build("audit-evidence", tmp_path, IDENTITY)
+
+
+def test_full_security_receipt_rechecks_all_hashes_and_gate(tmp_path):
+    record = {"status": "completed", "finding_count": 0, "artifact": "private.json",
+              "artifact_hash": hashlib.sha256(b"[]\n").hexdigest(), "triage": ["private body"]}
+    (tmp_path / "private.json").write_bytes(b"[]\n")
+    manifest = {"tools": dict.fromkeys(receipt.PROFILES["security-audit"], record),
+                "worker_execution_state": "completed", "security_gate": {"status": "passed"},
+                "repository": IDENTITY["repository"], "run_id": "123", "trufflehog_capture_contract": "sanitized_v1"}
+    path = tmp_path / "scanner-worker-artifact.json"
+    (tmp_path / "empty.jsonl").write_bytes(b"")
+    manifest["tools"]["trufflehog"] = dict(record, artifact="empty.jsonl", artifact_hash=hashlib.sha256(b"").hexdigest())
+    path.write_text(json.dumps(manifest))
+    result = receipt.build("security-audit", tmp_path, IDENTITY)
+    assert "private" not in json.dumps(result)
+    tampered = copy.deepcopy(result)
+    tampered["tools"]["bandit"]["extra"] = "source text"
+    with pytest.raises(ValueError):
+        receipt.validate(tampered, "security-audit", IDENTITY)
+    (tmp_path / "private.json").write_bytes(b"{}\n")
+    with pytest.raises(ValueError, match="bytes changed"):
+        receipt.build("security-audit", tmp_path, IDENTITY)
+    manifest["worker_execution_state"] = "failed"
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="not complete"):
+        receipt.build("security-audit", tmp_path, IDENTITY)
+
+
+def test_workflow_projections_and_skip_control(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-c", "user.email=ci@example.invalid", "-c", "user.name=CI", "commit",
+                    "--allow-empty", "-qm", "owned fixture"], cwd=tmp_path, check=True)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
+    root = tmp_path / "qualification-evidence"
+    root.mkdir()
+    xml = '<testsuites><testsuite><testcase classname="contract" name="owned">%s</testcase></testsuite></testsuites>'
+    for num in (1, 2):
+        (root / f"pass-{num}.xml").write_text(xml % "")
+    project = lambda: run_step(tmp_path, "frozen-sha-scanner-qualification", "Build independently verifiable manifest", {"FROZEN_SHA":sha})
+    assert project().returncode == 0
+    body = (tmp_path / "frozen-sha-scanner-qualification.json").read_text()
+    assert "testcase" not in body and json.loads(body)["identity"]["commit"] == sha
+    (root / "pass-2.xml").write_text(xml % "<skipped/>")
+    assert project().returncode != 0
+    result = run_step(tmp_path, "phase9-client-delivery-proof", "Generate retained delivery proof", {"PHASE9_REVISION": sha})
+    assert result.returncode == 0, result.stderr
+    body = (tmp_path / "client-delivery-receipt.json").read_text()
+    assert "human" not in body and "proof/report" not in body
+    assert json.loads(body)["client_delivery_allowed"] is False
+
+
+def test_receipt_only_uploaded_files_and_codeql_analysis():
+    for workflow, path in {
+        "security-audit": receipt.RECEIPT, "audit-evidence": receipt.RECEIPT,
+        "phase9-client-delivery-proof": "client-delivery-receipt.json",
+        "frozen-sha-scanner-qualification": "frozen-sha-scanner-qualification.json",
+    }.items():
+        uploads = [s for s in workflow_steps(workflow) if s.get("uses", "").startswith("actions/upload-artifact@")]
+        assert [s["with"]["path"] for s in uploads] == [path]
+        assert all(s.get("if") is None for s in uploads)
+    steps = workflow_steps("codeql")
+    assert any(s.get("uses", "").startswith("github/codeql-action/analyze@") for s in steps)
+    assert not any(s.get("uses", "").startswith("actions/upload-artifact@") for s in steps)
+
+
+@pytest.mark.parametrize("scanner,step_name,output,body,field", [
+    ("semgrep", "Collect Semgrep evidence", "semgrep.json", {"results":[], "errors":[]}, "errors"),
+    ("osv-scanner", "Collect OSV Scanner evidence", "osv-scanner.json", {"results":[]}, "status"),
+    ("gitleaks", "Collect gitleaks git-history evidence", "gitleaks.json", [], "status"),
+    ("bandit", "Collect Bandit evidence", "bandit.json", {"results":[], "errors":[]}, "errors"),
+    ("pip-audit", "Collect pip-audit evidence", "pip-audit.json", {"dependencies":[]}, "status"),
+])
+def test_failed_scanner_with_well_formed_empty_output_stays_unavailable(tmp_path, scanner, step_name, output, body, field):
+    stub = tmp_path / scanner
+    raw = json.dumps(body)
+    stub.write_text("#!" + sys.executable + "\nfrom pathlib import Path\n" +
+                    (f"print({raw!r})\n" if scanner == "osv-scanner"
+                     else f"Path({output!r}).write_text({raw!r})\n") + "raise SystemExit(2)\n")
+    stub.chmod(0o700)
+    env = {"PATH": str(tmp_path) + ":" + str(Path(sys.executable).parent) + ":/usr/bin:/bin"}
+    step = next(i["run"] for i in workflow_steps("security-audit") if i["name"] == step_name)
+    subprocess.run(["bash", "-eo", "pipefail", "-c", step], cwd=tmp_path, env=env, check=True, capture_output=True)
+    result = json.loads((tmp_path / ("gitleaks-summary.json" if scanner == "gitleaks" else output)).read_bytes())
+    if field == "status":
+        assert result[field] == "unavailable"
+    else:
+        assert result[field]

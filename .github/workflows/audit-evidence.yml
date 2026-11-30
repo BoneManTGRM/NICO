@@ -52,9 +52,12 @@ jobs:
           fi
           test -f ../../audit-results/npm-audit-results.json || echo '{"status":"npm audit unavailable"}' > ../../audit-results/npm-audit-results.json
 
-      - name: Upload audit evidence
+      - name: Verify audit bytes and project bounded counts
+        run: python -m nico.ci_audit_receipt audit-evidence audit-results
+
+      - name: Retain verified audit receipt
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: always()
         with:
           name: audit-evidence-results
-          path: audit-results/
+          path: ci-audit-receipt.json
+          if-no-files-found: error

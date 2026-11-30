@@ -21,6 +21,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify checked-out revision and tree
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$PHASE9_REVISION"
+          test "$(git write-tree)" = "$(git rev-parse "$PHASE9_REVISION^{tree}")"
+          git diff --quiet
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
@@ -30,22 +37,18 @@ jobs:
       - name: Run production integration twice
         shell: bash
         run: |
-          if [[ "${GITHUB_EVENT_NAME:-}" == pull_request ]]; then
-            exec 3>&2
-            trap 'printf "%s\n" "Synthetic comprehensive check failed; reproduce in a private workspace." >&3' ERR
-            exec >/dev/null 2>&1
-          fi
+          exec 3>&2
+          trap 'printf "%s\n" "Synthetic comprehensive check failed; report diagnostics withheld." >&3' ERR
+          exec >/dev/null 2>&1
           pytest -q tests/test_phase9_comprehensive_report_integration_v1.py
           pytest -q tests/test_phase9_comprehensive_report_integration_v1.py
           pytest -q tests/test_comprehensive_client_ready_projection_v1.py tests/test_client_pdf_status_sanitizer_v1.py tests/test_client_pdf_compose_v2.py tests/test_client_text_status_sanitizer_v1.py tests/test_comprehensive_review_companion_compact_v1.py tests/test_comprehensive_manifest_navigation_v1.py tests/test_comprehensive_artifact_manifest_approval_v1.py
-      - name: Generate retained real-package contract proof
+      - name: Generate synthetic package on the runner
         shell: bash
         run: |
-          if [[ "${GITHUB_EVENT_NAME:-}" == pull_request ]]; then
-            exec 3>&2
-            trap 'printf "%s\n" "Synthetic comprehensive check failed; reproduce in a private workspace." >&3' ERR
-            exec >/dev/null 2>&1
-          fi
+          exec 3>&2
+          trap 'printf "%s\n" "Synthetic comprehensive check failed; report diagnostics withheld." >&3' ERR
+          exec >/dev/null 2>&1
           rm -rf phase9-comprehensive-proof
           mkdir -p phase9-comprehensive-proof/package
           python - <<'PY'
@@ -240,11 +243,9 @@ jobs:
       - name: Verify proof package
         shell: bash
         run: |
-          if [[ "${GITHUB_EVENT_NAME:-}" == pull_request ]]; then
-            exec 3>&2
-            trap 'printf "%s\n" "Synthetic comprehensive check failed; reproduce in a private workspace." >&3' ERR
-            exec >/dev/null 2>&1
-          fi
+          exec 3>&2
+          trap 'printf "%s\n" "Synthetic comprehensive check failed; report diagnostics withheld." >&3' ERR
+          exec >/dev/null 2>&1
           python - <<'PY'
           import hashlib, json, os
           from pathlib import Path
@@ -254,6 +255,8 @@ jobs:
           proof = json.loads((root / 'proof-summary.json').read_text(encoding='utf-8'))
           assert proof['proof_schema'] == 'nico.phase9-comprehensive-production-proof.v3'
           assert proof['immutable_revision'] == os.environ['PHASE9_REVISION']
+          assert proof['repository'] == os.environ['GITHUB_REPOSITORY']
+          assert proof['run_id'] == os.environ['GITHUB_RUN_ID']
           assert all(proof['defects_absent'].values())
           assert proof['finding_count'] == 1
           assert proof['pdf_page_count'] <= 45
@@ -286,45 +289,34 @@ jobs:
               assert hashlib.sha256(content).hexdigest() == item['sha256']
               assert len(content) == item['size_bytes']
           assert 'Table of Contents' in (root / 'report-text-extraction.txt').read_text(encoding='utf-8')
-          if os.environ.get('GITHUB_EVENT_NAME') == 'pull_request':
-              import re
+          import re
 
-              revision = os.environ['PHASE9_REVISION']
-              pdf = proof['retained_artifacts']['comprehensive_pdf']
-              if (not re.fullmatch(r'[a-f0-9]{40}', revision)
-                  or not re.fullmatch(r'[a-f0-9]{64}', pdf['sha256'])
-                  or type(pdf['size_bytes']) is not int
-                  or not 0 < pdf['size_bytes'] <= 100_000_000
-                  or type(proof['pdf_page_count']) is not int
-                  or not 0 < proof['pdf_page_count'] <= 45):
-                  raise ValueError('invalid synthetic receipt data')
-              receipt_dir = Path('phase9-comprehensive-receipt')
-              receipt_dir.mkdir(mode=0o700, exist_ok=False)
-              with (receipt_dir / 'check.json').open('x', encoding='utf-8') as handle:
-                  json.dump({
-                      'schema': 'nico.synthetic-comprehensive-check.v1',
-                      'revision': revision,
-                      'sha256': pdf['sha256'],
-                      'size_bytes': pdf['size_bytes'],
-                      'pages': proof['pdf_page_count'],
-                      'approval_pending': True,
-                      'delivery_blocked': True,
-                  }, handle, sort_keys=True)
+          revision = os.environ['PHASE9_REVISION']
+          pdf = proof['retained_artifacts']['comprehensive_pdf']
+          if (not re.fullmatch(r'[a-f0-9]{40}', revision)
+              or not re.fullmatch(r'[a-f0-9]{64}', pdf['sha256'])
+              or type(pdf['size_bytes']) is not int
+              or not 0 < pdf['size_bytes'] <= 100_000_000
+              or type(proof['pdf_page_count']) is not int
+              or not 0 < proof['pdf_page_count'] <= 45):
+              raise ValueError('invalid synthetic receipt data')
+          receipt_dir = Path(os.environ['RUNNER_TEMP']) / 'phase9-comprehensive-receipt'
+          receipt_dir.mkdir(mode=0o700, exist_ok=False)
+          with (receipt_dir / 'check.json').open('x', encoding='utf-8') as handle:
+              json.dump({
+                  'schema': 'nico.synthetic-comprehensive-check.v1',
+                  'revision': revision,
+                  'sha256': pdf['sha256'],
+                  'size_bytes': pdf['size_bytes'],
+                  'pages': proof['pdf_page_count'],
+                  'approval_pending': True,
+                  'delivery_blocked': True,
+              }, handle, sort_keys=True)
           PY
-      - name: Upload comprehensive production proof
-        if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: phase9-comprehensive-production-proof-${{ github.run_id }}-${{ github.run_attempt }}
-          retention-days: 90
-          if-no-files-found: error
-          path: phase9-comprehensive-proof/
-
       - name: Upload comprehensive synthetic check receipt
-        if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: phase9-comprehensive-receipt-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 7
           if-no-files-found: error
-          path: phase9-comprehensive-receipt/check.json
+          path: ${{ runner.temp }}/phase9-comprehensive-receipt/check.json

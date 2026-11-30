@@ -15,13 +15,13 @@ export default function RequesterAssessmentEntry({locale}: {locale: RequesterLoc
   return <main lang={locale}>
     <RequesterSignInForm pilotOnly={mode === "pilot"} locale={locale} terms={terms}
       handoffEnabled={process.env.NICO_REQUESTER_HANDOFF_ENABLED === "1"} />
-    {mode === "pilot" && <nav aria-label={spanish ? "Otras opciones" : "Other options"}>
+    <nav aria-label={spanish ? "Otras opciones" : "Other options"}>
       <p><a href={spanish ? "/requester/assessment" : "/es/requester/assessment"}
         hrefLang={spanish ? "en" : "es-MX"} lang={spanish ? "en" : "es-MX"}>
         {spanish ? "English" : "Español de México"}</a></p>
       <p><a href={(spanish ? "/es/assessment" : "/assessment") + "?tier=comprehensive#assessment"}>
         {spanish ? "Evaluación Comprehensive con revisión humana" : "Human-reviewed Comprehensive assessment"}
       </a></p>
-    </nav>}
+    </nav>
   </main>;
 }

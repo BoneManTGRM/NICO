@@ -17,12 +17,25 @@ jobs:
     name: qt-applicability
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      owned: ${{ steps.route.outputs.owned }}
     steps:
     - name: Check out the exact proposed source
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         ref: ${{ github.event.pull_request.head.sha || github.sha }}
+        fetch-depth: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '1' }}
         persist-credentials: false
+
+    - name: Verify the fixture scope for the checked-out change
+      id: route
+      shell: bash
+      run: |
+        set -euo pipefail
+        owned=$(python3 scripts/requester_ci_scope.py)
+        case "$owned" in true|false) ;; *) exit 1 ;; esac
+        echo "NICO_OWNED_QUALIFICATION=$owned" >> "$GITHUB_ENV"
+        echo "owned=$owned" >> "$GITHUB_OUTPUT"
 
     - name: Check out the immutable regression baseline
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,15 +51,19 @@ jobs:
 
     - name: Install NICO regression dependencies before acquiring assessed source
       run: |
+        if [[ "$NICO_OWNED_QUALIFICATION" = true ]]; then exec >/dev/null 2>&1; fi
         python -m pip install --upgrade pip
         pip install pytest
         pip install -r requirements.txt
         pip install --no-deps -e .
 
     - name: Prove the fail-closed applicability boundaries
-      run: python scripts/verify_qt_applicability_regression_red.py
+      shell: bash scripts/run_owned_ci_offline.sh {0}
+      run: |
+        python scripts/verify_qt_applicability_regression_red.py
 
     - name: Run focused fail-closed regressions on the corrected source
+      shell: bash scripts/run_owned_ci_offline.sh {0}
       run: |
         python -m pytest -q \
           tests/test_qt_translation_fail_closed.py \
@@ -56,8 +73,12 @@ jobs:
           tests/test_scanner_completion_gate.py \
           tests/test_docker_scanner_install_auth.py \
           --junitxml=audit-results/qt-applicability/green.xml
+        if [[ "$NICO_OWNED_QUALIFICATION" = true ]]; then
+          python scripts/verify_owned_ci_skips.py --require-all audit-results/qt-applicability/green.xml
+        fi
 
     - name: Acquire the frozen Bitcoin corpus without executing assessed source
+      if: env.NICO_OWNED_QUALIFICATION == 'false'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: bitcoin/bitcoin
@@ -68,15 +89,22 @@ jobs:
         lfs: false
 
     - name: Verify complete original corpus membership and exact classification
+      if: env.NICO_OWNED_QUALIFICATION == 'false'
       run: |
         python scripts/verify_qt_translation_corpus.py \
           --source qt-corpus \
           --manifest tests/fixtures/qt/bitcoin-e7-translations.json \
           --output audit-results/qt-applicability/bitcoin-corpus.json
 
+    - name: Verify the fixed NICO-owned Qt corpus
+      if: env.NICO_OWNED_QUALIFICATION == 'true'
+      shell: bash scripts/run_owned_ci_offline.sh {0}
+      run: |
+        python scripts/verify_owned_qt_translation_corpus.py
+
     - name: Retain baseline failures and corrected-source proof
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-      if: always()
+      if: always() && env.NICO_OWNED_QUALIFICATION == 'false'
       with:
         name: qt-applicability-${{ github.run_id }}-${{ github.run_attempt }}
         path: audit-results/qt-applicability/
@@ -85,11 +113,15 @@ jobs:
   quality:
     name: quality
     needs: qt_applicability
+    env:
+      NICO_OWNED_QUALIFICATION: ${{ needs.qt_applicability.outputs.owned }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: ${{ env.NICO_OWNED_QUALIFICATION == 'false' }}
 
     - name: Set up Python
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -103,6 +135,7 @@ jobs:
 
     - name: Install dependencies
       run: |
+        if [[ "$NICO_OWNED_QUALIFICATION" = true ]]; then exec >/dev/null 2>&1; fi
         python -m pip install --upgrade pip
         pip install pytest
         if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
@@ -110,6 +143,7 @@ jobs:
 
     - name: Verify package entry points
       run: |
+        if [[ "$NICO_OWNED_QUALIFICATION" = true ]]; then exec >/dev/null 2>&1; fi
         nico --help
         python - <<'PY'
         from importlib.metadata import entry_points
@@ -126,18 +160,25 @@ jobs:
 
     - name: Install frontend dependencies
       working-directory: apps/web
-      run: npm install --legacy-peer-deps
+      run: |
+        if [[ "$NICO_OWNED_QUALIFICATION" = true ]]; then exec >/dev/null 2>&1; fi
+        npm install --legacy-peer-deps
 
     - name: Run frontend typecheck
       working-directory: apps/web
-      run: npm run lint
+      run: |
+        if [[ "$NICO_OWNED_QUALIFICATION" = true ]]; then exec >/dev/null 2>&1; fi
+        npm run lint
 
     - name: Run frontend production build
       working-directory: apps/web
-      run: npm run build
+      run: |
+        if [[ "$NICO_OWNED_QUALIFICATION" = true ]]; then exec >/dev/null 2>&1; fi
+        npm run build
 
     - name: Compile critical files
       run: |
+        if [[ "$NICO_OWNED_QUALIFICATION" = true ]]; then exec >/dev/null 2>&1; fi
         python -m py_compile nico/assessment.py
         python -m py_compile nico/cli.py
         python -m py_compile nico/api/main.py
@@ -166,6 +207,7 @@ jobs:
 
     - name: Run Python dependency audit evidence
       run: |
+        if [[ "$NICO_OWNED_QUALIFICATION" = true ]]; then exec >/dev/null 2>&1; fi
         mkdir -p audit-results
         python -m pip_audit --format json --output audit-results/pip-audit-results.json || true
         test -f audit-results/pip-audit-results.json || echo '{"status":"pip-audit unavailable"}' > audit-results/pip-audit-results.json
@@ -175,6 +217,7 @@ jobs:
         GITHUB_TOKEN: ${{ github.token }}
         NICO_SCANNER_INSTALL_STRICT: "true"
       run: |
+        if [[ "$NICO_OWNED_QUALIFICATION" = true ]]; then exec >/dev/null 2>&1; fi
         export NICO_SCANNER_INSTALL_DIR="$RUNNER_TEMP/nico-scanners"
         export PATH="$NICO_SCANNER_INSTALL_DIR:$PATH"
         python scripts/install_hosted_scanner_binaries.py
@@ -198,6 +241,7 @@ jobs:
         GITHUB_TOKEN: ${{ github.token }}
         DOCKER_BUILDKIT: "1"
       run: |
+        if [[ "$NICO_OWNED_QUALIFICATION" = true ]]; then exec >/dev/null 2>&1; fi
         docker_context=$(mktemp -d)
         trap 'rm -rf -- "$docker_context"' EXIT
         # Earlier npm install/build steps may rewrite the lockfile and emit
@@ -223,6 +267,7 @@ jobs:
       timeout-minutes: 4
       shell: bash
       run: |
+        if [[ "$NICO_OWNED_QUALIFICATION" = true ]]; then exec >/dev/null 2>&1; fi
         docker run --rm --user 10001:10001 --read-only --network none --cap-drop ALL \
           --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,noexec,size=256m,mode=1777 \
           --mount "type=bind,source=$GITHUB_WORKSPACE/.owned-typecheck-source,target=/reference,readonly" \
@@ -231,12 +276,18 @@ jobs:
           nico-ci:ci python /app/tools/owned-typecheck-install/prove_scanner_receipt.py
 
     - name: Run file integrity regression test
+      shell: bash scripts/run_owned_ci_offline.sh {0}
       run: |
-        python -m pytest tests/test_phase3_file_integrity.py -v
+        if [[ "$NICO_OWNED_QUALIFICATION" = true ]]; then
+          python -m pytest tests/test_phase3_file_integrity.py -v --junitxml=audit-results/file-integrity.xml
+          python scripts/verify_owned_ci_skips.py --require-all audit-results/file-integrity.xml
+        else
+          python -m pytest tests/test_phase3_file_integrity.py -v
+        fi
 
     - name: Upload audit results
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-      if: always()
+      if: always() && env.NICO_OWNED_QUALIFICATION == 'false'
       with:
         name: audit-results
         path: audit-results/
@@ -244,6 +295,8 @@ jobs:
   test_shards:
     name: test-shard-${{ matrix.shard }}
     needs: qt_applicability
+    env:
+      NICO_OWNED_QUALIFICATION: ${{ needs.qt_applicability.outputs.owned }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     strategy:
@@ -253,6 +306,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: ${{ env.NICO_OWNED_QUALIFICATION == 'false' }}
 
     - name: Set up Python
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -266,6 +321,7 @@ jobs:
 
     - name: Install test dependencies
       run: |
+        if [[ "$NICO_OWNED_QUALIFICATION" = true ]]; then exec >/dev/null 2>&1; fi
         sudo apt-get update
         sudo apt-get install --yes --no-install-recommends poppler-utils
         command -v pdftotext
@@ -285,6 +341,7 @@ jobs:
         PYTHONHASHSEED: "0"
         PYTHONFAULTHANDLER: "1"
         PYTHONUNBUFFERED: "1"
+      shell: bash scripts/run_owned_ci_offline.sh {0}
       run: |
         python - <<'PY'
         from __future__ import annotations
@@ -467,9 +524,15 @@ jobs:
             raise SystemExit(1)
         PY
 
+    - name: Require complete owned receipts and identify the first failing test file
+      if: "!cancelled() && env.NICO_OWNED_QUALIFICATION == 'true'"
+      env:
+        SHARD: ${{ matrix.shard }}
+      run: python scripts/verify_owned_ci_skips.py "$SHARD"
+
     - name: Upload shard results
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-      if: always()
+      if: always() && env.NICO_OWNED_QUALIFICATION == 'false'
       with:
         name: pytest-results-${{ matrix.shard }}
         path: |

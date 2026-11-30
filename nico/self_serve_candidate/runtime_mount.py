@@ -14,7 +14,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .github_oauth_exchange import exchange_github_actor
 from .github_target import resolve_target
-from .issuer_policy import current_native_policy
+from .issuer_policy import current_native_policy, pinned_request_scope
 from .oauth_state import GithubAppFlow
 from .oauth_state_store import SqlOAuthStateStore
 from .prefill_browser_receipt import PrefillBrowserReceipts
@@ -93,7 +93,7 @@ def _configured_handoff(app, store):
         reports = None
     return OrdinaryRequesterHandoff(
         resolve_target=resolve, accept=accept_ordinary_request, clock=monotonic, key=key, store=store, reports=reports,
-        pilot_scope=pilot_scope,
+        pilot_scope=pilot_scope, pinned_scope=pinned_request_scope(app),
     )
 
 
@@ -191,24 +191,30 @@ def install_requester_prefill(app, *, pilot=False):
             or not _CLIENT_ID.fullmatch(client_id) or not 1 <= len(secret) <= 256
             or not secret.isascii() or not secret.isalnum()):
         return False
+    admission_mode = os.getenv("NICO_REQUESTER_REQUIRE_PINNED_ADMISSION", "0")
+    if admission_mode not in ("0", "1"):
+        return False
     app.state.requester_pilot_scope = None
-    if pilot:
+    app.state.requester_pinned_scope = None
+    if pilot or admission_mode == "1":
         policy = current_native_policy(pilot=True)
         if (os.getenv("NICO_REQUESTER_HANDOFF_ENABLED") != "1" or policy is None
                 or str(policy.app_id) != os.getenv("NICO_REQUESTER_GITHUB_APP_ID")):
             return False
-        from scripts.requester_pilot import InertPilotController
-        controller = getattr(app.state, "comprehensive_api_controller", None)
-        if type(controller) is not InertPilotController or controller._pilot_scope != policy:
-            return False
-        app.state.requester_pilot_scope = policy
+        if pilot:
+            from scripts.requester_pilot import InertPilotController
+            controller = getattr(app.state, "comprehensive_api_controller", None)
+            if type(controller) is not InertPilotController or controller._pilot_scope != policy:
+                return False
+            app.state.requester_pilot_scope = policy
+        app.state.requester_pinned_scope = policy
     try:
         connect = _configured_factory(app)
         store = SqlRequesterPrefill(connect, dialect="postgres", clock=time)
         state = SqlOAuthStateStore(connect, dialect="postgres")
         handoff = (_configured_handoff(app, store)
                    if os.getenv("NICO_REQUESTER_HANDOFF_ENABLED") == "1" else None)
-        if pilot and (handoff.reports is None or not handoff.reports.delivery_ready):
+        if app.state.requester_pinned_scope is not None and (handoff.reports is None or not handoff.reports.delivery_ready):
             return False
         retention = _Retention(state, store, handoff)
         flow = GithubAppFlow(state, configured_redirect=redirect, clock=time)
@@ -245,6 +251,10 @@ def install_requester_prefill(app, *, pilot=False):
     for part in mounted:
         app.include_router(part)
     retention.attach(app, issuer=native_issuer, pilot=pilot)
+    if native_issuer and not pilot and handoff is not None:
+        from .native_worker_authority import NativeWorkerAuthority
+        app.state.requester_native_worker_authorized = NativeWorkerAuthority(
+            handoff, getattr(app.state, "requester_pinned_scope", None))
     app.state.requester_prefill_enabled = True
     app.state.requester_handoff_enabled = handoff is not None
     app.state.requester_progress_enabled = handoff is not None and handoff.reports is not None

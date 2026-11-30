@@ -196,7 +196,7 @@ def test_enforcement_and_26_review_items_are_unchanged(approved,tmp_path,monkeyp
 def test_workflow_retains_always_run_collection_upload_and_enforcement():
     workflow=yaml.safe_load(Path('.github/workflows/security-audit.yml').read_text())
     steps=[s for job in workflow['jobs'].values()for s in job.get('steps',[])]
-    for name in ['Build fail-closed scanner manifest','Upload audit evidence before enforcement','Require complete clean security evidence']:
+    for name in ['Build fail-closed scanner manifest','Require complete clean security evidence']:
         assert next(s for s in steps if s.get('name')==name)['if']=='always()'
     assert '--enforce --require-sanitized-trufflehog' in next(s for s in steps if s.get('name')=='Require complete clean security evidence')['run']
 

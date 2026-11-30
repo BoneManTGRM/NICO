@@ -1,6 +1,5 @@
 import ast
 import hashlib
-import json
 from pathlib import Path
 
 from scripts.comprehensive_production_run_handoff_v1 import (
@@ -86,51 +85,42 @@ def test_unified_reuses_verified_first_pass_truth_before_fresh_final_read() -> N
     assert first_pass < second_pass < reuse < fresh_final_read
 
 
-def test_unified_retains_exact_source_bound_english_pdf_for_phase1_binder(
-    tmp_path: Path,
-) -> None:
-    pdf_bytes = b"%PDF-1.4\n" + (b"verified-source-pdf\n" * 80)
-    pdf_sha256 = hashlib.sha256(pdf_bytes).hexdigest()
-    source_dir = tmp_path / "source-proof"
-    source_dir.mkdir()
-    source_pdf = source_dir / "nico-comprehensive-en-automated-draft.pdf"
-    source_pdf.write_bytes(pdf_bytes)
-    source_proof = source_dir / "spanish-comprehensive-live-proof.json"
-    source_proof.write_text(
-        json.dumps(
-            {
-                "run_id": "comprun_exact_source_pdf",
-                "expected_sha": "a" * 40,
-                "assessed_commit_sha": "b" * 40,
-                "repository": "BoneManTGRM/NICO",
-                "same_run_bilingual_pdf_verified": True,
-                "same_run_bilingual_assessment_rerun": False,
-                "localized_pdf_artifact_hash_headers_verified": True,
-                "human_review_required": True,
-                "client_delivery_allowed": False,
-                "english_pdf_path": f"audit-results/{source_pdf.name}",
-                "english_pdf_sha256": pdf_sha256,
-            }
-        ),
-        encoding="utf-8",
-    )
+def test_unified_retains_only_authenticated_english_bytes_seen_twice(tmp_path: Path) -> None:
+    from scripts.nico_production_ci_fixture import fixture_identity
 
-    retained = retain_unified_english_pdf(
-        source_proof,
-        tmp_path / "unified-artifacts",
-        run_id="comprun_exact_source_pdf",
-        expected_sha="a" * 40,
-        repository="BoneManTGRM/NICO",
-        expected_download_sha256=pdf_sha256,
-    )
+    repository, commit, _ = fixture_identity()
+    run_id = "comprun_" + "1" * 32
+    pdf = b"%PDF-1.4\n" + b"verified-browser-body\n" * 80
+    digest = hashlib.sha256(pdf).hexdigest()
+    handoff = {
+        "run_id": run_id, "repository": repository, "assessed_commit_sha": commit,
+        "english_pdf_sha256": digest, "canonical_truth_sha256": "b" * 64,
+    }
+    observation = {
+        **_observed_ui_fixture(), "ui_review_pdf_report_language": "en",
+        "ui_review_pdf_download_sha256": digest,
+        "ui_review_pdf_network_path": f"/api/nico/assessment/comprehensive-run/{run_id}/localized-report/en/pdf",
+    }
+    private = tmp_path / "private"
+    # A forbidden PDF left by an earlier or failing step cannot supply the binder.
+    (tmp_path / "pass-2-comprehensive.pdf").write_bytes(b"%PDF-foreign")
+    for data, observations in (
+        (pdf + b"x", [observation] * 2), (pdf, [observation]),
+        (pdf, [dict(observation, ui_review_pdf_download_sha256="0" * 64), observation]),
+        (pdf, [observation, dict(observation, ui_review_pdf_network_path="/different")]),
+        (pdf, [observation, dict(observation, ui_review_pdf_actual_blob_bytes_verified=False)]),
+        (pdf, [observation, dict(observation, ui_review_pdf_lifecycle_contract_verified=False)]),
+    ):
+        with pytest.raises(ValueError):
+            retain_unified_english_pdf(handoff, private, pdf_bytes=data, browser_observations=observations)
+        assert not private.exists()
 
-    retained_path = Path(retained["path"])
-    assert retained_path.name == "pass-2-comprehensive.pdf"
-    assert retained_path.read_bytes() == pdf_bytes
-    assert retained["sha256"] == pdf_sha256
-    assert retained["commit_sha"] == "b" * 40
-    assert retained["size_bytes"] == len(pdf_bytes)
-    assert retained["human_review_required"] is True
+    retained = retain_unified_english_pdf(handoff, private, pdf_bytes=pdf, browser_observations=[observation] * 2)
+    assert Path(retained["path"]).read_bytes() == pdf
+    assert retained["filename"] == "pass-2-comprehensive.pdf"
+    assert retained["sha256"] == digest
+    assert retained["commit_sha"] == commit
+    assert retained["publication_state"] == "job_local"
     assert retained["client_delivery_allowed"] is False
 
 

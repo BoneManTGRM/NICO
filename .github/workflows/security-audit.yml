@@ -53,13 +53,19 @@ jobs:
 
       - name: Collect pip-audit evidence
         run: |
-          pip-audit -r requirements.txt --format json --output pip-audit.json || true
-          test -s pip-audit.json || echo '{"status":"unavailable","reason":"pip-audit emitted no JSON"}' > pip-audit.json
+          status=0
+          pip-audit -r requirements.txt --format json --output pip-audit.json || status=$?
+          if [ "$status" -gt 1 ] || [ ! -s pip-audit.json ]; then
+            echo '{"status":"unavailable","reason":"pip-audit capture failed"}' > pip-audit.json
+          fi
 
       - name: Collect Bandit evidence
         run: |
-          bandit -r nico -f json -o bandit.json || true
-          test -s bandit.json || echo '{"results":[],"errors":["bandit emitted no JSON"]}' > bandit.json
+          status=0
+          bandit -r nico -f json -o bandit.json || status=$?
+          if [ "$status" -gt 1 ] || [ ! -s bandit.json ]; then
+            echo '{"results":[],"errors":["bandit capture failed"]}' > bandit.json
+          fi
 
       - name: Build Bandit triage evidence
         run: |
@@ -133,7 +139,7 @@ jobs:
               data = json.loads(path.read_text(encoding='utf-8'))
           except Exception:
               data = None
-          if not isinstance(data, dict) or not isinstance(data.get('results'), list) or not isinstance(data.get('errors'), list):
+          if status != 0 or not isinstance(data, dict) or not isinstance(data.get('results'), list) or not isinstance(data.get('errors'), list):
               reason = Path('semgrep.stderr.txt').read_text(encoding='utf-8', errors='replace')[-2000:]
               path.write_text(json.dumps({'results': [], 'errors': [{'level': 'error', 'message': reason or f'exit {status}'}]}, indent=2), encoding='utf-8')
           PY
@@ -157,7 +163,7 @@ jobs:
               data = json.loads(path.read_text(encoding='utf-8'))
           except Exception:
               data = None
-          if not isinstance(data, dict) or not isinstance(data.get('results'), list):
+          if status not in (0, 1) or not isinstance(data, dict) or not isinstance(data.get('results'), list):
               reason = Path('osv-scanner.stderr.txt').read_text(encoding='utf-8', errors='replace')[-2000:]
               path.write_text(json.dumps({'status': 'unavailable', 'reason': reason or f'exit {status}'}, indent=2), encoding='utf-8')
           PY
@@ -188,7 +194,7 @@ jobs:
               data = json.loads(path.read_text(encoding='utf-8'))
           except Exception:
               data = None
-          valid = isinstance(data, list)
+          valid = isinstance(data, list) and status == (1 if data else 0)
           Path('gitleaks-summary.json').write_text(json.dumps({
               'scanner': 'gitleaks',
               'status': 'completed' if valid else 'unavailable',
@@ -384,7 +390,7 @@ jobs:
               data = json.loads(output.read_text(encoding='utf-8'))
           except Exception:
               data = None
-          valid = isinstance(data, dict) and isinstance(data.get('metadata'), dict) and isinstance(data['metadata'].get('vulnerabilities'), dict)
+          valid = status in (0, 1) and isinstance(data, dict) and isinstance(data.get('metadata'), dict) and isinstance(data['metadata'].get('vulnerabilities'), dict)
           if not valid:
               output.write_text(json.dumps({'status': 'unavailable', 'reason': stderr[-2000:] or f'npm audit exit {status} emitted invalid JSON', 'exit_code': status}, indent=2), encoding='utf-8')
           PY
@@ -409,36 +415,16 @@ jobs:
           SECURITY_PROJECTION_SEMGREP_FRESH: ${{ steps.semgrep_projection.outputs.sealed }}
         run: timeout --kill-after=2s 30s python scripts/security_fresh_projection.py emit
 
-      - name: Upload audit evidence before enforcement
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: always()
-        with:
-          name: security-audit-evidence
-          if-no-files-found: error
-          path: |
-            pip-audit.json
-            bandit.json
-            bandit-triage.json
-            semgrep.json
-            semgrep.stderr.txt
-            osv-scanner.json
-            osv-scanner.stderr.txt
-            gitleaks.json
-            gitleaks-summary.json
-            trufflehog.json
-            trufflehog-summary.json
-            trufflehog.stderr.txt
-            credential-scan.json
-            npm-audit.json
-            npm-audit.stderr.txt
-            typescript.txt
-            typescript-summary.json
-            eslint.json
-            eslint-summary.json
-            complexity-profile.json
-            scanner-worker-artifact.json
-            security-gate.json
-
       - name: Require complete clean security evidence
         if: always()
         run: python scripts/security_audit_gate.py --enforce --require-sanitized-trufflehog
+
+      - name: Verify security evidence bytes
+        run: python -m nico.ci_audit_receipt security-audit .
+
+      - name: Retain verified security receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: security-audit-evidence
+          path: ci-audit-receipt.json
+          if-no-files-found: error

@@ -65,10 +65,33 @@ def _replay_milliseconds(replay):
     return sum(row["duration_ms"] for row in operations if row is not None)
 
 
-def _population(contexts):
-    # One source can be compiled in several targets. Keep its multiplicity as
-    # well as its origin so a missing invocation cannot hide behind a set match.
-    return Counter((row["origin"], row["path"]) for row in contexts["contexts"])
+def _build_path(argument, build_dir):
+    # CMake spells generated sources, build outputs and include directories
+    # relative to each configuration's own build root. Keep all other bytes.
+    for prefix in ("", "-I", "-L", "-isystem", "-iquote"):
+        root = prefix + build_dir
+        if argument == root or argument.startswith(root + "/"):
+            return ("configuration-root", prefix, argument[len(root):])
+    return argument
+
+
+def _population(contexts, kind=None):
+    from nico.assessment_cpp_ctest_sanitizers import instrumentation_flags
+
+    build_dir = contexts["build_directory"]
+    flags = instrumentation_flags(kind) if kind else []
+    result = Counter()
+    for row in contexts["contexts"]:
+        args = list(row["arguments"])
+        if kind:
+            index = args.index(flags[0])
+            _require(args[index:index + len(flags)] == flags)
+            _require(not any(flag.startswith("-fno-sanitize=") for flag in args[index + len(flags):]))
+            del args[index:index + len(flags)]
+        result[(row["origin"], row["path"], _build_path(row["directory"], build_dir),
+                _build_path(row["output_path"], build_dir),
+                tuple(_build_path(arg, build_dir) for arg in args))] += 1
+    return result
 
 
 def _group(group, kind, plan, options, baseline, targets, baseline_contexts):
@@ -116,13 +139,7 @@ def _group(group, kind, plan, options, baseline, targets, baseline_contexts):
         elif stage == "database":
             database = _retained_file_bytes(raw, 4 * 1024 * 1024)
             contexts = _database(database, None, "/work/" + kind, sanitizer=kind, nested=True, source_targets=targets)
-            _require(_population(contexts) == _population(baseline_contexts))
-            # GCC processes sanitizer switches in order. A project override
-            # after the requested switch can disable instrumentation for one TU.
-            for context in contexts["contexts"]:
-                argv = context["arguments"]
-                enabled = max(i for i, flag in enumerate(argv) if flag == "-fsanitize=" + kind)
-                _require(not any(flag.startswith("-fno-sanitize=") for flag in argv[enabled + 1:]))
+            _require(_population(contexts, kind) == _population(baseline_contexts))
             result["compilation_database_sha256"] = hashlib.sha256(database).hexdigest()
         elif stage == "junit":
             junit = _retained_file_bytes(raw, 2 * 1024 * 1024)

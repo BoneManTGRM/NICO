@@ -3,7 +3,8 @@
 Covers github_activity.py behavior directly.
 """
 
-import pytest
+from unittest.mock import Mock
+from urllib.parse import urlsplit
 from nico.modules.github_activity import analyze_github_activity
 from nico.assessment import run_assessment
 
@@ -29,8 +30,16 @@ def test_github_activity_non_crash_on_bad_url():
     assert result["is_github_target"] is False
 
 
-def test_github_activity_module_has_required_fields():
-    result = analyze_github_activity("https://github.com/octocat/Hello-World")
-    # Even if limited/unavailable, these keys must exist
+def test_github_activity_module_has_required_fields(monkeypatch):
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    response = Mock(status_code=200)
+    response.json.return_value = []
+    get = Mock(return_value=response)
+    monkeypatch.setattr("nico.modules.github_activity.requests.get", get)
+    result = analyze_github_activity("https://github.com/BoneManTGRM/NICO")
+    assert [urlsplit(request.args[0]).path for request in get.call_args_list] == [
+        "/repos/BoneManTGRM/NICO/commits", "/repos/BoneManTGRM/NICO/pulls",
+    ]
+    assert result["status"] == "limited" and result["is_github_target"]
     for key in ["status", "lookback_months", "is_github_target", "commit_count", "pr_count", "signals", "velocity_classification", "consistency_classification", "limitations"]:
         assert key in result

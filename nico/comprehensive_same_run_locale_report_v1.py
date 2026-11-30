@@ -691,6 +691,10 @@ def _assemble_target(
     localized = rebuild_client_artifacts(
         {"json": _localized_draft_view(canonical, report_language)}
     )
+    return _validate_localized_package(source_projection, localized)
+
+
+def _validate_localized_package(source_projection, localized):
     localized_json = (
         localized.get("json")
         if isinstance(localized.get("json"), Mapping)

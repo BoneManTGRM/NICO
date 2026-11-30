@@ -246,13 +246,15 @@ def test_extender_fails_closed_if_real_pilot_is_fabricated(tmp_path: Path) -> No
 
 
 def test_existing_completion_workflow_requires_all_four_phase_evidence_and_spanish_gate() -> None:
-    source = WORKFLOW.read_text(encoding="utf-8")
+    assert "scripts/phase1_closure_receipt.py verify" in WORKFLOW.read_text()
+    source = (ROOT / ".github/actions/bind-private-completion/action.yml").read_text()
+    gate = (ROOT / "scripts/phase1_closure_receipt.py").read_text()
     assert "scripts/phase1_completion_report_binder_v1.py" in source
     assert "scripts/four_phase_completion_report_extender_v1.py" in source
     assert "docs/phase3-completion-observation.json" in source
     assert "docs/phase4-controlled-pilot-readiness-observation.json" in source
-    assert "NICO Spanish Comprehensive Production Proof" in source
-    assert "NICO Production Acceptance Green Watch" in source
+    assert "NICO Spanish Comprehensive Production Proof" in gate
+    assert "NICO Production Acceptance Green Watch" in gate
     assert "NICO-COMPREHENSIVE-FOUR-PHASE-ENGINEERING-COMPLETE.pdf" in source
     assert 'manifest["phase3_completion"]["status"] == "satisfied"' in source
     assert 'manifest["phase4_engineering_completion"]["engineering_status"] == "satisfied"' in source

@@ -14,13 +14,17 @@ KINDS = ("address", "undefined")
 SANITIZER_ENV = {"ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1", "UBSAN_OPTIONS": "halt_on_error=1"}
 
 
+def instrumentation_flags(kind):
+    return [f"-fsanitize={kind}", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer", "-fno-pie"]
+
+
 def ctest_operations(kind, plan, project_options):
     """The fixed argv and output/time budgets also apply during reconstruction."""
     if kind not in KINDS:
         raise ValueError("worker_ctest_sanitizer_kind_invalid")
     directory = "/work/" + kind
     scope = plan["sanitizers"]
-    flags = f"-fsanitize={kind} -fno-sanitize-recover=all -fno-omit-frame-pointer -fno-pie"
+    flags = " ".join(instrumentation_flags(kind))
     configure = ["cmake", "-S", "/work/source", "-B", directory, "-G", "Unix Makefiles",
                  "-DCMAKE_BUILD_TYPE=Debug", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
                  "-DCMAKE_C_COMPILER=/usr/local/bin/gcc", "-DCMAKE_CXX_COMPILER=/usr/local/bin/g++",

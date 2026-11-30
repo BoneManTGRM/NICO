@@ -44,6 +44,7 @@ jobs:
           python - <<'PY'
           import json, os
           from pathlib import Path
+          from nico.ci_audit_receipt import component, workflow_identity
           from nico.phase9_client_delivery_v1 import build_pending_delivery_record
 
           root = Path('phase9-delivery-proof')
@@ -64,8 +65,16 @@ jobs:
           )
           assert record['client_delivery_allowed'] is False
           assert record['approval']['status'] == 'pending'
-          (root / 'delivery-record.json').write_text(json.dumps(record, indent=2), encoding='utf-8')
-          print({'package_fingerprint': record['package_fingerprint'], 'revision': record['immutable_revision']})
+          verified = {label: component(path) for label, path in files.items()}
+          if any((meta["sha256"], meta["bytes"]) !=
+                 (record["artifact_inventory"][label]["sha256"], record["artifact_inventory"][label]["size_bytes"])
+                 for label, meta in verified.items()):
+              raise SystemExit("delivery sample bytes changed")
+          receipt = {"schema": "nico.client_delivery_sample_receipt.v1",
+                     "identity": workflow_identity(os.environ["PHASE9_REVISION"]),
+                     "package_fingerprint": record["package_fingerprint"], "components": verified,
+                     "approval": "pending", "client_delivery_allowed": False}
+          Path("client-delivery-receipt.json").write_text(json.dumps(receipt, sort_keys=True) + "\n")
           PY
       - name: Upload retained delivery proof
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -73,4 +82,4 @@ jobs:
           name: phase9-client-delivery-proof-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 90
           if-no-files-found: error
-          path: phase9-delivery-proof/
+          path: client-delivery-receipt.json

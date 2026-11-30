@@ -26,7 +26,7 @@ BINDINGS = [('.github/workflows/branch-cleanup-issue-control.yml',
   'Verify synthetic reviewer lexical binding in hosted WebKit',
   {'NICO_BOUND_GITHUB_EVENT_PULL_REQUEST_HEAD_SHA': '${{ github.event.pull_request.head.sha }}',
    'NICO_BOUND_GITHUB_SHA': '${{ github.sha }}'}),
- ('.github/workflows/phase1-completion-bound-report.yml',
+ ('.github/actions/bind-private-completion/action.yml',
   'Extend the same Comprehensive report with Phase 3 and Phase 4 Engineering closure',
   {'NICO_BOUND_STEPS_CURRENT_HEAD_OUTPUTS_GREEN_WATCH_RUN_ID': '${{ '
                                                                'steps.current_head.outputs.green_watch_run_id '
@@ -34,9 +34,9 @@ BINDINGS = [('.github/workflows/branch-cleanup-issue-control.yml',
    'NICO_BOUND_STEPS_CURRENT_HEAD_OUTPUTS_SPANISH_RUN_ID': '${{ '
                                                            'steps.current_head.outputs.spanish_run_id '
                                                            '}}'}),
- ('.github/workflows/phase1-completion-bound-report.yml',
+ ('.github/actions/bind-private-completion/action.yml',
   'Bind Phase 1 and Phase 2 completion truth into the existing Comprehensive report',
-  {'NICO_BOUND_GITHUB_EVENT_WORKFLOW_RUN_UPDATED_AT': '${{ github.event.workflow_run.updated_at }}',
+  {'NICO_BOUND_ACCEPTANCE_CHECKS_PASSED_AT': '${{ steps.current_head.outputs.checks_passed_at }}',
    'NICO_BOUND_STEPS_CURRENT_HEAD_OUTPUTS_ARTIFACT_DIGEST': '${{ '
                                                             'steps.current_head.outputs.artifact_digest '
                                                             '}}',
@@ -107,13 +107,15 @@ BINDINGS += [('.github/workflows/ios-webkit-paint-proof.yml',
 def test_workflow_binding_contracts():
     for path, step, bindings in BINDINGS:
         source = (ROOT / path).read_text()
-        block = source.split("      - name: " + step + "\n", 1)[1].split("\n      - name:", 1)[0]
-        header, body = block.split("        run: |\n", 1)
+        import yaml
+        definition = yaml.safe_load(source)
+        jobs = definition.get("jobs", {"composite": definition.get("runs", {})})
+        selected, = [s for job in jobs.values() for s in job.get("steps", []) if s.get("name") == step]
+        shell = selected["run"]
         for name, expression in bindings.items():
-            assert "          " + name + ": " + expression in header
-            assert "${" + name + "}" in body
-            assert expression not in body.split("<<'PY'", 1)[0]
-        shell = "\n".join(line[10:] for line in body.splitlines() if line.startswith("          "))
+            assert selected["env"][name] == expression
+            assert "${" + name + "}" in shell
+            assert expression not in shell.split("<<'PY'", 1)[0]
         # Unchanged Python heredoc expressions are rendered only for bash syntax validation.
         shell = re.sub(r"\$\{\{.*?\}\}", "fixture", shell)
         result = subprocess.run(["bash", "-n"], input=shell, text=True, capture_output=True)

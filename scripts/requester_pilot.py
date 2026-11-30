@@ -1,25 +1,18 @@
 """Private requester workflow rehearsal. Start with uvicorn scripts.requester_pilot:create_app --factory --no-access-log."""
-from base64 import b64encode
 from contextlib import closing
-from hashlib import sha256
-from io import BytesIO
 import os
 
 from fastapi import FastAPI
-from reportlab.pdfgen.canvas import Canvas
 from starlette.responses import Response
 
-from nico.candidate_phase1_workload_refinement_v1 import refine_candidate_review_workload
-from nico.client_finding_remediation_register_v5 import build_finding_remediation_register
 from nico.comprehensive_api_controller import ComprehensiveApiController
-from nico.comprehensive_client_delivery_contract_v1 import canonical_sha256
-from nico.comprehensive_native_providers_v5 import build_canonical_scanner_finding_register
 from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
 from nico.comprehensive_run_record import FINAL_REPORT_STAGE_ID, apply_comprehensive_stage_result
 from nico.comprehensive_run_service import ComprehensiveRunService
 from nico.comprehensive_run_store import ComprehensiveRunStore
 from nico.self_serve_candidate.download_binding import Principal
 from nico.self_serve_candidate.issuer_policy import _NATIVE_ISSUER, current_native_policy
+from nico.self_serve_candidate.pilot_receipt import fixture_package as _fixture_package
 from nico.self_serve_candidate.report_store import RequesterReportStore
 from nico.self_serve_candidate.runtime_mount import install_requester_prefill
 
@@ -85,42 +78,6 @@ class _IsolatedPilotDatabase:
             raise
 
 
-def _fixture_package(identity, created_at):
-    """The source is a generated, inert workflow fixture, with no claims about repository contents."""
-    language = identity["report_language"]
-    title, note = (("Prueba sintética de NICO", "No se evaluó el repositorio.") if language == "es-MX"
-                   else ("NICO synthetic workflow test", "No repository assessment was performed."))
-    output = BytesIO()
-    canvas = Canvas(output, invariant=1)
-    canvas.setTitle(title)
-    canvas.drawString(60, 720, title)
-    canvas.drawString(60, 685, note)
-    canvas.drawString(60, 650, identity["run_id"])
-    canvas.save()
-    pdf = output.getvalue()
-    report_id = "requester-pilot-" + identity["run_id"]
-    # Measure the fixture's explicit empty populations using the ordinary NICO
-    # register builders. It has no scanner executions or repository findings.
-    scanner = build_canonical_scanner_finding_register({"scanner_results": []}, identity["commit_sha"])
-    document = {
-        "requester_pilot_fixture": True, "identity": dict(identity), "report_id": report_id,
-        "report_language": language, "generated_at": created_at.replace("+00:00", "Z"),
-        "scanner_execution_records": [], "canonical_findings": [],
-        "assessment": {"canonical_scanner_finding_register": refine_candidate_review_workload(scanner)},
-        "stage_summaries": [
-            {"stage_id": stage, "status": "not_executed", "summary": note, "requester_pilot_fixture": True}
-            for stage in ("dependency_security_static_analysis", "risk_reduction_and_executive_briefing")
-        ],
-    }
-    document["client_finding_remediation_register"] = build_finding_remediation_register(document)
-    markdown = title + "\n\n" + note
-    html = f'<h1>{title}</h1><p>{note}</p>'
-    return {"report_id": report_id, "json": document, "canonical_truth_sha256": canonical_sha256(document),
-            "markdown": markdown, "markdown_sha256": sha256(markdown.encode()).hexdigest(),
-            "html": html, "html_sha256": sha256(html.encode()).hexdigest(),
-            "pdf_base64": b64encode(pdf).decode("ascii"), "pdf_sha256": sha256(pdf).hexdigest()}
-
-
 class _PilotRunService(ComprehensiveRunService):
     def load(self, run_id):
         # The ordinary status path can restart a detached final-report job. A
@@ -145,7 +102,7 @@ class InertPilotController(ComprehensiveApiController):
         run = self._reports.bound_run(run_id, Principal("https://github.com", str(policy.recipient_actor_id)))
         record = self._service.load_read_only(run_id)
         if (run.integrity != record["integrity_sha256"] or run.revision != record["revision"]
-                or not policy.allows_pilot_request(run.actor_id, run.scope, run.commit)):
+                or not policy.allows_pinned_request(run.actor_id, run.scope, run.commit)):
             raise ValueError("requester_pilot_binding_changed")
         if run.terminal:
             return
@@ -159,7 +116,7 @@ class InertPilotController(ComprehensiveApiController):
                 package = _fixture_package(record["identity"], record["created_at"])
                 result.update(report_package=package, assessment=package["json"]["assessment"])
             updated = apply_comprehensive_stage_result(record, stage_id=stage, result=result)
-            if not policy.allows_pilot_request(run.actor_id, run.scope, run.commit):
+            if not policy.allows_pinned_request(run.actor_id, run.scope, run.commit):
                 raise ValueError("requester_pilot_binding_changed")
             record = self._service._store.save(updated, expected_revision=record["revision"])
 

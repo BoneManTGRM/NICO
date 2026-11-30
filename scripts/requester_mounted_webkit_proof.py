@@ -136,7 +136,7 @@ def _backend(directory, port, *, owned_native_scan=None):
     if os.environ.get("NICO_REQUESTER_HANDOFF_ENABLED") == "1":
         from nico.admin_security import ADMIN_TOKEN_ENV, COMPREHENSIVE_OPERATOR_PASSWORD_ENV, SARA_OPERATOR_PASSWORD_ENV
         from nico.self_serve_candidate import report_issuance
-        from tests.test_self_serve_report_issuance import eligible_requester_package
+        from tests.test_self_serve_report_issuance import eligible_requester_package, owned_source_stages
 
         assert all(name not in os.environ for name in (
             ADMIN_TOKEN_ENV, COMPREHENSIVE_OPERATOR_PASSWORD_ENV, SARA_OPERATOR_PASSWORD_ENV,
@@ -175,12 +175,10 @@ def _backend(directory, port, *, owned_native_scan=None):
             with closing(connect()) as connection, connection:
                 connection.execute("INSERT INTO fixture_jobs VALUES (?, ?, ?)", (run_id, OWNER, identity["report_language"]))
             native = owned_native_scan(identity, reservation) if owned_native_scan else None
+            source = owned_source_stages(identity["commit_sha"], **(
+                {"tree": native["tree"], "paths": native["paths"]} if native else {}))
             for stage in COMPREHENSIVE_STAGES[len(record["completed_stages"]):]:
-                result = {"status": "complete", "summary": stage}
-                if stage == "immutable_repository_snapshot":
-                    result["snapshot"] = {"tree_sha": native["tree"] if native else "b" * 40}
-                if native and stage == "repository_and_delivery_evidence":
-                    result["repository_evidence"] = {"execution_input_manifest": {"inventory_paths": native["paths"]}}
+                result = {"status": "complete", "summary": stage, **source.get(stage, {})}
                 if stage == "dependency_security_static_analysis":
                     result["scan_id"] = native["scanner"]["scan_id"] if native and native["scanner"] else "synthetic-review"
                     if native and native["scanner"]:
@@ -539,12 +537,18 @@ def _prove_private_return(context, page, path, locale, run_id, approved):
     page.wait_for_url(_ORIGIN + path)
     expect(page.get_by_role("status").locator("code")).to_have_text(run_id)
     _download_pair(page, path, locale, run_id, approved)
+    _prove_pending_download_denied(page, locale)
     # A missing local credential at download time must still deliver the same
     # edition after GitHub verification, without navigating away from this page.
     context.clear_cookies()
     page.get_by_role("button", name="Descargar PDF en inglés" if spanish else "Download English PDF",
                      exact=True).click()
     verify = "Verificar con GitHub para descargar (en)" if spanish else "Verify with GitHub to download (en)"
+    expect(page.get_by_role("button", name=verify, exact=True)).to_be_visible()
+    expect(page.get_by_role("progressbar")).to_have_count(0)
+    for label in (("Descargar PDF en inglés", "Descargar PDF en español de México") if spanish else
+                  ("Download English PDF", "Download Mexican Spanish PDF")):
+        expect(page.get_by_role("button", name=label, exact=True)).to_have_count(0)
     with page.expect_popup() as window:
         page.get_by_role("button", name=verify, exact=True).click()
     popup = window.value
@@ -557,6 +561,54 @@ def _prove_private_return(context, page, path, locale, run_id, approved):
     assert page.url == _ORIGIN + path
     popup.close()
     print(f"Requester progress and both exact PDF downloads after fresh sign-in verified in WebKit: {locale}", flush=True)
+
+
+def _prove_pending_download_denied(page, locale):
+    """A newer denied progress read wins over an earlier, authorized PDF reply."""
+    from playwright.sync_api import expect
+
+    spanish = locale == "es-MX"
+    refresh = page.get_by_role("button", name="Actualizar progreso" if spanish else "Refresh progress", exact=True)
+    download = page.get_by_role("button", name="Descargar PDF en inglés" if spanish else "Download English PDF", exact=True)
+    # Hold the legitimately returned bytes of this fixture in memory while the
+    # progress request receives a newer decision. Model already-buffered HTTP.
+    page.evaluate("""status => {
+        const fetch = window.fetch.bind(window);
+        const create = URL.createObjectURL;
+        const state = window.readRace = {pdfURLs: 0, restore() {
+            window.fetch = fetch;
+            URL.createObjectURL = create;
+        }};
+        URL.createObjectURL = blob => {
+            if (blob.type === 'application/pdf') state.pdfURLs++;
+            return create.call(URL, blob);
+        };
+        window.fetch = async (url, options) => {
+            if (url.endsWith('/progress')) return new Promise(resolve => {
+                state.deny = () => resolve(new Response(null, {status}));
+            });
+            const response = await fetch(url, options);
+            if (!url.endsWith('/download')) return response;
+            if (!response.ok) throw new Error('Authorized fixture PDF required');
+            const buffered = new Response(await response.blob(), {headers: response.headers});
+            return new Promise(resolve => {state.deliver = () => resolve(buffered)});
+        };
+    }""", 404 if spanish else 401)
+    try:
+        refresh.click()
+        page.wait_for_function("typeof window.readRace.deny === 'function'")
+        download.click()
+        page.wait_for_function("typeof window.readRace.deliver === 'function'")
+        page.evaluate("window.readRace.deny()")
+        expect(page.get_by_role("progressbar")).to_have_count(0)
+        expect(download).to_have_count(0)
+        page.evaluate("window.readRace.deliver()")
+        expect(refresh).to_be_enabled()
+        assert page.evaluate("window.readRace.pdfURLs") == 0, "buffered PDF exposed after requester denial"
+    finally:
+        page.evaluate("window.readRace.restore(); delete window.readRace")
+    refresh.click()
+    expect(download).to_be_visible()
 
 
 def _download_pair(page, path, locale, run_id, approved):

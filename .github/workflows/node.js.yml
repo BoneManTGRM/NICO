@@ -37,50 +37,62 @@ jobs:
           cache-dependency-path: apps/web/package-lock.json
 
       - name: Install exact frontend dependencies
+        id: install
         working-directory: apps/web
         timeout-minutes: 6
-        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
-
-      - name: Generate npm audit evidence
-        working-directory: apps/web
-        timeout-minutes: 3
-        run: |
-          mkdir -p ../../audit-results
-          npm audit --audit-level=high --json > ../../audit-results/npm-audit-results.json || true
-          test -f ../../audit-results/npm-audit-results.json || echo '{"status":"npm audit unavailable"}' > ../../audit-results/npm-audit-results.json
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline > "$RUNNER_TEMP/nico-node-install.log" 2>&1
 
       - name: Build frontend
         id: build_frontend
         working-directory: apps/web
         timeout-minutes: 6
-        run: npm run build
+        run: npm run build > "$RUNNER_TEMP/nico-node-build.log" 2>&1
 
       - name: Lint frontend
         working-directory: apps/web
         timeout-minutes: 3
-        run: npm run lint
+        run: npm run lint > "$RUNNER_TEMP/nico-node-lint.log" 2>&1
 
       - name: Retain post-build TypeScript evidence
         if: always() && !cancelled() && (steps.build_frontend.outcome == 'success' || steps.build_frontend.outcome == 'failure')
         timeout-minutes: 3
         env:
           NICO_BUILD_OUTCOME: ${{ steps.build_frontend.outcome }}
-        run: python scripts/run_phase9_node_scanners.py --post-build-typescript --output audit-results/typescript-evidence
+        id: typescript
+        run: |
+          evidence="$(mktemp -d "${RUNNER_TEMP}/nico-typescript.XXXXXXXX")"
+          status=0
+          python scripts/run_phase9_node_scanners.py --post-build-typescript --output "$evidence/private" || status=$?
+          python nico/nico_ci_typescript_evidence_v1.py typescript "$evidence/private" "$evidence/typescript-receipt.json" "$status"
+          echo "receipt=$evidence/typescript-receipt.json" >> "$GITHUB_OUTPUT"
+          exit "$status"
 
       - name: Upload exact-run TypeScript evidence
-        if: always()
+        if: always() && !cancelled() && steps.typescript.outputs.receipt != ''
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: nico-typescript-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: audit-results/typescript-evidence/
-          if-no-files-found: warn
+          path: ${{ steps.typescript.outputs.receipt }}
+          if-no-files-found: error
           retention-days: 7
 
+      - name: Generate npm audit evidence
+        id: npm_audit
+        if: always() && !cancelled() && steps.install.outcome == 'success'
+        working-directory: apps/web
+        timeout-minutes: 3
+        run: |
+          evidence="$(mktemp -d "${RUNNER_TEMP}/nico-npm.XXXXXXXX")"
+          status=0
+          npm audit --audit-level=high --json > "$evidence/raw.json" 2> "$evidence/stderr" || status=$?
+          python ../../nico/nico_ci_typescript_evidence_v1.py npm "$evidence/raw.json" "$evidence/npm-audit-results.json" "$status"
+          echo "receipt=$evidence/npm-audit-results.json" >> "$GITHUB_OUTPUT"
+
       - name: Upload frontend audit results
+        if: always() && !cancelled() && steps.npm_audit.outputs.receipt != ''
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: always()
         with:
-          name: frontend-audit-results-${{ github.run_id }}
-          path: audit-results/
+          name: frontend-audit-results-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.npm_audit.outputs.receipt }}
           if-no-files-found: error
           retention-days: 7

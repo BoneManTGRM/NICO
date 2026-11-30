@@ -96,7 +96,10 @@ def main() -> int:
         parser.add_argument(f"--{name}", required=True)
     for name in ("workflow-run-id", "mobile-run-id", "ios-run-id", "artifact-id", "artifact-name", "artifact-digest", "acceptance-completed-at"):
         parser.add_argument(f"--{name}", default="")
+    parser.add_argument("--acceptance-checks-passed-at", default="")
     args = parser.parse_args()
+    if args.acceptance_completed_at and args.acceptance_checks_passed_at:
+        parser.error("supply only one acceptance timestamp")
 
     source = Path(args.source_pdf)
     output = Path(args.output_pdf)
@@ -141,7 +144,8 @@ def main() -> int:
         args.artifact_id,
         args.artifact_name,
         args.artifact_digest,
-        args.acceptance_completed_at,
+        args.acceptance_checks_passed_at or args.acceptance_completed_at,
+        acceptance_time_label="Acceptance checks passed" if args.acceptance_checks_passed_at else "Acceptance completed",
     )
     final_pages = merge_pdf(source, appendix, output)
     appendix.unlink(missing_ok=True)
@@ -198,7 +202,8 @@ def main() -> int:
             "artifact_id": args.artifact_id,
             "artifact_name": args.artifact_name,
             "artifact_digest": args.artifact_digest,
-            "completed_at": args.acceptance_completed_at,
+            **({"checks_passed_at": args.acceptance_checks_passed_at} if args.acceptance_checks_passed_at
+               else {"completed_at": args.acceptance_completed_at}),
         },
         "structured_audit": {
             "commit_sha": audit.get("commit_sha"),

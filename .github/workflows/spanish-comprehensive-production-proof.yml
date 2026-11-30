@@ -62,10 +62,39 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 1
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
 
       - name: Load the authorized production fixture from the release commit
         run: python3 scripts/nico_production_ci_fixture.py --github-env "$GITHUB_ENV"
+
+      - name: Require exact commissioning before an automatic production assessment
+        if: github.event_name == 'push'
+        env:
+          PRODUCTION_PROOF_COMMISSION: ${{ vars.NICO_SPANISH_PRODUCTION_PROOF_COMMISSION }}
+        run: |
+          python - <<'PYTHON'
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+          from scripts.nico_production_ci_fixture import FIXTURE_TREE_SHA, fixture_identity
+
+          from scripts.requester_ci_scope import touches_requester_release
+
+          repository, fixture_sha, _ = fixture_identity()
+          release_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+          if (os.environ.get("RELEASE_SHA") != release_sha
+                  or os.environ.get("NICO_PRODUCTION_SMOKE_REPOSITORY") != repository
+                  or os.environ.get("NICO_PRODUCTION_FIXTURE_SHA") != fixture_sha):
+              raise SystemExit("Spanish production proof cannot verify the release or fixture.")
+          if touches_requester_release(event, release_sha, os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF"]):
+              expected = "|".join(("spanish-comprehensive-five-assessments-v1", release_sha,
+                                   repository, fixture_sha, FIXTURE_TREE_SHA, os.environ["GITHUB_RUN_ID"],
+                                   os.environ["GITHUB_RUN_ATTEMPT"]))
+              if os.environ.get("PRODUCTION_PROOF_COMMISSION") != expected:
+                  raise SystemExit("Requester release lacks exact commissioning for the separate Spanish production proof.")
+          PYTHON
 
       - name: Publish pending Spanish proof status
         run: |
@@ -257,7 +286,7 @@ jobs:
               --source-workflow-run-attempt "${SOURCE_RUN_ATTEMPT}" \
               --timeout-seconds 5400 \
               --output audit-results/spanish-comprehensive-live-proof.json
-          } 2>&1 | tee "${SOURCE_PROOF_LOG}"
+          } 2>&1 | tee "${SOURCE_PROOF_LOG}" >/dev/null
           SOURCE_PIPE_STATUS=("${PIPESTATUS[@]}")
           SOURCE_PROOF_EXIT="${SOURCE_PIPE_STATUS[0]}"
           SOURCE_LOG_EXIT="${SOURCE_PIPE_STATUS[1]}"
@@ -303,7 +332,7 @@ jobs:
             --source-workflow-run-id "${SOURCE_RUN_ID}" \
             --source-workflow-run-attempt "${SOURCE_RUN_ATTEMPT}" \
             --timeout-seconds 5400 \
-            --output "${RECOVERED_PROOF}"
+            --output "${RECOVERED_PROOF}" >audit-results/spanish-comprehensive-recovery.log 2>&1
           cp "${RECOVERED_PROOF}" audit-results/spanish-comprehensive-live-proof.json
 
       - name: Run explicit authenticated exclusion-state Comprehensive proof
@@ -333,7 +362,7 @@ jobs:
               --source-workflow-run-attempt "${SOURCE_RUN_ATTEMPT}" \
               --timeout-seconds 5400 \
               --output audit-results/spanish-comprehensive-exclusion-live-proof.json
-          } 2>&1 | tee "${EXCLUSION_PROOF_LOG}"
+          } 2>&1 | tee "${EXCLUSION_PROOF_LOG}" >/dev/null
           EXCLUSION_PIPE_STATUS=("${PIPESTATUS[@]}")
           EXCLUSION_PROOF_EXIT="${EXCLUSION_PIPE_STATUS[0]}"
           EXCLUSION_LOG_EXIT="${EXCLUSION_PIPE_STATUS[1]}"
@@ -363,37 +392,7 @@ jobs:
             --source-workflow-run-id "${SOURCE_RUN_ID}" \
             --source-workflow-run-attempt "${SOURCE_RUN_ATTEMPT}" \
             --timeout-seconds 900 \
-            --output audit-results/fresh-browser-matrix/matrix.json
-
-      - name: Upload immutable Spanish proof
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: spanish-comprehensive-production-proof-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            audit-results/spanish-comprehensive-frontend-release.json
-            audit-results/spanish-comprehensive-live-proof.json
-            audit-results/spanish-comprehensive-live-proof.progress.json
-            audit-results/spanish-comprehensive-live-proof.png
-            audit-results/spanish-comprehensive-source-proof.log
-            audit-results/spanish-comprehensive-source-proof.exit-code
-            audit-results/scanner-retention-acceptance.json
-            audit-results/export-retention/**
-            audit-results/fresh-browser-matrix/**
-            audit-results/spanish-comprehensive-failed-source-proof.json
-            audit-results/spanish-comprehensive-existing-run-recovery-proof.json
-            audit-results/spanish-comprehensive-existing-run-recovery-proof.png
-            audit-results/spanish-comprehensive-exclusion-live-proof.json
-            audit-results/spanish-comprehensive-exclusion-live-proof.progress.json
-            audit-results/spanish-comprehensive-exclusion-live-proof.png
-            audit-results/spanish-comprehensive-exclusion-source-proof.log
-            audit-results/spanish-comprehensive-exclusion-source-proof.exit-code
-            audit-results/nico-comprehensive-en-automated-draft-pending-human-approval.pdf
-            audit-results/nico-comprehensive-es-MX-automated-draft-pending-human-approval.pdf
-            audit-results/nico-comprehensive-en-excluded-context-automated-draft-pending-human-approval.pdf
-            audit-results/nico-comprehensive-es-MX-excluded-context-automated-draft-pending-human-approval.pdf
-          if-no-files-found: warn
-          retention-days: 90
+            --output audit-results/fresh-browser-matrix/matrix.json >audit-results/fresh-browser-matrix.log 2>&1
 
       # Legacy contract locator: Require passing Spanish final-report evidence
       - name: Require passing authenticated Spanish final-report evidence
@@ -656,6 +655,38 @@ jobs:
               assert receipt["snapshot_id"] and receipt["captured_at"]
           PY
 
+      - name: Build validated bilingual source receipt
+        if: success()
+        run: |
+          set -euo pipefail
+          python - <<'PYTHON'
+          import os
+          import subprocess
+          from pathlib import Path
+
+          from scripts.comprehensive_source_receipt_v1 import write_source_receipt
+
+          write_source_receipt(
+              Path("audit-results/spanish-comprehensive-live-proof.json"),
+              Path(os.environ["RUNNER_TEMP"]) / "nico-source-receipt",
+              expected_sha=os.environ["RELEASE_SHA"],
+              repository=os.environ["NICO_PRODUCTION_SMOKE_REPOSITORY"],
+              expected_assessed_commit=os.environ["NICO_PRODUCTION_FIXTURE_SHA"],
+              source_workflow_run_id=os.environ["SOURCE_RUN_ID"],
+              source_workflow_run_attempt=os.environ["SOURCE_RUN_ATTEMPT"],
+              expected_proof_tool_sha=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+          )
+          PYTHON
+
+      - name: Upload immutable Spanish proof receipt
+        if: success()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: spanish-comprehensive-production-proof-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nico-source-receipt/spanish-comprehensive-receipt.json
+          if-no-files-found: error
+          retention-days: 90
+
       - name: Publish successful Spanish proof status
         if: success()
         run: |
@@ -733,16 +764,12 @@ jobs:
           # Separate runner mask commands from retained proof output.
           exec 9>&1
           export NICO_PROOF_MASK_FD=9
+          mkdir -p audit-results
           python scripts/production_blocked_run_diagnostic_v1.py \
             --run-id "$DIAGNOSTIC_RUN_ID" \
             --expected-commit "$DIAGNOSTIC_SOURCE_COMMIT" \
-            --output audit-results/blocked-run-diagnostic.json
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: blocked-run-diagnostic-${{ github.run_id }}
-          path: audit-results/blocked-run-diagnostic.json
-          if-no-files-found: warn
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --output audit-results/blocked-run-diagnostic.json >audit-results/blocked-run-diagnostic.log 2>&1
       - name: Do not advertise a read-only diagnostic as a successful release proof
         if: always()
         run: |

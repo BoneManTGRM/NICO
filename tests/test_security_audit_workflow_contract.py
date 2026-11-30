@@ -34,13 +34,14 @@ def test_security_workflow_uses_pinned_isolated_scanners_and_no_latest_installs(
     assert "npm ci --ignore-scripts --no-audit --no-fund" in source
 
 
-def test_security_evidence_is_uploaded_before_fail_closed_enforcement() -> None:
+def test_only_verified_security_receipt_is_uploaded_after_fail_closed_enforcement() -> None:
     source = WORKFLOW.read_text(encoding="utf-8")
-    upload = "Upload audit evidence before enforcement"
+    upload = "Retain verified security receipt"
     enforce = "Require complete clean security evidence"
     assert upload in source
     assert enforce in source
-    assert source.index(upload) < source.index(enforce)
+    assert source.index(enforce) < source.index("Verify security evidence bytes") < source.index(upload)
+    assert "path: ci-audit-receipt.json" in source
     assert "python scripts/security_audit_gate.py --enforce" in source
 
 

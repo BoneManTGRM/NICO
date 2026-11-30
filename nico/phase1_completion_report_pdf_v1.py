@@ -43,6 +43,7 @@ def build_appendix(
     artifact_name: str,
     artifact_digest: str,
     acceptance_completed_at: str,
+    *, acceptance_time_label: str = "Acceptance completed",
 ) -> None:
     styles = getSampleStyleSheet()
     title = ParagraphStyle("title", parent=styles["Title"], fontName="Helvetica-Bold", fontSize=22, leading=26, textColor=NAVY, alignment=TA_CENTER, spaceAfter=12)
@@ -114,7 +115,7 @@ def build_appendix(
         ("Deployed Comprehensive passes", f"{acceptance['passes_completed']}/{acceptance['passes_required']} passed"),
         ("Acceptance artifact", artifact_name or "Recorded in detached evidence"),
         ("Artifact ID / digest", f"{artifact_id or 'recorded'} · {artifact_digest or 'recorded'}"),
-        ("Acceptance completed", acceptance_completed_at or "Recorded in detached evidence"),
+        (acceptance_time_label, acceptance_completed_at or "Recorded in detached evidence"),
         ("Candidate-register digest parity", audit["candidate_register_sha256_observed"]),
     ]
     accept_table = Table([[_p(k, small), _p(v, small)] for k, v in rows], colWidths=[2.25 * inch, 4.65 * inch])

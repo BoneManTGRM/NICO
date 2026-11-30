@@ -52,14 +52,27 @@ def eligible_requester_package(identity, report_id, *, native=None):
     return rebuild_client_artifacts({"json": document, "report_id": report_id})
 
 
+def owned_source_stages(commit, *, tree="b" * 40, paths=("owned.py",)):
+    from nico.snapshot_execution_inputs import execution_input_manifest
+
+    snapshot = {"status": "attached", "exact_commit_verified": True, "commit_sha": commit, "tree_sha": tree}
+    profile = {"tree_sha": tree, "tree_collection_succeeded": True, "tree_paths": list(paths)}
+    return {
+        "immutable_repository_snapshot": {"snapshot": snapshot},
+        "repository_and_delivery_evidence": {
+            "repository_evidence": {"execution_input_manifest": execution_input_manifest(profile, snapshot)}},
+    }
+
+
 def eligible_requester_record(identity, report_id):
     record = create_comprehensive_run_record(authorized=True, **{k: identity[k] for k in (
         "run_id", "repository", "commit_sha", "evidence_ledger_id", "customer_id", "project_id",
         "assessment_depth", "report_language",
     )})
     package = eligible_requester_package(record["identity"], report_id)
+    source = owned_source_stages(identity["commit_sha"])
     for stage in COMPREHENSIVE_STAGES:
-        result = {"status": "complete"}
+        result = {"status": "complete", **source.get(stage, {})}
         if stage == FINAL_REPORT_STAGE_ID:
             result.update(report_package=package, assessment=package["json"]["assessment"])
         record = apply_comprehensive_stage_result(record, stage_id=stage, result=result)

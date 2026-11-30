@@ -42,8 +42,8 @@ class IssuerPolicy(BaseModel):
     def matches(self, run):
         return self.matches_scope(run.actor_id, run.scope, run.commit)
 
-    def allows_pilot_request(self, actor_id, scope, commit):
-        # A replacement configuration cannot silently expand an already mounted pilot.
+    def allows_pinned_request(self, actor_id, scope, commit):
+        # A replacement configuration cannot silently expand a running pinned admission.
         return self.matches_scope(actor_id, scope, commit) and current_native_policy(pilot=True) == self
 
 
@@ -80,8 +80,12 @@ def native_issuer_origin(request):
     return request.scope.get("nico.requester_issuer") is _NATIVE_ISSUER and (halt is None or not halt.is_set())
 
 
+def pinned_request_scope(app):
+    return getattr(app.state, "requester_pinned_scope", None) or getattr(app.state, "requester_pilot_scope", None)
+
+
 def bound_native_policy(request, policy):
     if type(policy) is not IssuerPolicy or not native_issuer_origin(request):
         return False
-    pilot_scope = getattr(request.app.state, "requester_pilot_scope", None)
-    return (pilot_scope is None or pilot_scope == policy) and current_native_policy(pilot=pilot_scope is not None) == policy
+    pinned = pinned_request_scope(request.app)
+    return (pinned is None or pinned == policy) and current_native_policy(pilot=pinned is not None) == policy

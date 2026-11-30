@@ -181,15 +181,19 @@ def test_red_blocked_heartbeat_cannot_block_child_cleanup(seam, monkeypatch, tri
 
 @pytest.mark.parametrize('stage', ['initial', 'final'])
 def test_capture_can_span_lease_with_independent_owned_heartbeats(seam, monkeypatch, stage):
-    from threading import Event
+    from threading import Condition
     from nico.review_pdf_preparation_deadline_v1 import DeadlineGuard
     monkeypatch.setattr(DeadlineGuard, 'HEARTBEAT_INTERVAL', .002)
     service, jobs, source, _, _, clock, status = seam
-    renewed = Event()
+    renewed = Condition()
+    last_renewal_epoch = None
     heartbeat = jobs.heartbeat
     def renew(*args, **kwargs):
+        nonlocal last_renewal_epoch
         result = heartbeat(*args, **kwargs)
-        renewed.set()
+        with renewed:
+            last_renewal_epoch = result['updated_epoch']
+            renewed.notify_all()
         return result
     monkeypatch.setattr(jobs, 'heartbeat', renew)
     calls = 0
@@ -198,9 +202,12 @@ def test_capture_can_span_lease_with_independent_owned_heartbeats(seam, monkeypa
         calls += 1
         if calls == (1 if stage == 'initial' else 2):
             for _ in range(2):
-                renewed.clear()
                 clock[0] += 20
-                assert renewed.wait(1), 'heartbeat must progress independently of restoration'
+                # A heartbeat committed before the clock advance can notify after it.
+                with renewed:
+                    assert renewed.wait_for(lambda: last_renewal_epoch == clock[0], timeout=1), (
+                        'heartbeat must renew at the current restoration epoch'
+                    )
         return CapturedSource(deepcopy(status), 'fixed-source-storage')
     source.capture.side_effect = capture
     job = service.run_once(identity())

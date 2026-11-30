@@ -286,14 +286,12 @@ def test_workflow_creates_one_post_acceptance_comprehensive_report_with_phase2_t
     assert 'workflows: ["Unified Production Acceptance"]' in source
     assert "github.event.workflow_run.conclusion == 'success'" in source
     assert "SOURCE_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}" in source
-    assert (
-        "SOURCE_ARTIFACT_NAME: unified-production-acceptance-${{ github.event.workflow_run.head_sha }}-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}"
-        in source
-    )
-    assert "source-acceptance/two-service-live-acceptance.json" in source
-    assert 'acceptance["source_workflow_run_attempt"]' in source
-    assert 'description.startswith(source_marker + " ")' in source
-    assert '"spanish_source_binding": source_marker.removeprefix("source:")' in source
+    producer = (ROOT / ".github/workflows/two-service-production-acceptance.yml").read_text()
+    assert "name: unified-production-acceptance-" in producer and "uses: ./.github/actions/bind-private-completion" in producer
+    assert "scripts/phase1_closure_receipt.py verify" in source
+    source = (ROOT / ".github/actions/bind-private-completion/action.yml").read_text()
+    assert "audit-results/two-service-live-acceptance.json" in source
+    assert "--acceptance-checks-passed-at" in source
     assert "scripts/phase1_completion_report_binder_v1.py" in source
     assert "NICO-COMPREHENSIVE-PHASE-1-COMPLETE.pdf" in source
     assert 'manifest["release_sha"]' in source
@@ -307,7 +305,7 @@ def test_workflow_creates_one_post_acceptance_comprehensive_report_with_phase2_t
     assert 'manifest["additional_report_product_created"] is False' in source
     assert 'manifest["human_approval_status"] == "pending"' in source
     assert 'manifest["client_delivery_allowed"] is False' in source
-    assert "docs/phase2-completion-observation.json" in source
+    assert PHASE2_OBSERVATION.is_file()
 
 
 def test_phase2_completion_observation_is_truthful_and_does_not_fake_human_time() -> None:

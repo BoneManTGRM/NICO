@@ -1,14 +1,13 @@
-"""Materialize the one pinned NICO-owned CMake control through the ordinary source adapter."""
+"""Materialize pinned NICO-owned CMake controls through the ordinary source adapter."""
 from hashlib import sha256
 from pathlib import Path
 import subprocess
 from time import monotonic
+from typing import NamedTuple
 from urllib.parse import quote
 
-from nico.assessment_cpp_cmake_policy import POLICY
-from nico.assessment_cpp_configure_first_contract import (
-    PROFILE, SCHEMA_V4, ctest_sanitizer_scope, maximum_wall_seconds,
-)
+from nico.assessment_cpp_configure_first_contract import SCHEMA_V4
+from nico.assessment_cpp_production_selection import configure_first_contract
 from nico.assessment_worker_receipts import canonical_bytes, validate_contract
 from nico.assessment_worker_launch import provision_image
 from nico.assessment_worker_source import acquire_public_github_inputs
@@ -25,34 +24,68 @@ IMAGE_MANIFEST = "ghcr.io/bonemantgrm/nico/assessment-cppcheck@sha256:9cbc66936c
 IMAGE_CONFIG = "sha256:4212f9c4abdea7c293cc3305e0c8fa5cc6106e501621cf8e086742ccb6169233"
 
 
-def _contract(image):
-    configuration = {
-        "schema": SCHEMA_V4, "platform": "linux/amd64", "expected_tree_sha": FIXTURE_TREE,
-        "source_byte_limit": 64 * 1024 * 1024, "project_option_policy": POLICY,
-        "baseline_execution": {
-            "schema": "nico.cpp-baseline-execution.v2", "profile": "cpp-baseline-qualification-v1",
-            "freeze_compilation_database": "after_configuration_before_build",
-            "build_seconds": 1200, "test_seconds": 720, "test_case_seconds": 180, "parallel": 4,
-        },
-        "capabilities": {
-            "capture_generated_context": True, "project_compiler_evidence": True, "project_static_analysis": True,
-            "extended_compiler_budget": True, "compiler_environment": True,
-        },
-        "runtime_scope": ctest_sanitizer_scope(),
+class FixtureIdentity(NamedTuple):
+    commit: str
+    tree: str
+    population: str
+
+
+FIXTURES = {
+    "cpp-only": FixtureIdentity(FIXTURE_COMMIT, FIXTURE_TREE, FIXTURE_POPULATION),
+    "c-only": FixtureIdentity(
+        "6ad3e03584ba0df2e10ea484134c74e358ec374e",
+        "4470e87381de5c044425474e286fbf66096691e4",
+        "9e23732e34b4ce8ca900a2374187196f8450d4cba5503ae609aceb0e9e159809",
+    ),
+    "mixed": FixtureIdentity(
+        "2adc7c46727d16dbf2d4ac9c25e4051bdc3792e8",
+        "7fbf0f7f14bd2aa1b77d478ed07c2aae5edee66c",
+        "01e8312575106c8b35b86d255c62a71587fd37670a441ab1a1c708708237ec31",
+    ),
+}
+
+
+def _control_inputs(source, variant):
+    if variant == "cpp-only":
+        return fixture(source, negative=False, static_diagnostic=False, compiler_environment=True)
+
+    mixed = variant == "mixed"
+    main = "main.cpp" if mixed else "main.c"
+    contents = {
+        "CMakeLists.txt": (
+            "cmake_minimum_required(VERSION 3.22)\n"
+            f"project(nico_owned_control LANGUAGES {'C CXX' if mixed else 'C'})\n"
+            'option(BUILD_TESTS "Owned native test" ON)\n'
+            f"add_executable(control {main} helper.c)\n"
+            "if(BUILD_TESTS)\n  enable_testing()\n  add_test(NAME owned_control COMMAND control)\nendif()\n"
+        ),
+        "helper.c": ('#include "control.h"\n'
+                     'int control_read(unsigned index) {\n'
+                     '    volatile int values[2] = {41, 42};\n'
+                     '    return values[index & 1u];\n}\n'),
+        "control.h": ('#ifdef __cplusplus\nextern "C"\n#endif\nint control_read(unsigned index);\n'),
+        main: ('#include "control.h"\nint main(void) { return control_read(1u) == 42 ? 0 : 1; }\n'),
+        "unbuilt_sample.c": "int unbuilt_sample(void) { return 0; }\n",
     }
-    return validate_contract({
-        "profile": PROFILE, "tool_version": "2.17.1", "image_digest": image, "configuration": configuration,
-        "targets": {}, "limits": {"max_attempts": 1, "wall_seconds": maximum_wall_seconds(SCHEMA_V4),
-                                   "lease_seconds": 300}, "max_receipt_bytes": 8 * 1024 * 1024,
-    })
+    source.mkdir()
+    for name, value in contents.items():
+        (source / name).write_bytes(value.encode("ascii"))
+    return {name: sha256((source / name).read_bytes()).hexdigest() for name in sorted(contents)}
 
 
-def owned_source(root, image):
+def _contract(image, tree=FIXTURE_TREE):
+    return validate_contract(configure_first_contract(SCHEMA_V4, tree, image))
+
+
+def owned_source(root, image, *, variant="cpp-only"):
     """Return a fixture contract, its loopback-only acquisition function and original file inventory."""
+    if variant not in FIXTURES:
+        raise ValueError("owned_source_variant_invalid")
+    expected = FIXTURES[variant]
     root = Path(root)
     source = root / "owned-cmake-source"
-    hashes = fixture(source, negative=False, static_diagnostic=False, compiler_environment=True)
-    if sha256(canonical_bytes(hashes)).hexdigest() != FIXTURE_POPULATION:
+    hashes = _control_inputs(source, variant)
+    if sha256(canonical_bytes(hashes)).hexdigest() != expected.population:
         raise ValueError("owned_source_population_changed")
     contents = {name: (source / name).read_bytes() for name in hashes}
     objects = root / "owned-cmake-objects.git"
@@ -69,7 +102,7 @@ def owned_source(root, image):
     git("init", "--bare", ".")
     tree = write_fixture_tree(git, {name: raw.decode() for name, raw in contents.items()})
     revision = git("commit-tree", tree, data=b"Owned CMake integration fixture\n")
-    if tree != FIXTURE_TREE or revision != FIXTURE_COMMIT:
+    if tree != expected.tree or revision != expected.commit:
         raise ValueError("owned_source_git_identity_changed")
 
     repo = FORM["repository"]
@@ -89,7 +122,7 @@ def owned_source(root, image):
             raise ValueError("owned_source_request_out_of_scope")
         destination.write_bytes(raw)
 
-    contract = _contract(image)
+    contract = _contract(image, tree)
     contract_digest = sha256(canonical_bytes(contract)).hexdigest()
 
     def acquire(job, destination, checkpoint):
@@ -102,7 +135,7 @@ def owned_source(root, image):
         verified_image = provision_image(image, IMAGE_MANIFEST, "BoneManTGRM/NICO", destination, checkpoint)
         materialized, evidence = acquire_public_github_inputs(job, destination, checkpoint, download=download)
         if (evidence["schema"] != "nico.github_https_tree_materialization.v2" or evidence["inputs"] != hashes
-                or evidence["population_sha256"] != FIXTURE_POPULATION or evidence["excluded_entries"]):
+                or evidence["population_sha256"] != expected.population or evidence["excluded_entries"]):
             raise ValueError("owned_source_acquisition_mismatch")
         return materialized, {**evidence, **verified_image}
 

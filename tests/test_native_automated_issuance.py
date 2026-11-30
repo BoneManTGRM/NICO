@@ -6,6 +6,7 @@ from hashlib import sha256
 import pytest
 
 from nico.assessment_worker_receipts import canonical_bytes
+from nico.comprehensive_retained_scanner_evidence_v1 import compact_scanner_records
 from nico import native_automated_issuance as issuance
 from nico.native_automated_issuance import native_evidence_allows_issuance
 from nico.self_serve_candidate.download_binding import DownloadUnavailable, Edition, private_download
@@ -31,7 +32,7 @@ def _native_row(identity):
                             junit_sha256=_digest(kind + " junit"), compilation_database_sha256=_digest(kind)))
     scope = dict(schema="nico.cpp-ctest-sanitizer-summary.v1", complete=True, error=None,
                  sanitizers_not_executed=[], sanitizers=results)
-    digests = {kind: _digest(kind) for kind in ("compiler", "baseline", "runtime")}
+    digests = {kind: _digest(kind) for kind in ("compiler", "static", "baseline", "runtime")}
     database = _digest("compilation database")
     scan_id, receipt, profile = "owned-scan", _digest("worker receipt"), "cpp-configure-first-v2"
     binding = dict(run_id=identity["run_id"], scan_id=scan_id, revision=identity["commit_sha"],
@@ -40,11 +41,16 @@ def _native_row(identity):
     artifacts = {f"project-{kind}-evidence": {"key": f"project-{kind}-evidence", "sha256": digest,
                                           "storage_backend": "postgres", "artifact_id": "scanartifact_" + digest}
                  for kind, digest in digests.items()}
+    for key in ("project-generated-context", "project-static-environment", "project-compilation-database"):
+        value = database if key == "project-compilation-database" else _digest(key)
+        artifacts[key] = {"key": key, "sha256": value, "storage_backend": "postgres", "artifact_id": "scanartifact_" + value}
     projection = {f"{kind}_native_sha256": digest for kind, digest in digests.items()}
     projection["compilation_database_sha256"] = database
+    projection["finding_population_sha256"] = _digest([])
     return dict(
         **{key: identity[key] for key in ("run_id", "commit_sha", "repository", "project_id", "customer_id")},
         scanner_name="cppcheck", tool="cppcheck", status="completed", completed=True, verified_complete=True,
+        scanner_tool_version="2.17.1", findings=[], finding_count=0, canonical_findings_projected=True,
         verified_for_this_report=True, execution_observed_for_this_report=True, current_run=True,
         exact_commit_match=True, raw_artifact_retention_complete=True, raw_artifact_sha256=receipt, scan_id=scan_id,
         cppcheck_source_coverage=dict(repository_build_executed=True, all_repository_configurations_analyzed=True,
@@ -63,24 +69,33 @@ def _native_row(identity):
 
 
 @pytest.mark.parametrize("defect", [
-    "compiler", "baseline", "runtime", "other_commit", "other_run", "different_report",
+    "compiler", "static", "baseline", "runtime", "database", "environment", "other_commit", "other_run", "different_report", "spurious_zero", "missing_population",
     "missing_asan", "incomplete_ubsan", "failed_replay", "unbound_replay", "failed_baseline", "uncompiled_target", "partial_population",
 ])
 def test_incomplete_retained_or_localized_evidence_blocks_issuance(defect, monkeypatch):
     # Exercise projection validation separately from the mandatory independent
     # worker-store read. A complete-looking projection alone is covered below.
-    monkeypatch.setattr(issuance, "_confirmed_worker_result", lambda row: True)
+    monkeypatch.setattr(issuance, "_confirmed_worker_result", lambda row, tree: True)
     identity = dict(run_id="owned-run", repository="owned/control", commit_sha="a" * 40,
                     project_id="project", customer_id="customer")
     row = _native_row(identity)
     canonical = {"identity": identity, "scanner_execution_records": [row]}
     stage = {"scanner_execution_records": [row]}
-    record = {"identity": identity, "stage_results": {"dependency_security_static_analysis": stage}}
+    record = {"identity": identity, "stage_results": {**requester.owned_source_stages(identity["commit_sha"]),
+                                                      "dependency_security_static_analysis": stage}}
     assert native_evidence_allows_issuance(record, canonical)
     build, provenance = row["cpp_build_evidence"], row["worker_provenance"]
     scope = build["runtime_scope"]
-    if defect in ("compiler", "baseline", "runtime"):
+    if defect in ("compiler", "static", "baseline", "runtime"):
         del provenance["native_artifacts"][f"project-{defect}-evidence"]
+    elif defect == "database":
+        provenance["native_artifacts"]["project-compilation-database"]["sha256"] = _digest("other db")
+    elif defect == "environment":
+        del provenance["native_artifacts"]["project-static-environment"]
+    elif defect == "spurious_zero":
+        provenance["canonical_projection"]["finding_population_sha256"] = _digest([{"rule_id": "owned"}])
+    elif defect == "missing_population":
+        del row["findings"]
     elif defect == "other_commit":
         provenance["identity"]["revision"] = "b" * 40
     elif defect == "other_run":
@@ -120,14 +135,16 @@ def test_report_cannot_claim_new_replay_contract_for_an_existing_baseline_job(mo
     source = JobIdentity("customer", "project", "owned-run", "owned-scan", "owned/control",
                          identity["commit_sha"], _digest(plan), "b" * 40)
     provenance = row["worker_provenance"]
-    provenance.update(identity=asdict(source), job_id=source.job_id)
+    provenance.update(identity=asdict(source), job_id=source.job_id, contract_sha256=source.contract_sha256,
+                      configuration_sha256=_digest(plan["configuration"]), image_digest=plan["image_digest"],
+                      release_revision=source.release_revision)
     job = dict(status="completed", receipt_sha256=row["raw_artifact_sha256"],
                native_artifacts=provenance["native_artifacts"], contract=plan)
     adapter = Mock(spec=PostgresAdapter)
     monkeypatch.setattr(STORE, "adapter", adapter)
     monkeypatch.setattr(WorkerJobs, "get", lambda jobs, identity: job if identity == source else None)
     assert issuance._qualified(row, {"identity": identity}, identity)
-    assert not issuance._confirmed_worker_result(row)
+    assert not issuance._confirmed_worker_result(row, plan["configuration"]["expected_tree_sha"])
     adapter.get.assert_not_called()
 
 
@@ -157,9 +174,12 @@ def test_persisted_worker_evidence_is_read_again_before_issuance(tmp_path, monke
     monkeypatch.setattr(storage, "_default_store", lambda: db)
     artifacts = row["worker_provenance"]["native_artifacts"]
     ids = {}
-    for kind in ("receipt", "compiler", "baseline", "runtime"):
-        key = f"project-{kind}-evidence"
-        raw = canonical_bytes("worker receipt" if kind == "receipt" else kind)
+    values = {"cppcheck": "worker receipt", "project-compilation-database": "compilation database",
+              "project-generated-context": "project-generated-context", "project-static-environment": "project-static-environment",
+              **{f"project-{kind}-evidence": kind for kind in ("compiler", "static", "baseline", "runtime")}}
+    for key, value in values.items():
+        raw = canonical_bytes(value)
+        kind = "receipt" if key == "cppcheck" else value
         compressed = gzip.compress(raw, mtime=0)
         name = "cppcheck" if kind == "receipt" else "cppcheck:" + key
         binding = dict(scope, scan_id=source.scan_id, scanner_name=name)
@@ -171,14 +191,35 @@ def test_persisted_worker_evidence_is_read_again_before_issuance(tmp_path, monke
             row["raw_artifact"] = ref
         else:
             artifacts[key] = dict(ref, key=key)
-    row["worker_provenance"].update(identity=asdict(source), job_id=source.job_id)
+    row["worker_provenance"].update(identity=asdict(source), job_id=source.job_id, contract_sha256=source.contract_sha256,
+                                    configuration_sha256=_digest(plan["configuration"]), image_digest=plan["image_digest"],
+                                    release_revision=source.release_revision)
     job = dict(status="completed", receipt_sha256=row["raw_artifact_sha256"], native_artifacts=artifacts, contract=plan)
     adapter = Mock(spec=PostgresAdapter)
     adapter.get.return_value = dict(worker_job_id=source.job_id, actual_commit_sha=source.revision,
                                     receipt_sha256=job["receipt_sha256"], scanner_results=[row])
     monkeypatch.setattr(STORE, "adapter", adapter)
     monkeypatch.setattr(WorkerJobs, "get", lambda jobs, identity: job if identity == source else None)
-    assert issuance._confirmed_worker_result(row)
+    compact, = compact_scanner_records(dict(scan_id=source.scan_id, scanner_results=[row]), commit_sha=source.revision)
+    assert "canonical_findings_projected" not in compact and compact["raw_findings_embedded"] is False
+    stage = dict(scanner_execution_records=[compact])
+    record = {"identity": scope, "stage_results": {**requester.owned_source_stages(source.revision, paths=["source.c"]),
+                                                   "dependency_security_static_analysis": stage}}
+    canonical = {"identity": scope, "scanner_execution_records": [deepcopy(compact)]}
+    assert native_evidence_allows_issuance(record, canonical)
+    # A Cppcheck observation cannot disappear when the report retains only counts.
+    row["findings"].append({"rule_id": "owned_control"})
+    assert not native_evidence_allows_issuance(record, canonical)
+    row["findings"].clear()
+    assert issuance._confirmed_worker_result(row, plan["configuration"]["expected_tree_sha"])
+    assert not issuance._confirmed_worker_result(row, "e" * 40)
+    for field in ("image_digest", "configuration_sha256", "contract_sha256", "release_revision"):
+        mismatch = deepcopy(row)
+        mismatch["worker_provenance"][field] = "e" * 64
+        assert not issuance._confirmed_worker_result(mismatch, plan["configuration"]["expected_tree_sha"])
+    mismatch = deepcopy(row)
+    mismatch["scanner_tool_version"] = "another tool version"
+    assert not issuance._confirmed_worker_result(mismatch, plan["configuration"]["expected_tree_sha"])
     with db.connect() as conn:
         if defect == "missing":
             conn.execute("DELETE FROM scanner_raw_artifacts WHERE artifact_id=?", (ids[target],))
@@ -187,31 +228,68 @@ def test_persisted_worker_evidence_is_read_again_before_issuance(tmp_path, monke
                          (ids[target],))
         else:
             conn.execute("UPDATE scanner_raw_artifacts SET run_id='other-run' WHERE artifact_id=?", (ids[target],))
-    assert not issuance._confirmed_worker_result(row)
+    assert not issuance._confirmed_worker_result(row, plan["configuration"]["expected_tree_sha"])
 
 
 @pytest.mark.parametrize(("paths", "allowed"), [
     (["src/site.ts", "pyproject.toml"], True),
     (["src/site.ts", "native/helper.c"], False),
     (["docs/archive/sample.cpp"], False),
+    (["CMakeLists.txt", "src/custom"], False),
 ])
 def test_ordinary_and_mixed_sources_with_no_native_scanner_record(paths, allowed):
     identity = {"commit_sha": "a" * 40}
-    repository = {"execution_input_manifest": {"unverified_paths": paths}}
-    record = {"identity": identity, "stage_results": {
-        "repository_and_delivery_evidence": {"repository_evidence": repository}}}
+    record = {"identity": identity, "stage_results": requester.owned_source_stages(identity["commit_sha"], paths=paths)}
     assert native_evidence_allows_issuance(record, {"identity": identity}) is allowed
 
 
-@pytest.mark.parametrize("language", ["en", "es-MX"])
-def test_complete_looking_report_without_worker_receipt_cannot_issue(language, monkeypatch, tmp_path):
+@pytest.mark.parametrize("defect", ["missing", "stale_commit", "stale_tree", "checksum", "partial", "unbound_snapshot"])
+def test_missing_or_stale_native_scope_cannot_default_to_ordinary(defect):
+    identity = {"commit_sha": "a" * 40}
+    stages = requester.owned_source_stages(identity["commit_sha"])
+    manifest = stages["repository_and_delivery_evidence"]["repository_evidence"]["execution_input_manifest"]
+    if defect == "missing":
+        del stages["repository_and_delivery_evidence"]
+    elif defect == "stale_commit":
+        manifest["snapshot_commit_sha"] = "e" * 40
+    elif defect == "stale_tree":
+        manifest["snapshot_tree_sha"] = "e" * 40
+    elif defect == "checksum":
+        manifest["manifest_sha256"] = "0" * 64
+    elif defect == "partial":
+        manifest["inventory_complete"] = False
+    else:
+        stages["immutable_repository_snapshot"]["snapshot"]["exact_commit_verified"] = False
+    if defect in ("stale_commit", "stale_tree", "partial"):
+        manifest["manifest_sha256"] = _digest({k: v for k, v in manifest.items() if k != "manifest_sha256"})
+    assert not native_evidence_allows_issuance({"identity": identity, "stage_results": stages}, {"identity": identity})
+
+
+@pytest.mark.parametrize(("language", "variant"), [
+    ("en", None), ("es-MX", None), ("en", "cpp-only"), ("es-MX", "c-only"), ("en", "mixed"),
+])
+def test_worker_corroboration_controls_both_editions(language, variant, monkeypatch, tmp_path):
+    import sqlite3
+    from unittest.mock import Mock
+    from scripts.owned_requester_cpp_source import FIXTURES
+    from scripts.qualify_owned_requester_native import _observe_native_authorization
+
+    worker_confirmed = variant is not None
+    if worker_confirmed:
+        # Receipt/storage binding has its own real artifact-store regression above.
+        monkeypatch.setattr(issuance, "_confirmed_worker_result", lambda row, tree: tree == "b" * 40)
     original_package = requester._package
     original_record = requester.eligible_requester_record
     original_apply = requester.apply_comprehensive_stage_result
 
     def source_record(identity, report_id):
+        if worker_confirmed:
+            # Keep the fixture reservation and both report projections on this pin.
+            identity["commit_sha"] = FIXTURES[variant].commit
         identity = dict(identity, report_language=language)
-        row = _native_row(identity)
+        raw = _native_row(identity)
+        row, = compact_scanner_records(dict(scan_id=raw["scan_id"], scanner_results=[raw]),
+                                       commit_sha=identity["commit_sha"])
 
         def package(locale):
             value = original_package(locale)
@@ -236,11 +314,46 @@ def test_complete_looking_report_without_worker_receipt_cannot_issue(language, m
         async with native_issuer_client(app) as client:
             return await reconcile_requester_reports(client, policy=policy)
 
+    if worker_confirmed:
+        observer = _observe_native_authorization(
+            tmp_path, variant, missing=False, authorize=requester.ordinary.require_automated_delivery_authorization,
+        )
+        monkeypatch.setattr(requester.ordinary, "require_automated_delivery_authorization", observer)
+        run = record["identity"]["run_id"]
+        with monkeypatch.context() as held:
+            renderer = Mock(side_effect=AssertionError("mismatch reached renderer"))
+            held.setattr(requester.report_issuance, "_prepare_automated_delivery_pdf", renderer)
+            result = asyncio.run(sweep())
+            assert result["blocked"] == 1 and result["activated"] == 0
+            assert (tmp_path / f"mismatch-denied-{run}").is_file()
+            renderer.assert_not_called()
+        with sqlite3.connect(tmp_path / "issuance.sqlite") as db:
+            assert db.execute("SELECT COUNT(*) FROM nico_self_serve_report_grants").fetchone() == (0,)
+            assert db.execute("SELECT COUNT(*) FROM nico_self_serve_retained_editions").fetchone() == (0,)
+        for locale in ("en", "es-MX"):
+            with pytest.raises(DownloadUnavailable):
+                private_download(recipient, Edition(run, locale), store=store.for_authorized_run(store.bound_run(run, recipient)))
+        (tmp_path / "restore-verified-evidence").touch()
+
     result = asyncio.run(sweep())
-    assert result["activated"] == 0 and result["blocked"] == 1
+    assert result["activated"] == int(worker_confirmed) and result["blocked"] == int(not worker_confirmed)
     run_id = record["identity"]["run_id"]
     bound = store.bound_run(run_id, recipient)
+    if worker_confirmed:
+        assert set(store.available_locales(bound)) == {"en", "es-MX"}
+        for locale in ("en", "es-MX"):
+            edition = Edition(run_id, locale)
+            first = private_download(recipient, edition, store=store.for_authorized_run(bound))
+            second = private_download(recipient, edition, store=store.for_authorized_run(bound))
+            assert first.content.startswith(b"%PDF-") and first.content == second.content
+        return
     assert store.available_locales(bound) == []
     for locale in ("en", "es-MX"):
         with pytest.raises(DownloadUnavailable):
             private_download(recipient, Edition(run_id, locale), store=store.for_authorized_run(bound))
+
+
+@pytest.mark.parametrize("stages", [None, {"dependency_security_static_analysis": {"scanner_execution_records": 7}},
+                                     {"repository_and_delivery_evidence": {"repository_evidence": {"execution_input_manifest": 3}}}])
+def test_malformed_stage_data_withholds_without_raising(stages):
+    assert not native_evidence_allows_issuance({"identity": {"commit_sha": "a" * 40}, "stage_results": stages}, {})
