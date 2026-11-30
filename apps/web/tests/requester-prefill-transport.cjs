@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const ts = require("typescript");
-const { Headers, Request, Response } = globalThis;
+const { Headers, Request, Response, URL } = globalThis;
 // Exercise the same server entry, components and route modules the Next app uses.
 function loadTypescript(module, filename) {
   const result = ts.transpileModule(fs.readFileSync(filename, "utf8"), {

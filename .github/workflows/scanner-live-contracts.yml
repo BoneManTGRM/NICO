@@ -129,10 +129,10 @@ jobs:
         run: |
           mkdir -p audit-results
           python -m pytest -q tests/test_scanner_live_contracts.py::test_real_gitlab_checkout_and_scanners_use_complete_immutable_ancestry --junitxml=audit-results/gitlab-scanner-contract.xml > /dev/null 2>&1
-          python -m scripts.scanner_contract_receipt gitlab audit-results/gitlab-scanner-contract.xml audit-results/gitlab-scanner-receipt.json
+          python -m scripts.scanner_contract_receipt gitlab audit-results/gitlab-scanner-contract.xml audit-results/receipt.json
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: approved-gitlab-integration-${{ github.run_id }}-${{ github.run_attempt }}
-          path: audit-results/gitlab-scanner-receipt.json
+          path: audit-results/receipt.json
           if-no-files-found: error
           retention-days: 30

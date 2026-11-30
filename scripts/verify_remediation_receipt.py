@@ -15,6 +15,35 @@ COUNTS = ("dependency_material", "dependency_review", "osv_grouped_records", "ba
           "semgrep_material", "secret_history_material", "secret_history_test_only")
 
 
+def _parse_reason_codes(warnings, static_capture):
+    # Scanner messages, including malformed ones, stay inside the job. Return
+    # only constant vocabulary, never scanner text, rule IDs, paths, or counts.
+    if not isinstance(warnings, list):
+        return ["warning-shape"]
+    reasons = set()
+    for warning in warnings:
+        text = warning.lower() if isinstance(warning, str) else ""
+        if text.startswith(("gitleaks ", "trufflehog ", "some trufflehog ")):
+            reasons.add("gitleaks-parse" if text.startswith("gitleaks ") else "trufflehog-parse")
+        elif text.startswith(("bandit ", "semgrep ")):
+            tool = "bandit" if text.startswith("bandit ") else "semgrep"
+            if "timeout" in text:
+                reasons.add(tool + "-timeout")
+            if "analyzer diagnostics" in text:
+                reasons.add(tool + "-diagnostics")
+            if "timeout" not in text and "analyzer diagnostics" not in text:
+                reasons.add(tool + "-parse")
+        elif warning == "Static analyzer output could not be parsed as JSON.":
+            sources = [name for name in ("bandit", "semgrep")
+                       if isinstance(static_capture, dict) and isinstance(static_capture.get(name), dict)
+                       and static_capture[name].get("completed") is False]
+            reasons.update(name + "-incomplete" for name in sources)
+            reasons.add("static-json")
+        else:
+            reasons.add("other-parse")
+    return sorted(reasons)
+
+
 def build(root, identity):
     manifest_file = root / "remediation-manifest.json"
     text = manifest_file.read_text()
@@ -28,9 +57,16 @@ def build(root, identity):
             and (root / "trufflehog.exit").read_text().strip() == "0"):
         warnings = []
     blocked = ("raw_secret", "secret_value", "private_key_value", "authorization: bearer")
-    if (manifest["artifact_schema"] != "nico.remediation_manifest.v2" or any(key in text.lower() for key in blocked)
-            or complexity["status"] != "attached" or warnings):
-        raise ValueError("incomplete, unparseable or unredacted remediation evidence")
+    reasons = []
+    if manifest.get("artifact_schema") != "nico.remediation_manifest.v2":
+        reasons.append("manifest-schema")
+    if any(key in text.lower() for key in blocked):
+        reasons.append("redaction-boundary")
+    if complexity.get("status") != "attached":
+        reasons.append("complexity-not-attached")
+    reasons.extend(_parse_reason_codes(warnings, manifest.get("static_capture")))
+    if reasons:
+        raise ValueError("remediation evidence rejected: " + ",".join(reasons))
     if (manifest["summary"]["typescript_completed"] is not True
             or manifest["summary"]["static_capture_complete"] is not True
             or set(manifest["dependencies"]["scanner_completion"]) != {"osv", "pip_audit", "npm_audit"}

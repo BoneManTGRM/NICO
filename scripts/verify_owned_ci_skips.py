@@ -22,6 +22,8 @@ SEPARATE_PROOFS = {
         "Headed Chromium proof mode is enabled by the production workflow",
     ("test_mobile_visibility_lifecycle_proof_v1", "test_installed_webkit_observes_real_browser_visibility"):
         "Prepared WebKit proof mode is enabled by the iOS workflow",
+    ("test_nico_ci_typescript_docker_context", "test_reviewed_workflow_survives_real_docker_context"):
+        "requires the separate owned scratch Docker context proof in quality",
 }
 
 

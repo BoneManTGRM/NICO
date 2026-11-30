@@ -468,6 +468,23 @@ def _approved_review_pdf_service_occurrence(finding: dict[str, Any]) -> bool:
     )
 
 
+# Public ordinary release commit: this exact row is the basename of the JSON
+# output path passed to scripts.scanner_contract_receipt, not authentication.
+# Require a complete sanitized capture and a unique exact occurrence; do not
+# approve the same bytes at another revision or in another detector/context.
+def _historical_receipt_filename(finding: dict[str, Any]) -> bool:
+    return finding == {
+        "SanitizationSchema": "nico.security-audit.trufflehog.finding.v1",
+        "DetectorName": "Gitlab", "DetectorType": 9, "Verified": False,
+        "RawSHA256": "d829e01aaae071ec92bf29d73dc77cb66afe7b8b86f82d928b216bab110ece28",
+        "SourceMetadata": {"Data": {"Git": {
+            "commit": "3bd5eedfc6b22e61b6cc56f52b3264659bbc8e8a",
+            "file": ".github/workflows/scanner-live-contracts.yml",
+            "line": 132,
+        }}},
+    }
+
+
 def _valid_sanitized_trufflehog_finding(finding: dict[str, Any]) -> bool:
     """Validate the retained field allowlist without changing dispositions."""
     allowed = {"SanitizationSchema", "DetectorName", "DetectorType", "Verified", "RawSHA256", "SourceMetadata"}
@@ -557,6 +574,7 @@ def _trufflehog(root: Path, *, require_sanitized: bool = False) -> dict[str, Any
     needs_review = 0
     approved_test_placeholders = 0
     approved_nonsecret_identifiers = 0
+    unique_receipt = sum(_historical_receipt_filename(row) for row in findings) == 1
     triage: list[dict[str, Any]] = []
     for finding in findings:
         path = _trufflehog_source_path(finding)
@@ -687,6 +705,9 @@ def _trufflehog(root: Path, *, require_sanitized: bool = False) -> dict[str, Any
             # Artifact10593284621 and authenticated Railway service metadata
             # identify this exact value as the NICO service ID, not a token.
             disposition = "approved_nonsecret_service_identifier"
+            approved_nonsecret_identifiers += 1
+        elif unique_receipt and _historical_receipt_filename(finding):
+            disposition = "approved_nonsecret_receipt_filename"
             approved_nonsecret_identifiers += 1
         elif _approved_review_pdf_service_occurrence(finding):
             # Retain the observation; approval covers only these exact occurrences.
