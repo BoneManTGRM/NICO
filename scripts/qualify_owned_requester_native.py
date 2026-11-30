@@ -20,7 +20,7 @@ from pypdf import PdfReader
 
 from nico.self_serve_candidate.run_identity import is_requester_run_id
 from scripts import requester_mounted_webkit_proof as mounted
-from scripts.owned_requester_cpp_source import FIXTURE_COMMIT, FIXTURE_TREE, owned_source
+from scripts.owned_requester_cpp_source import FIXTURE_COMMIT, FIXTURE_TREE, IMAGE_CONFIG, owned_source
 from scripts.qualify_cppcheck_worker_control import consume_control
 
 DATABASE = "postgresql://nico:nico@127.0.0.1:5432/nico"
@@ -273,9 +273,9 @@ def qualify(image):
 if __name__ == "__main__":
     if len(sys.argv) == 5 and sys.argv[1] == "--backend":
         _backend(Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4])
-    elif len(sys.argv) == 2:
+    elif len(sys.argv) == 2 and sys.argv[1] in ("missing", "published"):
         try:
-            receipt = qualify(sys.argv[1])
+            receipt = qualify(IMAGE_CONFIG if sys.argv[1] == "published" else "missing")
         except OwnedWorkerFailure as error:
             raise SystemExit(f"Owned native worker failed: {error}") from None
         except Exception as error:
@@ -284,4 +284,4 @@ if __name__ == "__main__":
                              f"({type(error).__name__})") from None
         print(json.dumps(receipt, sort_keys=True))
     else:
-        raise SystemExit("Supply one local image config digest or missing for the denial control.")
+        raise SystemExit("Supply published for the pinned full-project image or missing for the denial control.")

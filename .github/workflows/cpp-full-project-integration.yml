@@ -95,6 +95,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: env.OWNED_REQUESTER_ONLY != 'true'
         with:
           repository: cppcheck-opensource/cppcheck
           ref: ac9db3069b9f90e81e126a090b99ad456e122cf8
@@ -106,6 +107,7 @@ jobs:
       - name: Install the native control dependencies
         run: python -m pip install --disable-pip-version-check -r requirements.txt
       - name: Provision exact tools without assessed source or runtime network
+        if: env.OWNED_REQUESTER_ONLY != 'true'
         run: |
           set -euo pipefail
           test "$(git -C toolchain/full-project/cppcheck rev-parse HEAD)" = ac9db3069b9f90e81e126a090b99ad456e122cf8
@@ -132,7 +134,7 @@ jobs:
         if: env.OWNED_REQUESTER_ONLY == 'true'
         run: |
           python -m scripts.qualify_owned_requester_native missing
-          python -m scripts.qualify_owned_requester_native "$(cat full-project-image-id.txt)"
+          python -m scripts.qualify_owned_requester_native published
       - name: Retain the exact analyzer for bounded owned diagnostic reproduction
         if: env.OWNED_REQUESTER_ONLY != 'true'
         run: |

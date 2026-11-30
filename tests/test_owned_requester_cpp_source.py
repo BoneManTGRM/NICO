@@ -7,7 +7,7 @@ import pytest
 
 from nico.assessment_worker_jobs import JobIdentity
 from nico.assessment_worker_receipts import canonical_bytes
-from scripts.owned_requester_cpp_source import FIXTURE_COMMIT, FIXTURE_POPULATION, FIXTURE_TREE, owned_source
+from scripts.owned_requester_cpp_source import FIXTURE_COMMIT, FIXTURE_POPULATION, FIXTURE_TREE, IMAGE_CONFIG, IMAGE_MANIFEST, owned_source
 from tests.test_self_serve_requester_handoff import FORM
 
 
@@ -27,8 +27,13 @@ def test_owned_native_worker_failure_only_exposes_source_locations_and_known_cod
     assert str(OwnedWorkerFailure("foreign", marker)) == "details unavailable"
 
 
-def test_owned_requester_uses_exact_materializer_and_rejects_foreign_job(tmp_path):
-    contract, acquire, names = owned_source(tmp_path, "sha256:" + "d" * 64)
+def test_owned_requester_uses_exact_materializer_and_rejects_foreign_job(tmp_path, monkeypatch):
+    pulls = []
+    def verified_pull(config, manifest, repo, root, checkpoint):
+        pulls.append((config, manifest, repo, root))
+        return {"image_config_id": config, "image_manifest": manifest}
+    monkeypatch.setattr("scripts.owned_requester_cpp_source.provision_image", verified_pull)
+    contract, acquire, names = owned_source(tmp_path, IMAGE_CONFIG)
     identity = JobIdentity("github-user-12", "github-repository-78", "comprun_5251" + "1" * 28,
                            "owned-scan", FORM["repository"], FIXTURE_COMMIT,
                            sha256(canonical_bytes(contract)).hexdigest(), "a" * 40)
@@ -38,6 +43,7 @@ def test_owned_requester_uses_exact_materializer_and_rejects_foreign_job(tmp_pat
     dest.mkdir(mode=0o700)
     source, evidence = acquire(job, dest, lambda: None)
     assert evidence["commit_sha"] == FIXTURE_COMMIT and evidence["tree_sha"] == FIXTURE_TREE
+    assert evidence["image_config_id"] == IMAGE_CONFIG and evidence["image_manifest"] == IMAGE_MANIFEST
     assert evidence["population_sha256"] == FIXTURE_POPULATION and evidence["materialized_count"] == len(names) == 7
     assert {name: sha256((source / name).read_bytes()).hexdigest() for name in names} == evidence["inputs"]
     assert evidence["assessed_code_executed"] is False and not evidence["excluded_entries"]
@@ -51,6 +57,7 @@ def test_owned_requester_uses_exact_materializer_and_rejects_foreign_job(tmp_pat
     changed["contract"]["image_digest"] = "sha256:" + "f" * 64
     with pytest.raises(ValueError, match="owned_source_job_mismatch"):
         acquire(changed, dest, lambda: None)
+    assert pulls == [(IMAGE_CONFIG, IMAGE_MANIFEST, "BoneManTGRM/NICO", dest)]
 
 
 def test_owned_native_receipt_binds_worker_downloads_and_hosted_attempt():

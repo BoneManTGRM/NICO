@@ -142,8 +142,10 @@ def test_owned_requester_dispatch_restricts_execution_to_existing_owned_jobs():
     assert fixture['if'] == "env.OWNED_REQUESTER_ONLY == 'true'"
     assert fixture['run'].splitlines() == [
         'python -m scripts.qualify_owned_requester_native missing',
-        'python -m scripts.qualify_owned_requester_native "$(cat full-project-image-id.txt)"']
+        'python -m scripts.qualify_owned_requester_native published']
     setup = native['steps'][:native['steps'].index(fixture)]
+    assert all(step.get('if') == "env.OWNED_REQUESTER_ONLY != 'true'" for step in setup
+               if 'docker build' in step.get('run', '') or step.get('with', {}).get('repository'))
     assert all('upload-artifact' not in s.get('uses', '') and
                s.get('with', {}).get('repository') in (None, 'cppcheck-opensource/cppcheck') for s in setup)
     for step in native['steps'][native['steps'].index(fixture) + 1:]:

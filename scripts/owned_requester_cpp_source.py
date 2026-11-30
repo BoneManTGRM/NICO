@@ -10,6 +10,7 @@ from nico.assessment_cpp_configure_first_contract import (
     PROFILE, SCHEMA_V4, ctest_sanitizer_scope, maximum_wall_seconds,
 )
 from nico.assessment_worker_receipts import canonical_bytes, validate_contract
+from nico.assessment_worker_launch import provision_image
 from nico.assessment_worker_source import acquire_public_github_inputs
 from nico.repository_snapshot import _git_environment
 from scripts.qualify_cpp_full_project_integration import write_fixture_tree
@@ -19,6 +20,9 @@ from tests.test_self_serve_requester_handoff import FORM
 FIXTURE_COMMIT = "536e3322e214a1e832c4a18477a9d68ea752e0d9"
 FIXTURE_TREE = "1991822f35d07ccea6beb3880c10aa0a0aff8830"
 FIXTURE_POPULATION = "68602bda23ca20a29259b9056772dd6b841eb2417ecf55fa072918c9a7edc6e6"
+# Published and independently pulled by full-project image release 37191646341, attempt 1.
+IMAGE_MANIFEST = "ghcr.io/bonemantgrm/nico/assessment-cppcheck@sha256:9cbc66936c3a91dc6f3ba5dec78c5cead180bd1958e1c6a9144ab42e47028e48"
+IMAGE_CONFIG = "sha256:4212f9c4abdea7c293cc3305e0c8fa5cc6106e501621cf8e086742ccb6169233"
 
 
 def _contract(image):
@@ -91,13 +95,15 @@ def owned_source(root, image):
     def acquire(job, destination, checkpoint):
         identity = job["identity"]
         if (identity.get("repository_id") != repo or identity.get("revision") != revision
+                or image != IMAGE_CONFIG
                 or identity.get("contract_sha256") != contract_digest
                 or sha256(canonical_bytes(job["contract"])).hexdigest() != contract_digest):
             raise ValueError("owned_source_job_mismatch")
+        verified_image = provision_image(image, IMAGE_MANIFEST, "BoneManTGRM/NICO", destination, checkpoint)
         materialized, evidence = acquire_public_github_inputs(job, destination, checkpoint, download=download)
         if (evidence["schema"] != "nico.github_https_tree_materialization.v2" or evidence["inputs"] != hashes
                 or evidence["population_sha256"] != FIXTURE_POPULATION or evidence["excluded_entries"]):
             raise ValueError("owned_source_acquisition_mismatch")
-        return materialized, evidence
+        return materialized, {**evidence, **verified_image}
 
     return contract, acquire, sorted(hashes)
