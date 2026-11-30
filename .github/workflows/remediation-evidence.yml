@@ -91,8 +91,8 @@ jobs:
               failure=registry-fetch
             elif grep -Eq '^Staged Semgrep collection failed \((invalid-requested-rules?|invalid-rule-config-root|ambiguous-rule-mapping|duplicate-or-missing-requested-rule|empty-requested-rules)\)$' "$collect_log"; then
               failure=registry-parse
-            elif grep -Eq '^Staged Semgrep collection failed \(registry-rules-reported-missing\)$' "$collect_log"; then
-              failure=registry-omission
+            elif grep -Eq '^Staged Semgrep collection failed \(invalid-registry-pro-advisory\)$' "$collect_log"; then
+              failure=registry-pro-advisory
             elif grep -Eq '^Staged Semgrep collection failed \(requested-rule-omitted-or-added\)$' "$collect_log"; then
               failure=registry-plan-membership
             elif grep -Eq '^Staged Semgrep collection failed \((requested-rule-changed|unsupported-rule-languages)\)$' "$collect_log"; then

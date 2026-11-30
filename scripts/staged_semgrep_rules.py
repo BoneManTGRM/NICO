@@ -36,6 +36,15 @@ def _bad_json_constant(_value):
     raise ValueError("invalid-requested-rules")
 
 
+def _validate_pro_advisory(document):
+    # Semgrep 1.185.0 calls this the number of unavailable Pro rules, not
+    # omitted CE rules. It is metadata, never a rule or proof of coverage.
+    # Require a real nonnegative integer, without coercing booleans or strings.
+    count = document.get("missed", 0)
+    if type(count) is not int or count < 0:
+        raise ValueError("invalid-registry-pro-advisory")
+
+
 def _configs(raw):
     # The pinned Semgrep parser selects JSON for documents starting with
     # an object. YAML 1.1 can silently reinterpret valid JSON scalars,
@@ -55,11 +64,7 @@ def _configs(raw):
         raise ValueError("invalid-requested-rules") from None
     if not isinstance(doc, dict) or set(doc) - {"rules", "missed"} or not isinstance(doc.get("rules"), list):
         raise ValueError("invalid-rule-config-root")
-    # ConfigLoader recognizes this top-level count separately from the
-    # rules. Never turn a nonzero or invalid omission signal into a pass.
-    missed = doc.get("missed", 0)
-    if type(missed) is not int or missed != 0:
-        raise ValueError("registry-rules-reported-missing")
+    _validate_pro_advisory(doc)
     result = {}
     for rule in doc["rules"]:
         if not isinstance(rule, dict):
@@ -125,9 +130,7 @@ def _registry_config():
         return raw
     if isinstance(envelope, dict) and "rules" not in envelope and "rule_config" in envelope:
         config = envelope["rule_config"]
-        outer_missed = envelope.get("missed", 0)
-        if type(outer_missed) is not int or outer_missed != 0:
-            raise ValueError("registry-rules-reported-missing")
+        _validate_pro_advisory(envelope)
         return config.encode() if isinstance(config, str) else json.dumps(config, allow_nan=False).encode()
     return raw
 
