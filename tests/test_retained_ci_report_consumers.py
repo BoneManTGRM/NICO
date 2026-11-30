@@ -3,7 +3,7 @@ import copy
 
 import pytest
 from test_retained_typescript_status_coverage_v1 import (
-    api, retained, project, display_value, persisted_case, evaluate, replace_projection,
+    api, retained, project, display_value, public_receipt, persisted_case, evaluate, replace_projection,
 )
 from nico.production_report_truth_gate_v1 import reconcile_production_report_truth
 from nico.report_execution_provenance_e6 import scanner_execution_evidence

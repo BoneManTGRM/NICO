@@ -8,7 +8,7 @@ import pytest
 from test_retained_ci_report_consumers import (
     api, retained, project, display_value, persisted_case, verified_checkout,
 )
-from test_retained_typescript_status_coverage_v1 import evaluate
+from test_retained_typescript_status_coverage_v1 import evaluate, public_receipt
 from nico import comprehensive_scanner_inventory_v1 as inventory
 from nico import scanner_raw_artifact_storage_v1 as storage
 from nico.production_report_truth_gate_v1 import reconcile_production_report_truth

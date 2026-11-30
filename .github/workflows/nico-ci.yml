@@ -234,6 +234,41 @@ jobs:
         path: .owned-typecheck-source/repo
         persist-credentials: false
 
+    - name: Stage the owned scratch Docker context
+      if: env.NICO_OWNED_QUALIFICATION == 'true'
+      shell: bash scripts/run_owned_ci_offline.sh {0}
+      run: |
+        python tests/test_nico_ci_typescript_docker_context.py prepare-owned-ci-context
+
+    - name: Export the owned scratch Docker context
+      if: env.NICO_OWNED_QUALIFICATION == 'true'
+      timeout-minutes: 2
+      shell: bash
+      run: |
+        exec >/dev/null 2>&1
+        proof="$PWD/audit-results/owned-docker-context"
+        test -d "$proof/context"
+        test -d "$proof/docker-config"
+        test ! -e "$proof/export"
+        # Only the fixed scratch Dockerfile may reach the host daemon.
+        # No checkout code, RUN, image pulls, tokens, or package install.
+        timeout --kill-after=10s 90s env -i PATH="$PATH" HOME="$proof" \
+          DOCKER_CONFIG="$proof/docker-config" DOCKER_BUILDKIT=1 \
+          docker build --network=none --pull=false --output "type=local,dest=$proof/export" \
+          -f - "$proof/context" <<'DOCKERFILE'
+        FROM scratch
+        COPY . /
+        DOCKERFILE
+
+    - name: Require the owned scratch Docker context proof
+      if: env.NICO_OWNED_QUALIFICATION == 'true'
+      shell: bash scripts/run_owned_ci_offline.sh {0}
+      run: |
+        NICO_OWNED_DOCKER_CONTEXT_CHECK=quality python -m pytest \
+          tests/test_nico_ci_typescript_docker_context.py -q \
+          --junitxml=audit-results/owned-docker-context/result.xml
+        python scripts/verify_owned_ci_skips.py --require-all audit-results/owned-docker-context/result.xml
+
     - name: Run Docker build check
       timeout-minutes: 20
       shell: bash

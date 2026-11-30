@@ -98,6 +98,27 @@ def test_qualification_isolation_cannot_be_skipped_by_the_step_environment():
         assert "shell: bash scripts/run_owned_ci_offline.sh {0}" in body
 
 
+def test_owned_docker_context_uses_fixed_export_and_mandatory_isolated_verification():
+    import yaml
+    jobs = yaml.safe_load((ROOT / ".github/workflows/nico-ci.yml").read_bytes())["jobs"]
+    quality = jobs["quality"]["steps"]
+    index = next(i for i, step in enumerate(quality) if step.get("name") == "Stage the owned scratch Docker context")
+    stage, export, verify = quality[index:index + 3]
+    for step in (stage, export, verify):
+        assert step["if"] == "env.NICO_OWNED_QUALIFICATION == 'true'"
+        assert not step.get("continue-on-error")
+    for step in (stage, verify):
+        assert step["shell"] == "bash scripts/run_owned_ci_offline.sh {0}"
+        assert "tests/test_nico_ci_typescript_docker_context.py" in step["run"]
+    assert export["shell"] == "bash"
+    assert "env" not in export and "actions/upload-artifact" not in export.get("uses", "")
+    assert "env -i" in export["run"] and "docker build --network=none --pull=false" in export["run"]
+    assert export["run"].split("<<'DOCKERFILE'\n", 1)[1] == "FROM scratch\nCOPY . /\nDOCKERFILE\n"
+    assert "--require-all audit-results/owned-docker-context/result.xml" in verify["run"]
+    assert "quality" in jobs["test"]["needs"]
+    assert 'test "$QUALITY_RESULT" = "success"' in jobs["test"]["steps"][0]["run"]
+
+
 def test_workflow_consumes_positive_scope_before_external_corpus_and_public_uploads():
     import yaml
     jobs = yaml.safe_load((ROOT / ".github/workflows/nico-ci.yml").read_bytes())["jobs"]
