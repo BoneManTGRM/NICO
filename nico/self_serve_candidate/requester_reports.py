@@ -53,14 +53,25 @@ class RequesterReports:
     def authorized_resume(self, request, run_id, session):
         self._authorized(run_id, session)
 
-    def _can_continue(self, expected, run_id):
-        current = self.store.bound_run(run_id, expected.principal)
-        if current != expected or current.terminal or current.status not in ("ready", "running"):
+    def can_continue(self, run_id, *, current_session, expected=None):
+        try:
+            # The dispatcher calls this after it holds the run lock. Revalidate
+            # the in-memory GitHub session for a commissioned request at that point.
+            if expected is None or self._pinned_scope is not None:
+                if current_session is None:
+                    return False
+                session = current_session(run_id)
+                current = self._authorized(run_id, session)
+                if current_session(run_id) != session:
+                    return False
+            else:
+                current = self.store.bound_run(run_id, expected.principal)
+        except (PermissionError, DownloadUnavailable):
             return False
-        return self._pinned_scope is None or self._pinned_scope.allows_pinned_request(
-            current.actor_id, current.scope, current.commit)
+        return ((expected is None or current == expected)
+                and not current.terminal and current.status in ("ready", "running"))
 
-    def _progress(self, request, run):
+    def _progress(self, request, run, current_session):
         controller = ordinary_routes._controller(request)
         service = ordinary_routes._service(controller)
         try:
@@ -80,7 +91,8 @@ class RequesterReports:
             status = "completed" if run.status == "review_required" else "blocked" if run.status == "blocked" else "failed"
         elif run.status in ("ready", "running"):
             status = "queued" if run.status == "ready" else "running"
-            guarded = RequesterContinuation(controller, partial(self._can_continue, run))
+            guard = partial(self.can_continue, current_session=current_session, expected=run)
+            guarded = RequesterContinuation(controller, guard)
             ordinary_routes.dispatch_browser_continuation(guarded, run_id=run.run_id, payload={})
         else:
             status = "blocked"
@@ -89,10 +101,10 @@ class RequesterReports:
                              "available_locales": self.store.available_locales(run) if self.delivery_ready else []},
                             headers=_PRIVATE)
 
-    def read(self, request, *, run_id, locale, action, session, check_session=None):
+    def read(self, request, *, run_id, locale, action, session, current_session=None):
         run = self._authorized(run_id, session)
-        if check_session:
-            check_session()
+        if current_session is not None and current_session(run_id) != session:
+            raise PermissionError()
         if action == "download":
             if not self.delivery_ready:
                 return _error(503, "requester_report_storage_unavailable")
@@ -100,14 +112,14 @@ class RequesterReports:
                                      store=self.store.for_authorized_run(run))
             response = Response(value.content, headers={**_PRIVATE, **value.headers})
         elif action == "progress":
-            response = self._progress(request, run)
+            response = self._progress(request, run, current_session)
         else:
             raise DownloadUnavailable()
         if self._pinned_scope is not None and not self._pinned_scope.allows_pinned_request(
                 run.actor_id, run.scope, run.commit):
             raise DownloadUnavailable()
-        if check_session:
-            check_session()
+        if current_session is not None and current_session(run_id) != session:
+            raise PermissionError()
         return response
 
     def router(self, ordinary, *, browser_origin):
@@ -126,14 +138,10 @@ class RequesterReports:
                 return form
 
             def process():
-                session = ordinary.accepted_session(request, form.run_id)
-
-                def check_session():
-                    if ordinary.accepted_session(request, form.run_id) != session:
-                        raise PermissionError()
-
+                current_session = ordinary.session_reader(request)
+                session = current_session(form.run_id)
                 return self.read(request, run_id=form.run_id, locale=getattr(form, "locale", None),
-                                 action=action, session=session, check_session=check_session)
+                                 action=action, session=session, current_session=current_session)
             try:
                 return await run_in_threadpool(process)
             except FreshSignInRequired:

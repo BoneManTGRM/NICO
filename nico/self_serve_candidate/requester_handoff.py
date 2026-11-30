@@ -1,5 +1,6 @@
 """Short-lived requester credential for accepting a single pinned ordinary intake."""
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from hashlib import sha256
 import hmac
 from secrets import compare_digest, token_bytes, token_urlsafe
@@ -90,7 +91,7 @@ class OrdinaryRequesterHandoff:
     def rotate(self, request):
         self._revoke(_key(request))
 
-    def _issue(self, session, record, destination, *, response=None):
+    def _issue(self, session, record, destination, *, perform=None):
         self.prune_expired()
         if self._pilot:
             record = dict(record, pilot=True)
@@ -101,6 +102,16 @@ class OrdinaryRequesterHandoff:
                 return JSONResponse({"reason": "handoff_unavailable"}, status_code=503)
             self._store.mark_session(key=key, actor_id=session.actor_id, record=record)
             self._credentials[key] = _Credential(session, self._clock() + PREFILL_TTL_SECONDS)
+        # A callback may queue work during admission or a progress read. Bind
+        # its replacement session first, and expose it only after success.
+        try:
+            response = perform(key) if perform is not None else None
+        except Exception:
+            self._revoke(key)
+            raise
+        if response is not None and response.status_code != 200:
+            self._revoke(key)
+            return response
         if response is None:
             response = RedirectResponse(destination, status_code=303)
         response.set_cookie(_COOKIE, handle, max_age=PREFILL_TTL_SECONDS, path="/",
@@ -196,7 +207,7 @@ class OrdinaryRequesterHandoff:
             raise PermissionError
         return actor, record
 
-    def _submit_verified(self, request, key, actor, record, session, terms_revision):
+    def _submit_verified(self, request, key, actor, record, session, terms_revision, *, continuation_key=None):
         if not self._fresh_target(key, actor, record, session):
             raise PermissionError
         intake = PendingIntake(**record["intake"])
@@ -204,8 +215,17 @@ class OrdinaryRequesterHandoff:
             raise PermissionError
         if not record["accepted"]:
             target = record["target"]
+            verify_continuation = None
+            if self._pinned_scope is not None:
+                if self.reports is None:
+                    raise PermissionError
+                # The worker may enter before record_accepted updates the form
+                # receipt. The report store independently requires an accepted run.
+                current_session = partial(self._run_session, continuation_key or key, require_accepted=False)
+                verify_continuation = partial(self.reports.can_continue, current_session=current_session)
             actual = self._accept(request, run_id=record["run_id"], authority=Standing(**target["standing"]),
-                                  source_commit=target["commit"], intake=replace(intake, repository=target["repository"]))
+                                  source_commit=target["commit"], intake=replace(intake, repository=target["repository"]),
+                                  verify_continuation=verify_continuation)
             if actual != record["run_id"]:
                 raise RuntimeError("ordinary_intake_receipt_mismatch")
             self._store.record_accepted(key, actor, record)
@@ -246,27 +266,33 @@ class OrdinaryRequesterHandoff:
             actor, record = self._pending(original, action)
             if actor != session.actor_id or record["run_id"] != action.run_id:
                 raise PermissionError
-            self._submit_verified(request, original, actor, record, session, terms_revision)
-            self._revoke(original)
-            record = dict(record, accepted=True)
-            return self._issue(session, record, action.assessment_path)
+            def accept(key):
+                self._submit_verified(request, original, actor, record, session, terms_revision, continuation_key=key)
+                self._revoke(original)
+
+            return self._issue(session, dict(record, accepted=True), action.assessment_path, perform=accept)
         if self.reports is None:
             raise RuntimeError("requester_report_storage_unavailable")
         record = {"run_id": action.run_id, "locale": action.locale, "accepted": True}
         if action.action == "resume":
             self.reports.authorized_resume(request, action.run_id, session)
             return self._issue(session, record, action.assessment_path)
-        response = self.reports.read(request, run_id=action.run_id, locale=action.locale,
-                                     action=action.action, session=session)
-        if action.action == "download" or response.status_code != 200:
-            return response
-        # Send the freshly authorized result on this very response. A later
-        # /prefill restores only a locator; it cannot replay private progress.
-        response.headers["Content-Language"] = action.locale
-        return self._issue(session, record, action.assessment_path, response=response)
+        if action.action == "download":
+            return self.reports.read(request, run_id=action.run_id, locale=action.locale,
+                                     action="download", session=session)
 
-    def accepted_session(self, request, run_id):
-        key = _key(request)
+        def progress(key):
+            response = self.reports.read(request, run_id=action.run_id, locale=action.locale,
+                                         action="progress", session=session, current_session=partial(self._run_session, key))
+            response.headers["Content-Language"] = action.locale
+            return response
+
+        return self._issue(session, record, action.assessment_path, perform=progress)
+
+    def session_reader(self, request):
+        return partial(self._run_session, _key(request))
+
+    def _run_session(self, key, run_id, *, require_accepted=True):
         credential = self._credential(key)
         if credential is None:
             raise FreshSignInRequired
@@ -274,7 +300,7 @@ class OrdinaryRequesterHandoff:
         if shared is None:
             raise FreshSignInRequired
         actor, record = shared
-        if (record.get("accepted") is not True or record.get("run_id") != run_id
+        if ((require_accepted and record.get("accepted") is not True) or record.get("run_id") != run_id
                 or credential.session.actor_id != actor):
             raise PermissionError
         return credential.session

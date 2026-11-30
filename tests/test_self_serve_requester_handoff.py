@@ -38,7 +38,7 @@ from nico.self_serve_candidate.requester_reports import RequesterReports
 from nico.self_serve_candidate.prefill_browser_receipt import PrefillBrowserReceipts
 from nico.self_serve_candidate.prefill_http import PrefillDependencies
 from nico.self_serve_candidate.prefill_session import compose_requester_prefill
-from nico.self_serve_candidate.prefill_store import SQLITE_SCHEMA as PREFILL_SCHEMA, SqlRequesterPrefill
+from nico.self_serve_candidate.prefill_store import PREFILL_TTL_SECONDS, SQLITE_SCHEMA as PREFILL_SCHEMA, SqlRequesterPrefill
 from nico.self_serve_candidate.provider_download import RepositoryScope, VerifiedSession, download_for_requester
 from nico.self_serve_candidate.sealed_readback import SealedPdf
 
@@ -344,6 +344,87 @@ class RequesterHandoffTest(unittest.TestCase):
             self.assertTrue(finished.wait(5))
         self.assertEqual(self.starts, [accepted.json()["run_id"]])
         self.assertEqual(self.jobs, [])
+
+    def test_queued_ordinary_work_requires_current_github_standing_on_accept_and_resume(self):
+        from nico import comprehensive_browser_continuation_dispatch_v1 as dispatcher
+
+        browser, _, _ = self.pinned_browser(pilot=False)
+        handoff, _ = self.sign_in(browser)
+        acquire = dispatcher._distributed_run_lock
+
+        def withdraw_before_worker_entry(action, withdraw):
+            entered, release = Event(), Event()
+            threads = []
+
+            @contextmanager
+            def held_lock(controller, run_id):
+                with acquire(controller, run_id) as acquired:
+                    threads.append(current_thread())
+                    entered.set()
+                    yield release.wait(5) and acquired
+
+            with patch.object(dispatcher, "_distributed_run_lock", held_lock):
+                try:
+                    response = action()
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertTrue(entered.wait(5))
+                    withdraw()
+                finally:
+                    release.set()
+                threads[0].join(timeout=5)
+                self.assertFalse(threads[0].is_alive())
+            self.assertEqual(self.jobs, [])
+            return response.json()["run_id"]
+
+        def revoke_provider():
+            self.github.revoked.add(OWNER)
+
+        run_id = withdraw_before_worker_entry(lambda: self.accept(browser, handoff), revoke_provider)
+        self.github.revoked.remove(OWNER)
+        self.assertEqual(self.recover(browser, run_id, "resume").status_code, 303)
+
+        def progress():
+            return browser.post(PREFIX + "/progress", headers={"Origin": ORIGIN}, json={"run_id": run_id})
+
+        self.assertEqual(withdraw_before_worker_entry(progress, revoke_provider), run_id)
+        self.github.revoked.remove(OWNER)
+
+        def expire():
+            self.now += PREFILL_TTL_SECONDS + 1
+
+        self.assertEqual(withdraw_before_worker_entry(progress, expire), run_id)
+        self.assertEqual(progress().status_code, 401)
+
+        def recover_progress():
+            return self.recover(browser, run_id, "progress")
+
+        self.assertEqual(withdraw_before_worker_entry(recover_progress, lambda: self.start(browser)), run_id)
+        self.assertEqual(recover_progress().json()["run_id"], run_id)
+        self.assertTrue(self.job_started.wait(5))
+        self.assertEqual((self.starts, self.jobs), ([run_id], [run_id]))
+
+    def test_pinned_accept_callback_can_resume_on_a_replacement_worker(self):
+        first, _, _ = self.pinned_browser(pilot=False)
+        handoff, _ = self.sign_in(first)
+        run_id = first.get(PREFIX + "/prefill").json()["request_run_id"]
+        second, _, _ = self.pinned_browser(pilot=False)
+        second.cookies.update(first.cookies)
+        self.assertEqual(self.accept(second, handoff).status_code, 401)
+        started = second.post(PREFIX + "/recover", headers={"Origin": ORIGIN}, json={
+            "action": "accept", "run_id": run_id, "locale": FORM["locale"],
+            "terms_shown": FORM["terms_shown"], "handoff_id": handoff,
+        })
+        self.assertEqual(started.status_code, 200, started.text)
+        state = parse_qs(urlsplit(started.json()["authorization_url"]).query)["state"][0]
+        completed = second.get(PREFIX + "/callback", params={"state": state, "code": "owner"})
+        self.assertEqual(completed.status_code, 303, completed.text)
+        self.assertTrue(self.job_started.wait(5))
+        self.assertEqual(second.get(PREFIX + "/prefill").json()["run_id"], run_id)
+        self.assertEqual((self.starts, self.jobs), ([run_id], [run_id]))
+        with sqlite3.connect(self.path) as db:
+            contents = "\n".join(db.iterdump())
+            self.assertFalse(any(token in contents for token in self.github.tokens.values()))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM nico_comprehensive_intake_reservations").fetchone(), (1,))
 
     def test_pinned_recovery_refuses_another_authorized_ordinary_requester(self):
         # Another existing ordinary run remains out of scope even for its original requester.

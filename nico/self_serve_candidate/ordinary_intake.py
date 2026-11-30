@@ -64,7 +64,7 @@ class RequesterContinuation:
 
 
 def accept_ordinary_request(request: Request, *, run_id: str, authority: Standing,
-                            source_commit: str, intake: PendingIntake) -> str:
+                            source_commit: str, intake: PendingIntake, verify_continuation=None) -> str:
     from nico import comprehensive_api_routes as ordinary
     from nico.comprehensive_run_store import ComprehensiveRunConflict
 
@@ -77,7 +77,8 @@ def accept_ordinary_request(request: Request, *, run_id: str, authority: Standin
     repository = intake.repository.removeprefix("https://github.com/").rstrip("/")
     pilot_scope = getattr(request.app.state, "requester_pilot_scope", None)
     scope = pinned_request_scope(request.app)
-    if scope is not None and not scope.allows_pinned_request(authority.actor_id, authority, source_commit):
+    if scope is not None and (verify_continuation is None
+                              or not scope.allows_pinned_request(authority.actor_id, authority, source_commit)):
         raise OrdinaryIntakeDenied("requester_authority_required")
     verified = VerifiedOrdinaryRequest(binding, authority, source_commit, repository, intake.locale,
                                        pilot=pilot_scope is not None)
@@ -135,9 +136,10 @@ def accept_ordinary_request(request: Request, *, run_id: str, authority: Standin
         # exclusions include the cross-worker advisory lock in PostgreSQL.
         if scope is not None:
             def still_authorized(candidate):
-                return candidate == run_id and scope.allows_pinned_request(authority.actor_id, authority, source_commit)
+                return (candidate == run_id and verify_continuation(run_id)
+                        and scope.allows_pinned_request(authority.actor_id, authority, source_commit))
 
-            if not still_authorized(run_id):
+            if not scope.allows_pinned_request(authority.actor_id, authority, source_commit):
                 raise OrdinaryIntakeDenied("requester_authority_required")
             controller = RequesterContinuation(controller, still_authorized)
         dispatch = ordinary.dispatch_browser_continuation(controller, run_id=run_id, payload={})
