@@ -29,6 +29,36 @@ ROUTE = "/requester/self-serve/"
 
 _EVIDENCE_DIGESTS = ("worker_receipt_sha256", "compiler_sha256", "baseline_sha256", "runtime_sha256")
 
+_FAILURE_CODES = frozenset({
+    "AssertionError", "KeyError", "TypeError", "ValueError", "WorkerError",
+    "worker_http_rejected", "worker_transport_unavailable", "worker_local_deadline",
+    "worker_response_deadline", "worker_local_lease_expired", "worker_terminal_binding_invalid",
+    "worker_artifact_reference_invalid", "worker_native_failure_evidence_missing",
+})
+
+
+def _worker_failure_marker(error):
+    root = Path(__file__).resolve().parents[1]
+    locations = []
+    for frame in traceback.extract_tb(error.__traceback__):
+        path = Path(frame.filename).resolve()
+        if path.parent in (root / "scripts", root / "nico"):
+            locations.append(f"{path.name}:{frame.lineno}")
+    code = str(error) if str(error) in _FAILURE_CODES else type(error).__name__
+    return " ".join([code if code in _FAILURE_CODES else "WorkerError", *locations[-4:]])
+
+
+class OwnedWorkerFailure(Exception):
+    def __init__(self, run, marker):
+        # Only our frozen controller source locations and known codes may reach Actions.
+        root = Path(__file__).resolve().parents[1]
+        fields = marker.split()
+        valid = is_requester_run_id(run) and 1 <= len(fields) <= 5 and fields[0] in _FAILURE_CODES
+        for field in fields[1:]:
+            match = re.fullmatch(r"([a-z][a-z0-9_]{0,110}\.py):[1-9][0-9]{0,5}", field)
+            valid = valid and match and any((root / area / match[1]).is_file() for area in ("nico", "scripts"))
+        super().__init__(f"{run} {' '.join(fields)}" if valid else "details unavailable")
+
 
 def _receipt_identity(run, release, worker, pdfs, *, positive, environ):
     if not is_requester_run_id(run) or re.fullmatch(r"[0-9a-f]{40}", release) is None:
@@ -115,10 +145,9 @@ def _backend(root, port, image):
                     """, (scope["customer_id"], scope["project_id"], WORKFLOW, scope["run_id"])).fetchone()["n"]
                 assert count == 1
             except Exception as exc:
-                # Print only code locations and type. Raw provider, worker and report data stay private.
-                location = traceback.extract_tb(exc.__traceback__)[-1]
-                code = str(exc) if re.fullmatch(r"worker_[a-z_]{1,76}", str(exc)) else type(exc).__name__
-                (root / "native-failure").write_text(f"{code} {Path(location.filename).name}:{location.lineno}")
+                temporary = root / "native-failure.tmp"
+                temporary.write_text(_worker_failure_marker(exc))
+                temporary.replace(root / "native-failure")
                 raise
             provenance = row["worker_provenance"]
             binding = provenance["identity"]
@@ -190,7 +219,7 @@ def qualify(image):
         deadline = monotonic() + (300 if positive else 60)
         while not observed.exists():
             if (root / "native-failure").exists():
-                raise AssertionError((root / "native-failure").read_text())
+                raise OwnedWorkerFailure(run, (root / "native-failure").read_text())
             mounted._require_fixture_worker(root, run)
             if monotonic() >= deadline:
                 raise AssertionError("owned qualification observation timed out")
@@ -214,6 +243,10 @@ def qualify(image):
                 tally = "1/1 tests passed" if locale == "en" else "1/1 pruebas aprobadas"
                 for label in ("ASan", "UBSan"):
                     assert f"{label} CTest: {tally}" in text
+                for kind, spanish_label in (("address", "direcciones"), ("undefined", "comportamiento indefinido")):
+                    replay = (f"Isolated binary replays / {kind}: 1/1 bound; 1/1 passed." if locale == "en" else
+                              f"Repeticiones aisladas de binarios / {spanish_label}: 1/1 vinculadas; 1/1 aprobadas.")
+                    assert replay in text
                 baseline = ("Baseline native tests: executed=1/1; passed=1/1." if locale == "en" else
                             "Pruebas nativas base: ejecutadas=1/1; aprobadas=1/1.")
                 compiled = ("C/C++ project execution: build completed." if locale == "en" else
@@ -243,6 +276,8 @@ if __name__ == "__main__":
     elif len(sys.argv) == 2:
         try:
             receipt = qualify(sys.argv[1])
+        except OwnedWorkerFailure as error:
+            raise SystemExit(f"Owned native worker failed: {error}") from None
         except Exception as error:
             location = traceback.extract_tb(error.__traceback__)[-1]
             raise SystemExit(f"Owned native proof failed at {Path(location.filename).name}:{location.lineno} "

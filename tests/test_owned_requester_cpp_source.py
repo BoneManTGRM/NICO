@@ -11,6 +11,22 @@ from scripts.owned_requester_cpp_source import FIXTURE_COMMIT, FIXTURE_POPULATIO
 from tests.test_self_serve_requester_handoff import FORM
 
 
+def test_owned_native_worker_failure_only_exposes_source_locations_and_known_codes():
+    from scripts.qualify_owned_requester_native import OwnedWorkerFailure, _worker_failure_marker
+
+    run = "comprun_5251" + "a" * 28
+    try:
+        raise ValueError("private report contents")
+    except ValueError as error:
+        assert _worker_failure_marker(error) == "ValueError"
+    marker = "worker_http_rejected assessment_worker_consumer.py:165"
+    assert str(OwnedWorkerFailure(run, marker)) == f"{run} {marker}"
+    for malformed in ("worker_private report.py:3", "ValueError private.py:1",
+                      "AssertionError /tmp/secret:1", "ValueError worker_secret", ""):
+        assert str(OwnedWorkerFailure(run, malformed)) == "details unavailable"
+    assert str(OwnedWorkerFailure("foreign", marker)) == "details unavailable"
+
+
 def test_owned_requester_uses_exact_materializer_and_rejects_foreign_job(tmp_path):
     contract, acquire, names = owned_source(tmp_path, "sha256:" + "d" * 64)
     identity = JobIdentity("github-user-12", "github-repository-78", "comprun_5251" + "1" * 28,
