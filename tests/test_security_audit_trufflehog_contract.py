@@ -153,12 +153,18 @@ def test_complete_capture_record_contract(tmp_path, case):
     ("DetectorName", "Other"), ("DetectorType", 10), ("Verified", True),
     ("RawSHA256", "c" * 64),
 ])
-def test_only_historical_receipt_filename_is_approved(tmp_path, field, value):
-    git = {"commit": "3bd5eedfc6b22e61b6cc56f52b3264659bbc8e8a",
-           "file": ".github/workflows/scanner-live-contracts.yml", "line": 132}
+@pytest.mark.parametrize("commit,path,line,digest,disposition", [
+    ("3bd5eedfc6b22e61b6cc56f52b3264659bbc8e8a", ".github/workflows/scanner-live-contracts.yml", 132,
+     "d829e01aaae071ec92bf29d73dc77cb66afe7b8b86f82d928b216bab110ece28", "approved_nonsecret_receipt_filename"),
+    ("cbcecb5d9ee98d74c53f52db9e1ab5bf9132f7f0", ".github/workflows/scanner-live-contracts.yml", 132,
+     "d829e01aaae071ec92bf29d73dc77cb66afe7b8b86f82d928b216bab110ece28", "approved_nonsecret_receipt_filename"),
+    ("cbcecb5d9ee98d74c53f52db9e1ab5bf9132f7f0", ".github/workflows/provider-live-acceptance.yml", 112,
+     "054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760", "approved_nonsecret_secret_reference_name"),
+])
+def test_only_exact_historical_nonsecret_is_approved(tmp_path, field, value, commit, path, line, digest, disposition):
+    git = {"commit": commit, "file": path, "line": line}
     row = {**FINDING, "DetectorName": "Gitlab", "DetectorType": 9, "Verified": False,
-           "RawSHA256": "d829e01aaae071ec92bf29d73dc77cb66afe7b8b86f82d928b216bab110ece28",
-           "SourceMetadata": {"Data": {"Git": git}}}
+           "RawSHA256": digest, "SourceMetadata": {"Data": {"Git": git}}}
     if field not in {"exact", "duplicate"}:
         (git if field in git else row)[field] = value
     count = 2 if field == "duplicate" else 1
@@ -173,4 +179,4 @@ def test_only_historical_receipt_filename_is_approved(tmp_path, field, value):
     assert result["approved_nonsecret_identifiers"] == int(field == "exact")
     assert result["blocking"] == (0 if field == "exact" else count)
     if field == "exact":
-        assert result["triage"][0]["disposition"] == "approved_nonsecret_receipt_filename"
+        assert result["triage"][0]["disposition"] == disposition
