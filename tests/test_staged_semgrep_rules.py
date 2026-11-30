@@ -59,13 +59,15 @@ def test_auto_fetch_once_then_real_scan_offline(tmp_path, monkeypatch):
         monkeypatch.setenv(k, v)
 
     requests = []
-    def fetch(url, *, headers, timeout, auth, allow_redirects):
+    def fetch(self, url, *, headers, timeout, allow_redirects):
         requests.append(url)
+        assert self.auth is rules._anonymous
         assert headers["Accept"] == "application/json" and timeout > 0
+        assert len(headers["X-Semgrep-Scan-ID"]) == 36
         assert not allow_redirects
         body = json.dumps({"rule_config": {"rules": [rule()]}}).encode()
         return nullcontext(SimpleNamespace(content=body, status_code=200))
-    monkeypatch.setattr(rules.requests, "get", fetch)
+    monkeypatch.setattr(rules.requests.Session, "get", fetch)
 
     real_run = subprocess.run
     def offline_run(command, **kwargs):
@@ -82,3 +84,42 @@ def test_auto_fetch_once_then_real_scan_offline(tmp_path, monkeypatch):
     assert verified == anchor
     assert requests == [rules.AUTO_RULES_URL]
     assert [entry["path"] for entry in results] == ["generated.py"]
+
+
+
+@pytest.mark.parametrize(("location", "allowed"), [
+    ("/c/auto/", True), ("https://app.semgrep.dev/c/auto", True),
+    ("https://not-semgrep.invalid/c/auto", False),
+    ("http://semgrep.dev/c/auto", False),
+    ("https://user@semgrep.dev/c/auto", False),
+    ("https://semgrep.dev:8080/c/auto", False),
+    (None, False),
+])
+def test_auto_follows_only_first_party_https_redirects(monkeypatch, location, allowed):
+    calls = []
+    def fetch(self, url, *, headers, timeout, allow_redirects):
+        assert self.auth is rules._anonymous and not allow_redirects
+        calls.append((url, headers["X-Semgrep-Scan-ID"]))
+        if len(calls) == 1:
+            return nullcontext(SimpleNamespace(status_code=302, headers={"Location": location}))
+        return nullcontext(SimpleNamespace(status_code=200,
+                           content=b'{"rules":[{"id":"redirect-fixture"}]}'))
+    monkeypatch.setattr(rules.requests.Session, "get", fetch)
+    if allowed:
+        assert "redirect-fixture" in rules._configs(rules._registry_config())
+        assert len(calls) == 2 and calls[0][1] == calls[1][1]
+    else:
+        with pytest.raises(ValueError, match="^registry-redirect-rejected$"):
+            rules._registry_config()
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("code", [403, 429, 503])
+def test_auto_never_freezes_denied_or_unavailable_config(monkeypatch, tmp_path, code):
+    def fetch(self, url, **kwargs):
+        return nullcontext(SimpleNamespace(status_code=code, content=b"private server detail"))
+    monkeypatch.setattr(rules.requests.Session, "get", fetch)
+    output = tmp_path / "config.yml"
+    with pytest.raises(ValueError, match=fr"^registry-http-{code}$"):
+        rules.freeze_config("auto", output)
+    assert not output.exists()

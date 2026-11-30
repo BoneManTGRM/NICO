@@ -79,7 +79,15 @@ jobs:
               --config auto --output-dir "$capture_dir" 2> "$collect_log"); then
             # Only publish fixed categories. Never copy scanner output or diagnostics.
             failure=collector
-            if grep -Eq '^Staged Semgrep collection failed \(registry-rules-unavailable\)$' "$collect_log"; then
+            if grep -Eq '^Staged Semgrep collection failed \(registry-http-(401|403)\)$' "$collect_log"; then
+              failure=registry-access
+            elif grep -Eq '^Staged Semgrep collection failed \(registry-http-429\)$' "$collect_log"; then
+              failure=registry-rate-limit
+            elif grep -Eq '^Staged Semgrep collection failed \(registry-http-5[0-9]{2}\)$' "$collect_log"; then
+              failure=registry-upstream
+            elif grep -Eq '^Staged Semgrep collection failed \(registry-redirect-rejected\)$' "$collect_log"; then
+              failure=registry-redirect
+            elif grep -Eq '^Staged Semgrep collection failed \((registry-rules-unavailable|registry-transport-timeout|registry-http-[45][0-9]{2})\)$' "$collect_log"; then
               failure=registry-fetch
             elif grep -Eq '^Staged Semgrep collection failed \((invalid-requested-rules?|ambiguous-rule-mapping|duplicate-or-missing-requested-rule|empty-requested-rules|requested-rule-(omitted-or-added|changed)|unsupported-rule-languages)\)$' "$collect_log"; then
               failure=registry-definition

@@ -1,14 +1,20 @@
 """Freeze the CE 1.185.0 Registry input and check the native planner retained it."""
 import json
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
+from uuid import uuid4
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util import Retry
 import yaml
 
 
-# Semgrep 1.185.0 ConfigLoader resolves "auto" to a single GET of this resource.
-# Fetch that resource before scanning, without initializing a scanner metrics session.
+# Preserve the pinned CLI's auto Registry resource, anonymous request headers,
+# and redirect handling within the approved first-party HTTPS boundary.
 AUTO_RULES_URL = "https://semgrep.dev/c/auto"
+_REGISTRY_HOSTS = frozenset({"semgrep.dev", "www.semgrep.dev", "app.semgrep.dev"})
+_REDIRECTS = frozenset({301, 302, 303, 307, 308})
 
 
 def _unique(pairs):
@@ -59,12 +65,40 @@ def _anonymous(request):
 
 
 def _registry_config():
-    headers = {"Accept": "application/json", "User-Agent": "Semgrep/1.185.0 (command/scan)"}
+    headers = {"Accept": "application/json", "User-Agent": "Semgrep/1.185.0 (command/scan)",
+               "X-Semgrep-Scan-ID": str(uuid4())}
+    url = AUTO_RULES_URL
     try:
-        with requests.get(AUTO_RULES_URL, headers=headers, timeout=70, auth=_anonymous, allow_redirects=False) as response:
-            if response.status_code != 200:
-                raise ValueError("registry-rules-unavailable")
-            raw = response.content
+        with requests.Session() as session:
+            session.auth = _anonymous
+            session.mount("https://", HTTPAdapter(max_retries=Retry(
+                total=2, backoff_factor=1, allowed_methods={"GET"},
+                status_forcelist={500, 502, 504}, raise_on_status=False,
+                respect_retry_after_header=False,
+            )))
+            for _ in range(4):
+                with session.get(url, headers=headers, timeout=70, allow_redirects=False) as response:
+                    if response.status_code == 200:
+                        raw = response.content
+                        break
+                    if response.status_code not in _REDIRECTS:
+                        status = response.status_code
+                        reason = f"registry-http-{status}" if 400 <= status <= 599 else "registry-rules-unavailable"
+                        raise ValueError(reason)
+                    destination = urljoin(url, response.headers.get("Location") or "")
+                    try:
+                        target = urlsplit(destination)
+                        if (target.scheme != "https" or target.hostname not in _REGISTRY_HOSTS
+                                or target.port not in (None, 443) or target.username is not None
+                                or target.password is not None or destination == url):
+                            raise ValueError("registry-redirect-rejected")
+                    except ValueError:
+                        raise ValueError("registry-redirect-rejected") from None
+                    url = destination
+            else:
+                raise ValueError("registry-redirect-rejected")
+    except requests.Timeout:
+        raise ValueError("registry-transport-timeout") from None
     except requests.RequestException:
         raise ValueError("registry-rules-unavailable") from None
     # ConfigLoader accepts both YAML and a JSON response with an embedded rule_config.

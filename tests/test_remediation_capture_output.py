@@ -57,6 +57,10 @@ def static_step(tmp_path):
             reasons = {
                 "collector": "unrecognized-private-detail",
                 "registry": "registry-rules-unavailable",
+                "registry-access": "registry-http-403",
+                "registry-rate-limit": "registry-http-429",
+                "registry-upstream": "registry-http-503",
+                "registry-redirect": "registry-redirect-rejected",
                 "definition": "requested-rule-changed",
                 "timeout": "stage-rule-01234567-unfinished-32",
                 "scan": "semgrep-scan-failed",
@@ -101,6 +105,8 @@ def test_capture_stays_outside_checkout_and_only_commitment_is_exported(static_s
 
 @pytest.mark.parametrize(("fault", "category"), [
     ("collector", "collector"), ("registry", "registry-fetch"), ("definition", "registry-definition"),
+    ("registry-access", "registry-access"), ("registry-rate-limit", "registry-rate-limit"),
+    ("registry-upstream", "registry-upstream"), ("registry-redirect", "registry-redirect"),
     ("timeout", "scanner-timeout"), ("scan", "scanner-exit"), ("plan", "scan-plan"),
     ("input", "input-identity"), ("engine", "scanner-identity"), ("verifier", "bundle-seal"),
     ("mismatch", "commitment-mismatch"),
