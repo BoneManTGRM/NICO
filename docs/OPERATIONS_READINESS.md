@@ -83,6 +83,8 @@ After rollout approval, provision the report tables through the existing migrati
 
 Both policy versions require numeric `recipient_actor_id`, `app_id`, `installation_id`, and `repository_id`. For a single commit, use `policy: ordinary-zero-review-en-es-MX-v1` and supply its exact 40-character `commit_sha`. To delegate the same actor and installation for future accepted commits in that repository, use `policy: ordinary-zero-review-en-es-MX-v2` and `commit_source: accepted_request`. NICO obtains the exact commit for each run from its accepted reservation and verifies it against the run and both retained certificates.
 
+For a one-commit ordinary rollout, also set `NICO_REQUESTER_REQUIRE_PINNED_ADMISSION=1` on the backend. The requester routes require the exact v1 delegation at startup and recheck it on admission and private recovery. Removing or replacing the policy withdraws access under that process's original scope. A newly commissioned scope takes effect after a restart.
+
 The issuer checks its delegation again inside the activation transaction. A missing, changed or invalid delegation prevents publication under that scope. A restart can resume a prepared pair even when the requester has closed the page. Revoked grants stay closed. The separate human-reviewed Comprehensive process keeps its existing approval path.
 
 ### Private sign-in and iPhone download test
