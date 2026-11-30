@@ -25,28 +25,33 @@ def runs_and_responses():
         for index, name in enumerate(("contract-regressions", "owned-project-integration", "exact-source",
                                       "project-baseline-qualification", "llvm-toolchain-inventory")):
             steps = [["Verify the fixed owned requester qualification contracts"],
-                     ["Verify private issuance for the fixed owned CTest fixture", "Validate both owned native receipts"], [], [], []][index]
+                     ["Verify missing evidence and expired worker lease on the fixed owned fixture",
+                      "Verify private issuance for the fixed owned CTest fixture", "Validate both owned native receipts"], [], [], []][index]
             jobs.append(dict(name=name, id=i * 10 + index, head_sha=SHA, run_id=i, run_attempt=1,
                              status="completed", conclusion="success" if index < 2 else "skipped",
                              steps=[dict(name=s, conclusion="success", status="completed") for s in steps]))
         result[f"actions/runs/{i}/attempts/1/jobs?per_page=100"] = {"total_count": 5, "jobs": jobs}
         result[f"actions/runs/{i}/artifacts?per_page=1"] = {"total_count": 0, "artifacts": []}
-        row = {"schema": "nico.owned-requester-native-proof.v2", "application_sha": SHA, "application_tree": TREE,
+        row = {"schema": "nico.owned-requester-native-proof.v3", "application_sha": SHA, "application_tree": TREE,
                "actions": {"run_id": str(i), "attempt": "1"}, "owned_fixture_variant": variant,
                "owned_fixture_commit": gate.FIXTURES[variant].commit, "owned_fixture_tree": gate.FIXTURES[variant].tree,
                "same_run_after_retry_and_restore": True, "ordinary_jobs": 1, "wrong_account_denied": True,
+               "reservations": 1, "assessments": 1, "in_flight_resume_verified": True,
                "synthetic_provider": True, "production_dispatch": False, "assessment_run_id": "comprun_5251" + "a"*28,
                "authenticated_worker_jobs": 0, "retained_editions_verified": 0, "missing_evidence_denied": True,
-               "revoked_access_tested": False, "worker_evidence": None, "pdf_sha256": {}}
+               "revoked_access_tested": True, "worker_evidence": None, "pdf_sha256": {}}
         no_outputs = {"grants": 0, "retained_editions": 0, "renders": 0}
-        row.update(missing_evidence_control=no_outputs, mismatched_evidence_control=None)
+        row.update(missing_evidence_control=no_outputs, mismatched_evidence_control=None,
+                   expired_lease_control={"claim_attempts": 1, "dispatch_reservations": 1, "stale_publication_denied": True,
+                                          "recovery_redispatch_denied": True, "retained_editions": 0, "grants": 0})
         worker = {k: "1" * 64 for k in gate.EVIDENCE}
         worker.update(worker_job_id="workerjob_"+"e"*64, image_manifest=gate.IMAGE_MANIFEST,
                       image_config=gate.IMAGE_CONFIG,
                       target_membership_sha256=hashlib.sha256(gate.canonical_bytes(gate._fixed_target_membership(variant))).hexdigest())
         positive = dict(row, authenticated_worker_jobs=1, retained_editions_verified=2, missing_evidence_denied=False,
                         revoked_access_tested=True, assessment_run_id="comprun_5251" + "b"*28,
-                        missing_evidence_control=None, mismatched_evidence_control=dict(no_outputs, source_commit_mismatch_denied=True),
+                        missing_evidence_control=None, expired_lease_control=None,
+                        mismatched_evidence_control=dict(no_outputs, source_commit_mismatch_denied=True, run_mismatch_denied=True),
                         worker_evidence=worker, pdf_sha256={"en":"2"*64, "es-MX":"3"*64})
         result[f"inputs-{i}"] = json.dumps([row, positive])
     return runs, result
@@ -56,6 +61,7 @@ def runs_and_responses():
                                      "duplicate_variant", "unbounded_receipt", "private_payload", "forged_image",
                                      "skipped_fixture", "incomplete_step", "no_mismatch", "wrong_json_type", "leaked_grant", "missing_control",
                                      "different_tree", "wrong_attempt", "missing_locale", "missing_population", "stale_schema", "metadata_truncated",
+                                     "missed_resume", "duplicate_assessment", "wrong_run_control", "lost_lease", "published_skipped",
                                      "metadata_skipped", "metadata_missing", "metadata_duplicate", "metadata_pdf_changed", "metadata_literal", "metadata_attempt"])
 def test_closed_protected_pr_evidence(mutation):
     runs, responses = runs_and_responses()
@@ -66,6 +72,11 @@ def test_closed_protected_pr_evidence(mutation):
     if mutation == "old_tree": responses[k] = responses[k].replace(TREE, "c"*40)
     if mutation == "missing_step": j[0]["steps"][0]["conclusion"] = "skipped"
     if mutation == "skipped_fixture": j[1]["steps"][0]["conclusion"] = "skipped"
+    if mutation == "published_skipped": j[1]["steps"][1]["conclusion"] = "skipped"
+    if mutation == "missed_resume": responses[k] = responses[k].replace('"in_flight_resume_verified": true', '"in_flight_resume_verified": false')
+    if mutation == "duplicate_assessment": responses[k] = responses[k].replace('"assessments": 1', '"assessments": 2')
+    if mutation == "wrong_run_control": responses[k] = responses[k].replace('"run_mismatch_denied": true', '"run_mismatch_denied": false')
+    if mutation == "lost_lease": responses[k] = responses[k].replace('"dispatch_reservations": 1', '"dispatch_reservations": 2')
     if mutation == "incomplete_step": j[1]["steps"][0]["status"] = "in_progress"
     if mutation == "no_mismatch": responses[k] = responses[k].replace('"source_commit_mismatch_denied": true', '"source_commit_mismatch_denied": false')
     if mutation == "wrong_json_type": responses[k] = responses[k].replace('"grants": 0', '"grants": false')
@@ -81,7 +92,7 @@ def test_closed_protected_pr_evidence(mutation):
     if mutation == "wrong_attempt": j[0]["run_attempt"] = 2
     if mutation == "missing_locale": responses[k] = responses[k].replace('"es-MX":', '"missing":')
     if mutation == "missing_population": runs.pop()
-    if mutation == "stale_schema": responses[k] = responses[k].replace("proof.v2", "proof.v1")
+    if mutation == "stale_schema": responses[k] = responses[k].replace("proof.v3", "proof.v2")
 
     def get(path):
         if path.startswith("actions/workflows/"):

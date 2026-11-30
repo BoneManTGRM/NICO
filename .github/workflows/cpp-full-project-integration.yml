@@ -94,7 +94,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/qualification/owned-requester-evidence'
         run: |
           python -m pip install --disable-pip-version-check -r requirements.txt >/dev/null 2>&1
-          python -m scripts.verify_owned_native_contracts tests/test_owned_requester_cpp_source.py tests/test_cpp_ctest_sanitizer_evidence.py tests/test_cpp_ctest_sanitizer_execution.py tests/test_cpp_integration_workflow_schedule.py tests/test_native_automated_issuance.py tests/test_comprehensive_cpp_worker_selection.py tests/test_requester_native_worker_authority.py tests/test_requester_native_progress.py
+          python -m scripts.verify_owned_native_contracts tests/test_owned_requester_cpp_source.py tests/test_cpp_ctest_sanitizer_evidence.py tests/test_cpp_ctest_sanitizer_execution.py tests/test_owned_native_review_receipts.py tests/test_cpp_integration_workflow_schedule.py tests/test_native_automated_issuance.py tests/test_comprehensive_cpp_worker_selection.py tests/test_requester_native_worker_authority.py tests/test_requester_native_progress.py
 
       - name: Exercise shared requester, native issuance and report controls
         if: env.OWNED_NATIVE_REVIEW == 'true'
@@ -177,7 +177,7 @@ jobs:
                   contract, _, files = owned_source(Path(tmp), IMAGE_CONFIG, variant=variant)
                   assert contract["configuration"]["expected_tree_sha"] == fixture.tree and files
           PYTHON
-      - name: Verify private issuance for the fixed owned CTest fixture
+      - name: Verify missing evidence and expired worker lease on the fixed owned fixture
         if: env.OWNED_REQUESTER_ONLY == 'true'
         env:
           OWNED_FIXTURE: ${{ inputs.owned_fixture || 'cpp-only' }}
@@ -188,6 +188,12 @@ jobs:
           test "$(docker port "$OWNED_POSTGRES_ID" 5432/tcp)" = 127.0.0.1:5432
           case "$OWNED_FIXTURE" in cpp-only|c-only|mixed) ;; *) exit 2 ;; esac
           python -m scripts.qualify_owned_requester_native --workflow-receipt missing "$OWNED_FIXTURE" 3>"$RUNNER_TEMP/nico-owned-missing.json" >/dev/null 2>&1
+      - name: Verify private issuance for the fixed owned CTest fixture
+        if: env.OWNED_REQUESTER_ONLY == 'true'
+        env:
+          OWNED_FIXTURE: ${{ inputs.owned_fixture || 'cpp-only' }}
+        run: |
+          set -eu
           python -m scripts.qualify_owned_requester_native --workflow-receipt published "$OWNED_FIXTURE" 3>"$RUNNER_TEMP/nico-owned-published.json" >/dev/null 2>&1
       - name: Validate both owned native receipts
         if: env.OWNED_REQUESTER_ONLY == 'true'

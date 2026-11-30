@@ -33,14 +33,14 @@ class FixtureIdentity(NamedTuple):
 FIXTURES = {
     "cpp-only": FixtureIdentity(FIXTURE_COMMIT, FIXTURE_TREE, FIXTURE_POPULATION),
     "c-only": FixtureIdentity(
-        "6ad3e03584ba0df2e10ea484134c74e358ec374e",
-        "4470e87381de5c044425474e286fbf66096691e4",
-        "9e23732e34b4ce8ca900a2374187196f8450d4cba5503ae609aceb0e9e159809",
+        "21b2d91744f590d37b4e8d09e97876de4adfdbbe",
+        "7cf3aac16c7b6cb4858561fcde5f73a5d7669a52",
+        "1a30fba5d8b7cbbbe90a8fc5479c95a0cdac53b6ad684b1c96ea5ea3f2229e86",
     ),
     "mixed": FixtureIdentity(
-        "2adc7c46727d16dbf2d4ac9c25e4051bdc3792e8",
-        "7fbf0f7f14bd2aa1b77d478ed07c2aae5edee66c",
-        "01e8312575106c8b35b86d255c62a71587fd37670a441ab1a1c708708237ec31",
+        "05589687c036ed33d61868b4433038c1ec91e556",
+        "cec4611a45f698b413e61e7d03213caeaed96336",
+        "8d207a66bb3ef028ea3e6df9b717e744fc6b700d424f4434c0742df3467e38b8",
     ),
 }
 
@@ -61,7 +61,7 @@ def _control_inputs(source, variant):
         ),
         "helper.c": ('#include "control.h"\n'
                      'int control_read(unsigned index) {\n'
-                     '    volatile int values[2] = {41, 42};\n'
+                     '    const volatile int values[2] = {41, 42};\n'
                      '    return values[index & 1u];\n}\n'),
         "control.h": ('#ifdef __cplusplus\nextern "C"\n#endif\nint control_read(unsigned index);\n'),
         main: ('#include "control.h"\nint main(void) { return control_read(1u) == 42 ? 0 : 1; }\n'),

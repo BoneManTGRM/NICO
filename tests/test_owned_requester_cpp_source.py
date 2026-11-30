@@ -23,6 +23,7 @@ from tests.test_self_serve_requester_handoff import FORM
     (200, {}, True, False),
     (200, {"Content-Language": "en"}, False, False),
     (200, {"Cache-Control": "public"}, False, False),
+    (200, {"Cache-Control": "public, private, no-store"}, False, False),
     (200, {"Content-Type": "application/json"}, False, False),
     (404, {}, False, False),
 ])
@@ -44,11 +45,50 @@ def test_owned_proof_checks_both_exact_private_reads(status, change_headers, cha
 
     with httpx.Client(transport=httpx.MockTransport(read), base_url="https://owned.invalid") as client:
         if valid:
-            _verify_repeated_download(client, "owned-run", "es-MX", data)
+            assert _verify_repeated_download(client, "owned-run", "es-MX", data) == data
         else:
             with pytest.raises(AssertionError, match="private retained edition"):
                 _verify_repeated_download(client, "owned-run", "es-MX", data)
     assert calls == [{"run_id": "owned-run", "locale": "es-MX"}] * 2
+
+
+@pytest.mark.parametrize("defect", ["none", "wrong-run", "human", "bad-count", "mixed-language"])
+def test_owned_download_proof_checks_certificate_identity_and_native_language(defect):
+    from io import BytesIO
+    from reportlab.pdfgen.canvas import Canvas
+    from nico.comprehensive_authorized_report_v1 import build_authorized_report_pdf
+    from scripts.qualify_owned_requester_native import _verify_native_pdf
+
+    source = BytesIO()
+    pdf = Canvas(source, invariant=1)
+    body = [
+        "C/C++ project execution: build completed.",
+        "Baseline native tests: executed=1/1; passed=1/1.",
+        "ASan CTest: 1/1 tests passed.", "UBSan CTest: 1/1 tests passed.",
+        "Isolated binary replays / address: 1/1 bound; 1/1 passed.",
+        "Isolated binary replays / undefined: 1/1 bound; 1/1 passed.",
+    ]
+    if defect == "bad-count":
+        body[2] = "ASan CTest: 0/1 tests passed."
+    if defect == "mixed-language":
+        body.append("UBSan CTest: 1/1 pruebas aprobadas.")
+    text = pdf.beginText(40, 750)
+    for line in body:
+        text.textLine(line)
+    pdf.drawText(text)
+    pdf.save()
+    run = "comprun_" + "7" * 32
+    commit = FIXTURES["mixed"].commit
+    content = build_authorized_report_pdf(source.getvalue(),
+        identity={"run_id": run, "repository": FORM["repository"], "commit_sha": commit},
+        delivery_authorization={"authorizer_identity": "NICO", "authorizer_role": "Automated assessment"},
+        source_pdf_sha256=sha256(source.getvalue()).hexdigest(),
+        authorization_mode="human" if defect == "human" else "automated", report_language="en")
+    if defect == "none":
+        _verify_native_pdf(content, "en", run, commit)
+    else:
+        with pytest.raises((AssertionError, ValueError)):
+            _verify_native_pdf(content, "en", "comprun_" + "8" * 32 if defect == "wrong-run" else run, commit)
 
 
 def test_owned_native_worker_failure_only_exposes_source_locations_and_known_codes():

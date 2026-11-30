@@ -320,19 +320,22 @@ def test_worker_corroboration_controls_both_editions(language, variant, monkeypa
         )
         monkeypatch.setattr(requester.ordinary, "require_automated_delivery_authorization", observer)
         run = record["identity"]["run_id"]
-        with monkeypatch.context() as held:
-            renderer = Mock(side_effect=AssertionError("mismatch reached renderer"))
-            held.setattr(requester.report_issuance, "_prepare_automated_delivery_pdf", renderer)
-            result = asyncio.run(sweep())
-            assert result["blocked"] == 1 and result["activated"] == 0
-            assert (tmp_path / f"mismatch-denied-{run}").is_file()
-            renderer.assert_not_called()
-        with sqlite3.connect(tmp_path / "issuance.sqlite") as db:
-            assert db.execute("SELECT COUNT(*) FROM nico_self_serve_report_grants").fetchone() == (0,)
-            assert db.execute("SELECT COUNT(*) FROM nico_self_serve_retained_editions").fetchone() == (0,)
-        for locale in ("en", "es-MX"):
-            with pytest.raises(DownloadUnavailable):
-                private_download(recipient, Edition(run, locale), store=store.for_authorized_run(store.bound_run(run, recipient)))
+        for control in ("mismatch-denied", "wrong-run-denied"):
+            if control == "wrong-run-denied":
+                (tmp_path / "test-wrong-run").touch()
+            with monkeypatch.context() as held:
+                renderer = Mock(side_effect=AssertionError("mismatch reached renderer"))
+                held.setattr(requester.report_issuance, "_prepare_automated_delivery_pdf", renderer)
+                result = asyncio.run(sweep())
+                assert result["blocked"] == 1 and result["activated"] == 0
+                assert (tmp_path / f"{control}-{run}").is_file()
+                renderer.assert_not_called()
+            with sqlite3.connect(tmp_path / "issuance.sqlite") as db:
+                assert db.execute("SELECT COUNT(*) FROM nico_self_serve_report_grants").fetchone() == (0,)
+                assert db.execute("SELECT COUNT(*) FROM nico_self_serve_retained_editions").fetchone() == (0,)
+            for locale in ("en", "es-MX"):
+                with pytest.raises(DownloadUnavailable):
+                    private_download(recipient, Edition(run, locale), store=store.for_authorized_run(store.bound_run(run, recipient)))
         (tmp_path / "restore-verified-evidence").touch()
 
     result = asyncio.run(sweep())

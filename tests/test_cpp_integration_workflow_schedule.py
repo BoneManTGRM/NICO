@@ -138,7 +138,9 @@ def test_owned_requester_dispatch_restricts_execution_to_existing_owned_jobs():
         assert jobs[name]['if'] == normal
     native = jobs['owned-project-integration']
     assert native['env']['OWNED_REQUESTER_ONLY'] == '${{ ' + owned + ' }}'
-    fixture = next(step for step in native['steps'] if 'qualify_owned_requester_native' in step.get('run', ''))
+    fixture, issued = [step for step in native['steps'] if 'qualify_owned_requester_native' in step.get('run', '')]
+    assert issued['if'] == fixture['if'] and issued['env']['OWNED_FIXTURE'] == fixture['env']['OWNED_FIXTURE']
+    assert native['steps'].index(issued) == native['steps'].index(fixture) + 1
     assert fixture['if'] == "env.OWNED_REQUESTER_ONLY == 'true'"
     choices = workflow[True]['workflow_dispatch']['inputs']['owned_fixture']
     assert choices['type'] == 'choice' and choices['default'] == 'cpp-only'
@@ -153,7 +155,8 @@ def test_owned_requester_dispatch_restricts_execution_to_existing_owned_jobs():
         'test "$(docker inspect --format \'{{.HostConfig.LogConfig.Type}}\' "$OWNED_POSTGRES_ID")" = none',
         'test "$(docker port "$OWNED_POSTGRES_ID" 5432/tcp)" = 127.0.0.1:5432',
         'case "$OWNED_FIXTURE" in cpp-only|c-only|mixed) ;; *) exit 2 ;; esac',
-        'python -m scripts.qualify_owned_requester_native --workflow-receipt missing "$OWNED_FIXTURE" 3>"$RUNNER_TEMP/nico-owned-missing.json" >/dev/null 2>&1',
+        'python -m scripts.qualify_owned_requester_native --workflow-receipt missing "$OWNED_FIXTURE" 3>"$RUNNER_TEMP/nico-owned-missing.json" >/dev/null 2>&1']
+    assert issued['run'].splitlines() == ['set -eu',
         'python -m scripts.qualify_owned_requester_native --workflow-receipt published "$OWNED_FIXTURE" 3>"$RUNNER_TEMP/nico-owned-published.json" >/dev/null 2>&1']
     setup = native['steps'][:native['steps'].index(fixture)]
     restricted = "env.OWNED_REQUESTER_ONLY != 'true' && env.OWNED_NATIVE_REVIEW != 'true'"
@@ -161,7 +164,7 @@ def test_owned_requester_dispatch_restricts_execution_to_existing_owned_jobs():
                if 'docker build' in step.get('run', '') or step.get('with', {}).get('repository'))
     assert all('upload-artifact' not in s.get('uses', '') and
                s.get('with', {}).get('repository') in (None, 'cppcheck-opensource/cppcheck') for s in setup)
-    after_fixture = native['steps'][native['steps'].index(fixture) + 1:]
+    after_fixture = native['steps'][native['steps'].index(issued) + 1:]
     producer, header, pdfs = after_fixture[:3]
     assert producer['id'] == 'retained' and '--export-job-metadata' in producer['run']
     assert header['name'] == 'Verified owned native receipt ${{ steps.retained.outputs.header }}'

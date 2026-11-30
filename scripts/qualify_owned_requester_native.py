@@ -1,5 +1,6 @@
 """Exercise the ordinary requester with one frozen NICO CMake fixture on disposable services."""
 from contextlib import ExitStack, closing
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import traceback
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from time import monotonic, sleep
 from urllib.parse import parse_qs, urlsplit
 
@@ -157,7 +159,7 @@ def _receipt_identity(run, release, worker, pdfs, *, positive, environ, variant=
         evidence.update(image_manifest=IMAGE_MANIFEST, image_config=IMAGE_CONFIG)
     elif worker is not None:
         raise ValueError("owned_requester_unexpected_worker")
-    return {"schema": "nico.owned-requester-native-proof.v2", "assessment_run_id": run, "application_sha": release,
+    return {"schema": "nico.owned-requester-native-proof.v3", "assessment_run_id": run, "application_sha": release,
             "owned_fixture_commit": fixture.commit, "owned_fixture_tree": fixture.tree, "actions": actions,
             "worker_evidence": evidence, "pdf_sha256": pdf_digests}
 
@@ -185,7 +187,14 @@ def _observe_native_authorization(root, variant, *, missing, authorize):
             binding = proof["identity"]
             assert row["run_id"] == binding["run_id"] == run
             assert row["commit_sha"] == binding["revision"] == expected
-            changed = {**row, "worker_provenance": {**proof, "identity": {**binding, "revision": other}}}
+            wrong_run = (root / "test-wrong-run").exists()
+            changed_binding = dict(binding)
+            if wrong_run:
+                changed_binding["run_id"] = run[:-1] + ("1" if run[-1] == "0" else "0")
+                assert is_requester_run_id(changed_binding["run_id"]) and changed_binding["run_id"] != run
+            else:
+                changed_binding["revision"] = other
+            changed = {**row, "worker_provenance": {**proof, "identity": changed_binding}}
             record = {**record, "stage_results": {**stages, "dependency_security_static_analysis": {
                 **static, "scanner_execution_records": [changed]}}}
 
@@ -194,7 +203,7 @@ def _observe_native_authorization(root, variant, *, missing, authorize):
         except HTTPException as exc:
             if (exc.status_code == 409 and isinstance(exc.detail, dict)
                     and exc.detail.get("code") == "automated_delivery_cpp_native_evidence_incomplete"):
-                marker = "native-denied" if missing else "mismatch-denied"
+                marker = "native-denied" if missing else ("wrong-run-denied" if wrong_run else "mismatch-denied")
                 # One private marker per observed run, only after the real denial.
                 (root / f"{marker}-{run}").touch()
             raise
@@ -204,10 +213,14 @@ def _observe_native_authorization(root, variant, *, missing, authorize):
     return observe
 
 
-def _denied_pair(client, db, run):
+def _denied_pair(client, db, run, *, missing=False):
     status = client.post(ROUTE + "progress", json={"run_id": run})
     assert status.status_code == 200 and status.json()["status"] == "completed"
-    assert status.json()["available_locales"] == []
+    progress = status.json()
+    assert progress["run_id"] == run and progress["available_locales"] == []
+    assert 0 < progress["completed_stages"] == progress["total_stages"]
+    if missing:
+        assert progress.get("delivery_notice") == "native_build_unverified"
     for locale in ("en", "es-MX"):
         assert client.post(ROUTE + "download", json={"run_id": run, "locale": locale}).status_code == 404
     counts = {
@@ -223,7 +236,7 @@ def _backend(root, port, image, variant="cpp-only"):
     from nico import comprehensive_api_routes as ordinary
 
     fixture = FIXTURES[variant]
-    contract, acquire, paths = owned_source(root, image if image != "missing" else "sha256:" + "0" * 64, variant=variant)
+    contract, acquire, paths = owned_source(root, IMAGE_CONFIG, variant=variant)
     release = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     ordinary.require_automated_delivery_authorization = _observe_native_authorization(
         root, variant, missing=image == "missing", authorize=ordinary.require_automated_delivery_authorization,
@@ -239,13 +252,30 @@ def _backend(root, port, image, variant="cpp-only"):
                 and binding["repository_id"] == mounted.REPOSITORY
                 and scope["customer_id"] == f"github-user-{mounted.OWNER}"
                 and scope["project_id"] == f"github-repository-{mounted.REPOSITORY}")
+        # Hold this fixture's background work while the requester refreshes and
+        # resumes. The ordinary dispatcher and its real per-run lock stay active.
+        deadline = monotonic() + 30
+        while not (root / "requester-resumed").is_file():
+            if monotonic() >= deadline:
+                raise AssertionError("requester did not resume the in-flight assessment")
+            sleep(.05)
         row = None
-        if image != "missing":
+        def fixture_claim(run_id, repository, commit_sha, customer_id, project_id):
+            return (run_id == scope["run_id"] and repository == scope["repository"] and commit_sha == fixture.commit
+                    and customer_id == scope["customer_id"] and project_id == scope["project_id"]
+                    and not (root / "revoke-synthetic-owner").exists())
+
+        if image == "missing":
+            from nico.storage import PostgresAdapter
+            from scripts.owned_requester_lease_control import disposable_database, expire_owned_fixture
+
+            # This one-attempt job loses its lease before it has published any artifacts.
+            # The ordinary issuer must then withhold both editions for this same run.
+            adapter = PostgresAdapter(disposable_database(os.environ))
+            expired = expire_owned_fixture(adapter, scope, contract, fixture.commit, release, authorized=fixture_claim)
+            (root / "expired-lease.json").write_text(json.dumps(expired))
+        else:
             proof = {}
-            def fixture_claim(run_id, repository, commit_sha, customer_id, project_id):
-                return (run_id == scope["run_id"] and repository == scope["repository"] and commit_sha == fixture.commit
-                        and customer_id == scope["customer_id"] and project_id == scope["project_id"]
-                        and not (root / "revoke-synthetic-owner").exists())
 
             try:
                 receipt = consume_control(contract, None, fixture.tree, fixture.commit, release, proof,
@@ -307,14 +337,82 @@ def _restore(client, run, locale):
     assert (restored.json()["run_id"], restored.json()["locale"]) == (run, locale)
 
 
+def _submit_and_resume(owner, resumed_owner, form, root):
+    body = {key: form[key] for key in ("handoff_id", "locale", "terms_shown")}
+    start = Barrier(2, timeout=10)
+
+    def submit():
+        start.wait()
+        return owner.post(mounted._ACCEPT, json=body)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        requests = [pool.submit(submit) for _ in range(2)]
+        first, duplicate = [task.result(timeout=20) for task in requests]
+    assert first.status_code == duplicate.status_code == 200
+    receipt = first.json()
+    assert duplicate.json() == receipt
+    run = receipt["run_id"]
+    assert is_requester_run_id(run) and form["request_run_id"] == run
+
+    retry = owner.post(mounted._ACCEPT, json=body)
+    assert retry.status_code == 200 and retry.json() == receipt
+    refreshed = owner.get(mounted._PREFILL)
+    assert refreshed.status_code == 200 and refreshed.json()["run_id"] == run
+    # Confirm that the ordinary background dispatcher has actually started.
+    # The native fixture holds it open until this fresh session is restored.
+    deadline = monotonic() + 10
+    with closing(sqlite3.connect(f"file:{root / 'synthetic.sqlite'}?mode=ro", uri=True)) as db:
+        while not db.execute("SELECT 1 FROM fixture_jobs WHERE run_id=?", (run,)).fetchone():
+            mounted._require_fixture_worker(root, run)
+            if monotonic() >= deadline:
+                raise AssertionError("ordinary dispatcher did not start the accepted assessment")
+            sleep(.05)
+    # A newly opened client has no session. Recover using the ordinary OAuth
+    # route and verify the original run while its background job is in flight.
+    assert resumed_owner.post(ROUTE + "progress", json={"run_id": run}).status_code == 401
+    _restore(resumed_owner, run, form["locale"])
+    progress = resumed_owner.post(ROUTE + "progress", json={"run_id": run})
+    assert progress.status_code == 200 and progress.json()["run_id"] == run
+    assert progress.json()["status"] in {"queued", "running"} and progress.json()["available_locales"] == []
+    return run
+
+
 def _verify_repeated_download(client, run, locale, retained):
+    expected_sha256 = sha256(retained).hexdigest()
     for _ in range(2):
         response = client.post(ROUTE + "download", json={"run_id": run, "locale": locale})
         cache = {value.strip().lower() for value in response.headers.get("Cache-Control", "").split(",")}
-        if (response.status_code != 200 or response.content != retained
+        if (response.status_code != 200 or response.content != retained or sha256(response.content).hexdigest() != expected_sha256
                 or response.headers.get("Content-Type") != "application/pdf"
-                or response.headers.get("Content-Language") != locale or not {"private", "no-store"} <= cache):
+                or response.headers.get("Content-Language") != locale or "public" in cache or not {"private", "no-store"} <= cache):
             raise AssertionError("private retained edition readback failed")
+    return response.content
+
+
+def _verify_native_pdf(content, locale, run, commit):
+    from nico.self_serve_candidate.issuer_worker import _verify_certificate
+
+    _verify_certificate(content, locale=locale, run_id=run, repository=mounted.FORM["repository"], commit_sha=commit)
+    pages = PdfReader(BytesIO(content)).pages
+    text = " ".join(" ".join(page.extract_text().split()) for page in list(pages)[1:])
+    results = {
+        "en": (
+            "C/C++ project execution: build completed.",
+            "Baseline native tests: executed=1/1; passed=1/1.",
+            "ASan CTest: 1/1 tests passed.", "UBSan CTest: 1/1 tests passed.",
+            "Isolated binary replays / address: 1/1 bound; 1/1 passed.",
+            "Isolated binary replays / undefined: 1/1 bound; 1/1 passed.",
+        ),
+        "es-MX": (
+            "Ejecución del proyecto C/C++: compilación completada.",
+            "Pruebas nativas base: ejecutadas=1/1; aprobadas=1/1.",
+            "ASan CTest: 1/1 pruebas aprobadas.", "UBSan CTest: 1/1 pruebas aprobadas.",
+            "Repeticiones aisladas de binarios / direcciones: 1/1 vinculadas; 1/1 aprobadas.",
+            "Repeticiones aisladas de binarios / comportamiento indefinido: 1/1 vinculadas; 1/1 aprobadas.",
+        ),
+    }
+    for language, lines in results.items():
+        assert all((line in text) == (language == locale) for line in lines)
 
 
 def _application_identity():
@@ -346,8 +444,10 @@ def qualify(image, variant="cpp-only"):
                    NICO_REQUESTER_GITHUB_CLIENT_ID="fixture_id", NICO_REQUESTER_GITHUB_CLIENT_SECRET="fixture",
                    NICO_REQUESTER_BACKEND_ORIGIN=origin, NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED="1",
                    NICO_REQUESTER_ISSUER_POLICY_FILE=str(root / "issuer-policy.json"))
-        if positive:
+        if os.environ.get("NICO_TEST_DATABASE_URL") == DATABASE:
             env["NICO_TEST_DATABASE_URL"] = DATABASE
+        elif os.environ.get("NICO_OWNED_NATIVE_TEST_INSTANCE"):
+            env["NICO_OWNED_NATIVE_TEST_INSTANCE"] = os.environ["NICO_OWNED_NATIVE_TEST_INSTANCE"]
         proc = subprocess.Popen([sys.executable, "-m", __spec__.name, "--backend", str(root), str(port), image, variant],
                                 env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         stack.callback(mounted._stop, proc)
@@ -359,29 +459,33 @@ def qualify(image, variant="cpp-only"):
 
         owner = client()
         form = _session(owner, "owner")
-        request = {key: form[key] for key in ("handoff_id", "locale", "terms_shown")}
-        first = owner.post(mounted._ACCEPT, json=request)
-        assert first.status_code == 200
-        run = first.json()["run_id"]
-        assert is_requester_run_id(run)
-        retry = owner.post(mounted._ACCEPT, json=request)
-        assert retry.status_code == 200 and retry.json() == first.json() and owner.get(mounted._PREFILL).json()["run_id"] == run
+        resumed_owner = client()
+        run = _submit_and_resume(owner, resumed_owner, form, root)
+        owner = resumed_owner
+        (root / "requester-resumed").touch()
 
-        observed = root / (("mismatch-denied-" if positive else "native-denied-") + run)
-        deadline = monotonic() + (300 if positive else 60)
-        while not observed.exists():
-            if (root / f"denial-control-failed-{run}").exists():
-                raise AssertionError("owned native evidence denial control unexpectedly passed")
-            if (root / "native-failure").exists():
-                raise OwnedWorkerFailure(run, (root / "native-failure").read_text())
-            mounted._require_fixture_worker(root, run)
-            if monotonic() >= deadline:
-                raise AssertionError("owned qualification observation timed out")
-            sleep(.2)
         db = stack.enter_context(closing(sqlite3.connect(f"file:{root / 'synthetic.sqlite'}?mode=ro", uri=True)))
-        denied = _denied_pair(owner, db, run)
+        for expected_denial in (("mismatch-denied", "wrong-run-denied") if positive else ("native-denied",)):
+            if expected_denial == "wrong-run-denied":
+                (root / "test-wrong-run").touch()
+            observed = root / f"{expected_denial}-{run}"
+            deadline = monotonic() + (300 if positive else 60)
+            while not observed.exists():
+                if (root / f"denial-control-failed-{run}").exists():
+                    raise AssertionError("owned native evidence denial control unexpectedly passed")
+                if (root / "native-failure").exists():
+                    raise OwnedWorkerFailure(run, (root / "native-failure").read_text())
+                mounted._require_fixture_worker(root, run)
+                if monotonic() >= deadline:
+                    raise AssertionError("owned qualification observation timed out")
+                sleep(.2)
+            denied = _denied_pair(owner, db, run, missing=not positive)
+        expired = None
         if positive:
             (root / "restore-verified-evidence").touch()
+        else:
+            expired = json.loads((root / "expired-lease.json").read_bytes())
+            expired.update(retained_editions=denied["retained_editions"], grants=denied["grants"])
         retained = mounted._wait_for_approved(root, run, fixture.commit) if positive else {}
         owner = client()
         _restore(owner, run, form["locale"])
@@ -395,6 +499,8 @@ def qualify(image, variant="cpp-only"):
         assert db.execute("SELECT run_id FROM nico_self_serve_report_grants").fetchall() == ([(run,)] if positive else [])
         editions = db.execute("SELECT run_id, locale FROM nico_self_serve_retained_editions ORDER BY locale").fetchall()
         assert editions == [(run, locale) for locale in sorted(retained)]
+        renders = db.execute("SELECT run_id, locale FROM fixture_renders ORDER BY locale").fetchall()
+        assert renders == editions
         colleague = client()
         _session(colleague, "colleague")
         assert colleague.post(ROUTE + "progress", json={"run_id": run}).status_code == 404
@@ -402,37 +508,27 @@ def qualify(image, variant="cpp-only"):
             body = {"run_id": run, "locale": locale}
             assert colleague.post(ROUTE + "download", json=body).status_code == 404
             if positive:
-                _verify_repeated_download(owner, run, locale, retained[locale])
-                pages = PdfReader(BytesIO(retained[locale])).pages
-                text = " ".join(" ".join(page.extract_text().split()) for page in list(pages)[1:])
-                tally = "1/1 tests passed" if locale == "en" else "1/1 pruebas aprobadas"
-                for label in ("ASan", "UBSan"):
-                    assert f"{label} CTest: {tally}" in text
-                for kind, spanish_label in (("address", "direcciones"), ("undefined", "comportamiento indefinido")):
-                    replay = (f"Isolated binary replays / {kind}: 1/1 bound; 1/1 passed." if locale == "en" else
-                              f"Repeticiones aisladas de binarios / {spanish_label}: 1/1 vinculadas; 1/1 aprobadas.")
-                    assert replay in text
-                baseline = ("Baseline native tests: executed=1/1; passed=1/1." if locale == "en" else
-                            "Pruebas nativas base: ejecutadas=1/1; aprobadas=1/1.")
-                compiled = ("C/C++ project execution: build completed." if locale == "en" else
-                            "Ejecución del proyecto C/C++: compilación completada.")
-                assert baseline in text and compiled in text
+                downloaded = _verify_repeated_download(owner, run, locale, retained[locale])
+                _verify_native_pdf(downloaded, locale, run, fixture.commit)
             else:
                 assert owner.post(ROUTE + "download", json=body).status_code == 404
-        if positive:
-            (root / "revoke-synthetic-owner").touch()
-            assert owner.post(ROUTE + "progress", json={"run_id": run}).status_code == 404
-            for locale in retained:
-                assert owner.post(ROUTE + "download", json={"run_id": run, "locale": locale}).status_code == 404
+        (root / "revoke-synthetic-owner").touch()
+        assert owner.post(ROUTE + "progress", json={"run_id": run}).status_code == 404
+        for locale in ("en", "es-MX"):
+            assert owner.post(ROUTE + "download", json={"run_id": run, "locale": locale}).status_code == 404
+        mounted._require_fixture_worker(root, run)
         assert _application_identity() == (release, tree)
         receipt = _receipt_identity(run, release, json.loads((root / "worker-confirmed").read_text()) if positive else None, retained,
                                     positive=positive, environ=os.environ, variant=variant)
         return {**receipt, "application_tree": tree, "owned_fixture_variant": variant, "same_run_after_retry_and_restore": True,
-                "ordinary_jobs": 1, "authenticated_worker_jobs": int(positive), "retained_editions_verified": len(retained),
+                "reservations": 1, "assessments": 1, "in_flight_resume_verified": True, "ordinary_jobs": 1,
+                "authenticated_worker_jobs": int(positive), "retained_editions_verified": len(retained),
                 "missing_evidence_denied": not positive, "missing_evidence_control": denied if not positive else None,
-                "mismatched_evidence_control": {"source_commit_mismatch_denied": True, **denied} if positive else None,
+                "mismatched_evidence_control": {"source_commit_mismatch_denied": True, "run_mismatch_denied": True,
+                                                **denied} if positive else None,
+                "expired_lease_control": expired,
                 "wrong_account_denied": True,
-                "revoked_access_tested": positive, "synthetic_provider": True, "production_dispatch": False}
+                "revoked_access_tested": True, "synthetic_provider": True, "production_dispatch": False}
 
 
 def main(args, receipt_output):
