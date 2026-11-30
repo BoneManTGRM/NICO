@@ -148,8 +148,7 @@ def run(spec, workspace):
         if result.get('metadata_authenticated') is not True:
             return pipeline._unavailable(spec, 'Retained CI TypeScript evidence is incomplete or invalid.',
                                          source='authenticated_nico_postbuild_ci')
-        # Keep all three validated native members, with ordinary scanner secret
-        # redaction. Never hex-encode unredacted diagnostics to evade redaction.
+        # Preserve bounded receipts and legacy members with scanner secret redaction.
         with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
             members = {}
             for name in bundle.namelist():
@@ -167,7 +166,7 @@ def run(spec, workspace):
         } else key): value for key, value in result.items()}
         raw = workspace.root / 'scanner-raw' / 'typescript-ci.json'
         raw.parent.mkdir(parents=True, exist_ok=True)
-        raw.write_text(json.dumps({'retention_projection':'Parsed and secret-redacted native members; embedded manifest hashes bind the original authenticated archive, not these projected copies', 'authenticated_import': result, 'members': members}), encoding='utf-8')
+        raw.write_text(json.dumps({'retention_projection':'Parsed and secret-redacted members of the authenticated CI archive', 'authenticated_import': result, 'members': members}), encoding='utf-8')
         blob = pipeline._raw_blob('typescript', raw, 'json')
         if result.get('status') != 'completed':
             payload = pipeline._unavailable(spec, 'Retained CI TypeScript capture did not complete.',
@@ -182,7 +181,8 @@ def run(spec, workspace):
         for diagnostic in result['diagnostics']:
             findings.append({**diagnostic, 'code': f"TS{diagnostic['code']}",
                              'file_path': diagnostic.get('file'),
-                             'diagnostic_scope': 'file' if diagnostic.get('file') else 'project',
+                             'diagnostic_scope': ('location_omitted' if result.get('receipt_schema') else
+                                                  'file' if diagnostic.get('file') else 'project'),
                              'severity': 'high' if diagnostic['category'] == 'Error' else 'low'})
         payload = {**ci_result, 'tool': 'typescript', 'category': spec.category,
             'returncode': result['raw_exit_code'], 'exit_code': result['raw_exit_code'], 'returncode_valid': True,

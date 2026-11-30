@@ -23,7 +23,6 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from fastapi import FastAPI
 import httpx
 from pypdf import PdfReader
-from playwright.sync_api import expect, sync_playwright
 import uvicorn
 
 from nico.self_serve_candidate import runtime_mount
@@ -388,6 +387,7 @@ def _wire_proof(front, cert, path, locale, commissioned):
 
 
 def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_commit, initially_unapproved):
+    from playwright.sync_api import expect
     # Ignore only the ephemeral test certificate. The proxy has no route to the internet.
     with browser.new_context(proxy={"server": proxy}, ignore_https_errors=True, service_workers="block") as context:
         account = "owner"
@@ -511,6 +511,7 @@ def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_co
 
 
 def _prove_private_return(context, page, path, locale, run_id, approved):
+    from playwright.sync_api import expect
     spanish = locale == "es-MX"
     context.clear_cookies()
     if spanish:
@@ -531,12 +532,18 @@ def _prove_private_return(context, page, path, locale, run_id, approved):
     page.wait_for_url(_ORIGIN + path)
     expect(page.get_by_role("status").locator("code")).to_have_text(run_id)
     _download_pair(page, path, locale, run_id, approved)
+    _prove_pending_download_denied(page, locale)
     # A missing local credential at download time must still deliver the same
     # edition after GitHub verification, without navigating away from this page.
     context.clear_cookies()
     page.get_by_role("button", name="Descargar PDF en inglés" if spanish else "Download English PDF",
                      exact=True).click()
     verify = "Verificar con GitHub para descargar (en)" if spanish else "Verify with GitHub to download (en)"
+    expect(page.get_by_role("button", name=verify, exact=True)).to_be_visible()
+    expect(page.get_by_role("progressbar")).to_have_count(0)
+    for label in (("Descargar PDF en inglés", "Descargar PDF en español de México") if spanish else
+                  ("Download English PDF", "Download Mexican Spanish PDF")):
+        expect(page.get_by_role("button", name=label, exact=True)).to_have_count(0)
     with page.expect_popup() as window:
         page.get_by_role("button", name=verify, exact=True).click()
     popup = window.value
@@ -551,7 +558,56 @@ def _prove_private_return(context, page, path, locale, run_id, approved):
     print(f"Requester progress and both exact PDF downloads after fresh sign-in verified in WebKit: {locale}", flush=True)
 
 
+def _prove_pending_download_denied(page, locale):
+    """A newer denied progress read wins over an earlier, authorized PDF reply."""
+    from playwright.sync_api import expect
+
+    spanish = locale == "es-MX"
+    refresh = page.get_by_role("button", name="Actualizar progreso" if spanish else "Refresh progress", exact=True)
+    download = page.get_by_role("button", name="Descargar PDF en inglés" if spanish else "Download English PDF", exact=True)
+    # Hold the legitimately returned bytes of this fixture in memory while the
+    # progress request receives a newer decision. Model already-buffered HTTP.
+    page.evaluate("""status => {
+        const fetch = window.fetch.bind(window);
+        const create = URL.createObjectURL;
+        const state = window.readRace = {pdfURLs: 0, restore() {
+            window.fetch = fetch;
+            URL.createObjectURL = create;
+        }};
+        URL.createObjectURL = blob => {
+            if (blob.type === 'application/pdf') state.pdfURLs++;
+            return create.call(URL, blob);
+        };
+        window.fetch = async (url, options) => {
+            if (url.endsWith('/progress')) return new Promise(resolve => {
+                state.deny = () => resolve(new Response(null, {status}));
+            });
+            const response = await fetch(url, options);
+            if (!url.endsWith('/download')) return response;
+            if (!response.ok) throw new Error('Authorized fixture PDF required');
+            const buffered = new Response(await response.blob(), {headers: response.headers});
+            return new Promise(resolve => {state.deliver = () => resolve(buffered)});
+        };
+    }""", 404 if spanish else 401)
+    try:
+        refresh.click()
+        page.wait_for_function("typeof window.readRace.deny === 'function'")
+        download.click()
+        page.wait_for_function("typeof window.readRace.deliver === 'function'")
+        page.evaluate("window.readRace.deny()")
+        expect(page.get_by_role("progressbar")).to_have_count(0)
+        expect(download).to_have_count(0)
+        page.evaluate("window.readRace.deliver()")
+        expect(refresh).to_be_enabled()
+        assert page.evaluate("window.readRace.pdfURLs") == 0, "buffered PDF exposed after requester denial"
+    finally:
+        page.evaluate("window.readRace.restore(); delete window.readRace")
+    refresh.click()
+    expect(download).to_be_visible()
+
+
 def _download_pair(page, path, locale, run_id, approved):
+    from playwright.sync_api import expect
     spanish = locale == "es-MX"
     expect(page.get_by_text("Revisión humana: No" if spanish else "Human reviewed: No", exact=True)).to_be_visible()
     for language, label in (
@@ -622,6 +678,7 @@ def _approved_bytes(directory, run_id, expected_commit):
 
 
 def main():
+    from playwright.sync_api import sync_playwright
     root = Path(__file__).resolve().parents[1]
     web = root / "apps/web"
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GITHUB_EVENT_NAME") != "pull_request":

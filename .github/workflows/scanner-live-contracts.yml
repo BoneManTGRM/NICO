@@ -11,6 +11,9 @@ on:
       - 'tests/test_approved_gitlab_scanner_fixture.py'
       - 'scripts/install_hosted_scanner_binaries.py'
       - 'scripts/spanish_comprehensive_authenticated_live_acceptance_v1.py'
+      - 'scripts/scanner_contract_receipt.py'
+      - 'scripts/verify_owned_ci_skips.py'
+      - 'tests/test_scanner_contract_receipt.py'
       - 'tests/test_scanner_live_contracts.py'
       - 'tests/test_scanner_completion_gate.py'
       - 'tests/test_hosted_provider_comprehensive_runtime_v1.py'
@@ -44,24 +47,22 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.11'
-      - name: Retain exact tested source identity
-        run: |
-          mkdir -p audit-results
-          git rev-parse HEAD > audit-results/scanner-tested-commit.txt
       - name: Install checksum-verified pinned scanners
         run: |
           python -m pip install --disable-pip-version-check -e '.[dev]'
           python scripts/install_hosted_scanner_binaries.py
           echo /tmp/nico-pinned-scanners >> "$GITHUB_PATH"
       - name: Test real binaries on the synthetic dependency, provider runtime, and completion gate
-        run: python -m pytest -q tests/test_scanner_live_contracts.py tests/test_scanner_completion_gate.py tests/test_hosted_provider_comprehensive_runtime_v1.py tests/test_approved_gitlab_scanner_fixture.py --junitxml=audit-results/scanner-contracts.xml
+        run: |
+          mkdir -p audit-results
+          python -m pytest -q tests/test_scanner_live_contracts.py tests/test_scanner_completion_gate.py tests/test_hosted_provider_comprehensive_runtime_v1.py tests/test_approved_gitlab_scanner_fixture.py \
+            --deselect=tests/test_scanner_live_contracts.py::test_real_gitlab_checkout_and_scanners_use_complete_immutable_ancestry \
+            --junitxml=audit-results/scanner-contracts.xml > /dev/null 2>&1
+          python -m scripts.scanner_contract_receipt core audit-results/scanner-contracts.xml audit-results/scanner-receipt.json
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        if: always()
         with:
           name: scanner-live-contracts-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            audit-results/scanner-contracts.xml
-            audit-results/scanner-tested-commit.txt
+          path: audit-results/scanner-receipt.json
           if-no-files-found: error
           retention-days: 30
 
@@ -127,14 +128,11 @@ jobs:
       - name: Verify GitLab identity, exact ancestry and real scanner completion
         run: |
           mkdir -p audit-results
-          git rev-parse HEAD > audit-results/gitlab-scanner-tested-commit.txt
-          python -m pytest -q tests/test_scanner_live_contracts.py::test_real_gitlab_checkout_and_scanners_use_complete_immutable_ancestry --junitxml=audit-results/gitlab-scanner-contract.xml
+          python -m pytest -q tests/test_scanner_live_contracts.py::test_real_gitlab_checkout_and_scanners_use_complete_immutable_ancestry --junitxml=audit-results/gitlab-scanner-contract.xml > /dev/null 2>&1
+          python -m scripts.scanner_contract_receipt gitlab audit-results/gitlab-scanner-contract.xml audit-results/receipt.json
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        if: always()
         with:
           name: approved-gitlab-integration-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            audit-results/gitlab-scanner-tested-commit.txt
-            audit-results/gitlab-scanner-contract.xml
+          path: audit-results/receipt.json
           if-no-files-found: error
           retention-days: 30

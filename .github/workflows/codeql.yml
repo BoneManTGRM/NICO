@@ -39,6 +39,15 @@ jobs:
           build-mode: none
 
     steps:
+    - name: Require normal logging before CodeQL initialization
+      shell: bash
+      run: |
+        # CodeQL's debug post-hook uploads source databases, logs, and SARIF as Actions artifacts.
+        if [[ "${RUNNER_DEBUG:-}" == 1 ]]; then
+          echo '::error::CodeQL requires normal step logging. Disable debug logging and run the check again.'
+          exit 1
+        fi
+
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -65,12 +74,5 @@ jobs:
       uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
       with:
         category: "/language:${{matrix.language}}"
-
-    - name: Retain CodeQL results for diagnosis
-      if: always() && steps.codeql-analysis.outputs.sarif-output != ''
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-      with:
-        name: codeql-results-${{ matrix.language }}
-        path: ${{ steps.codeql-analysis.outputs.sarif-output }}
-        if-no-files-found: error
-        retention-days: 14
+        upload: always
+        upload-database: 'false'

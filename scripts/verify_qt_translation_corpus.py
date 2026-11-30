@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import subprocess
+from typing import NamedTuple
 from pathlib import Path
 
 from nico.node_scanner_applicability_v1 import (
@@ -18,26 +19,35 @@ FILE_COUNT = 101
 BLOB_COUNT = 3043
 
 
+class Corpus(NamedTuple):
+    repository: str
+    commit: str
+    tree: str
+
+
+BITCOIN = Corpus('bitcoin/bitcoin', COMMIT, TREE)
+
+
 def git(source: Path, *args: str) -> bytes:
     return subprocess.run(['git', '-C', str(source), *args], check=True,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           timeout=30).stdout
 
 
-def verify(source: Path, manifest_path: Path) -> dict:
+def verify(source: Path, manifest_path: Path, *, corpus: Corpus = BITCOIN) -> dict:
     source = source.resolve()
     manifest_raw = manifest_path.read_bytes()
     manifest = json.loads(manifest_raw)
     if (manifest.get('schema') != 'nico.qt-corpus-manifest.v1'
-            or manifest.get('repository') != 'bitcoin/bitcoin'
-            or manifest.get('commit_sha') != COMMIT
-            or manifest.get('tree_sha') != TREE
+            or manifest.get('repository') != corpus.repository
+            or manifest.get('commit_sha') != corpus.commit
+            or manifest.get('tree_sha') != corpus.tree
             or manifest.get('expected_translation_files') != FILE_COUNT
             or not isinstance(manifest.get('files'), list)
             or len(manifest['files']) != FILE_COUNT):
         raise ValueError('qt_corpus_manifest_identity_invalid')
-    if (git(source, 'rev-parse', 'HEAD').decode().strip() != COMMIT
-            or git(source, 'rev-parse', 'HEAD^{tree}').decode().strip() != TREE):
+    if (git(source, 'rev-parse', 'HEAD').decode().strip() != corpus.commit
+            or git(source, 'rev-parse', 'HEAD^{tree}').decode().strip() != corpus.tree):
         raise ValueError('qt_corpus_checkout_identity_mismatch')
     expected = {}
     for item in manifest['files']:
@@ -107,17 +117,17 @@ def verify(source: Path, manifest_path: Path) -> dict:
         if raw != git(producer, 'show', 'HEAD:' + relative):
             raise ValueError('qt_corpus_producer_module_not_exact_source')
         module_identities.append({'path': relative, 'sha256': hashlib.sha256(raw).hexdigest()})
-    inventory = inspect_node_inputs(source, COMMIT)
+    inventory = inspect_node_inputs(source, corpus.commit)
     observed = {item['path']: item for item in inventory['qt_translation_files']}
-    if (not valid_input_inventory(inventory, COMMIT)
-            or not justified_inapplicability(inventory, 'typescript', COMMIT)
+    if (not valid_input_inventory(inventory, corpus.commit)
+            or not justified_inapplicability(inventory, 'typescript', corpus.commit)
             or inventory['typescript_input_paths'] != [] or observed != verified):
         raise ValueError('qt_corpus_classification_or_absence_unproven')
     return {
         'schema': 'nico.qt-corpus-verification.v1', 'status': 'passed',
         'evidence_scope': 'source_only_translation_classification',
         'assessed_source_executed': False, 'native_execution_credit': False,
-        'repository': 'bitcoin/bitcoin', 'commit_sha': COMMIT, 'tree_sha': TREE,
+        'repository': corpus.repository, 'commit_sha': corpus.commit, 'tree_sha': corpus.tree,
         'producer_source_sha': producer_sha, 'producer_modules': module_identities,
         'verified_original_blobs': len(original_blobs),
         'complete_blob_inventory_sha256': hashlib.sha256(json.dumps(

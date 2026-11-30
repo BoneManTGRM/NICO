@@ -114,7 +114,7 @@ def test_workflow_orders_capacity_before_queue_population_and_requires_evidence(
     assert 'assert set(capacity["checks"]) == set(REQUIRED_CHECKS) | set(POSITIVE_CHECKS)' in text
     assert 'assert capacity["successful_ready_publication_proven"] is True' in text
     assert 'review_pdf["commit_sha"] == capacity["commit_sha"]' in text
-    assert 'if: always()' in text
+    assert 'if: success()' in text.split('      - name: Upload restart proof evidence')[1]
     for word in ('CREATE DATABASE','DELETE FROM','TRUNCATE','DROP SCHEMA'):
         assert word not in Path('scripts/postgres_review_pdf_capacity_proof.py').read_text()
 

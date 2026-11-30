@@ -695,3 +695,11 @@ def test_native_source_hash_mixed_and_unknown_observations_block(tmp_path):
     assert result['approved_public_source_hashes'] == 11
     assert result['blocking'] == 2
     assert build_manifest(tmp_path)['security_gate']['status'] == 'blocked'
+
+
+def test_bandit_no_output_fallback_blocks_instead_of_claiming_clean(tmp_path):
+    _clean_evidence(tmp_path)
+    _write(tmp_path, "bandit.json", {"results": [], "errors": ["bandit emitted no JSON"]})
+    manifest = build_manifest(tmp_path)
+    assert manifest["security_gate"]["status"] == "blocked"
+    assert manifest["tools"]["bandit"]["status"] == "unavailable"

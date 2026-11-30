@@ -30,30 +30,13 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install 'bandit==1.9.4'
       - name: Run Bandit reliably
-        run: python scripts/run_bandit_reliably.py
+        run: python scripts/run_bandit_reliably.py > /dev/null 2>&1
       - name: Verify retained Bandit record
-        run: |
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          record = json.loads(Path('scanner-evidence/bandit/bandit-execution-record.json').read_text())
-          assert record['scanner'] == 'bandit'
-          assert record['status'] == 'completed', record
-          assert record['verified_complete'] is True, record
-          assert record['exact_commit_match'] is True, record
-          assert record['commit_sha'] == os.environ['EXPECTED_COMMIT_SHA'], record
-          assert record['raw_exit_code'] in (0, 1), record
-          assert record['artifact_sha256'], record
-          assert Path(record['artifact_path']).is_file(), record
-          print({'bandit': 'working', 'findings': record['finding_count'], 'revision': record['commit_sha']})
-          PY
+        run: python scripts/operational_proof_receipt.py bandit "$EXPECTED_COMMIT_SHA" bandit-receipt.json
       - name: Upload Bandit evidence
-        if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: phase9-bandit-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 90
           if-no-files-found: error
-          path: scanner-evidence/bandit/
+          path: bandit-receipt.json

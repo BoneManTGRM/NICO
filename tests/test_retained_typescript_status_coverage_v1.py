@@ -29,7 +29,12 @@ def display_value(request):
 
 
 @pytest.fixture
-def persisted_case(api, retained, monkeypatch, tmp_path, outcome, display_value):
+def public_receipt(request):
+    return getattr(request, 'param', False)
+
+
+@pytest.fixture
+def persisted_case(api, retained, monkeypatch, tmp_path, outcome, display_value, public_receipt):
     if outcome != 'clean':
         def change(record, native):
             for value in (record, native):
@@ -46,6 +51,17 @@ def persisted_case(api, retained, monkeypatch, tmp_path, outcome, display_value)
         archive, _ = revise(retained, change)
         failed_check(api)
         api = replace_archive(api, archive)
+    if public_receipt:
+        from dataclasses import replace
+        import io
+        import zipfile
+        from test_nico_ci_typescript_evidence import pack
+        from nico import nico_ci_typescript_evidence_v1 as evidence
+        with zipfile.ZipFile(io.BytesIO(api[2])) as z:
+            members = {name: z.read(name) for name in z.namelist()}
+        context = replace(api[3], check_outcome='success' if outcome == 'clean' else 'failure', source_tree='c' * 40)
+        receipt = evidence.make_public_receipt(members, context)
+        api = replace_archive(api, pack({evidence.RECEIPT_FILE: evidence._canonical(receipt)}))
     client, _ = setup_capture(api, monkeypatch)
     imported, archive = consumer.collect(client, SHA, 300, now=NOW)
     monkeypatch.setattr(consumer, '_capture_bounded', lambda *a: (imported, archive))
@@ -267,3 +283,21 @@ def test_display_escaping_does_not_accept_changed_evidence(persisted_case, monke
         replace_projection(case, change)
     _, status = evaluate(case, monkeypatch)
     assert 'typescript' not in status['scanner_evidence_verification']['verified_tools']
+
+
+@pytest.mark.parametrize('public_receipt', [True], indirect=True)
+@pytest.mark.parametrize('outcome', ['clean', 'errors'])
+def test_public_receipt_survives_authenticated_import_and_immutable_storage(persisted_case, monkeypatch, outcome):
+    case = persisted_case
+    record = case.record
+    assert record['clean'] is (outcome == 'clean')
+    assert set(json.loads(case.raw)['members']) == {'typescript-receipt.json'}
+    assert b'owned error' not in case.raw
+    if outcome == 'errors':
+        assert record['findings'][0]['code'] == 'TS2322'
+        assert record['findings'][0]['diagnostic_scope'] == 'location_omitted'
+    _, status = evaluate(case, monkeypatch)
+    assert status['scanner_evidence_verification']['failures'] == []
+    replace_projection(case, lambda body: body['members']['typescript-receipt.json'].update(source_tree='d' * 40))
+    _, status = evaluate(case, monkeypatch)
+    assert status['scanner_evidence_verification']['failures']

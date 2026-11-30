@@ -331,7 +331,7 @@ def main() -> int:
             "finished_at": utc_now(),
         }
         write_evidence(args.output, failure)
-        print(json.dumps({"status": "failed", "output": args.output, "error": str(exc)[:500]}, sort_keys=True))
+        print(json.dumps({"status": "failed", "output": args.output, "error_type": type(exc).__name__}, sort_keys=True))
         return 1
 
 

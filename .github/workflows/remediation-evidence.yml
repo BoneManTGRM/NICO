@@ -72,13 +72,53 @@ jobs:
           set +e
           bandit -r . -f json -o remediation-evidence/bandit.json
           echo "$?" > remediation-evidence/bandit.exit
-          # Keep the scanner's own in-progress JSON outside its source target.
-          semgrep_capture_dir=$(mktemp -d "${RUNNER_TEMP:?}/nico-semgrep-capture.XXXXXX") || exit 1
-          semgrep scan --json --config auto . > "$semgrep_capture_dir/semgrep.json" 2> "$semgrep_capture_dir/semgrep.stderr"
-          semgrep_exit=$?
-          printf '%s\n' "$semgrep_exit" > "$semgrep_capture_dir/semgrep.exit"
-          mv "$semgrep_capture_dir/semgrep.json" "$semgrep_capture_dir/semgrep.stderr" "$semgrep_capture_dir/semgrep.exit" remediation-evidence/ || exit 1
-          rmdir "$semgrep_capture_dir" || exit 1
+          capture_dir="${RUNNER_TEMP:?}/nico-remediation-semgrep"
+          collect_log="$RUNNER_TEMP/nico-remediation-semgrep-collect.log"
+          failure=
+          if ! collected=$(python -m scripts.collect_staged_semgrep --repo . --semgrep "$(command -v semgrep)" \
+              --config auto --output-dir "$capture_dir" 2> "$collect_log"); then
+            # Only publish fixed categories. Never copy scanner output or diagnostics.
+            failure=collector
+            if grep -Eq '^Staged Semgrep collection failed \(registry-http-(401|403)\)$' "$collect_log"; then
+              failure=registry-access
+            elif grep -Eq '^Staged Semgrep collection failed \(registry-http-429\)$' "$collect_log"; then
+              failure=registry-rate-limit
+            elif grep -Eq '^Staged Semgrep collection failed \(registry-http-5[0-9]{2}\)$' "$collect_log"; then
+              failure=registry-upstream
+            elif grep -Eq '^Staged Semgrep collection failed \(registry-redirect-rejected\)$' "$collect_log"; then
+              failure=registry-redirect
+            elif grep -Eq '^Staged Semgrep collection failed \((registry-rules-unavailable|registry-transport-timeout|registry-http-[45][0-9]{2})\)$' "$collect_log"; then
+              failure=registry-fetch
+            elif grep -Eq '^Staged Semgrep collection failed \((invalid-requested-rules?|invalid-rule-config-root|ambiguous-rule-mapping|duplicate-or-missing-requested-rule|empty-requested-rules)\)$' "$collect_log"; then
+              failure=registry-parse
+            elif grep -Eq '^Staged Semgrep collection failed \(invalid-registry-pro-advisory\)$' "$collect_log"; then
+              failure=registry-pro-advisory
+            elif grep -Eq '^Staged Semgrep collection failed \(requested-rule-omitted-or-added\)$' "$collect_log"; then
+              failure=registry-plan-membership
+            elif grep -Eq '^Staged Semgrep collection failed \((requested-rule-changed|unsupported-rule-languages)\)$' "$collect_log"; then
+              failure=registry-plan-definition
+            elif grep -Eq '^Staged Semgrep collection failed \(stage-(rest|rule-[a-f0-9]{8})-unfinished-[0-9]+\)$' "$collect_log"; then
+              failure=scanner-timeout
+            elif grep -Eq '^Staged Semgrep collection failed \(semgrep-scan-failed\)$' "$collect_log"; then
+              failure=scanner-exit
+            elif grep -Eq '^Staged Semgrep collection failed \((semgrep-plan-failed|unknown-core-(command|binary)|unsupported-rule-sharding|original-rule-scope-drift|stage-(rule|target)-drift|stage-plan-changed|full-plan-changed|stages-do-not-cover-original-plan)\)$' "$collect_log"; then
+              failure=scan-plan
+            elif grep -Eq '^Staged Semgrep collection failed \((snapshot-changed|predicate-target-changed|workflow-identity|target-not-regular)\)$' "$collect_log"; then
+              failure=input-identity
+            elif grep -Eq '^Staged Semgrep collection failed \((unexpected-semgrep-version|scanner-engine-changed|engine-changed|untrusted-cli-path)\)$' "$collect_log"; then
+              failure=scanner-identity
+            fi
+          elif ! anchored=$(python -m scripts.verify_staged_semgrep "$capture_dir" 2> "$RUNNER_TEMP/nico-remediation-semgrep-verify.log"); then
+            failure=bundle-seal
+          elif [[ ! "$anchored" =~ ^[0-9a-f]{64}$ || "$anchored" != "$collected" ]]; then
+            failure=commitment-mismatch
+          fi
+          if [[ -z "$failure" ]]; then
+            printf 'NICO_SEMGREP_CAPTURE_SHA256=%s\n' "$anchored" >> "${GITHUB_ENV:?}" || exit 1
+          else
+            printf 'Staged Semgrep evidence collection failed (%s)\n' "$failure" >&2
+            printf 'NICO_SEMGREP_CAPTURE_SHA256=incomplete\n' >> "${GITHUB_ENV:?}" || exit 1
+          fi
           (cd apps/web && npm run lint) > remediation-evidence/typescript.log 2>&1
           echo "$?" > remediation-evidence/typescript.exit
           exit 0
@@ -102,9 +142,9 @@ jobs:
             --pip-audit remediation-evidence/pip-audit.json \
             --npm-audit remediation-evidence/npm-audit.json \
             --bandit remediation-evidence/bandit.json \
-            --semgrep remediation-evidence/semgrep.json \
+            --staged-semgrep "${RUNNER_TEMP:?}/nico-remediation-semgrep" \
+            --staged-semgrep-sha256 "${NICO_SEMGREP_CAPTURE_SHA256:?}" \
             --bandit-exit "$(cat remediation-evidence/bandit.exit)" \
-            --semgrep-exit "$(cat remediation-evidence/semgrep.exit)" \
             --gitleaks remediation-evidence/gitleaks.json \
             --trufflehog remediation-evidence/trufflehog.jsonl \
             --typescript remediation-evidence/typescript.log \
@@ -121,49 +161,25 @@ jobs:
         shell: bash
         run: |
           if [ "$(cat remediation-evidence/manifest.exit)" != "0" ]; then
-            cat remediation-evidence/manifest.stderr
+            echo "Remediation manifest generation failed" >&2
             exit 1
           fi
           if [ "$(cat remediation-evidence/complexity.exit)" != "0" ]; then
-            cat remediation-evidence/complexity.stderr
+            echo "Complexity manifest generation failed" >&2
             exit 1
           fi
-          python - <<'PY'
-          import json
-          from pathlib import Path
-          path = Path('remediation-evidence/remediation-manifest.json')
-          payload = json.loads(path.read_text())
-          assert payload['artifact_schema'] == 'nico.remediation_manifest.v2'
-          text = path.read_text().lower()
-          forbidden = ['raw_secret', 'secret_value', 'private_key_value', 'authorization: bearer']
-          assert not any(item in text for item in forbidden)
-          complexity = json.loads(Path('remediation-evidence/complexity-manifest.json').read_text())
-          assert complexity.get('status') in {'attached', 'unavailable'}
-          print(json.dumps(payload['summary'], sort_keys=True))
-          print(json.dumps({
-              'high_complexity_functions': complexity.get('high_complexity_functions'),
-              'very_high_complexity_functions': complexity.get('very_high_complexity_functions'),
-              'maximum_cyclomatic_complexity': complexity.get('maximum_cyclomatic_complexity'),
-          }, sort_keys=True))
-          PY
+          if ! python -m scripts.verify_remediation_receipt \
+              --staged-semgrep "${RUNNER_TEMP:?}/nico-remediation-semgrep" \
+              --staged-semgrep-sha256 "${NICO_SEMGREP_CAPTURE_SHA256:?}" \
+              > "$RUNNER_TEMP/nico-remediation-receipt.stdout" 2> "$RUNNER_TEMP/nico-remediation-receipt.stderr"; then
+            echo "Remediation receipt verification failed" >&2
+            exit 1
+          fi
 
-      - name: Upload sanitized remediation artifact
-        if: always()
+      - name: Upload verified remediation receipt
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: nico-remediation-evidence
-          path: |
-            remediation-evidence/remediation-manifest.json
-            remediation-evidence/remediation-manifest.md
-            remediation-evidence/complexity-manifest.json
-            remediation-evidence/complexity-manifest.md
-            remediation-evidence/osv.json
-            remediation-evidence/pip-audit.json
-            remediation-evidence/npm-audit.json
-            remediation-evidence/bandit.json
-            remediation-evidence/semgrep.json
-            remediation-evidence/*.exit
-            remediation-evidence/*.stderr
-            remediation-evidence/*.stdout
+          path: remediation-receipt.json
           if-no-files-found: error
           retention-days: 14

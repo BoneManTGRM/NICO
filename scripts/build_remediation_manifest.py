@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from nico.ci_audit_receipt import sha
 from nico.dependency_scanner_triage import (
     corroborate_dependency_records,
     parse_npm_audit,
@@ -114,6 +115,26 @@ def static_records(tool: str, text: str) -> tuple[list[dict[str, Any]], str | No
     return sorted(records, key=lambda item: (item["path"], item["line"], item["rule_id"])), parse_error
 
 
+def staged_semgrep_capture(evidence: Path, repo: Path, expected_sha256: str | None):
+    """Reopen the private captures before classifying the verified original findings."""
+    from scripts.verify_staged_semgrep import bundle_component, verify_staged_semgrep
+
+    if not sha(expected_sha256, 64):
+        raise ValueError("staged Semgrep evidence commitment missing")
+    index = bundle_component(evidence)
+    if index["sha256"] != expected_sha256:
+        raise ValueError("staged Semgrep evidence commitment mismatch")
+    findings, commitment = verify_staged_semgrep(evidence, repo)
+    if commitment != expected_sha256:
+        raise ValueError("staged Semgrep evidence commitment mismatch")
+    material, warning = static_records("semgrep", json.dumps({"results": findings, "errors": []}))
+    if warning or len(findings) > 10_000_000:
+        raise ValueError("staged Semgrep findings could not be classified")
+    capture = {"mode": "staged", "completed": True, "finding_count": len(findings),
+               "material_count": len(material), "evidence_sha256": commitment}
+    return material, capture, index
+
+
 def secret_records(gitleaks_text: str, trufflehog_text: str) -> tuple[list[dict[str, Any]], list[str]]:
     gitleaks, gitleaks_error = parse_gitleaks_findings(gitleaks_text) if gitleaks_text.strip() else ([], "Gitleaks output missing.")
     trufflehog, trufflehog_error = parse_trufflehog_findings(trufflehog_text) if trufflehog_text.strip() else ([], "TruffleHog output missing.")
@@ -219,7 +240,11 @@ def main() -> int:
     parser.add_argument("--pip-audit", type=Path)
     parser.add_argument("--npm-audit", type=Path)
     parser.add_argument("--bandit", type=Path)
-    parser.add_argument("--semgrep", type=Path)
+    semgrep_input = parser.add_mutually_exclusive_group()
+    semgrep_input.add_argument("--semgrep", type=Path)
+    semgrep_input.add_argument("--staged-semgrep", type=Path)
+    parser.add_argument("--staged-semgrep-sha256")
+    parser.add_argument("--repo", type=Path, default=Path.cwd())
     parser.add_argument("--bandit-exit", default="")
     parser.add_argument("--semgrep-exit", default="")
     parser.add_argument("--gitleaks", type=Path)
@@ -231,15 +256,33 @@ def main() -> int:
 
     dependencies = dependency_records(_json(args.osv), _json(args.pip_audit), _json(args.npm_audit))
     bandit, bandit_error = static_records("bandit", _read(args.bandit))
-    semgrep, semgrep_error = static_records("semgrep", _read(args.semgrep))
+    if args.staged_semgrep is not None:
+        if args.semgrep_exit:
+            parser.error("--semgrep-exit applies only to a single Semgrep capture")
+        semgrep, semgrep_capture, _ = staged_semgrep_capture(
+            args.staged_semgrep, args.repo, args.staged_semgrep_sha256
+        )
+        semgrep_error = None
+    else:
+        if args.staged_semgrep_sha256 is not None:
+            parser.error("--staged-semgrep-sha256 requires --staged-semgrep")
+        semgrep, semgrep_error = static_records("semgrep", _read(args.semgrep))
+        semgrep_capture = static_capture_summary(args.semgrep_exit, semgrep_error)
     secret_history, secret_errors = secret_records(_read(args.gitleaks), _read(args.trufflehog))
     typescript = _typescript_summary(args.typescript, args.typescript_exit)
     static_capture = {
         "bandit": static_capture_summary(args.bandit_exit, bandit_error),
-        "semgrep": static_capture_summary(args.semgrep_exit, semgrep_error),
+        "semgrep": semgrep_capture,
     }
     manifest = {
         "artifact_schema": "nico.remediation_manifest.v2",
+        "input_sha256": {
+            name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for name, path in {"osv": args.osv, "pip-audit": args.pip_audit, "npm-audit": args.npm_audit,
+                               "bandit": args.bandit, "semgrep": args.semgrep, "gitleaks": args.gitleaks,
+                               "trufflehog": args.trufflehog, "typescript": args.typescript}.items()
+            if path is not None and path.is_file()
+        },
         "summary": {
             "dependency_material": len(_list(dependencies.get("material"))),
             "dependency_review": len(_list(dependencies.get("review"))),
@@ -259,6 +302,8 @@ def main() -> int:
         "parse_warnings": [item for item in (bandit_error, semgrep_error, *secret_errors) if item],
         "guardrail": "No credential values or source snippets are included. Scanner disagreements remain visible. Findings still require human validation before code changes, credential rotation, accepted-risk disposition, or client approval.",
     }
+    if args.staged_semgrep is not None:
+        manifest["input_sha256"]["semgrep"] = semgrep_capture["evidence_sha256"]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     args.output.with_suffix(".md").write_text(_markdown(manifest) + "\n", encoding="utf-8")

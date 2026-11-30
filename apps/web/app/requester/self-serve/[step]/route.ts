@@ -130,8 +130,13 @@ async function requesterTransport(request: Request): Promise<Response> {
       body = form;
       headers.set("Content-Type", "application/json");
     }
-    const upstreamPath = mode === "pilot" ? "/internal/requester-pilot/self-serve/" + step : url.pathname;
-    const upstream = await fetch(new URL(upstreamPath + url.search, backend), {
+    // Resolve the destination from the configured origin and the allowed step,
+    // never by resolving a raw request path or query as a URL reference.
+    const upstreamUrl = new URL(backend);
+    upstreamUrl.pathname = (mode === "pilot" ? "/internal/requester-pilot/self-serve/" : prefix) + step;
+    if (step === "callback") upstreamUrl.search = url.search;
+    if (upstreamUrl.origin !== backend) return unavailable(503);
+    const upstream = await fetch(upstreamUrl, {
       method: request.method, headers, body, redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(15_000),
     });
     const cookies = upstream.headers.getSetCookie();

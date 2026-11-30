@@ -108,7 +108,7 @@ def test_successful_provider_status_cannot_override_stale_custom_domain_sha() ->
     evidence = caught.value.evidence
     assert evidence["status"] == "failed"
     assert evidence["expected_sha"] == SHA
-    assert evidence["final_observation"]["release_sha"] == "b" * 40
+    assert evidence["final_observation"]["release_sha"] == ""
     assert "production alias remains stale" in evidence["error"]
 
 
@@ -148,12 +148,31 @@ def test_wrong_ui_contract_fails_closed() -> None:
             wall_time_ns=lambda: 102,
         )
 
-    assert caught.value.evidence["final_observation"]["ui_contract"] == "obsolete-contract"
+    assert caught.value.evidence["final_observation"]["ui_contract"] == ""
 
 
-def test_temporarily_unavailable_release_endpoint_is_retried() -> None:
+def test_release_fields_cannot_copy_unexpected_response_values_to_receipts(capsys) -> None:
+    private_text = "synthetic-private-receipt-marker"
+    other_sha = "c" * 40
+    fields = {"release_sha": other_sha, "git_ref": private_text,
+              "ui_contract": {"nested": private_text}, "deployment_environment": private_text}
+    fetch = SequenceFetch([HttpResult(status=200, body=json.dumps(fields), headers={})])
+    with pytest.raises(ReleaseIdentityError) as rejected:
+        wait_for_release_identity(origin=ORIGIN, expected_sha=SHA, timeout_seconds=0, fetch=fetch)
+    receipt = json.dumps(rejected.value.evidence)
+    logs = capsys.readouterr().out
+    for unexpected in (private_text, other_sha):
+        assert unexpected not in receipt and unexpected not in logs
+
+
+def test_temporarily_unavailable_release_endpoint_is_retried(capsys) -> None:
     fake_time = FakeTime()
-    fetch = SequenceFetch([TimeoutError("temporary outage"), release_result()])
+    private = "synthetic-private-response-marker"
+    fetch = SequenceFetch([
+        TimeoutError(private),
+        HttpResult(status=502, body=private, headers={}),
+        release_result(),
+    ])
 
     observation, attempts, _ = wait_for_release_identity(
         origin=ORIGIN,
@@ -167,7 +186,11 @@ def test_temporarily_unavailable_release_endpoint_is_retried() -> None:
     )
 
     assert attempts[0]["http_status"] == 0
-    assert "temporary outage" in attempts[0]["error"]
+    assert attempts[0]["error"] == "TimeoutError"
+    assert attempts[1]["error"] == "invalid_json"
+    assert attempts[1]["http_status"] == 502
+    assert private not in json.dumps(attempts)
+    assert private not in capsys.readouterr().out
     assert observation["release_sha"] == SHA
 
 

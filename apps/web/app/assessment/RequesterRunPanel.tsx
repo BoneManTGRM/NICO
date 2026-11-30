@@ -2,7 +2,7 @@
 
 import {useEffect, useRef, useState} from "react";
 import {downloadBlob} from "./downloadBlob";
-import {readRequesterPdf, readRequesterProgress, RequesterAuthenticationRequired, requesterRecoveryURL} from "./requesterSignInTransport";
+import {readRequesterPdf, readRequesterProgress, RequesterAuthenticationRequired, RequesterReadDenied, requesterRecoveryURL} from "./requesterSignInTransport";
 import type {RequesterLocale, RequesterProgress} from "./requesterSignInTransport";
 
 const copy = {
@@ -57,21 +57,24 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const operation = useRef<AbortController>();
-  useEffect(() => () => { operation.current?.abort(); }, []);
+  const progressRead = useRef<AbortController>();
+  useEffect(() => () => {
+    operation.current?.abort();
+    operation.current = undefined;
+  }, []);
 
   useEffect(() => {
     let active = true;
-    let flight: AbortController | undefined;
     let timer: number | undefined;
     function cancelRead() {
       window.clearTimeout(timer);
-      flight?.abort();
+      progressRead.current?.abort();
     }
     async function refresh() {
       cancelRead();
       if (!active || document.visibilityState === "hidden") return;
       const controller = new AbortController();
-      flight = controller;
+      progressRead.current = controller;
       try {
         const current = await readRequesterProgress(fetch, runId, controller.signal);
         if (!active || controller.signal.aborted) return;
@@ -81,6 +84,7 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
         if (delay) timer = window.setTimeout(refresh, delay);
       } catch (failure) {
         if (!active || controller.signal.aborted) return;
+        if (failure instanceof RequesterReadDenied) operation.current?.abort();
         setProgress(undefined);
         setReadState(failure instanceof RequesterAuthenticationRequired ? "expired" : "error");
       }
@@ -124,15 +128,23 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
       if (!controller.signal.aborted) downloadBlob(result.blob, result.filename);
     } catch (failure) {
       if (!controller.signal.aborted) {
-        if (failure instanceof RequesterAuthenticationRequired) setDownloadAuth(language);
-        else {
+        // Hide the last authorized projection until the server confirms access again.
+        progressRead.current?.abort();
+        setProgress(undefined);
+        if (failure instanceof RequesterAuthenticationRequired) {
+          setReadState("expired");
+          setDownloadAuth(language);
+        } else {
+          setReadState("loading");
           setError(labels.downloadError);
           setRevision(v => v + 1);
         }
       }
     } finally {
-      operation.current = undefined;
-      if (!controller.signal.aborted) setBusy(false);
+      if (operation.current === controller) {
+        operation.current = undefined;
+        setBusy(false);
+      }
     }
   }
 

@@ -144,3 +144,39 @@ def prepare_case(root, case):
 def test_complete_capture_record_contract(tmp_path, case):
     strict, expected = prepare_case(tmp_path, case)
     assert _trufflehog(tmp_path, require_sanitized=strict) == expected
+
+
+
+@pytest.mark.parametrize("field,value", [
+    ("exact", None), ("duplicate", None), ("commit", "d" * 40),
+    ("file", ".github/workflows/other.yml"), ("line", 133),
+    ("DetectorName", "Other"), ("DetectorType", 10), ("Verified", True),
+    ("RawSHA256", "c" * 64),
+])
+@pytest.mark.parametrize("commit,path,line,digest,disposition", [
+    ("3bd5eedfc6b22e61b6cc56f52b3264659bbc8e8a", ".github/workflows/scanner-live-contracts.yml", 132,
+     "d829e01aaae071ec92bf29d73dc77cb66afe7b8b86f82d928b216bab110ece28", "approved_nonsecret_receipt_filename"),
+    ("cbcecb5d9ee98d74c53f52db9e1ab5bf9132f7f0", ".github/workflows/scanner-live-contracts.yml", 132,
+     "d829e01aaae071ec92bf29d73dc77cb66afe7b8b86f82d928b216bab110ece28", "approved_nonsecret_receipt_filename"),
+    ("cbcecb5d9ee98d74c53f52db9e1ab5bf9132f7f0", ".github/workflows/provider-live-acceptance.yml", 112,
+     "054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760", "approved_nonsecret_secret_reference_name"),
+])
+def test_only_exact_historical_nonsecret_is_approved(tmp_path, field, value, commit, path, line, digest, disposition):
+    git = {"commit": commit, "file": path, "line": line}
+    row = {**FINDING, "DetectorName": "Gitlab", "DetectorType": 9, "Verified": False,
+           "RawSHA256": digest, "SourceMetadata": {"Data": {"Git": git}}}
+    if field not in {"exact", "duplicate"}:
+        (git if field in git else row)[field] = value
+    count = 2 if field == "duplicate" else 1
+    payload = ((json.dumps(row, sort_keys=True) + "\n") * count).encode()
+    (tmp_path / "trufflehog.json").write_bytes(payload)
+    meta = {**SUMMARY, "finding_count": count,
+            "sanitized_artifact_sha256": hashlib.sha256(payload).hexdigest()}
+    (tmp_path / "trufflehog-summary.json").write_text(json.dumps(meta))
+    result = _trufflehog(tmp_path, require_sanitized=True)
+    assert result["status"] == "completed" and result["finding_count"] == count
+    assert len(result["triage"]) == count
+    assert result["approved_nonsecret_identifiers"] == int(field == "exact")
+    assert result["blocking"] == (0 if field == "exact" else count)
+    if field == "exact":
+        assert result["triage"][0]["disposition"] == disposition

@@ -92,7 +92,7 @@ class RequesterReports:
         elif run.status in ("ready", "running"):
             status = "queued" if run.status == "ready" else "running"
             guard = partial(self.can_continue, current_session=current_session, expected=run)
-            guarded = RequesterContinuation(controller, guard)
+            guarded = RequesterContinuation(controller, guard, record_pinned_start=self._pinned_scope is not None)
             ordinary_routes.dispatch_browser_continuation(guarded, run_id=run.run_id, payload={})
         else:
             status = "blocked"

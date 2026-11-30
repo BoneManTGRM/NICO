@@ -316,6 +316,19 @@ class RequesterHandoffTest(unittest.TestCase):
         self.assertEqual(browser.get(PREFIX + "/prefill").status_code, 204)
         self.assertEqual(self.recover(browser, run_id, "progress").status_code, 404)
 
+    def test_pinned_worker_start_receipt_counts_execution_after_retries(self):
+        browser, _, _ = self.pinned_browser(pilot=False)
+        handoff, _ = self.sign_in(browser)
+        with self.assertLogs("uvicorn.error", level="INFO") as captured:
+            run_id = self.accept(browser, handoff).json()["run_id"]
+            self.assertTrue(self.job_started.wait(5))
+            self.assertEqual(self.accept(browser, handoff).json()["run_id"], run_id)
+            self.assertEqual(self.recover(browser, run_id, "progress").json()["run_id"], run_id)
+        self.assertEqual(self.jobs, [run_id])
+        digest = sha256(run_id.encode("ascii")).hexdigest()
+        self.assertEqual([record.getMessage() for record in captured.records],
+                         [f"NICO_REQUESTER_WORKER_START_V1 run_sha256={digest}"])
+
     def test_withdrawn_pinned_policy_stops_the_admitted_worker_before_execution(self):
         from nico import comprehensive_browser_continuation_dispatch_v1 as dispatcher
 
@@ -333,7 +346,7 @@ class RequesterHandoffTest(unittest.TestCase):
                 finally:
                     finished.set()
 
-        with patch.object(dispatcher, "_distributed_run_lock", held_lock):
+        with patch.object(dispatcher, "_distributed_run_lock", held_lock), self.assertNoLogs("uvicorn.error", level="INFO"):
             try:
                 accepted = self.accept(browser, handoff)
                 self.assertEqual(accepted.status_code, 200, accepted.text)

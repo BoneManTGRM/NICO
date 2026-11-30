@@ -12,6 +12,8 @@ from typing import Any
 
 import requests
 
+from nico import ci_audit_receipt as bounded
+
 from nico.scanner_worker_artifacts import normalize_scanner_worker_artifact, scanner_worker_evidence_notes
 
 GITHUB_API = "https://api.github.com"
@@ -94,10 +96,13 @@ def scanner_artifact_access_status(repository: Any = "") -> dict[str, Any]:
     return {"status": "ok", "token_configured": True, "repository": repo, "message": "GitHub Actions artifact metadata is accessible to the deployed backend."}
 
 
-def _fetch_recent_artifacts(repo: str) -> dict[str, Any]:
+def _fetch_recent_artifacts(repo: str, commit: str = "") -> dict[str, Any]:
     if not _token() or not repo:
         return {}
-    data = _get_json(f"{GITHUB_API}/repos/{repo}/actions/runs", {"per_page": MAX_RUNS})
+    params = {"per_page": MAX_RUNS}
+    if commit:
+        params["head_sha"] = commit
+    data = _get_json(f"{GITHUB_API}/repos/{repo}/actions/runs", params)
     runs = data.get("workflow_runs", []) if isinstance(data, dict) else []
     wanted_names = {"security-audit-evidence", "audit-evidence-results", "frontend-audit-results", "audit-results"}
     out: dict[str, Any] = {}
@@ -115,7 +120,24 @@ def _fetch_recent_artifacts(repo: str) -> dict[str, Any]:
                 continue
             files = _artifact_files(repo, int(artifact.get("id") or 0))
             if files:
-                out[name] = {"workflow": run.get("name"), "conclusion": run.get("conclusion"), "created_at": artifact.get("created_at"), "run_id": run_id, "files": files}
+                meta = {"workflow": run.get("name"), "conclusion": run.get("conclusion"),
+                        "created_at": artifact.get("created_at"), "run_id": run_id, "files": files}
+                if bounded.RECEIPT in files:
+                    profile = {"security-audit-evidence": "security-audit", "audit-evidence-results": "audit-evidence"}.get(name)
+                    head = run.get("head_commit") or {}
+                    if (set(files) != {bounded.RECEIPT} or repo != "BoneManTGRM/NICO"
+                            or run.get("conclusion") != "success" or run.get("head_sha") != commit
+                            or head.get("id") != commit or not bounded.sha(commit, 40)
+                            or not bounded.sha(head.get("tree_id"), 40)
+                            or not profile or run.get("path") != f".github/workflows/{profile}.yml"):
+                        continue
+                    identity = {"repository": repo, "commit": commit, "tree": head["tree_id"],
+                                "run_id": str(run_id), "attempt": str(run.get("run_attempt"))}
+                    try:
+                        meta["receipt_tools"] = bounded.validate(files[bounded.RECEIPT], profile, identity)
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                out[name] = meta
         if all(name in out for name in wanted_names):
             break
     return out
@@ -376,7 +398,10 @@ def apply_scanner_artifact_scoring(result: dict[str, Any]) -> dict[str, Any]:
     repo = _repo(output.get("repository") or output.get("source_scope"))
     sections = [item for item in output.get("sections", []) or [] if isinstance(item, dict)]
     access = scanner_artifact_access_status(repo)
-    artifacts = _fetch_recent_artifacts(repo) if access.get("status") == "ok" else {}
+    artifacts = {}
+    if access.get("status") == "ok":
+        commit = output.get("commit_sha") or output.get("snapshot_sha") or output.get("assessed_commit_sha")
+        artifacts = _fetch_recent_artifacts(repo, commit) if bounded.sha(commit, 40) else _fetch_recent_artifacts(repo)
     if not artifacts:
         output["sections"] = sections
         output["scanner_artifact_summary"] = {"status": "artifact_access_unavailable" if access.get("status") != "ok" else "no_recent_artifacts", "artifact_sets": [], "files": [], "access": access, "rule": "Scanner artifacts can affect scores only when current parseable GitHub Actions artifacts are available."}
@@ -392,7 +417,22 @@ def apply_scanner_artifact_scoring(result: dict[str, Any]) -> dict[str, Any]:
     for artifact in artifacts.values():
         files.update(artifact.get("files") or {})
 
-    manifest = _scanner_manifest_from_files(files, artifacts, repo)
+    # The full audit includes the dependency checks. Keep its single run authoritative.
+    observed = next((artifacts[name] for name in ("security-audit-evidence", "audit-evidence-results")
+                     if artifacts.get(name, {}).get("receipt_tools")), None)
+    counts = {}
+    if observed:
+        identity = observed["files"][bounded.RECEIPT]["identity"]
+        tools = {name: dict(item, status=item["status"] if item["capture_complete"] else "unavailable",
+                            run_id=identity["run_id"], execution_source="github_actions_artifact")
+                 for name, item in observed["receipt_tools"].items()}
+        manifest = {"artifact_schema": "nico.scanner_worker.v1", "repository": repo, "run_id": identity["run_id"],
+                    "identity": identity, "tools": tools, "human_review_required": True, "client_delivery_allowed": False}
+        counts = {name: item["finding_count"] if item["status"] in bounded.COMPLETED else None
+                  for name, item in tools.items()}
+        files = observed["files"]
+    else:
+        manifest = _scanner_manifest_from_files(files, artifacts, repo)
     normalized_manifest = normalize_scanner_worker_artifact(manifest)
     output["scanner_worker_artifact"] = manifest
     output["scanner_worker_artifact_normalized"] = normalized_manifest
@@ -406,6 +446,10 @@ def apply_scanner_artifact_scoring(result: dict[str, Any]) -> dict[str, Any]:
         pip_count = _pip_count(pip) if pip is not None else None
         npm_count = _npm_count(npm) if npm is not None else None
         osv_count = _osv_count(osv) if osv is not None else None
+        if observed:
+            pip_count = counts.get("pip-audit")
+            npm_count = counts.get("npm-audit")
+            osv_count = counts.get("osv-scanner")
         if pip_count == 0 and npm_count == 0 and osv_count == 0:
             _drop_resolved_dependency_findings(deps)
             _lift_section(deps, "dependency_intelligence", "Parsed GitHub Actions pip-audit, npm-audit, and OSV Scanner artifacts reported zero dependency vulnerabilities.", 90)
@@ -429,6 +473,10 @@ def apply_scanner_artifact_scoring(result: dict[str, Any]) -> dict[str, Any]:
         trufflehog_count = _trufflehog_count(trufflehog)
         if gitleaks_count is None:
             gitleaks_count = _gitleaks_count(gitleaks_summary)
+        if observed:
+            credential_count = counts.get("credential-scan")
+            gitleaks_count = counts.get("gitleaks")
+            trufflehog_count = counts.get("trufflehog")
         if credential_count == 0 and gitleaks_count == 0 and trufflehog_count == 0:
             _drop_resolved_secret_findings(secrets)
             _lift_section(secrets, "secret_scanning", "Parsed credential-scan, gitleaks, and trufflehog full-history artifacts reported zero credential findings.", 93)
@@ -455,6 +503,11 @@ def apply_scanner_artifact_scoring(result: dict[str, Any]) -> dict[str, Any]:
         semgrep_count = _result_count(semgrep) if semgrep is not None else None
         eslint_count = _eslint_count(eslint) if eslint is not None else None
         typescript_count = _typescript_count(typescript) if typescript is not None else None
+        if observed:
+            bandit_count = counts.get("bandit")
+            semgrep_count = counts.get("semgrep")
+            eslint_count = counts.get("eslint")
+            typescript_count = counts.get("typescript")
         if bandit_count == 0 and semgrep_count == 0 and eslint_count == 0 and typescript_count == 0:
             _lift_section(static, "static_analysis", "Parsed Bandit, Semgrep, ESLint, and TypeScript artifacts reported zero scanner findings.", 90)
         elif bandit_count and bandit_count > 0:

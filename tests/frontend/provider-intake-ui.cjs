@@ -18,6 +18,20 @@ const markup = renderToStaticMarkup(React.createElement(Page));
 assert.match(markup, /href="\/operations\/provider-intake"/, 'ordinary operations must expose authorized repository intake');
 console.log('ordinary operations exposes repository intake');
 
+// A commissioned requester can still reach the provider-aware intake without
+// sending their GitHub session or repository entry to another host.
+const RequesterEntry = require(path.resolve('apps/web/app/requester/assessment/RequesterAssessmentEntry.tsx')).default;
+for (const mode of ['0', '1']) {
+  Object.assign(process.env, {
+    NICO_REQUESTER_ENTRY_ENABLED: '1', NICO_REQUESTER_HANDOFF_ENABLED: '1',
+    NICO_REQUESTER_PILOT_BUILD: mode, NICO_REQUESTER_PILOT_ONLY: mode, NICO_REQUESTER_TERMS_REVISION: 'test-v1',
+  });
+  for (const [locale, prefix] of [['en', ''], ['es-MX', '/es']]) {
+    const entry = renderToStaticMarkup(React.createElement(RequesterEntry, {locale}));
+    assert.ok(entry.includes('href="' + prefix + '/assessment?tier=comprehensive#assessment"'));
+  }
+}
+
 const {payloadFor, readAttempt, submitIntake, ATTEMPT_KEY} = require(path.resolve('apps/web/app/operations/provider-intake/intake.ts'));
 const Intake = require(path.resolve('apps/web/app/operations/provider-intake/provider-intake.tsx')).ProviderIntake;
 const form = renderToStaticMarkup(React.createElement(Intake));
