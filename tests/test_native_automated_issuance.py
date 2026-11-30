@@ -320,9 +320,11 @@ def test_worker_corroboration_controls_both_editions(language, variant, monkeypa
         )
         monkeypatch.setattr(requester.ordinary, "require_automated_delivery_authorization", observer)
         run = record["identity"]["run_id"]
-        for control in ("mismatch-denied", "wrong-run-denied"):
+        for control in ("mismatch-denied", "wrong-run-denied", "missing-row-denied"):
             if control == "wrong-run-denied":
                 (tmp_path / "test-wrong-run").touch()
+            elif control == "missing-row-denied":
+                (tmp_path / "test-missing-evidence").touch()
             with monkeypatch.context() as held:
                 renderer = Mock(side_effect=AssertionError("mismatch reached renderer"))
                 held.setattr(requester.report_issuance, "_prepare_automated_delivery_pdf", renderer)

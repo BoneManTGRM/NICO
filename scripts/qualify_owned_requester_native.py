@@ -159,7 +159,7 @@ def _receipt_identity(run, release, worker, pdfs, *, positive, environ, variant=
         evidence.update(image_manifest=IMAGE_MANIFEST, image_config=IMAGE_CONFIG)
     elif worker is not None:
         raise ValueError("owned_requester_unexpected_worker")
-    return {"schema": "nico.owned-requester-native-proof.v3", "assessment_run_id": run, "application_sha": release,
+    return {"schema": "nico.owned-requester-native-proof.v4", "assessment_run_id": run, "application_sha": release,
             "owned_fixture_commit": fixture.commit, "owned_fixture_tree": fixture.tree, "actions": actions,
             "worker_evidence": evidence, "pdf_sha256": pdf_digests}
 
@@ -176,7 +176,7 @@ def _observe_native_authorization(root, variant, *, missing, authorize):
         assert is_requester_run_id(run) and record["identity"]["commit_sha"] == expected
         if not missing:
             # Prove that the unmodified real worker evidence passes this same gate
-            # before changing exactly one binding in the issuer's input copy.
+            # before withholding the row or changing one binding in the issuer's input copy.
             authorize(record, payload)
             if (root / "restore-verified-evidence").exists():
                 return
@@ -187,23 +187,31 @@ def _observe_native_authorization(root, variant, *, missing, authorize):
             binding = proof["identity"]
             assert row["run_id"] == binding["run_id"] == run
             assert row["commit_sha"] == binding["revision"] == expected
-            wrong_run = (root / "test-wrong-run").exists()
-            changed_binding = dict(binding)
-            if wrong_run:
-                changed_binding["run_id"] = run[:-1] + ("1" if run[-1] == "0" else "0")
-                assert is_requester_run_id(changed_binding["run_id"]) and changed_binding["run_id"] != run
+            if (root / "test-missing-evidence").exists():
+                # Keep the authenticated worker and its completed scan unchanged.
+                # Remove only the retained result from this issuer input.
+                marker = "missing-row-denied"
+                rows = []
             else:
-                changed_binding["revision"] = other
-            changed = {**row, "worker_provenance": {**proof, "identity": changed_binding}}
+                changed_binding = dict(binding)
+                if (root / "test-wrong-run").exists():
+                    marker = "wrong-run-denied"
+                    changed_binding["run_id"] = run[:-1] + ("1" if run[-1] == "0" else "0")
+                    assert is_requester_run_id(changed_binding["run_id"]) and changed_binding["run_id"] != run
+                else:
+                    marker = "mismatch-denied"
+                    changed_binding["revision"] = other
+                rows = [{**row, "worker_provenance": {**proof, "identity": changed_binding}}]
             record = {**record, "stage_results": {**stages, "dependency_security_static_analysis": {
-                **static, "scanner_execution_records": [changed]}}}
+                **static, "scanner_execution_records": rows}}}
+        else:
+            marker = "native-denied"
 
         try:
             authorize(record, payload)
         except HTTPException as exc:
             if (exc.status_code == 409 and isinstance(exc.detail, dict)
                     and exc.detail.get("code") == "automated_delivery_cpp_native_evidence_incomplete"):
-                marker = "native-denied" if missing else ("wrong-run-denied" if wrong_run else "mismatch-denied")
                 # One private marker per observed run, only after the real denial.
                 (root / f"{marker}-{run}").touch()
             raise
@@ -465,9 +473,13 @@ def qualify(image, variant="cpp-only"):
         (root / "requester-resumed").touch()
 
         db = stack.enter_context(closing(sqlite3.connect(f"file:{root / 'synthetic.sqlite'}?mode=ro", uri=True)))
-        for expected_denial in (("mismatch-denied", "wrong-run-denied") if positive else ("native-denied",)):
+        denials = {}
+        for expected_denial in (("mismatch-denied", "wrong-run-denied", "missing-row-denied")
+                                if positive else ("native-denied",)):
             if expected_denial == "wrong-run-denied":
                 (root / "test-wrong-run").touch()
+            elif expected_denial == "missing-row-denied":
+                (root / "test-missing-evidence").touch()
             observed = root / f"{expected_denial}-{run}"
             deadline = monotonic() + (300 if positive else 60)
             while not observed.exists():
@@ -479,13 +491,13 @@ def qualify(image, variant="cpp-only"):
                 if monotonic() >= deadline:
                     raise AssertionError("owned qualification observation timed out")
                 sleep(.2)
-            denied = _denied_pair(owner, db, run, missing=not positive)
+            denials[expected_denial] = _denied_pair(owner, db, run, missing=not positive)
         expired = None
         if positive:
             (root / "restore-verified-evidence").touch()
         else:
             expired = json.loads((root / "expired-lease.json").read_bytes())
-            expired.update(retained_editions=denied["retained_editions"], grants=denied["grants"])
+            expired.update(denials["native-denied"])
         retained = mounted._wait_for_approved(root, run, fixture.commit) if positive else {}
         owner = client()
         _restore(owner, run, form["locale"])
@@ -523,9 +535,10 @@ def qualify(image, variant="cpp-only"):
         return {**receipt, "application_tree": tree, "owned_fixture_variant": variant, "same_run_after_retry_and_restore": True,
                 "reservations": 1, "assessments": 1, "in_flight_resume_verified": True, "ordinary_jobs": 1,
                 "authenticated_worker_jobs": int(positive), "retained_editions_verified": len(retained),
-                "missing_evidence_denied": not positive, "missing_evidence_control": denied if not positive else None,
-                "mismatched_evidence_control": {"source_commit_mismatch_denied": True, "run_mismatch_denied": True,
-                                                **denied} if positive else None,
+                "missing_evidence_denied": True,
+                "missing_evidence_control": denials["missing-row-denied" if positive else "native-denied"],
+                "mismatched_evidence_control": {"wrong_revision": denials["mismatch-denied"],
+                                                "wrong_run": denials["wrong-run-denied"]} if positive else None,
                 "expired_lease_control": expired,
                 "wrong_account_denied": True,
                 "revoked_access_tested": True, "synthetic_provider": True, "production_dispatch": False}

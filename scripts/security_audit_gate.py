@@ -468,6 +468,41 @@ def _approved_review_pdf_service_occurrence(finding: dict[str, Any]) -> bool:
     )
 
 
+# Exact historical matches verified against the checked-in workflow text:
+# scanner-live-contracts uses a JSON report basename; provider-live-acceptance
+# uses the identifier of a GitHub Actions secret reference, never its value.
+# Match only complete sanitized rows, not repetitions or another occurrence.
+_HISTORICAL_GITLAB_NONSECRET = {
+    ("3bd5eedfc6b22e61b6cc56f52b3264659bbc8e8a", ".github/workflows/scanner-live-contracts.yml", 132):
+        ("d829e01aaae071ec92bf29d73dc77cb66afe7b8b86f82d928b216bab110ece28", "approved_nonsecret_receipt_filename"),
+    ("cbcecb5d9ee98d74c53f52db9e1ab5bf9132f7f0", ".github/workflows/scanner-live-contracts.yml", 132):
+        ("d829e01aaae071ec92bf29d73dc77cb66afe7b8b86f82d928b216bab110ece28", "approved_nonsecret_receipt_filename"),
+    ("cbcecb5d9ee98d74c53f52db9e1ab5bf9132f7f0", ".github/workflows/provider-live-acceptance.yml", 112):
+        ("054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760", "approved_nonsecret_secret_reference_name"),
+}
+
+
+def _historical_gitlab_nonsecret(finding: dict[str, Any]) -> tuple[str, str, int] | None:
+    metadata = finding.get("SourceMetadata")
+    data = metadata.get("Data") if isinstance(metadata, dict) else None
+    git = data.get("Git") if isinstance(data, dict) else None
+    if not isinstance(git, dict):
+        return None
+    commit, path, line = git.get("commit"), git.get("file"), git.get("line")
+    if type(commit) is not str or type(path) is not str or type(line) is not int:
+        return None
+    key = (commit, path, line)
+    match = _HISTORICAL_GITLAB_NONSECRET.get(key)
+    if match is None or finding != {
+        "SanitizationSchema": "nico.security-audit.trufflehog.finding.v1",
+        "DetectorName": "Gitlab", "DetectorType": 9, "Verified": False,
+        "RawSHA256": match[0],
+        "SourceMetadata": {"Data": {"Git": {"commit": commit, "file": path, "line": line}}},
+    }:
+        return None
+    return key
+
+
 def _valid_sanitized_trufflehog_finding(finding: dict[str, Any]) -> bool:
     """Validate the retained field allowlist without changing dispositions."""
     allowed = {"SanitizationSchema", "DetectorName", "DetectorType", "Verified", "RawSHA256", "SourceMetadata"}
@@ -557,8 +592,10 @@ def _trufflehog(root: Path, *, require_sanitized: bool = False) -> dict[str, Any
     needs_review = 0
     approved_test_placeholders = 0
     approved_nonsecret_identifiers = 0
+    historical_keys = [_historical_gitlab_nonsecret(row) for row in findings]
+    historical_counts = {key: historical_keys.count(key) for key in _HISTORICAL_GITLAB_NONSECRET}
     triage: list[dict[str, Any]] = []
-    for finding in findings:
+    for finding, historical_key in zip(findings, historical_keys):
         path = _trufflehog_source_path(finding)
         verified = finding.get("Verified") is True
         fixture_path = path.startswith("tests/") or path == ".env.example"
@@ -687,6 +724,9 @@ def _trufflehog(root: Path, *, require_sanitized: bool = False) -> dict[str, Any
             # Artifact10593284621 and authenticated Railway service metadata
             # identify this exact value as the NICO service ID, not a token.
             disposition = "approved_nonsecret_service_identifier"
+            approved_nonsecret_identifiers += 1
+        elif historical_key is not None and historical_counts[historical_key] == 1:
+            disposition = _HISTORICAL_GITLAB_NONSECRET[historical_key][1]
             approved_nonsecret_identifiers += 1
         elif _approved_review_pdf_service_occurrence(finding):
             # Retain the observation; approval covers only these exact occurrences.

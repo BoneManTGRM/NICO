@@ -52,19 +52,19 @@ def validate_rows(rows, sha, tree, run_id, attempt):
              "owned_fixture_tree": fixture.tree, "same_run_after_retry_and_restore": True,
              "ordinary_jobs": 1, "reservations": 1, "assessments": 1,
              "in_flight_resume_verified": True, "wrong_account_denied": True, "synthetic_provider": True,
-             "production_dispatch": False, "schema": "nico.owned-requester-native-proof.v3"}
+             "production_dispatch": False, "schema": "nico.owned-requester-native-proof.v4"}
     no_outputs = {"grants": 0, "retained_editions": 0, "renders": 0}
-    mismatch = dict(no_outputs, source_commit_mismatch_denied=True, run_mismatch_denied=True)
+    mismatch = {"wrong_revision": no_outputs, "wrong_run": no_outputs}
     expired = {"claim_attempts": 1, "dispatch_reservations": 1, "stale_publication_denied": True,
-               "recovery_redispatch_denied": True, "retained_editions": 0, "grants": 0}
+               "recovery_redispatch_denied": True, **no_outputs}
     keys = {"missing_evidence_control", "mismatched_evidence_control", "expired_lease_control"} | set(fixed) | {"schema", "assessment_run_id", "authenticated_worker_jobs",
                         "retained_editions_verified", "missing_evidence_denied", "revoked_access_tested",
                         "worker_evidence", "pdf_sha256"}
     for row, published in [(negative, False), (positive, True)]:
         expected = dict(fixed, authenticated_worker_jobs=int(published),
                         retained_editions_verified=2 if published else 0,
-                        missing_evidence_denied=not published, revoked_access_tested=True)
-        controls = {"missing_evidence_control": None if published else no_outputs,
+                        missing_evidence_denied=True, revoked_access_tested=True)
+        controls = {"missing_evidence_control": no_outputs,
                     "mismatched_evidence_control": mismatch if published else None,
                     "expired_lease_control": None if published else expired}
         require(all(k in row and canonical_bytes(row[k]) == canonical_bytes(v) for k, v in controls.items()),

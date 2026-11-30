@@ -1,6 +1,7 @@
 """Keep the resumed main release path compatible with exact-SHA proofs."""
 from __future__ import annotations
 
+from fnmatch import fnmatchcase
 import json
 from pathlib import Path
 import unittest
@@ -24,6 +25,19 @@ class VercelMainDeploymentContractTests(unittest.TestCase):
             False,
             f"{relative_path}: legacy GitHub disable must not block the release path",
         )
+
+    def test_native_qualification_excludes_only_its_own_preview(self) -> None:
+        qualification_branch = "qualification/owned-requester-evidence"
+        for relative_path in ("vercel.json", "apps/web/vercel.json"):
+            with self.subTest(config=relative_path):
+                config = json.loads((ROOT / relative_path).read_text(encoding="utf-8"))
+                rules = config["git"]["deploymentEnabled"]
+                self.assertIs(rules.get(qualification_branch), False)
+                self.assertFalse(any(enabled for pattern, enabled in rules.items()
+                                     if fnmatchcase(qualification_branch, pattern)))
+                other_branch = "qualification/unrelated-preview"
+                matching = [enabled for pattern, enabled in rules.items() if fnmatchcase(other_branch, pattern)]
+                self.assertTrue(any(matching) if matching else True)
 
     def test_repository_root_allows_main_deployment(self) -> None:
         self.assert_main_deployment_enabled("vercel.json")
