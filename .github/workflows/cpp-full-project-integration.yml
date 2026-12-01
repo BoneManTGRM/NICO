@@ -40,7 +40,7 @@ jobs:
           test "$(stat -c %s "$RUNNER_TEMP/cpp-integration-source/source.tar.gz")" -le 67108864
           cd "$RUNNER_TEMP/cpp-integration-source"
           sha256sum source.tar.gz > SHA256SUMS
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cpp-integration-source-${{ github.sha }}-${{ github.run_id }}
           path: ${{ runner.temp }}/cpp-integration-source/
@@ -162,7 +162,7 @@ jobs:
           --image "$(cat full-project-image-id.txt)"
       - name: Retain native success and failure evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cpp-project-integration-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -262,7 +262,7 @@ jobs:
           --image "$(cat full-project-image-id.txt)"
       - name: Retain native success and failure evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cpp-baseline-qualification-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -299,7 +299,7 @@ jobs:
         run: python -m scripts.cpp_llvm_toolchain_inventory
       - name: Retain authenticated inventory or actual failure
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cpp-llvm-inventory-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: llvm-toolchain-inventory/
