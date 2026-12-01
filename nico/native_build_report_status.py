@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from nico.assessment_cpp_full_project_report import SUPPORTED_PROFILES, enrich_scanner_stage
 from nico.full_assessment_complexity_evidence import CPP_SOURCE_SUFFIXES
 from nico.node_scanner_applicability_v1 import valid_input_inventory
-from nico.scanner_applicability_v1 import _repository_signals
+from nico.scanner_applicability_v1 import _repository_signals, cppcheck_receipt_matches_report
 
 
 def _mapping(value):
@@ -39,29 +39,8 @@ def _source_present(canonical, commit):
 
 
 def _bound_build(canonical, row):
-    identity = _mapping(canonical.get("identity"))
-    provenance = _mapping(row.get("worker_provenance"))
-    binding = _mapping(provenance.get("identity"))
-    build = row["cpp_build_evidence"]
-    expected_scan = _mapping(_mapping(canonical.get("cpp_worker_child")).get("identity")).get("scan_id")
-    expected_scan = expected_scan or identity.get("scan_id")
-    # Older canonical reports kept only run and revision. Require the full
-    # retained receipt identity and reject conflicts in any supplied scope.
-    for key, receipt_key in (("repository", "repository_id"), ("project_id", "project_id"), ("customer_id", "customer_id")):
-        value = binding.get(receipt_key)
-        if not value or any(key in source and source[key] != value for source in (identity, row)):
-            return False
-    return (
-        (row.get("scanner_name") or row.get("tool")) == "cppcheck"
-        and all(row.get(key) is True for key in ("current_run", "exact_commit_match",
-                                                 "execution_observed_for_this_report", "raw_artifact_retention_complete"))
-        and bool(identity.get("run_id")) and binding.get("run_id") == row.get("run_id") == identity["run_id"]
-        and bool(identity.get("commit_sha")) and binding.get("revision") == row.get("commit_sha") == identity["commit_sha"]
-        and bool(row.get("scan_id")) and row["scan_id"] == binding.get("scan_id")
-        and (not expected_scan or expected_scan == row["scan_id"])
-        and provenance.get("profile") == build["profile"] and _digest(row.get("raw_artifact_sha256"))
-        and provenance.get("receipt_sha256") == row["raw_artifact_sha256"]
-    )
+    return (cppcheck_receipt_matches_report(canonical, row)
+            and row["worker_provenance"].get("profile") == row["cpp_build_evidence"]["profile"])
 
 
 def _observed_build(row):
