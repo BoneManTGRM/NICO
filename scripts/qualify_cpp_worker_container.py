@@ -1,10 +1,12 @@
 """Trusted, bounded execution-boundary probe; never assesses repository code."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
 
@@ -62,22 +64,86 @@ def run(*args: str, timeout: int = 30) -> str:
     return result.stdout.strip()
 
 
-def main() -> None:
+CHECKS = {
+    "nonroot", "no_new_privileges", "no_effective_capabilities", "no_docker_socket",
+    "no_host_workspace", "no_forwarded_credentials", "readonly_root", "writable_workspace",
+    "network_denied", "cpu_ceiling", "memory_ceiling", "process_ceiling",
+}
+LIMITS = {"cpu": 0.5, "memory_bytes": 268435456, "pids": 32,
+          "workspace_bytes": 16777216, "container_timeout_seconds": 20}
+REMAINING = ["production job dispatch and durable recovery",
+             "production evidence ingestion and artifact trust",
+             "build/test/fuzz scope and aggregate resource qualification"]
+PASSED = "boundary_probe_passed_not_production_qualified"
+
+
+def checked_json(raw):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate probe evidence field")
+        return result
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def public_receipt(path, identity):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 128 * 1024:
+        raise ValueError("missing or oversized probe evidence")
+    raw = path.read_bytes()
+    data = checked_json(raw)
+    if (not isinstance(data, dict) or set(data) != {
+            "schema", "status", "repository_executed", "source_sha", "repository",
+            "run_id", "run_attempt", "probe_sha256", "limits", "remaining", "image_id",
+            "image_repo_digests", "exit_code", "result", "container_removed"}
+            or data["schema"] != "nico.cpp_worker_boundary_qualification.v1"
+            or data["source_sha"] != identity["commit"] or data["repository"] != identity["repository"]
+            or data["run_id"] != identity["run_id"] or data["run_attempt"] != identity["attempt"]
+            or data["probe_sha256"] != hashlib.sha256(PROBE.encode()).hexdigest()
+            or data["status"] != PASSED or data["repository_executed"] is not False
+            or data["container_removed"] is not True or type(data["exit_code"]) is not int
+            or data["exit_code"] != 0 or data["limits"] != LIMITS or data["remaining"] != REMAINING
+            or not re.fullmatch(r"sha256:[a-f0-9]{64}", data["image_id"])):
+        raise ValueError("invalid runtime probe identity, result or cleanup")
+    digests = data["image_repo_digests"]
+    if (not isinstance(digests, list) or not digests
+            or not all(re.fullmatch(r"(?:docker\.io/library/)?python@sha256:[a-f0-9]{64}", x)
+                       for x in digests)):
+        raise ValueError("invalid runtime image digest")
+    result = data["result"]
+    if (not isinstance(result, dict) or set(result) != {"checks", "observed_limits"}
+            or not isinstance(result["checks"], dict) or set(result["checks"]) != CHECKS
+            or not all(value is True for value in result["checks"].values())):
+        raise ValueError("incomplete runtime isolation checks")
+    observed = result["observed_limits"]
+    number = r"[1-9][0-9]{0,18}"
+    if (not isinstance(observed, dict) or set(observed) != {"cpu.max", "memory.max", "pids.max"}
+            or not re.fullmatch(number + " " + number, observed["cpu.max"])
+            or not re.fullmatch(number, observed["memory.max"])
+            or not re.fullmatch(number, observed["pids.max"])):
+        raise ValueError("incomplete runtime resource observations")
+    quota, period = map(int, observed["cpu.max"].split())
+    if (2 * quota > period or int(observed["memory.max"]) > LIMITS["memory_bytes"]
+            or int(observed["pids.max"]) > LIMITS["pids"]):
+        raise ValueError("runtime resource ceiling exceeded")
+    return {"schema": "nico.cpp_worker_boundary_receipt.v1", "identity": identity,
+            "status": PASSED, "checks_passed": len(CHECKS), "image_id": data["image_id"],
+            "probe_sha256": data["probe_sha256"], "evidence_sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def collect(output: Path) -> None:
     # Controller holds CI authentication; it is never passed into the container.
     image = 'python:3.13-slim'
     name = 'nico-boundary-' + str(os.getpid())
-    output = Path('cpp-worker-boundary-evidence.json')
     receipt = {
         'schema': 'nico.cpp_worker_boundary_qualification.v1',
         'status': 'UNPROVEN',
         'repository_executed': False,
         'source_sha': run('git', 'rev-parse', 'HEAD'),
         'probe_sha256': hashlib.sha256(PROBE.encode()).hexdigest(),
-        'limits': {'cpu': 0.5, 'memory_bytes': 268435456, 'pids': 32,
-                   'workspace_bytes': 16777216, 'container_timeout_seconds': 20},
-        'remaining': ['production job dispatch and durable recovery',
-                      'production evidence ingestion and artifact trust',
-                      'build/test/fuzz scope and aggregate resource qualification'],
+        'repository': os.environ.get('GITHUB_REPOSITORY'),
+        'run_id': os.environ.get('GITHUB_RUN_ID'),
+        'run_attempt': os.environ.get('GITHUB_RUN_ATTEMPT'),
+        'limits': LIMITS, 'remaining': REMAINING,
     }
     created = False
     try:
@@ -97,10 +163,10 @@ def main() -> None:
         if len(result.stdout) + len(result.stderr) > 65536:
             raise RuntimeError('Trusted probe exceeded output budget')
         receipt['exit_code'] = result.returncode
-        receipt['result'] = json.loads(result.stdout)
+        receipt['result'] = checked_json(result.stdout)
         if result.returncode or not all(receipt['result']['checks'].values()):
             raise RuntimeError('Runtime isolation check failed')
-        receipt['status'] = 'boundary_probe_passed_not_production_qualified'
+        receipt['status'] = PASSED
     except Exception as exc:
         receipt['status'] = 'FAIL'
         receipt['error_type'] = type(exc).__name__
@@ -116,8 +182,18 @@ def main() -> None:
             raise
         finally:
             output.write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n')
-            print(json.dumps(receipt, sort_keys=True), flush=True)
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--evidence", type=Path, default=Path("cpp-worker-boundary-evidence.json"))
+    parser.add_argument("--verify-receipt", type=Path)
+    args = parser.parse_args()
+    if args.verify_receipt is None:
+        collect(args.evidence)
+    else:
+        # The workflow exposes the stdlib-only receipt module without importing the application.
+        from ci_audit_receipt import workflow_identity
+
+        verified = public_receipt(args.evidence, workflow_identity(os.environ["GITHUB_SHA"]))
+        args.verify_receipt.write_text(json.dumps(verified, sort_keys=True) + "\n")

@@ -184,3 +184,75 @@ def test_real_auth_denial_still_allows_previously_authorized_auto_fallback():
     assert "authorization" not in requests[0].headers
     assert "authorization" in requests[1].headers
     assert client.credential_used is True and delays == []
+
+
+def release_responses():
+    commit = {"sha": acceptance.RELEASE_REVISION, "commit": {"tree": {"sha": acceptance.RELEASE_TREE}}}
+    tree = {"sha": acceptance.RELEASE_TREE, "truncated": False,
+            "tree": [{"path": "demo.py", "type": "blob", "sha": "c" * 40, "size": 4}]}
+    repo = {"id": int(acceptance.RELEASE_REPOSITORY_ID), "full_name": acceptance.RELEASE_REPOSITORY,
+            "private": False, "default_branch": "main"}
+    return [repo, [commit], tree]
+
+
+@pytest.mark.parametrize("stage", ["repository", "revision", "tree", "truncated"])
+def test_release_acquisition_rejects_changed_provider_identity(stage):
+    responses = release_responses()
+    if stage == "repository":
+        responses[0]["id"] += 1
+    elif stage == "revision":
+        responses[1][0]["sha"] = "d" * 40
+    elif stage == "tree":
+        responses[2]["sha"] = "d" * 40
+    else:
+        responses[2]["truncated"] = True
+    client, http, requests, _ = github_client([httpx.Response(200, json=value) for value in responses])
+    with http, pytest.raises(acceptance.LiveAcceptanceError, match="mismatch"):
+        client.collect(acceptance.RELEASE_REPOSITORY, revision=acceptance.RELEASE_REVISION, release_fixture=True)
+    assert len(requests) == {"repository": 1, "revision": 2, "tree": 3, "truncated": 3}[stage]
+
+
+def test_owned_two_pass_evidence_and_receipt(tmp_path, monkeypatch):
+    clients = []
+    def build(*args):
+        responses = [httpx.Response(200, json=part) for part in release_responses()]
+        client, http, requests, _ = github_client(responses)
+        clients.append(requests)
+        return acceptance.CollectorHandle(client, http, acceptance.RequestContractAudit("anonymous_public"), None,
+                                          acceptance._credential_reference("github"))
+    monkeypatch.setattr(acceptance, "build_collector", build)
+    ident = dict(workflow_sha="a" * 40, workflow_run_id="12", workflow_run_attempt="3")
+    raw = acceptance.run_acceptance(provider="github", repository=acceptance.RELEASE_REPOSITORY,
+                                    revision=acceptance.RELEASE_REVISION, access_mode="anonymous_public",
+                                    release_fixture=True, **ident)
+    assert len(clients) == 2 and all(len(requests) >= 3 for requests in clients)
+    assert all(requests[2].url.path.endswith("/git/trees/" + acceptance.RELEASE_TREE) for requests in clients)
+    evidence, receipt = tmp_path / "private.json", tmp_path / "receipt.json"
+    def write_receipt():
+        evidence.write_text(json.dumps(raw))
+        checked = acceptance.verify_artifact(evidence, access_mode="anonymous_public", expected_outcome="success", **ident)
+        acceptance.write_receipt(checked, receipt, provider="github", evidence=evidence,
+                                 workflow_tree="b" * 40, release_fixture=True)
+    write_receipt()
+    bounded = json.loads(receipt.read_text())
+    assert bounded["source_tree"] == acceptance.RELEASE_TREE
+    assert "runs" not in bounded and bounded["verified_passes"] == 2
+    receipt.unlink()
+    raw["runs"][1]["repository_id"] = "1"
+    with pytest.raises(acceptance.LiveAcceptanceError, match="fixture_mismatch"):
+        write_receipt()
+    assert not receipt.exists()
+
+
+def test_following_github_commit_page_preserves_pin_and_cursor():
+    next_url = (f"https://api.github.com/repositories/{acceptance.RELEASE_REPOSITORY_ID}/commits"
+                f"?sha={acceptance.RELEASE_REVISION}&per_page=1&page=2")
+    client, http, requests, _ = github_client([
+        httpx.Response(200, json=[{"sha": acceptance.RELEASE_REVISION}], headers={"Link": f'<{next_url}>; rel="next"'}),
+        httpx.Response(200, json=[]),
+    ])
+    with http:
+        commits = client._pages(f"https://api.github.com/repos/{acceptance.RELEASE_REPOSITORY}/commits",
+                                {"sha": acceptance.RELEASE_REVISION, "per_page": 1}, required=True)
+    assert commits == [{"sha": acceptance.RELEASE_REVISION}]
+    assert str(requests[1].url) == next_url

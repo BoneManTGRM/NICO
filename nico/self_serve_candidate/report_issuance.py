@@ -68,7 +68,17 @@ def _sealed_pair(record, payload, *, pilot=False):
     source_id = _validate_status_canonical_identity(
         {**record["identity"], "reports": package}, package["json"],
     )["report_id"]
-    localized = _assemble_target(package["json"], other)
+    if pilot:
+        from nico.comprehensive_same_run_locale_report_v1 import _assessment_truth_projection, _validate_localized_package
+        from .pilot_receipt import fixture_package, require_fixture_mode
+
+        # Both pilot editions describe the same unassessed fixture. The full
+        # assessment renderer can legitimately add score and review chapters.
+        require_fixture_mode(record, package["json"], pilot=True)
+        localized = fixture_package({**record["identity"], "report_language": other}, record["created_at"])
+        _validate_localized_package(_assessment_truth_projection(package["json"]), localized)
+    else:
+        localized = _assemble_target(package["json"], other)
     # The locale renderer returns a package built from canonical JSON. Carry
     # the validated source report ID when the outer envelope omits that field.
     localized.setdefault("report_id", source_id)
@@ -83,7 +93,7 @@ def _sealed_pair(record, payload, *, pilot=False):
             "client_delivery_allowed", "updated_at", "review_history",
         ) if key in record},
     })
-    ordinary.require_automated_delivery_authorization(context, payload)
+    ordinary.require_automated_delivery_authorization(context, payload, pilot=pilot)
     pair = []
     for language, edition, identity in (
         (source, record, expected), (other, context, review_artifact_identity(context)),
@@ -140,7 +150,7 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
             raise DownloadUnavailable()
         payload = form.model_dump()
         assert_expected_review_artifact_identity(record, form.expected_artifact_identity)
-        ordinary.require_automated_delivery_authorization(record, payload)
+        ordinary.require_automated_delivery_authorization(record, payload, pilot=pilot)
         if operation.startswith("read-"):
             locale = operation.removeprefix("read-")
             if locale not in _LANGUAGES:

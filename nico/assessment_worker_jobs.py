@@ -23,6 +23,7 @@ TERMINAL = frozenset({"completed", "failed", "cancelled", "budget_exhausted"})
 CPP_ARTIFACT_KEYS = frozenset({"project-compilation-database", "project-generated-context", "project-compiler-evidence", "project-static-environment", "project-static-evidence", "project-baseline-evidence", "project-static-clang-fallback", "project-runtime-evidence"})
 MAX_CPP_ARTIFACT_RAW_BYTES = 64 * 1024 * 1024
 MAX_CPP_ARTIFACT_GZIP_BYTES = 8 * 1024 * 1024
+MAX_JOB_WALL_SECONDS = 21600
 
 
 class JobConflict(RuntimeError):
@@ -69,7 +70,7 @@ class JobLimits:
         # API ceilings, not a grant of mission spending or execution resources.
         if any(type(value) is not int for value in asdict(self).values()):
             raise ValueError("worker_job_limits_invalid")
-        bounds = ((self.max_attempts, 1, 10), (self.wall_seconds, 1, 21600),
+        bounds = ((self.max_attempts, 1, 10), (self.wall_seconds, 1, MAX_JOB_WALL_SECONDS),
                   (self.lease_seconds, 1, min(300, self.wall_seconds)))
         if any(type(value) is not int or not lower <= value <= upper for value, lower, upper in bounds):
             raise ValueError("worker_job_limits_invalid")
@@ -259,16 +260,30 @@ class WorkerJobs:
             return payload, True
         return self._change(identity, operation)
 
-    def claim(self, identity: JobIdentity, worker_id: str, *, claim_nonce: str | None = None) -> dict | None:
+    def claim(self, identity: JobIdentity, worker_id: str, *, claim_nonce: str | None = None,
+              requester_authorized=None) -> dict | None:
+        from nico.self_serve_candidate.run_identity import is_requester_run_id
+        from nico.self_serve_candidate.native_worker_authority import NativeSessionUnavailable, require_requester_claim
         if not isinstance(worker_id, str) or not worker_id.strip() or len(worker_id) > 256:
             raise ValueError("worker_id_invalid")
 
         if claim_nonce is not None and not re.fullmatch(r"[0-9a-f]{64}", claim_nonce):
             raise ValueError("worker_nonce_invalid")
 
-        def operation(payload, now, _connection):
+        def operation(payload, now, connection):
             if payload["status"] in TERMINAL:
                 return None, False
+            if is_requester_run_id(identity.run_id) and now < payload["deadline_epoch"]:
+                try:
+                    require_requester_claim(identity, payload.get("contract"), connection, requester_authorized)
+                except NativeSessionUnavailable as exc:
+                    # Only an unclaimed, untouched job can advertise a safe wait for
+                    # reauthentication. A lost-ack claim may already own a lease.
+                    remaining = int(min(payload["limits"]["wall_seconds"], payload["deadline_epoch"] - self._now(connection)))
+                    if payload["status"] == "queued" and payload["attempts"] == 0 and remaining > 0:
+                        raise NativeSessionUnavailable(remaining) from None
+                    raise JobConflict("worker_requester_authority_required") from exc
+                now = self._now(connection)
             if now >= payload["deadline_epoch"]:
                 payload["status"] = "budget_exhausted"
                 return None, True

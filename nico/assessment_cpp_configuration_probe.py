@@ -110,7 +110,14 @@ def probe_project_configuration(source, targets, image, *, project_options,
         raise ValueError('worker_configuration_probe_environment_contract_invalid')
     if type(extended_compiler_budget) is not bool or (extended_compiler_budget and not project_compiler_evidence):
         raise ValueError('worker_configuration_probe_compiler_contract_invalid')
-    if (runtime_plan is not None and (baseline_execution is None or not isinstance(runtime_plan,dict)
+    ctest_sanitizers = isinstance(runtime_plan, dict) and runtime_plan.get('schema') == 'nico.cpp-ctest-sanitizer-plan.v1'
+    if ctest_sanitizers:
+        from nico.assessment_cpp_ctest_sanitizer_evidence import derive_ctest_sanitizer_plan
+        from nico.assessment_cpp_configure_first_contract import ctest_sanitizer_scope
+        if (baseline_execution is None or unit_test_data is not None
+                or runtime_plan != derive_ctest_sanitizer_plan(targets, ctest_sanitizer_scope())):
+            raise ValueError('worker_configuration_probe_runtime_contract_invalid')
+    elif (runtime_plan is not None and (baseline_execution is None or not isinstance(runtime_plan,dict)
             or runtime_plan.get('schema') not in ('nico.cpp-runtime-plan.v1','nico.cpp-runtime-plan.v2','nico.cpp-runtime-plan.v3','nico.cpp-runtime-plan.v4') or runtime_plan.get('total_seconds')!=6000)):
         raise ValueError('worker_configuration_probe_runtime_contract_invalid')
     from nico.assessment_worker_capacity_v1 import BASELINE_QUALIFICATION_PROFILE, resources_for
@@ -273,6 +280,10 @@ def probe_project_configuration(source, targets, image, *, project_options,
         result['boundary_verified'] = boundary_valid(result['boundary'], profile=profile)
         if not result['boundary_verified']:
             raise ValueError('worker_configuration_probe_boundary_invalid')
+        if ctest_sanitizers:
+            from nico.assessment_cpp_native_tests import SETUP_PROGRAM
+            invoke('runtime-ctest-replay-setup', ['docker', 'exec', '--user=0:0', name,
+                'python3', '-I', '-S', '-c', SETUP_PROGRAM])
         cmake = invoke('cmake-version', [*prefix, 'cmake', '--version'])
         if cmake.splitlines()[0] != ('cmake version '+CMAKE_VERSION).encode():
             raise ValueError('worker_configuration_probe_tool_mismatch')
@@ -497,7 +508,16 @@ def probe_project_configuration(source, targets, image, *, project_options,
                 checkpoint()  # Validation and proof retention belong to this phase.
                 if not proof['complete']:
                     raise ValueError('worker_configuration_probe_compiler_incomplete')
-            if runtime_plan is not None:
+            if ctest_sanitizers:
+                from nico.assessment_cpp_ctest_sanitizer_evidence import validate_ctest_sanitizer_evidence
+                from nico.assessment_cpp_ctest_sanitizers import execute_ctest_sanitizers
+                runtime = execute_ctest_sanitizers(observe, name, runtime_plan, project_options, names)
+                result['runtime_evidence'] = runtime
+                save()
+                result['runtime_summary'] = validate_ctest_sanitizer_evidence(
+                    runtime, runtime_plan, project_options, names, targets, baseline_contexts=contexts)
+                save()
+            elif runtime_plan is not None:
                 from nico.assessment_cpp_runtime_execution import execute_runtime_plan, validate_runtime_evidence
                 runtime=execute_runtime_plan(observe,name,runtime_plan,project_options)
                 result['runtime_evidence']=runtime

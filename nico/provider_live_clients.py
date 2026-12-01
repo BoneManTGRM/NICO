@@ -1031,15 +1031,15 @@ class AzureDevOpsClient(BaseProviderClient):
             f"{urlencode(params)}"
         )
 
+    def repository_metadata(self, repository_id: str) -> Mapping[str, Any]:
+        root = f"{self.project_url}/_apis/git/repositories/{quote(str(repository_id), safe='')}"
+        payload, _ = self._get(root, params={"api-version": "7.1"}, required=True)
+        return _mapping(payload)
+
     def collect(self, repository_id: str, *, revision: str = "") -> ProviderCollection:
         encoded_repo = quote(str(repository_id), safe="")
         git_root = f"{self.project_url}/_apis/git/repositories/{encoded_repo}"
-        repository_raw, _ = self._get(
-            git_root,
-            params={"api-version": "7.1"},
-            required=True,
-        )
-        repository = dict(_mapping(repository_raw))
+        repository = dict(self.repository_metadata(repository_id))
         commits = self._azure_pages(
             f"{git_root}/commits",
             {"$top": 100, "searchCriteria.itemVersion.version": revision} if revision else {"$top": 100},
