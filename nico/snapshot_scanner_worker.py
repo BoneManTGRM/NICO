@@ -111,19 +111,17 @@ def clone_repository_at_snapshot(
     return repo_path, actual_sha, []
 
 
+# The production requester producer and private issuance use the same population.
+# This is distinct from the generic assessment wrapper's legacy built-in tools.
+REQUESTER_PARENT_ANALYZERS = (
+    "pip-audit", "npm-audit", "osv-scanner", "bandit", "semgrep",
+    "eslint", "typescript", "gitleaks", "trufflehog",
+)
+
+
 def _requested_tool_names(payload: dict[str, Any]) -> list[str]:
     requested = [str(item or "").strip().lower() for item in payload.get("tools") or [] if str(item or "").strip()]
-    names = requested or [
-        "pip-audit",
-        "npm-audit",
-        "osv-scanner",
-        "bandit",
-        "semgrep",
-        "eslint",
-        "typescript",
-        "gitleaks",
-        "trufflehog",
-    ]
+    names = requested or REQUESTER_PARENT_ANALYZERS
     return list(dict.fromkeys(names))
 
 
@@ -609,6 +607,12 @@ def start_snapshot_scan(payload: dict[str, Any], *, worker_contract: dict | None
         raise ValueError('mutually_exclusive_worker_profiles')
     if not payload.get("authorized"):
         return {"status": "blocked", "error": "Explicit authorization is required before snapshot-bound scanner execution."}
+    if requester_reservation is not None:
+        if worker_contract is not None or cpp_contract is not None:
+            raise ValueError("requester_ordinary_scan_profile_mismatch")
+        # Freeze the full suite at the durable enqueue boundary, including on
+        # entry paths that captured the unwrapped scanner before bootstrap.
+        payload = {**payload, "tools": list(REQUESTER_PARENT_ANALYZERS)}
     repository = str(payload.get("repository") or "")
     commit_sha = str(payload.get("snapshot_commit_sha") or "").lower()
     snapshot_id = str(payload.get("snapshot_id") or "")
@@ -702,8 +706,6 @@ def start_snapshot_scan(payload: dict[str, Any], *, worker_contract: dict | None
         "human_review_required": True,
     }
     if requester_reservation is not None:
-        if worker_contract is not None or cpp_contract is not None:
-            raise ValueError("requester_ordinary_scan_profile_mismatch")
         from nico.self_serve_candidate.scanner_dispatch import reserve, start_pending
 
         if payload.get("provider_access_mode") != "anonymous_public" or payload.get("provider_credential_used") is not False:

@@ -122,3 +122,22 @@ def test_internal_cpp_child_contract_passes_through_installed_entry_point(monkey
     assert captured['payload']['tools'] == list(policy.REQUIRED_EXACT_SNAPSHOT_TOOLS)
     assert 'cppcheck' not in captured['payload']['tools']
     assert result['tool_policy']['required_tools'] == list(policy.REQUIRED_EXACT_SNAPSHOT_TOOLS)
+
+
+def test_requester_wrapper_preserves_exact_suite_for_reservation(monkeypatch):
+    captured = {}
+
+    def start(payload, *, requester_reservation):
+        captured.update(payload=payload, reservation=requester_reservation)
+        return {"status": "queued", "tools_requested": payload["tools"]}
+
+    monkeypatch.setattr(policy, "_ORIGINAL_START_SNAPSHOT_SCAN", start)
+    original = {"authorized": True, "tools": ["bandit", "nico-static"]}
+    result = policy.start_snapshot_scan_with_required_tools(original, requester_reservation="original")
+
+    expected = list(snapshot_worker.REQUESTER_PARENT_ANALYZERS)
+    assert len(expected) == 9
+    assert captured["reservation"] == "original"
+    assert captured["payload"]["tools"] == expected
+    assert result["tools_requested"] == result["tool_policy"]["required_tools"] == expected
+    assert original["tools"] == ["bandit", "nico-static"]

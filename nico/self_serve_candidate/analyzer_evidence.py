@@ -82,9 +82,9 @@ def _bound_rows(record, canonical):
         return None
     stage_rows = _rows(dep, "scanner_execution_records")
     observations = _rows(scan, "scanner_results")
-    from nico.snapshot_scanner_worker import _requested_tool_names
+    from nico.snapshot_scanner_worker import REQUESTER_PARENT_ANALYZERS
 
-    expected = _requested_tool_names({})
+    expected = REQUESTER_PARENT_ANALYZERS
     if sorted(scan.get("tools_requested", [])) != sorted(expected) or set(observations) != set(expected):
         return None
     requested = set(observations) | set(stage_rows)

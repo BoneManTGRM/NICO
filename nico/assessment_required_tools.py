@@ -54,11 +54,14 @@ def start_snapshot_scan_with_required_tools(payload: dict[str, Any], *, worker_c
         raise ValueError('worker_profiles_are_mutually_exclusive')
     request = deepcopy(payload)
     original = request.get("tools") if isinstance(request.get("tools"), list) else []
-    missing = [tool for tool in REQUIRED_EXACT_SNAPSHOT_TOOLS if tool not in original]
-    # Preserve an already-complete caller request exactly. This avoids rewriting a
-    # current client payload merely because it contains a harmless duplicate while
-    # still repairing every stale or incomplete tool list deterministically.
-    request["tools"] = list(original) if not missing else complete_assessment_tools(original)
+    required = REQUIRED_EXACT_SNAPSHOT_TOOLS
+    if requester_reservation is not None:
+        required = snapshot_worker.REQUESTER_PARENT_ANALYZERS
+        request["tools"] = list(required)
+    else:
+        # Preserve an already-complete legacy client request, including its order.
+        missing = [tool for tool in required if tool not in original]
+        request["tools"] = list(original) if not missing else complete_assessment_tools(original)
     if worker_contract is not None:
         # An explicit internal dispatch profile is not a replacement for this
         # assessment's required scanner set. Missing tools must remain visible.
@@ -73,11 +76,11 @@ def start_snapshot_scan_with_required_tools(payload: dict[str, Any], *, worker_c
         result = deepcopy(result)
         result["tool_policy"] = {
             "version": TOOL_POLICY_VERSION,
-            "required_tools": list(REQUIRED_EXACT_SNAPSHOT_TOOLS),
+            "required_tools": list(required),
             "required_dependency_tools": list(REQUIRED_DEPENDENCY_TOOLS),
             "required_dependency_tool": REQUIRED_DEPENDENCY_TOOL,
             "requested_tools": list(request["tools"]),
-            "stale_client_tools_repaired": bool(missing),
+            "stale_client_tools_repaired": request["tools"] != original,
             "dependency_corroboration_rule": "OSV source-resolution records are compared with pip-audit and npm audit resolved dependency evidence before being treated as confirmed installed vulnerabilities.",
             "execution_order_rule": "Current-tree and dependency evidence runs before full-history secret scanning so one expensive history operation cannot starve all later evidence categories.",
             "rule": "Exact-snapshot assessment scoring must request its current-tree, semantic-static, git-history, and corroborating dependency evidence tools even when a stale client sends an older explicit list.",
