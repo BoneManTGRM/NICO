@@ -25,6 +25,12 @@ class VercelMainDeploymentContractTests(unittest.TestCase):
             f"{relative_path}: legacy GitHub disable must not block the release path",
         )
 
+    def test_ordinary_release_branch_suppresses_preview(self) -> None:
+        for name in ("vercel.json", "apps/web/vercel.json"):
+            with self.subTest(name=name):
+                config = json.loads((ROOT / name).read_text(encoding="utf-8"))
+                self.assertIs(config["git"]["deploymentEnabled"].get("fix/ordinary-direct-return-privacy"), False)
+
     def test_repository_root_allows_main_deployment(self) -> None:
         self.assert_main_deployment_enabled("vercel.json")
 

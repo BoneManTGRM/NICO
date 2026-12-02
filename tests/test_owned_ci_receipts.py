@@ -143,12 +143,17 @@ def test_workflow_consumes_positive_scope_before_external_corpus_and_public_uplo
                 assert step["if"] == "always() && env.NICO_OWNED_QUALIFICATION == 'false'"
 
 
-@pytest.mark.parametrize("branch", ["release/ordinary-self-serve", "qualification/owned-requester-evidence", "unrelated"])
-def test_repo_branch_and_pr_routes(branch):
+@pytest.mark.parametrize("branch,expected", [
+    ("release/ordinary-self-serve", True),
+    ("qualification/owned-requester-evidence", True),
+    ("fix/ordinary-direct-return-privacy", True),
+    ("fix/ordinary-direct-return-privacy-copy", False),
+    ("unrelated", False),
+])
+def test_repo_branch_and_pr_routes(branch, expected):
     from scripts.requester_ci_scope import REPOSITORY, owned_ci_route
     head = "a" * 40
     branch_ref = "refs/heads/" + branch
-    expected = branch != "unrelated"
     push = {"ref": branch_ref, "after": head}
     assert owned_ci_route("push", push, REPOSITORY, branch_ref, head) is expected
     with pytest.raises(ValueError):
