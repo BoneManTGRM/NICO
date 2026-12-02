@@ -436,6 +436,7 @@ class ComprehensiveRunService:
         payload: Mapping[str, Any],
         now_epoch: float | None = None,
         lease_seconds: float = 300.0,
+        retry_verified_requester: bool = False,
     ) -> dict[str, Any]:
         return self._store.reserve_public_intake(
             run_id=run_id,
@@ -443,6 +444,7 @@ class ComprehensiveRunService:
             payload=payload,
             now_epoch=now_epoch,
             lease_seconds=lease_seconds,
+            retry_verified_requester=retry_verified_requester,
             updated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         )
 

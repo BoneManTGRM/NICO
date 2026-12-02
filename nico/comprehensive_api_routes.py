@@ -1102,7 +1102,8 @@ def _reserve_prepared_public_intake(
     from nico.self_serve_candidate.ordinary_intake import VerifiedOrdinaryRequest
 
     verified = getattr(request, "scope", {}).get("nico.verified_ordinary_request")
-    if isinstance(verified, VerifiedOrdinaryRequest):
+    requester_verified = isinstance(verified, VerifiedOrdinaryRequest)
+    if requester_verified:
         payload = verified.reservation_payload(payload)
     controller = _controller(request)
     service = getattr(controller, "_service", None)
@@ -1121,12 +1122,33 @@ def _reserve_prepared_public_intake(
         service=service,
         run_id=str(payload.get("run_id") or ""),
     )
-    return service.reserve_public_intake(
+    reservation = service.reserve_public_intake(
         run_id=str(payload.get("run_id") or ""),
         request_sha256=request_hash,
         payload=payload,
         lease_seconds=_PUBLIC_INTAKE_LEASE_SECONDS,
+        retry_verified_requester=requester_verified,
     )
+    if not requester_verified or not reservation["lease_owner"] or reservation["attempt_count"] <= 1:
+        return reservation
+
+    # A lost transaction acknowledgement can leave the canonical run committed
+    # while its reservation still needs recovery. Both intake implementations
+    # must reuse that exact run before acquiring source or starting it again.
+    if _matching_public_intake_response(
+        request, payload=payload, expected_commit_sha_value=verified.source_commit,
+    ) is None:
+        return reservation
+    service.complete_public_intake(
+        run_id=reservation["run_id"], lease_id=reservation["lease_id"],
+        commit_sha=verified.source_commit,
+    )
+    current = service.load_public_intake(reservation["run_id"])
+    if (not current or current["status"] != "accepted"
+            or current["accepted_commit_sha"] != verified.source_commit
+            or current["request_sha256"] != request_hash):
+        raise ComprehensiveRunConflict("public_intake_reservation_completion_conflict")
+    return current
 
 
 def _accepted_public_intake_response(
