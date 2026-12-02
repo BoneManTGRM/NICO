@@ -557,6 +557,36 @@ class RequesterHandoffTest(unittest.TestCase):
         self.assertEqual(self.starts, [run_id])
         self.assertEqual(self.service.load_public_intake(run_id)["status"], "accepted")
 
+    def test_verified_retry_after_lost_create_receipt_uses_the_committed_run(self):
+        handoff, _ = self.sign_in(self.owner)
+        controller = self.app.state.comprehensive_api_controller
+        create = controller.start
+
+        def lose_create_receipt(payload):
+            create(payload)
+            raise ConnectionError("fixture lost the committed create receipt")
+
+        with patch.object(controller, "start", lose_create_receipt):
+            first = self.accept(self.owner, handoff)
+        self.assertEqual(first.status_code, 503)
+        run_id, = self.starts
+        failed = self.service.load_public_intake(run_id)
+        self.assertEqual(failed["status"], "failed")
+        self.assertTrue(failed["failure_retryable"])
+        self.assertNotIn("human_evidence", failed["payload"])
+        self.assertEqual(self.jobs, [])
+
+        retry = self.accept(self.owner, handoff)
+        self.assertEqual(retry.status_code, 200, retry.text)
+        self.assertEqual(retry.json(), {"run_id": run_id})
+        self.assertTrue(self.job_started.wait(5))
+        self.assertEqual(self.jobs, [run_id])
+        self.assertEqual(self.starts, [run_id])
+        complete = self.service.load_public_intake(run_id)
+        self.assertEqual((complete["status"], complete["attempt_count"]), ("accepted", 2))
+        self.assertEqual(complete["request_sha256"], failed["request_sha256"])
+        self.assertEqual(complete["payload"], failed["payload"])
+
     def test_lost_dispatch_acknowledgment_retries_existing_job_and_run(self):
         handoff, _ = self.sign_in(self.owner)
         dispatch = ordinary.dispatch_browser_continuation
