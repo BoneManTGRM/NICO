@@ -86,15 +86,26 @@ def eligible_requester_package(identity, report_id, *, scanner):
     return rebuild_client_artifacts({"json": document, "report_id": report_id})
 
 
-def owned_source_stages(commit, *, tree="b" * 40, paths=("owned.py",)):
+def owned_source_stages(identity, *, tree="b" * 40, paths=("owned.py",)):
     from nico.snapshot_execution_inputs import execution_input_manifest
 
-    snapshot = {"status": "attached", "exact_commit_verified": True, "commit_sha": commit, "tree_sha": tree}
+    commit = identity["commit_sha"]
+    receipt = {"provider": "github", "instance": "github.com", "visibility": "public",
+               "run_id": identity["run_id"], "repository": identity["repository"], "commit_sha": commit,
+               "tree_sha": tree, "repository_id": int(identity["project_id"].removeprefix("github-repository-"))}
+    scope = {key: identity[key] for key in ("run_id", "repository", "customer_id", "project_id")}
+    snapshot = {**scope, "status": "attached", "exact_commit_verified": True, "commit_sha": commit, "tree_sha": tree,
+                "provider": "github", "provider_instance": "github.com", "requester_source": dict(receipt),
+                "access_mode": "anonymous_public", "credential_used": False, "snapshot_id": "fixture-snapshot"}
     profile = {"tree_sha": tree, "tree_collection_succeeded": True, "tree_paths": list(paths)}
     return {
         "immutable_repository_snapshot": {"snapshot": snapshot},
-        "repository_and_delivery_evidence": {
-            "repository_evidence": {"execution_input_manifest": execution_input_manifest(profile, snapshot)}},
+        "repository_and_delivery_evidence": {"repository_evidence": {
+            **scope, "status": "attached", "repository_provider": "github", "repository_provider_instance": "github.com",
+            "provider_access_mode": "anonymous_public", "provider_credential_used": False,
+            "snapshot_id": snapshot["snapshot_id"], "snapshot_commit_sha": commit, "snapshot_tree_sha": tree,
+            "requester_source": dict(receipt), "execution_input_manifest": execution_input_manifest(profile, snapshot),
+        }},
     }
 
 
@@ -104,7 +115,7 @@ def eligible_requester_record(identity, report_id, *, scanner):
         "assessment_depth", "report_language",
     )})
     package = eligible_requester_package(record["identity"], report_id, scanner=scanner)
-    source = owned_source_stages(identity["commit_sha"])
+    source = owned_source_stages(identity)
     for stage in COMPREHENSIVE_STAGES:
         result = {"status": "complete", **source.get(stage, {})}
         if stage == "dependency_security_static_analysis":
@@ -320,10 +331,46 @@ def test_ordinary_scope_requires_retained_non_native_inventory(tmp_path, monkeyp
     stages = record["stage_results"]
     for paths in (("only.c",), ("only.cpp",), ("a.c", "b.hpp"), ("CMakeLists.txt",)):
         changed = deepcopy(record)
-        changed["stage_results"].update(owned_source_stages(record["identity"]["commit_sha"], paths=paths))
+        changed["stage_results"].update(owned_source_stages(record["identity"], paths=paths))
         assert not analyzers_allow_issuance(changed, canonical)
     scope = stages["repository_and_delivery_evidence"]["repository_evidence"]
     scope["execution_input_manifest"]["inventory_paths"] = []
     assert not analyzers_allow_issuance(record, canonical)
     del scope["execution_input_manifest"]
     assert not analyzers_allow_issuance(record, canonical)
+
+
+def test_requester_report_requires_two_observed_public_repository_ids(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from nico.comprehensive_review_decision_v1 import report_package_from_record
+    from nico.self_serve_candidate.analyzer_evidence import analyzers_allow_issuance
+
+    _, _, record, *rest = issuer_fixture(tmp_path, monkeypatch, automatic=True)
+    canonical = report_package_from_record(record)["json"]
+    for field, value in (("repository_id", 999), ("visibility", "private"), ("commit_sha", "wrong")):
+        changed = deepcopy(record)
+        receipt = changed["stage_results"]["repository_and_delivery_evidence"]["repository_evidence"]["requester_source"]
+        receipt[field] = value
+        assert not analyzers_allow_issuance(changed, canonical)
+    del record["stage_results"]["immutable_repository_snapshot"]["snapshot"]["requester_source"]
+    assert not analyzers_allow_issuance(record, canonical)
+
+
+def test_requester_source_checks_numeric_public_identity_before_git_or_commit(monkeypatch):
+    from nico import repository_snapshot
+    from nico.self_serve_candidate import github_source_identity
+
+    requested = []
+    def get(url, **kwargs):
+        requested.append(str(url))
+        assert kwargs["follow_redirects"] is False and kwargs["trust_env"] is False
+        assert "Authorization" not in kwargs["headers"]
+        return github_source_identity.httpx.Response(200, json={"id": 91, "full_name": "owned/repo", "visibility": "public", "private": False})
+
+    monkeypatch.setattr(github_source_identity.httpx, "get", get)
+    snapshot = repository_snapshot.resolve_repository_commit({
+        "requester_github_repository_id": 78, "repository": "owned/repo",
+        "run_id": "owned", "project_id": "github-repository-78", "commit_sha": "a" * 40,
+    })
+    assert snapshot["resolution_failure_code"] == "requester_github_repository_identity_unverified"
+    assert requested == ["https://api.github.com/repositories/78"]

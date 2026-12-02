@@ -380,7 +380,13 @@ def resolve_repository_commit(
             "unavailable_data_notes": ["A normalized owner/repository target is required for immutable commit resolution."],
         }
 
-    github = _client_for_access_binding(context, client)
+    requester_source = "requester_github_repository_id" in context
+    if requester_source:
+        from nico.self_serve_candidate.github_source_identity import PublicRequesterGitHub, source_receipt
+
+        github = PublicRequesterGitHub(repository, context["requester_github_repository_id"])
+    else:
+        github = _client_for_access_binding(context, client)
     (
         provider_access_observed,
         access_mode,
@@ -389,6 +395,9 @@ def resolve_repository_commit(
     repo_meta, repo_error = github.get_repo(repository)
     metadata_available = bool(isinstance(repo_meta, dict) and repo_meta and not repo_error)
     repo_meta = repo_meta if isinstance(repo_meta, dict) else {}
+    if requester_source and (not metadata_available or not github.verifies(repo_meta)):
+        return {"status": "unavailable", "repository": repository,
+                "resolution_failure_code": "requester_github_repository_identity_unverified"}
     confirmed_private = metadata_available and not _public_repository(repo_meta)
     default_branch = str(repo_meta.get("default_branch") or "main") if metadata_available else ""
     requested_ref = expected_sha or default_branch
@@ -408,7 +417,7 @@ def resolve_repository_commit(
         if commit and not commit_error and _SHA_RE.fullmatch(api_sha) and not api_mismatch:
             commit_capture_method = "github_api_commit"
 
-    fallback_allowed = bool(expected_sha and not api_mismatch and not confirmed_private)
+    fallback_allowed = bool(expected_sha and not api_mismatch and not confirmed_private and not requester_source)
     if not commit_capture_method and fallback_allowed:
         fallback_attempted = True
         fallback, fallback_error = _public_git_exact_commit(repository, expected_sha)
@@ -463,7 +472,11 @@ def resolve_repository_commit(
     visibility = str(repo_meta.get("visibility") or "").strip().lower()
     if not visibility:
         visibility = "public_verified_by_anonymous_git" if commit_capture_method == "public_git_exact_sha" else "unknown"
+    source_binding = {}
+    if requester_source:
+        source_binding["requester_source"] = source_receipt(context, commit_sha, str(tree.get("sha") or "").lower())
     return {
+        **source_binding,
         "status": "attached",
         "repository": repository,
         "provider": "github",
@@ -534,10 +547,16 @@ def capture_repository_snapshot(
     existing_snapshot = existing.get("evidence") if isinstance(existing, dict) and isinstance(existing.get("evidence"), dict) else None
     if existing_snapshot and existing_snapshot.get("status") == "attached":
         reused = dict(existing_snapshot)
+        if "requester_github_repository_id" in context:
+            from nico.self_serve_candidate.github_source_identity import source_receipt
+
+            expected = source_receipt(context, expected_sha, reused.get("tree_sha"))
+            if reused.get("requester_source") != expected:
+                return {"status": "unavailable", "snapshot_failure_code": "requester_cached_repository_identity_unverified"}
         reused["idempotent_reuse"] = True
         return reused
 
-    resolution = _preverified_resolution(context, repository, expected_sha)
+    resolution = None if "requester_github_repository_id" in context else _preverified_resolution(context, repository, expected_sha)
     if resolution is None:
         resolution = resolve_repository_commit(context, client=client)
     provider_access_observed = resolution.get("provider_access_observed") is True

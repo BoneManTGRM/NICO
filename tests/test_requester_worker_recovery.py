@@ -319,7 +319,7 @@ def test_requester_reads_progress_and_only_active_exact_bilingual_editions(worke
             conn.commit()
 
         stages = {
-            **owned_source_stages(record["identity"]["commit_sha"]),
+            **owned_source_stages(record["identity"]),
             "dependency_security_static_analysis": {"scan_id": scan_id, "scanner_execution_records": [scanner]},
             "final_comprehensive_report_generation": {
                 "report_package": eligible_requester_package(record["identity"], "synthetic-recovery-pair", scanner=scanner),

@@ -718,7 +718,7 @@ class ComprehensiveRunService:
             ):
                 if field in record:
                     context[field] = deepcopy(record[field])
-            if stage_id == _SCANNER_SOURCE_STAGE_ID:
+            if stage_id in ("immutable_repository_snapshot", "repository_and_delivery_evidence", _SCANNER_SOURCE_STAGE_ID):
                 from nico.self_serve_candidate.run_identity import is_requester_run_id
 
                 if is_requester_run_id(identity["run_id"]):
@@ -729,7 +729,12 @@ class ComprehensiveRunService:
                                 or bound["requester_binding"]["source_commit"] != identity["commit_sha"]
                                 or any(bound[key] != identity[key] for key in ("run_id", "customer_id", "project_id", "repository"))):
                             raise ComprehensiveRunConflict("requester_scan_reservation_mismatch")
-                        context["requester_scan_reservation"] = reservation["request_sha256"]
+                        repo_id = bound["requester_binding"]["repository_id"]
+                        if type(repo_id) is not int or not 0 < repo_id < 2**63 or identity["project_id"] != f"github-repository-{repo_id}":
+                            raise ComprehensiveRunConflict("requester_github_repository_mismatch")
+                        context["requester_github_repository_id"] = repo_id
+                        if stage_id == _SCANNER_SOURCE_STAGE_ID:
+                            context["requester_scan_reservation"] = reservation["request_sha256"]
             if stage_id == FINAL_REPORT_STAGE_ID:
                 return self._final_report_publication.advance(record, executor, context)
             if stage_id in BACKGROUND_STAGE_IDS:

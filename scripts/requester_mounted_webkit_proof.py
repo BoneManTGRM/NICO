@@ -193,7 +193,7 @@ def _backend(directory, port):
 
             inventory.DEFAULT_RAW_ROOT = directory / "synthetic-scanner-capture"
             scanner = retain_transport_observation(inventory.DEFAULT_RAW_ROOT, identity, fixture_scans)
-            source = owned_source_stages(identity["commit_sha"])
+            source = owned_source_stages(identity)
             for stage in COMPREHENSIVE_STAGES[len(record["completed_stages"]):]:
                 result = {"status": "complete", "summary": stage, **source.get(stage, {})}
                 if stage == "dependency_security_static_analysis":

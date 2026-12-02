@@ -846,10 +846,20 @@ def collect_snapshot_repository_evidence(
     snapshot_id = str(snapshot.get("snapshot_id") or "")
     evidence_id = _id("snapshot_repo", run_id, repository, snapshot_id)
     complexity_id = _id("snapshot_complexity", run_id, repository, snapshot_id)
+    source_binding = {}
+    if "requester_github_repository_id" in context:
+        from nico.self_serve_candidate.github_source_identity import PublicRequesterGitHub, source_receipt
+
+        receipt = source_receipt(context, snapshot.get("commit_sha"), snapshot.get("tree_sha"))
+        if snapshot.get("requester_source") != receipt:
+            raise ValueError("requester_snapshot_source_identity_unverified")
+        source_binding["requester_source"] = receipt
     existing = active_store.get("evidence_items", evidence_id)
     existing_complexity = active_store.get("evidence_items", complexity_id)
     if isinstance(existing, dict) and isinstance(existing.get("evidence"), dict) and isinstance(existing_complexity, dict) and isinstance(existing_complexity.get("evidence"), dict):
         bundle, complexity = dict(existing["evidence"]), dict(existing_complexity["evidence"])
+        if source_binding and any(value.get("requester_source") != receipt for value in (bundle, complexity)):
+            raise ValueError("requester_cached_source_evidence_identity_unverified")
         bundle["idempotent_reuse"] = complexity["idempotent_reuse"] = True
         return bundle, complexity
 
@@ -863,7 +873,13 @@ def collect_snapshot_repository_evidence(
         }
         return unavailable, {**unavailable, "evidence_id": complexity_id, "source": "github_api_snapshot_bound_complexity"}
 
-    github = _client_for_context(context, client)
+    if source_binding:
+        github = PublicRequesterGitHub(repository, context["requester_github_repository_id"])
+        observed, error = github.get_repo(repository)
+        if error or not github.verifies(observed):
+            raise ValueError("requester_github_repository_identity_unverified")
+    else:
+        github = _client_for_context(context, client)
     (
         provider_access_observed,
         access_mode,
@@ -1165,7 +1181,13 @@ def collect_snapshot_repository_evidence(
         ),
     ]
 
+    if source_binding:
+        observed, error = github.get_repo(repository)
+        if (error or not github.verifies(observed) or profile.get("tree_collection_succeeded") is not True
+                or profile.get("tree_sha") != receipt["tree_sha"]):
+            raise ValueError("requester_github_source_collection_unverified")
     bundle = {
+        **source_binding,
         "status": "attached", "evidence_id": evidence_id, "run_id": run_id, "repository": repository,
         "customer_id": context.get("customer_id") or "default_customer", "project_id": context.get("project_id") or "default_project",
         "source": "github_api_snapshot_bound_read_only", "authorization_scope": context.get("authorization_scope") or "repository assessment only",
@@ -1237,7 +1259,7 @@ def collect_snapshot_repository_evidence(
     coverage = profile_coverage(profile, measured)
     bundle["file_evidence"]["profile_coverage"] = coverage
     complexity = {
-        **measured, "profile_coverage": coverage, "evidence_id": complexity_id, "run_id": run_id, "repository": repository,
+        **source_binding, **measured, "profile_coverage": coverage, "evidence_id": complexity_id, "run_id": run_id, "repository": repository,
         "customer_id": bundle["customer_id"], "project_id": bundle["project_id"], "source": "github_api_snapshot_bound_complexity",
         "authorization_scope": bundle["authorization_scope"], "snapshot_id": snapshot_id, "snapshot_commit_sha": snapshot_sha,
         "snapshot_tree_sha": snapshot.get("tree_sha") or "", "profiled_file_count": len(files), "profile_unavailable_count": len(profile["unavailable"]),
