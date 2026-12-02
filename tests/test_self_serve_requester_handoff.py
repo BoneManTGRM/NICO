@@ -664,6 +664,19 @@ class RequesterHandoffTest(unittest.TestCase):
         self.assertEqual(self.service.load_public_intake(run_id)["accepted_commit_sha"], COMMIT)
         self.assertEqual(self.starts, [run_id])
 
+    def test_accepted_prefill_hides_saved_fields_without_current_repository_access(self):
+        handoff, _ = self.sign_in(self.owner)
+        run_id = self.accept(self.owner, handoff).json()["run_id"]
+        self.github.revoked.add(OWNER)
+        self.assertEqual(self.owner.get(PREFIX + "/prefill").status_code, 204)
+        # The second worker only holds the original session's durable locator.
+        other = FastAPI()
+        self.install(other)
+        resumed = self.browser(other)
+        resumed.cookies.update(self.owner.cookies)
+        self.assertEqual(resumed.get(PREFIX + "/prefill").json(),
+                         {"run_id": run_id, "locale": FORM["locale"], "recovered": True})
+
     def test_pinned_repository_commit_and_installation_must_still_match(self):
         for name, changed in (
             ("repo_id", 79), ("installation", 35), ("visibility", "PRIVATE"), ("commit_objects", {}),

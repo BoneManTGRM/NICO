@@ -205,11 +205,23 @@ class OrdinaryRequesterHandoff:
         if shared is None:
             return None
         actor, record = shared
-        if "intake" not in record:
-            return {"run_id": record["run_id"], "locale": record["locale"], "recovered": True}
         credential = self._credential(key)
-        if (not record["accepted"] and credential is not None
-                and not self._fresh_target(key, actor, record, credential.session)):
+        if record.get("accepted") is True:
+            receipt = {"run_id": record["run_id"], "locale": record["locale"], "recovered": True}
+            # Another worker can resume using the opaque locator. It has no
+            # GitHub bearer with which to authorize disclosure of the saved form.
+            if credential is None:
+                return receipt
+            if "intake" not in record:
+                if self.reports is None:
+                    return None
+                try:
+                    session = self._run_session(key, record["run_id"])
+                    self.reports.authorized_run(record["run_id"], session)
+                    return receipt if self._run_session(key, record["run_id"]) == session else None
+                except (PermissionError, DownloadUnavailable):
+                    return None
+        if credential is not None and not self._fresh_target(key, actor, record, credential.session):
             return None
         intake = PendingIntake(**record["intake"]).with_current_terms(terms_revision())
         payload = asdict(intake)
