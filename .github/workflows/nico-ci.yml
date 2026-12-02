@@ -4,16 +4,30 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      owned_requester_proof:
+        description: "Run only the separately commissioned owned requester proof"
+        default: false
+        type: boolean
+      proof_sha:
+        description: "Reviewed full Git SHA"
+        required: false
+        type: string
+      proof_tree:
+        description: "Reviewed full Git tree SHA"
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-stable-v11
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.owned_requester_proof && 'owned-requester-proof' || 'stable-v11' }}
   cancel-in-progress: true
 
 jobs:
   qt_applicability:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.owned_requester_proof) }}
     name: qt-applicability
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -606,7 +620,7 @@ jobs:
   test:
     name: test
     needs: [qt_applicability, quality, test_shards]
-    if: ${{ always() }}
+    if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.owned_requester_proof) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -620,3 +634,67 @@ jobs:
         test "$QUALITY_RESULT" = "success"
         test "$SHARDS_RESULT" = "success"
         echo "NICO quality checks and every isolated test file passed."
+
+  owned_requester_evidence:
+    name: owned-requester-evidence
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.owned_requester_proof && github.repository == 'BoneManTGRM/NICO' && github.ref == 'refs/heads/fix/ordinary-direct-return-privacy' && github.run_attempt == '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 48
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: nico
+          POSTGRES_PASSWORD: nico
+          POSTGRES_DB: nico
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd="pg_isready -U nico -d nico"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+    env:
+      NICO_TEST_DATABASE_URL: postgresql://nico:nico@127.0.0.1:5432/nico
+      DATABASE_URL: postgresql://nico:nico@127.0.0.1:5432/nico
+      NICO_COMMISSIONED_OWNED_REQUESTER_PROOF: '1'
+      NICO_SCANNER_INSTALL_STRICT: 'true'
+      SEMGREP_SEND_METRICS: 'off'
+      SEMGREP_ENABLE_VERSION_CHECK: '0'
+      PROOF_SHA: ${{ inputs.proof_sha }}
+      PROOF_TREE: ${{ inputs.proof_tree }}
+    steps:
+      - name: Check out the exact reviewed NICO revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind the job to immutable scope before tool provisioning
+        run: python -m scripts.owned_requester_proof_preflight --checkout "$GITHUB_WORKSPACE" --sha "$PROOF_SHA" --tree "$PROOF_TREE"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24'
+      - name: Install the pinned existing scanner toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec >/dev/null 2>&1
+          python -m pip install -r requirements.txt 'semgrep==1.170.0'
+          python -m pip install --no-deps -e .
+          npm install --global --ignore-scripts --no-audit --no-fund eslint@9.39.3 typescript@6.0.3 @eslint/js@9.39.3 @typescript-eslint/parser@8.65.0 @typescript-eslint/eslint-plugin@8.65.0
+          (cd apps/web && npm ci --ignore-scripts --no-audit --no-fund)
+          export NICO_SCANNER_INSTALL_DIR="$RUNNER_TEMP/nico-owned-requester-scanners"
+          python scripts/install_hosted_scanner_binaries.py
+          printf '%s\n' "$NICO_SCANNER_INSTALL_DIR" >> "$GITHUB_PATH"
+      - name: Run NICO once and verify the exact retained assessment and both seals
+        shell: bash
+        run: |
+          set -euo pipefail
+          export NODE_PATH="$(npm root -g)"
+          export NICO_ESLINT_MODULE_ROOT="$NODE_PATH"
+          export NICO_ESLINT_PARSER_ENTRY="$NODE_PATH/@typescript-eslint/parser/dist/index.js"
+          python -m scripts.owned_requester_evidence_job --checkout "$GITHUB_WORKSPACE" --sha "$PROOF_SHA" --tree "$PROOF_TREE"
