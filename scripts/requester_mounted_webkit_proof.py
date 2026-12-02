@@ -146,7 +146,8 @@ def _backend(directory, port):
         from nico.admin_security import ADMIN_TOKEN_ENV, COMPREHENSIVE_OPERATOR_PASSWORD_ENV, SARA_OPERATOR_PASSWORD_ENV
         from nico.self_serve_candidate import analyzer_evidence, report_issuance
         from tests.test_self_serve_report_issuance import (
-            eligible_requester_package, isolated_transport_lookup, owned_source_stages, retain_transport_observation,
+            eligible_requester_package, isolated_transport_lookup, ordinary_delivery_evidence_complete,
+            owned_source_stages, retain_transport_observation,
         )
         from nico.storage import MemoryAdapter
 
@@ -206,6 +207,8 @@ def _backend(directory, port):
                     result["status"] = "review_required"
                 updated = apply_comprehensive_stage_result(record, stage_id=stage, result=result)
                 record = storage.save(updated, expected_revision=record["revision"])
+            if not ordinary_delivery_evidence_complete(service.load_read_only(run_id)):
+                (directory / f"incomplete-parent-{run_id}").touch()
 
         def no_acquisition(*args, **kwargs):
             raise AssertionError("the synthetic dispatcher must never acquire source")
@@ -701,6 +704,9 @@ def _wait_for_approved(directory, run_id, expected_commit):
     with closing(sqlite3.connect(f"file:{directory / 'synthetic.sqlite'}?mode=ro", uri=True)) as db:
         while monotonic() < deadline:
             _require_fixture_worker(directory, run_id)
+            if (directory / f"incomplete-parent-{run_id}").is_file():
+                from tests.test_self_serve_report_issuance import INCOMPLETE_PARENT
+                raise AssertionError(INCOMPLETE_PARENT)
             active = db.execute("SELECT 1 FROM nico_self_serve_report_grants WHERE run_id=? AND state='active'",
                                 (run_id,)).fetchone()
             if active:

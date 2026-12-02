@@ -308,7 +308,10 @@ def test_requester_reads_progress_and_only_active_exact_bilingual_editions(worke
         record = canonical.load(run_id)
         # Advance only synthetic results through the canonical record's revision checks.
         from nico.storage import MemoryAdapter
-        from tests.test_self_serve_report_issuance import eligible_requester_package, owned_source_stages, retain_transport_observation
+        from tests.test_self_serve_report_issuance import (
+            INCOMPLETE_PARENT, eligible_requester_package, ordinary_delivery_evidence_complete,
+            owned_source_stages, retain_transport_observation,
+        )
 
         fixture_store = MemoryAdapter()
         scanner = retain_transport_observation(workers.raw_root, record["identity"], fixture_store)
@@ -351,6 +354,11 @@ def test_requester_reads_progress_and_only_active_exact_bilingual_editions(worke
             return browser.post("download", json={"run_id": run_id, "locale": locale})
 
         assert record["terminal"] is True
+        # Use the reader in the worker that owns this test connection and its raw capture directory.
+        if not second.submit(ordinary_delivery_evidence_complete, canonical.load(run_id)).result(timeout=45):
+            for locale in ("en", "es-MX"):
+                assert download(locale).status_code in (403, 404)
+            raise AssertionError(INCOMPLETE_PARENT)
         editions = []
         for locale, title in (("en", "Automated report"), ("es-MX", "Informe automatizado")):
             content = sample_pdf(f"{title} | {run_id} | Human reviewed: No")
@@ -445,12 +453,16 @@ def test_scanner_queue_ack_loss_claims_one_execution_for_the_same_scope(workers)
     with adapter._connect() as database:
         database.execute(POSTGRES_SCHEMA)
 
+    from tests.test_self_serve_report_issuance import owned_source_stages
+
     request_hash = "sha256:" + "7" * 64
     initial = dict(run_id="comprun_5251" + "0" * 28, repository="owned/fixture",
-                   customer_id="fixture", project_id="project", snapshot_id="snapshot", snapshot_commit_sha="8" * 40,
+                   customer_id="github-user-12", project_id="github-repository-78", snapshot_id="fixture-snapshot", snapshot_commit_sha="8" * 40,
                    provider_access_mode="anonymous_public", provider_credential_used=False,
                    authorized_by="owner", authorization_scope="owned fixture", tools_requested=["nico-static"],
                    status="queued")
+    stages = owned_source_stages({**initial, "commit_sha": initial["snapshot_commit_sha"]})
+    initial["requester_source"] = stages["immutable_repository_snapshot"]["snapshot"]["requester_source"]
     pending = dispatch.reserve(adapter, initial, request_hash)
     assert dispatch.reserve(adapter, initial, request_hash) == pending
     assert pending["requester_execution"] == "pending"
@@ -478,14 +490,18 @@ def test_scanner_recovery_keeps_only_the_bound_requester_assessment_pending(monk
 
     reservation = "sha256:" + "a" * 64
     identifier = scan_id(reservation)
-    source = dict(run_id="run-original", customer_id="customer", project_id="project", repository="owned/repo")
+    from tests.test_self_serve_report_issuance import owned_source_stages
+
+    source = dict(run_id="run-original", customer_id="github-user-12", project_id="github-repository-78", repository="owned/repo")
     commit = "b" * 40
+    stages = owned_source_stages({**source, "commit_sha": commit})
+    snapshot = stages["immutable_repository_snapshot"]["snapshot"]
+    snapshot["provider_access_observed"] = True
+    stages["dependency_security_static_analysis"] = {"scan_id": identifier}
     context = dict(**source, commit_sha=commit, evidence_ledger_id="ledger", requester_scan_reservation=reservation,
-                   prior_stage_results={"immutable_repository_snapshot": {"snapshot": {
-                       "status": "attached", "snapshot_id": "snapshot", "commit_sha": commit}},
-                       "dependency_security_static_analysis": {"scan_id": identifier}})
+                   requester_github_repository_id=snapshot["requester_source"]["repository_id"], prior_stage_results=stages)
     scan = dict(**source, scan_id=identifier, status="recovery_required", snapshot_commit_sha=commit,
-                snapshot_id="snapshot")
+                snapshot_id=snapshot["snapshot_id"], requester_source=snapshot["requester_source"])
     if other_run:
         scan["run_id"] = "another-run"
     monkeypatch.setattr(native, "start_snapshot_scan", lambda *args, **kwargs: scan)

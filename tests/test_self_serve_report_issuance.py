@@ -15,6 +15,7 @@ from nico import comprehensive_native_providers_v5 as providers
 from nico.candidate_phase1_workload_refinement_v1 import refine_candidate_review_workload
 from nico.comprehensive_api_controller import ComprehensiveApiController
 from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
+from nico.comprehensive_review_decision_v1 import report_package_from_record
 from nico.comprehensive_run_record import FINAL_REPORT_STAGE_ID, apply_comprehensive_stage_result, create_comprehensive_run_record
 from nico.comprehensive_run_service import ComprehensiveRunService
 from nico.comprehensive_run_store import ComprehensiveRunStore
@@ -124,6 +125,16 @@ def eligible_requester_record(identity, report_id, *, scanner):
             result.update(report_package=package, assessment=package["json"]["assessment"])
         record = apply_comprehensive_stage_result(record, stage_id=stage, result=result)
     return record
+
+
+def ordinary_delivery_evidence_complete(record):
+    """Run the delivery verifier against this assessment and its retained scanner store."""
+    from nico.self_serve_candidate.analyzer_evidence import analyzers_allow_issuance
+
+    return analyzers_allow_issuance(record, report_package_from_record(record)["json"])
+
+
+INCOMPLETE_PARENT = "Positive delivery requires the accepted checkout and all nine retained parent observations for this run."
 
 
 def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
@@ -239,6 +250,11 @@ def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
             assert not reports.prepared_pair(record=record, recipient=principal)
             provider.revoked.clear()
             prepared = await client.post(url + "prepare", json=intent)
+            if not ordinary_delivery_evidence_complete(record):
+                assert prepared.status_code == 409
+                assert not reports.prepared_pair(record=record, recipient=principal)
+                assert not reports.available_locales(reports.bound_run(run_id, principal))
+                raise AssertionError(INCOMPLETE_PARENT)
             assert prepared.status_code == 200, prepared.text
             seals = prepared.json()["editions"]
             assert set(seals) == {"en", "es-MX"}
@@ -282,21 +298,34 @@ def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
 
 
 
-def test_requester_analyzers_require_current_bound_complete_observations(tmp_path, monkeypatch):
+def test_single_bandit_capture_binds_bytes_but_cannot_authorize_delivery(tmp_path, monkeypatch):
     from copy import deepcopy
-    from nico.comprehensive_review_decision_v1 import report_package_from_record
+    from nico.comprehensive_scanner_inventory_v1 import _scanner_metadata
     from nico.self_serve_candidate import analyzer_evidence
 
     _, _, record, _, _, _, _ = issuer_fixture(tmp_path, monkeypatch, automatic=True)
     canonical = report_package_from_record(record)["json"]
-    assert analyzer_evidence.analyzers_allow_issuance(record, canonical)
     identity = record["identity"]
-    scan_id = "synthetic-" + identity["run_id"]
+    scan_id = record["stage_results"]["dependency_security_static_analysis"]["scan_id"]
     store = analyzer_evidence.STORE
     scan = store.get("scanner_runs", scan_id)
+    raw, = scan["scanner_results"]
+    assert scan["tools_requested"] == [raw["scanner_name"]] == ["bandit"]
+    observed = _scanner_metadata(raw, scan=scan, commit=identity["commit_sha"])
+    assert observed["source_identity_verified"] and observed["execution_observed"]
+    assert observed["raw_artifact"]["availability"] == "verified"
+    bandit, = (row for row in canonical["scanner_execution_records"] if row["scanner_name"] == "bandit")
+    assert bandit["scan_id"] == scan_id and bandit["run_id"] == identity["run_id"]
+    assert observed["raw_artifact"]["sha256"] == bandit["raw_artifact_sha256"]
+    assert analyzer_evidence._succeeded(raw, verified_capture=True)
+    assert not analyzer_evidence.analyzers_allow_issuance(record, canonical)
+
     for update in ({"run_id": "different-run"}, {"actual_commit_sha": "0" * 40},
                    {"tools_requested": ["bandit", "semgrep"]}, {"timed_out_tools": ["bandit"]}):
-        store.put("scanner_runs", scan_id, {**scan, **update})
+        changed = {**scan, **update}
+        store.put("scanner_runs", scan_id, changed)
+        if "run_id" in update or "actual_commit_sha" in update:
+            assert not _scanner_metadata(raw, scan=changed, commit=changed["actual_commit_sha"])["source_identity_verified"]
         assert not analyzer_evidence.analyzers_allow_issuance(record, canonical)
     for update in ({"status": "skipped"}, {"state": "failed"}, {"verified_for_this_report": False},
                    {"output_truncated": True}, {"returncode_valid": False}, {"timed_out": True},
@@ -304,9 +333,11 @@ def test_requester_analyzers_require_current_bound_complete_observations(tmp_pat
         changed = deepcopy(scan)
         changed["scanner_results"][0].update(update)
         store.put("scanner_runs", scan_id, changed)
+        assert not analyzer_evidence._succeeded(changed["scanner_results"][0], verified_capture=True)
         assert not analyzer_evidence.analyzers_allow_issuance(record, canonical)
     store.put("scanner_runs", scan_id, scan)
     (tmp_path / "scanner-capture" / (scan_id + ".json.gz")).unlink()
+    assert _scanner_metadata(raw, scan=scan, commit=identity["commit_sha"])["raw_artifact"]["availability"] != "verified"
     assert not analyzer_evidence.analyzers_allow_issuance(record, canonical)
 
 
@@ -323,34 +354,42 @@ def test_volatile_scanner_storage_cannot_authorize_private_issuance(monkeypatch)
 
 def test_ordinary_scope_requires_retained_non_native_inventory(tmp_path, monkeypatch):
     from copy import deepcopy
-    from nico.comprehensive_review_decision_v1 import report_package_from_record
     from nico.self_serve_candidate.analyzer_evidence import analyzers_allow_issuance
 
     _, _, record, *rest = issuer_fixture(tmp_path, monkeypatch, automatic=True)
     canonical = report_package_from_record(record)["json"]
+    from nico.self_serve_candidate.source_scope import ordinary_source_verified
+
+    assert ordinary_source_verified(record, canonical)
     stages = record["stage_results"]
     for paths in (("only.c",), ("only.cpp",), ("a.c", "b.hpp"), ("CMakeLists.txt",)):
         changed = deepcopy(record)
         changed["stage_results"].update(owned_source_stages(record["identity"], paths=paths))
+        assert not ordinary_source_verified(changed, canonical)
         assert not analyzers_allow_issuance(changed, canonical)
     scope = stages["repository_and_delivery_evidence"]["repository_evidence"]
     scope["execution_input_manifest"]["inventory_paths"] = []
+    assert not ordinary_source_verified(record, canonical)
     assert not analyzers_allow_issuance(record, canonical)
     del scope["execution_input_manifest"]
+    assert not ordinary_source_verified(record, canonical)
     assert not analyzers_allow_issuance(record, canonical)
 
 
 def test_requester_report_requires_two_observed_public_repository_ids(tmp_path, monkeypatch):
     from copy import deepcopy
-    from nico.comprehensive_review_decision_v1 import report_package_from_record
     from nico.self_serve_candidate.analyzer_evidence import analyzers_allow_issuance
 
     _, _, record, *rest = issuer_fixture(tmp_path, monkeypatch, automatic=True)
     canonical = report_package_from_record(record)["json"]
+    from nico.self_serve_candidate.github_source_identity import source_verified
+
+    assert source_verified(record)
     for field, value in (("repository_id", 999), ("visibility", "private"), ("commit_sha", "wrong")):
         changed = deepcopy(record)
         receipt = changed["stage_results"]["repository_and_delivery_evidence"]["repository_evidence"]["requester_source"]
         receipt[field] = value
+        assert not source_verified(changed)
         assert not analyzers_allow_issuance(changed, canonical)
     del record["stage_results"]["immutable_repository_snapshot"]["snapshot"]["requester_source"]
     assert not analyzers_allow_issuance(record, canonical)
