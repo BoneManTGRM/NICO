@@ -1,3 +1,5 @@
+import {requesterBackendFor} from "../requester/requesterOrigins.cjs";
+
 export type RequesterLocale = "en" | "es-MX";
 export type RequesterForm = {
   repository: string;
@@ -23,21 +25,40 @@ const path = "/requester/self-serve";
 const handle = /^[A-Za-z0-9_-]{43}$/;
 const runId = /^comprun_[0-9a-f]{32}$/;
 
-export async function requesterAuthorizationURL(
+type RailwayLaunch = {action: string; launch: string};
+
+export function postRequesterLaunch(target: Window, launch: RailwayLaunch) {
+  const form = target.document.createElement("form");
+  form.method = "POST";
+  form.action = launch.action;
+  const input = target.document.createElement("input");
+  input.type = "hidden";
+  input.name = "launch";
+  input.value = launch.launch;
+  form.append(input);
+  target.document.body.append(form);
+  form.submit();
+  form.remove();
+}
+
+export async function requesterAuthorizationLaunch(
   request: typeof fetch,
   form: RequesterForm,
   locale: RequesterLocale,
   terms: string,
-): Promise<string> {
-  return await authorizationURL(request, "/sign-in", {...form, locale, terms_shown: terms});
+): Promise<RailwayLaunch> {
+  return await prepareLaunch(request, "/sign-in", {...form, locale, terms_shown: terms});
 }
 
-export function requesterRecoveryURL(request: typeof fetch, recovery: RecoveryRequest): Promise<string> {
+export function requesterRecoveryLaunch(request: typeof fetch, recovery: RecoveryRequest): Promise<RailwayLaunch> {
   if (!runId.test(recovery.run_id)) throw new Error("invalid_requester_run");
-  return authorizationURL(request, "/recover", recovery);
+  return prepareLaunch(request, "/recover", recovery);
 }
 
-async function authorizationURL(request: typeof fetch, endpoint: string, body: object): Promise<string> {
+async function prepareLaunch(request: typeof fetch, endpoint: string, body: object): Promise<RailwayLaunch> {
+  const browserOrigin = typeof window === "undefined" ? undefined : window.location.origin;
+  const approved = requesterBackendFor(browserOrigin);
+  if (browserOrigin && !approved) throw new Error("requester_sign_in_unavailable");
   const response = await request(path + endpoint, {
     method: "POST",
     credentials: "same-origin",
@@ -51,15 +72,13 @@ async function authorizationURL(request: typeof fetch, endpoint: string, body: o
   }
   if (!response.ok) throw new Error("requester_sign_in_unavailable");
   const data = await response.json();
-  if (typeof data?.authorization_url !== "string" || data.authorization_url.length > 8192) {
-    throw new Error("requester_sign_in_unavailable");
-  }
-  const url = new URL(data.authorization_url);
-  if (url.origin !== "https://github.com" || url.username || url.password ||
-      url.pathname !== "/login/oauth/authorize" || url.hash) {
-    throw new Error("requester_sign_in_unavailable");
-  }
-  return url.href;
+  if (data?.protocol !== "direct-return-v1" || typeof data.launch !== "string" || !handle.test(data.launch) ||
+      typeof data.action !== "string") throw new Error("requester_sign_in_unavailable");
+  const url = new URL(data.action);
+  if ((approved && url.origin !== approved) || url.protocol !== "https:" || url.username || url.password || url.search || url.hash ||
+      !["/requester/self-serve/railway-start", "/internal/requester-pilot/self-serve/railway-start"].includes(url.pathname) ||
+      data.action !== url.origin + url.pathname) throw new Error("requester_sign_in_unavailable");
+  return {action: url.href, launch: data.launch};
 }
 
 export async function readRequesterPrefill(
