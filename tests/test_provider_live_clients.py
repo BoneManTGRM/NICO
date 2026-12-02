@@ -523,9 +523,13 @@ def test_gitlab_mismatched_name_stops_before_any_source_request():
     def respond(request):
         requests.append(request)
         return httpx.Response(200, json={"id": 23, "path_with_namespace": "someone/else"})
-    with httpx.Client(transport=httpx.MockTransport(respond), auth=("unrelated", "credential")) as transport:
+    with httpx.Client(transport=httpx.MockTransport(respond), auth=("unrelated", "credential"),
+                      params={"access_token": "ambient"}, headers={"X-API-Key": "ambient"},
+                      cookies={"session": "ambient"}) as transport:
         collector = GitLabClient(credential_reference=_reference("gitlab", "gitlab.com"),
                                  client=transport, access_mode="anonymous_public")
         with pytest.raises(ProviderClientError, match="provider_repository_identity_mismatch"):
             collector.collect("owned/repo", revision="a" * 40)
-    assert len(requests) == 1 and "authorization" not in requests[0].headers
+    assert len(requests) == 1
+    assert not {"authorization", "x-api-key", "cookie"}.intersection(requests[0].headers)
+    assert "access_token" not in requests[0].url.params

@@ -373,14 +373,12 @@ class BaseProviderClient:
                 # Provider APIs are stateless evidence boundaries. Some public
                 # endpoints (notably Azure DevOps) set anonymous session cookies;
                 # never replay them as implicit authentication on later reads.
-                request = self._client.build_request(
+                request = httpx.Request(
                     "GET", url, params=dict(params) if params else None,
-                    headers={"Accept": "application/json", "User-Agent": "nico-provider-collector/2"},
-                    timeout=self.retry_policy.timeout_seconds,
+                    headers={"Accept": "application/json", "User-Agent": "nico-provider-collector/2",
+                             **authorization_headers(self._active_credential)},
+                    extensions={"timeout": httpx.Timeout(self.retry_policy.timeout_seconds).as_dict()},
                 )
-                for key in ("Cookie", "Authorization", "PRIVATE-TOKEN", "Proxy-Authorization"):
-                    request.headers.pop(key, None)
-                request.headers.update(authorization_headers(self._active_credential))
                 response = self._client.send(request, auth=None, follow_redirects=False)
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 last_error = ProviderClientError(
