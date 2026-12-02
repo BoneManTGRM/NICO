@@ -152,7 +152,34 @@ def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
     reports = RequesterReportStore(connect, dialect="sqlite")
     app = FastAPI()
     app.state.comprehensive_api_controller = ComprehensiveApiController(service)
-    app.include_router(report_issuance.requester_issuance_router(reports, automatic=automatic))
+    import httpx
+    from time import monotonic
+    from nico.self_serve_candidate.prefill_store import SQLITE_SCHEMA as PREFILL_SCHEMA, SqlRequesterPrefill
+    from nico.self_serve_candidate.provider_download import VerifiedSession
+    from nico.self_serve_candidate.requester_handoff import OrdinaryRequesterHandoff
+    from nico.self_serve_candidate.requester_reports import RequesterReports
+    from tests.test_self_serve_requester_handoff import OWNER, SyntheticGitHub
+
+    with connect() as db:
+        db.execute(PREFILL_SCHEMA)
+    provider = SyntheticGitHub()
+    sessions = SqlRequesterPrefill(connect, dialect="sqlite", clock=monotonic)
+    handoff = OrdinaryRequesterHandoff(
+        resolve_target=None, accept=None, clock=monotonic, key=b"owned fixture only".ljust(32, b"0"),
+        store=sessions, reports=RequesterReports(
+            reports, client_factory=lambda: httpx.Client(transport=httpx.MockTransport(provider))),
+    )
+
+    def resume():
+        handoff._issue(VerifiedSession(OWNER, provider.tokens[OWNER]),
+                       {"run_id": run_id, "accepted": True, "locale": "en"}, "/en")
+
+    resume()
+    app.state.synthetic_issuer_provider = provider
+    app.state.synthetic_issuer_handoff = handoff
+    app.state.synthetic_issuer_resume = resume
+    app.include_router(report_issuance.requester_issuance_router(
+        reports, automatic=automatic, authorize_requester=handoff.can_issue_reports))
     url = "/internal/requester-reports/" + run_id + "/"
     sara, generic = token_urlsafe(24), token_urlsafe(24)
     monkeypatch.setenv("NICO_SARA_OPERATOR_PASSWORD", sara)
@@ -195,12 +222,26 @@ def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
             for changed in ({"recipient_actor_id": 99}, {"exact_artifact_confirmed": False},
                             {"expected_artifact_identity": {"revision": 0}}):
                 assert (await client.post(url + "prepare", json=intent | changed)).status_code == 409
+            provider = app.state.synthetic_issuer_provider
+            provider.revoked.add(12)
+            assert (await client.post(url + "prepare", json=intent)).status_code == 409
+            assert not reports.prepared_pair(record=record, recipient=principal)
+            provider.revoked.clear()
             prepared = await client.post(url + "prepare", json=intent)
             assert prepared.status_code == 200, prepared.text
             seals = prepared.json()["editions"]
             assert set(seals) == {"en", "es-MX"}
             bound = reports.bound_run(run_id, principal)
             assert not reports.available_locales(bound)
+            provider.admin = False
+            assert (await client.post(url + "read-en", json=intent)).status_code == 409
+            assert (await client.post(url + "activate", json=intent | {"editions": seals})).status_code == 409
+            provider.admin = True
+            handoff = app.state.synthetic_issuer_handoff
+            handoff._revoke(handoff.native_session_key(run_id, 12))
+            assert (await client.post(url + "activate", json=intent | {"editions": seals})).status_code == 409
+            assert not reports.available_locales(bound)
+            app.state.synthetic_issuer_resume()
             with monkeypatch.context() as blocked:
                 blocked.setattr(ordinary, "_canonical_review_queue_register", lambda _: ({}, {}))
                 assert (await client.post(url + "activate", json=intent | {"editions": seals})).status_code == 409

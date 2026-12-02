@@ -172,7 +172,9 @@ class Proof(unittest.TestCase):
         issuer = dict(record=eligible[0], recipient=principal, policy=policy)
         editions = fixture()
         seals = {edition.locale: edition.binding for edition in editions}
-        reports.prepare_pair(**issuer, editions=editions)
+        with self.assertRaises(DownloadUnavailable):
+            reports.prepare_pair(**issuer, editions=editions)
+        reports.prepare_pair(**issuer, editions=editions, authorize=lambda: True)
         self.assertEqual(discover(), run_ids)
         for edition in editions:
             self.assertEqual(reports.read_prepared(**issuer, locale=edition.locale), edition)

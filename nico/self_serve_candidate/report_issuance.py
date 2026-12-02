@@ -99,7 +99,7 @@ def _sealed_pair(record, payload, *, pilot=False):
     return tuple(pair)
 
 
-def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRouter:
+def requester_issuance_router(store, *, automatic=False, pilot=False, authorize_requester=None) -> APIRouter:
     router = APIRouter(prefix="/internal/requester-reports", include_in_schema=False)
 
     if not automatic or store.pilot != pilot:
@@ -141,6 +141,13 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
                     "repository": record["identity"]["repository"], "commit_sha": record["identity"]["commit_sha"]}
         if actor != form.recipient_actor_id:
             raise DownloadUnavailable()
+
+        def standing_current():
+            return (callable(authorize_requester) and authorize_requester(run_id, actor) is True
+                    and bound_native_policy(request, form.policy_scope))
+
+        if operation != "activate" and not standing_current():
+            raise DownloadUnavailable()
         payload = form.model_dump()
         assert_expected_review_artifact_identity(record, form.expected_artifact_identity)
         canonical = report_package_from_record(record)["json"]
@@ -163,16 +170,15 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
                 raise DownloadUnavailable()
             expected = {lang: SealedPdf(seal.sha256, seal.size) for lang, seal in form.editions.items()}
             store.activate_pair(record=record, recipient=recipient, expected=expected, policy=form.policy_scope,
-                                authorize=lambda: bound_native_policy(request, form.policy_scope) and evidence_current())
+                                authorize=lambda: evidence_current() and standing_current())
             return {"state": "active", "human_reviewed": False}
         previous = store.prepared_pair(record=record, recipient=recipient, policy=form.policy_scope)
         if previous:
             seals = {ed.locale: {"sha256": ed.binding.sha256_hex, "size": ed.binding.size} for ed in previous}
         else:
             editions = _sealed_pair(record, payload, pilot=pilot)
-            if not evidence_current():
-                raise DownloadUnavailable()
-            seals = store.prepare_pair(record=record, recipient=recipient, editions=editions, policy=form.policy_scope)
+            seals = store.prepare_pair(record=record, recipient=recipient, editions=editions, policy=form.policy_scope,
+                                       authorize=lambda: evidence_current() and standing_current())
         return {"editions": seals, "human_reviewed": False}
 
     @router.post("/candidates")
