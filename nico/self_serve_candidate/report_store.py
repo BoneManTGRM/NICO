@@ -8,6 +8,7 @@ from nico.comprehensive_run_store import _decode_json_object_payload
 
 from .bilingual_seal import RetainedEdition, read_edition, stage_bilingual
 from .download_binding import DownloadSnapshot, DownloadUnavailable, Edition, Grant, Principal
+from .pair_retention import check_retention
 from .provider_download import RepositoryScope
 from .run_identity import is_requester_run_id
 from .sealed_readback import SealedPdf
@@ -199,6 +200,10 @@ class RequesterReportStore:
         authority = json.loads(row[1])
         if not isinstance(authority, dict):
             raise DownloadUnavailable()
+        try:
+            check_retention(authority)
+        except (ValueError, OverflowError):
+            raise DownloadUnavailable() from None
         # Grants from before native issuance were prepared under the legacy operator.
         issuer = authority.pop("issuer", "legacy")
         allowed = (self._native_issuer,) if self.pilot else (self._native_issuer, "legacy")
