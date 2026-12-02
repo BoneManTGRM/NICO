@@ -95,9 +95,9 @@ def _start_worker(path, delivery_ready, raw_root):
             return exchange_github_actor(client, client_id="fixture_id", client_secret="fixture",
                                          code=code, pending=pending, configured_redirect=CALLBACK)
 
-    def resolve(session, intake):
+    def resolve(session, intake, *, pinned_commit=None):
         with provider_client() as client:
-            return resolve_target(client, session, app_id=APP, repository=intake.repository)
+            return resolve_target(client, session, app_id=APP, repository=intake.repository, pinned_commit=pinned_commit)
 
     def inert_dispatch(_controller, *, run_id, payload):
         with closing(connect()) as conn:

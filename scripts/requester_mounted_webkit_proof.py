@@ -123,6 +123,7 @@ def _backend(directory, port):
 
     def provider_client():
         github.commit = (directory / "simulated-github-head").read_text(encoding="ascii")
+        github.commit_objects[github.commit] = {"__typename": "Commit", "oid": github.commit}
         return httpx.Client(transport=httpx.MockTransport(github))
 
     def exchange(client_id, secret, redirect, code, pending):
@@ -130,9 +131,9 @@ def _backend(directory, port):
             return exchange_github_actor(client, client_id=client_id, client_secret=secret,
                                          code=code, pending=pending, configured_redirect=redirect)
 
-    def target(session, intake):
+    def target(session, intake, *, pinned_commit=None):
         with provider_client() as client:
-            return resolve_target(client, session, app_id=APP, repository=intake.repository)
+            return resolve_target(client, session, app_id=APP, repository=intake.repository, pinned_commit=pinned_commit)
 
     storage = ComprehensiveRunStore(connect, dialect="sqlite")
     storage.ensure_schema()

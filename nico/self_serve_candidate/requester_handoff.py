@@ -139,8 +139,11 @@ class OrdinaryRequesterHandoff:
                             secure=True, httponly=True, samesite="strict")
         return response
 
-    def _authorized_target(self, session, intake):
-        target = self._resolve(session, intake)
+    def _authorized_target(self, session, intake, *, pinned_commit=None):
+        if pinned_commit is None:
+            target = self._resolve(session, intake)
+        else:
+            target = self._resolve(session, intake, pinned_commit=pinned_commit)
         if self._pinned_scope is not None and (
             target is None or target.standing.actor_id != session.actor_id
             or not self._pinned_scope.allows_pinned_request(session.actor_id, target.standing, target.commit)
@@ -168,7 +171,7 @@ class OrdinaryRequesterHandoff:
     def _fresh_target(self, key, actor, record, session):
         if session.actor_id != actor or not self._store.session_is_active(key=key, actor_id=actor):
             return False
-        current = self._authorized_target(session, PendingIntake(**record["intake"]))
+        current = self._authorized_target(session, PendingIntake(**record["intake"]), pinned_commit=record["target"]["commit"])
         return (isinstance(current, VerifiedTarget) and asdict(current) == record["target"]
                 and self._store.session_is_active(key=key, actor_id=actor))
 
