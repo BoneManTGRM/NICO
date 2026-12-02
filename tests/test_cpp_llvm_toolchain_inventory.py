@@ -1,6 +1,7 @@
 """Offline adversarial tests; synthetic indices never establish upstream trust."""
 from copy import deepcopy
 import gzip
+import json
 import hashlib
 import pytest
 from scripts.cpp_llvm_toolchain_inventory import PACKAGES, INDEX_PATH, release_index, select_packages
@@ -92,3 +93,25 @@ def test_arbitrary_repository_url_is_rejected_before_http(tmp_path):
     with pytest.raises(ValueError,match='destination_invalid'):
         fetch('https://example.invalid/index',tmp_path/'not-written',limit=1024,deadline=time.monotonic()+2)
     assert not (tmp_path/'not-written').exists()
+
+
+def test_bounded_review_receipt_binds_only_verified_bytes(tmp_path):
+    from scripts import cpp_llvm_toolchain_inventory as module
+
+    identity = {"commit": "a" * 40, "tree": "b" * 40, "repository": "BoneManTGRM/NICO",
+                "run_id": "123", "attempt": "1"}
+    result = {"status": "AUTHENTICATED_INVENTORY", "signing_key_fingerprint": module.FINGERPRINT,
+              "packages": [{"depends": "unpublished diagnostic"}]}
+    for field, name in [("signing_key_sha256", "upstream-key.asc"), ("inrelease_sha256", "InRelease"),
+                        ("index_sha256", "Packages.gz")]:
+        data = name.encode()
+        (tmp_path / name).write_bytes(data)
+        result[field] = hashlib.sha256(data).hexdigest()
+    (tmp_path / "receipt.json").write_text(json.dumps(result))
+    receipt = module.bounded_receipt(tmp_path, result, identity)
+    assert set(receipt) == {"schema", "identity", "inventory_sha256", "signing_key_sha256",
+                            "inrelease_sha256", "index_sha256"}
+    assert "diagnostic" not in json.dumps(receipt)
+    (tmp_path / "Packages.gz").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="bytes_changed"):
+        module.bounded_receipt(tmp_path, result, identity)
