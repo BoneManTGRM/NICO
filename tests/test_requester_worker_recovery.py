@@ -469,3 +469,26 @@ def test_scanner_queue_ack_loss_claims_one_execution_for_the_same_scope(workers)
         dispatch.reserve(adapter, {**initial, "repository": "changed/source"}, request_hash)
     with pytest.raises(ValueError, match="reconciliation_required"):
         dispatch.reserve(adapter, initial, "sha256:" + "9" * 64)
+
+
+@pytest.mark.parametrize("other_run,expected", [(False, "running"), (True, "blocked")])
+def test_scanner_recovery_keeps_only_the_bound_requester_assessment_pending(monkeypatch, other_run, expected):
+    from nico import comprehensive_native_providers as native
+    from nico.self_serve_candidate.scanner_dispatch import scan_id
+
+    reservation = "sha256:" + "a" * 64
+    identifier = scan_id(reservation)
+    source = dict(run_id="run-original", customer_id="customer", project_id="project", repository="owned/repo")
+    commit = "b" * 40
+    context = dict(**source, commit_sha=commit, evidence_ledger_id="ledger", requester_scan_reservation=reservation,
+                   prior_stage_results={"immutable_repository_snapshot": {"snapshot": {
+                       "status": "attached", "snapshot_id": "snapshot", "commit_sha": commit}},
+                       "dependency_security_static_analysis": {"scan_id": identifier}})
+    scan = dict(**source, scan_id=identifier, status="recovery_required", snapshot_commit_sha=commit,
+                snapshot_id="snapshot")
+    if other_run:
+        scan["run_id"] = "another-run"
+    monkeypatch.setattr(native, "start_snapshot_scan", lambda *args, **kwargs: scan)
+    result = native.scanner_suite_provider(context)
+    assert result["status"] == expected
+    assert result["client_delivery_allowed"] is False

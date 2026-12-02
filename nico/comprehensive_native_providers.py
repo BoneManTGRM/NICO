@@ -265,6 +265,16 @@ def scanner_suite_provider(context: dict[str, Any]) -> dict[str, Any]:
         **launch_options,
     )
     status = _text(scan.get("status"), 40).lower()
+    if (reservation and status == "recovery_required"
+            and all(scan.get(field) == context[field] for field in ("run_id", "repository", "customer_id", "project_id"))
+            and scan.get("snapshot_commit_sha") == context["commit_sha"]
+            and scan.get("snapshot_id") == snapshot.get("snapshot_id")
+            and scan.get("scan_id") == (scan_id or requester_scan_id(reservation))):
+        # Recovery is an operator action on this scanner. Keep its parent
+        # resumable while the original execution awaits an explicit decision.
+        return _result(context, "running", reason="scanner_recovery_required",
+                       scan_id=scan["scan_id"], scanner_status=status,
+                       summary="The recorded scanner is awaiting operator recovery.")
     if status in {"queued", "running"}:
         return _result(context, "running", summary="The modern scanner suite is executing against the exact immutable commit.", scan_id=scan.get("scan_id"), scanner={"scan_id": scan.get("scan_id"), "status": status, "current_stage": scan.get("current_stage"), "active_tool": scan.get("active_tool"), "progress_percent": scan.get("progress_percent"), "snapshot_commit_sha": scan.get("snapshot_commit_sha")}, evidence={"scan_id": scan.get("scan_id"), "active_tool": scan.get("active_tool"), "progress_percent": scan.get("progress_percent"), "snapshot_commit_sha": scan.get("snapshot_commit_sha")})
     if verified_execution_limit(scan, context["commit_sha"]):
