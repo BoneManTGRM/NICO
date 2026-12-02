@@ -86,14 +86,27 @@ def eligible_requester_package(identity, report_id, *, scanner):
     return rebuild_client_artifacts({"json": document, "report_id": report_id})
 
 
+def owned_source_stages(commit, *, tree="b" * 40, paths=("owned.py",)):
+    from nico.snapshot_execution_inputs import execution_input_manifest
+
+    snapshot = {"status": "attached", "exact_commit_verified": True, "commit_sha": commit, "tree_sha": tree}
+    profile = {"tree_sha": tree, "tree_collection_succeeded": True, "tree_paths": list(paths)}
+    return {
+        "immutable_repository_snapshot": {"snapshot": snapshot},
+        "repository_and_delivery_evidence": {
+            "repository_evidence": {"execution_input_manifest": execution_input_manifest(profile, snapshot)}},
+    }
+
+
 def eligible_requester_record(identity, report_id, *, scanner):
     record = create_comprehensive_run_record(authorized=True, **{k: identity[k] for k in (
         "run_id", "repository", "commit_sha", "evidence_ledger_id", "customer_id", "project_id",
         "assessment_depth", "report_language",
     )})
     package = eligible_requester_package(record["identity"], report_id, scanner=scanner)
+    source = owned_source_stages(identity["commit_sha"])
     for stage in COMPREHENSIVE_STAGES:
-        result = {"status": "complete"}
+        result = {"status": "complete", **source.get(stage, {})}
         if stage == "dependency_security_static_analysis":
             result.update(scan_id=scanner["scan_id"], scanner_execution_records=[scanner])
         if stage == FINAL_REPORT_STAGE_ID:
@@ -254,3 +267,22 @@ def test_volatile_scanner_storage_cannot_authorize_private_issuance(monkeypatch)
 
     monkeypatch.setattr(analyzer_evidence, "STORE", SimpleNamespace(persistence_available=False, get=unexpected_read))
     assert analyzer_evidence._retained_scan("scanner-run") is None
+
+
+def test_ordinary_scope_requires_retained_non_native_inventory(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from nico.comprehensive_review_decision_v1 import report_package_from_record
+    from nico.self_serve_candidate.analyzer_evidence import analyzers_allow_issuance
+
+    _, _, record, *rest = issuer_fixture(tmp_path, monkeypatch, automatic=True)
+    canonical = report_package_from_record(record)["json"]
+    stages = record["stage_results"]
+    for paths in (("only.c",), ("only.cpp",), ("a.c", "b.hpp"), ("CMakeLists.txt",)):
+        changed = deepcopy(record)
+        changed["stage_results"].update(owned_source_stages(record["identity"]["commit_sha"], paths=paths))
+        assert not analyzers_allow_issuance(changed, canonical)
+    scope = stages["repository_and_delivery_evidence"]["repository_evidence"]
+    scope["execution_input_manifest"]["inventory_paths"] = []
+    assert not analyzers_allow_issuance(record, canonical)
+    del scope["execution_input_manifest"]
+    assert not analyzers_allow_issuance(record, canonical)

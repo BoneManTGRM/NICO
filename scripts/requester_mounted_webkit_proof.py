@@ -145,7 +145,7 @@ def _backend(directory, port):
         from nico.admin_security import ADMIN_TOKEN_ENV, COMPREHENSIVE_OPERATOR_PASSWORD_ENV, SARA_OPERATOR_PASSWORD_ENV
         from nico.self_serve_candidate import analyzer_evidence, report_issuance
         from tests.test_self_serve_report_issuance import (
-            eligible_requester_package, isolated_transport_lookup, retain_transport_observation,
+            eligible_requester_package, isolated_transport_lookup, owned_source_stages, retain_transport_observation,
         )
         from nico.storage import MemoryAdapter
 
@@ -193,10 +193,9 @@ def _backend(directory, port):
 
             inventory.DEFAULT_RAW_ROOT = directory / "synthetic-scanner-capture"
             scanner = retain_transport_observation(inventory.DEFAULT_RAW_ROOT, identity, fixture_scans)
+            source = owned_source_stages(identity["commit_sha"])
             for stage in COMPREHENSIVE_STAGES[len(record["completed_stages"]):]:
-                result = {"status": "complete", "summary": stage}
-                if stage == "immutable_repository_snapshot":
-                    result["snapshot"] = {"tree_sha": "b" * 40}
+                result = {"status": "complete", "summary": stage, **source.get(stage, {})}
                 if stage == "dependency_security_static_analysis":
                     result.update(scan_id=scanner["scan_id"], scanner_execution_records=[scanner])
                 if stage == FINAL_REPORT_STAGE_ID:

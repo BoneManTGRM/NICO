@@ -3,6 +3,7 @@ from collections.abc import Mapping
 
 from nico.comprehensive_client_readiness_v59 import _tool
 from nico.comprehensive_scanner_inventory_v1 import _scanner_metadata
+from nico.self_serve_candidate.source_scope import ordinary_source_verified
 from nico.storage import STORE
 from nico.v2_scanner_reconciliation import KNOWN_SCANNERS, declared_commit_values, explicit_execution_deficit
 
@@ -93,6 +94,8 @@ def _bound_rows(record, canonical):
 def analyzers_allow_issuance(record, canonical, *, native_verified=False):
     """A failed or missing analyzer can yield neither an edition nor a download."""
     try:
+        if not native_verified and not ordinary_source_verified(record, canonical):
+            return False
         bound = _bound_rows(record, canonical)
         if bound is None:
             return False

@@ -308,7 +308,7 @@ def test_requester_reads_progress_and_only_active_exact_bilingual_editions(worke
         record = canonical.load(run_id)
         # Advance only synthetic results through the canonical record's revision checks.
         from nico.storage import MemoryAdapter
-        from tests.test_self_serve_report_issuance import eligible_requester_package, retain_transport_observation
+        from tests.test_self_serve_report_issuance import eligible_requester_package, owned_source_stages, retain_transport_observation
 
         fixture_store = MemoryAdapter()
         scanner = retain_transport_observation(workers.raw_root, record["identity"], fixture_store)
@@ -319,6 +319,7 @@ def test_requester_reads_progress_and_only_active_exact_bilingual_editions(worke
             conn.commit()
 
         stages = {
+            **owned_source_stages(record["identity"]["commit_sha"]),
             "dependency_security_static_analysis": {"scan_id": scan_id, "scanner_execution_records": [scanner]},
             "final_comprehensive_report_generation": {
                 "report_package": eligible_requester_package(record["identity"], "synthetic-recovery-pair", scanner=scanner),
