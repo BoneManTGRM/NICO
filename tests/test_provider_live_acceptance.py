@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
 import pytest
 
 from nico.provider_credentials import EnvironmentCredentialResolver, build_reference
@@ -360,13 +362,29 @@ def test_provider_changes_trigger_three_public_proofs_and_azure_access_boundary(
     assert "push:" in workflow
     assert workflow.count("- nico/snapshot_repository_evidence.py") == 2
     assert "anonymous-public-release:" in workflow
-    for fixture in (
-        "octocat/Hello-World",
-        "gitlab-org/gitlab-test",
-        "atlassian_tutorial/helloworld",
-        "clearmeasurelabs/Onion-DevOps-Architecture/nico-tokenless-auth-required-fixture-does-not-exist",
-    ):
-        assert fixture in workflow
+    import yaml
+    release = yaml.safe_load(workflow)["jobs"]["anonymous-public-release"]
+    cells = release["strategy"]["matrix"]["include"]
+    assert [(cell["provider"], cell["expected_outcome"]) for cell in cells] == [
+        ("github", "success"), ("gitlab", "success"), ("bitbucket_cloud", "success"),
+        ("azure_devops", "authentication_required"),
+    ]
+    assert cells[0]["repository"] == provider_live_acceptance.RELEASE_REPOSITORY
+    assert cells[0]["revision"] == provider_live_acceptance.RELEASE_REVISION
+    assert all("repository" not in cell for cell in cells[1:])
+    first = release["steps"][0]
+    assert first["if"] == "matrix.provider != 'github'" and "exit 1" in first["run"]
+    setting = first["env"]["NICO_PROVIDER_RELEASE_COMMISSION"]
+    assert all(key in setting for key in ("secrets.NICO_CI_GITLAB_FIXTURE", "secrets.NICO_CI_BITBUCKET_FIXTURE",
+                                          "secrets.NICO_CI_AZURE_DENIAL_FIXTURE"))
+    assert "inputs." not in setting
+    for step in release["steps"]:
+        if "--release-fixture" in step.get("run", ""):
+            assert step["env"]["NICO_PROVIDER_RELEASE_COMMISSION"] == setting
+            assert "--workflow-tree" in step["run"] and 'test "$(git rev-parse HEAD)" = "$ACCEPTANCE_SHA"' in step["run"]
+    assert "--release-fixture" in workflow
+    assert "path: audit-results/provider-live-acceptance.json" not in workflow
+    assert workflow.count("path: audit-results/provider-receipt.json") == 3
     assert workflow.count("--passes 2") >= 3
     assert "github.event.pull_request.head.sha" in workflow
     assert workflow.count("expected_outcome: success\n") == 3
@@ -376,3 +394,177 @@ def test_provider_changes_trigger_three_public_proofs_and_azure_access_boundary(
     assert "unset NICO_GITLAB_TOKEN GITLAB_TOKEN" in workflow
     assert "unset NICO_BITBUCKET_CLOUD_TOKEN BITBUCKET_TOKEN" in workflow
     assert "unset NICO_AZURE_DEVOPS_TOKEN" in workflow
+
+@pytest.mark.parametrize("provider,repo,revision", [
+    ("gitlab", "group/uncommissioned", "b" * 40),
+    ("github", "other/repo", provider_live_acceptance.RELEASE_REVISION),
+    ("github", provider_live_acceptance.RELEASE_REPOSITORY, "b" * 40),
+])
+def test_release_gate_stops_uncommissioned_sources_before_any_client(monkeypatch, provider, repo, revision):
+    monkeypatch.setattr(provider_live_acceptance, "build_collector", lambda *_: pytest.fail("client constructed"))
+    with pytest.raises(provider_live_acceptance.LiveAcceptanceError, match="not_commissioned"):
+        provider_live_acceptance.run_acceptance(provider=provider, repository=repo, revision=revision,
+                                                access_mode="anonymous_public", release_fixture=True)
+
+
+_NATIVE_GUID = "12345678-1234-1234-1234-123456789abc"
+_RELEASE_TREE = "b" * 40
+_FIXTURE_REVISION = "a" * 40
+
+
+def _native_fixture(provider):
+    coordinates = {
+        "gitlab": "17",
+        "bitbucket_cloud": "owned/{" + _NATIVE_GUID + "}",
+        "azure_devops": f"owned/{_NATIVE_GUID}/{_NATIVE_GUID}",
+    }
+    return dict(provider=provider, repository=coordinates[provider], release_tree=_RELEASE_TREE,
+                revision="" if provider == "azure_devops" else _FIXTURE_REVISION)
+
+
+def _commissioned_proof(monkeypatch, fixture, respond):
+    # Exercise the actual CLI collectors and HTTP hooks on two fresh transports.
+    # No request leaves the process.
+    for name in provider_live_acceptance.PROVIDER_CREDENTIAL_ALIASES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NICO_PROVIDER_RELEASE_COMMISSION", json.dumps(fixture))
+    client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **options: client(transport=httpx.MockTransport(respond), **options))
+    return provider_live_acceptance.run_acceptance(
+        provider=fixture["provider"], repository="", revision="", access_mode="anonymous_public", passes=2,
+        expected_outcome="authentication_required" if fixture["provider"] == "azure_devops" else "success",
+        workflow_sha="c" * 40, workflow_run_id="101", workflow_run_attempt="2",
+        workflow_tree=_RELEASE_TREE, release_fixture=True,
+    )
+
+
+@pytest.mark.parametrize("provider", ["gitlab", "bitbucket_cloud", "azure_devops"])
+def test_separately_commissioned_provider_produces_bound_receipt(monkeypatch, tmp_path, provider):
+    fixture = _native_fixture(provider)
+    lookups = []
+
+    def respond(request):
+        assert request.method == "GET" and request.url.host == provider_live_acceptance._official_host(provider)
+        assert "authorization" not in request.headers and "cookie" not in request.headers
+        path = request.url.path
+        if provider == "azure_devops":
+            assert path == f"/owned/{_NATIVE_GUID}/_apis/git/repositories/{_NATIVE_GUID}"
+            lookups.append(path)
+            return httpx.Response(401, json={})
+        if provider == "gitlab":
+            assert path.startswith("/api/v4/projects/17")
+            if path == "/api/v4/projects/17":
+                lookups.append(path)
+                data = {"id": 17, "path": "repo", "namespace": "owned", "path_with_namespace": "owned/repo"}
+            elif path.endswith("/repository/commits"):
+                assert request.url.params["ref_name"] == _FIXTURE_REVISION
+                data = [{"id": _FIXTURE_REVISION}]
+            elif path.endswith("/repository/tree"):
+                assert request.url.params["ref"] == _FIXTURE_REVISION
+                data = [{"path": "readme.txt", "id": "f" * 40, "type": "blob", "mode": "100644"}]
+            else:
+                data = []
+        else:
+            base = "/2.0/repositories/" + fixture["repository"]
+            assert path.startswith(base)
+            if path == base:
+                lookups.append(path)
+                data = {"uuid": "{" + _NATIVE_GUID + "}", "slug": "repo", "name": "repo",
+                        "full_name": "owned/repo", "workspace": {"slug": "owned"}}
+            elif path == f"{base}/commit/{_FIXTURE_REVISION}":
+                data = {"hash": _FIXTURE_REVISION}
+            elif path == f"{base}/src/{_FIXTURE_REVISION}/":
+                data = {"values": [{"type": "commit_file", "path": "readme.txt",
+                                    "commit": {"hash": _FIXTURE_REVISION}}]}
+            else:
+                data = {"values": []}
+        return httpx.Response(200, json=data)
+
+    raw = _commissioned_proof(monkeypatch, fixture, respond)
+    assert len(lookups) == 2 and raw["passes_completed"] == 2
+    evidence, receipt = tmp_path / "private.json", tmp_path / "bounded.json"
+
+    def retain():
+        evidence.write_text(json.dumps(raw))
+        checked = provider_live_acceptance.verify_artifact(
+            evidence, access_mode="anonymous_public", expected_outcome=raw["expected_outcome"],
+            workflow_sha="c" * 40, workflow_run_id="101", workflow_run_attempt="2",
+        )
+        provider_live_acceptance.write_receipt(checked, receipt, provider=provider, workflow_tree=_RELEASE_TREE,
+                                               evidence=evidence, release_fixture=True)
+
+    retain()
+    bounded = json.loads(receipt.read_bytes())
+    assert bounded["release_commission_sha256"] == raw["release_commission_sha256"]
+    assert set(bounded) == {"provider", "workflow_identity", "workflow_tree", "observed_outcome", "access_mode",
+                            "verified_passes", "schema", "evidence_sha256", "release_commission_sha256"}
+    assert bounded["observed_outcome"] == ("authentication_required" if provider == "azure_devops" else "success")
+    receipt.unlink()
+    raw["runs"][1].update({"http_status": 404} if provider == "azure_devops" else {"repository_id": "other"})
+    with pytest.raises(provider_live_acceptance.LiveAcceptanceError):
+        retain()
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize("changes,caller", [
+    ({"provider": "gitlab"}, "bitbucket_cloud"), ({"release_tree": "d" * 40}, "gitlab"),
+    ({"revision": "main"}, "gitlab"), ({"repository": "group/name"}, "gitlab"),
+    ({"repository": "host/random-name"}, "azure_devops"), ({"repository": "../other"}, "bitbucket_cloud"),
+    ({"other_key": "x"}, "gitlab"),
+])
+def test_malformed_or_cross_provider_commission_stops_before_client(monkeypatch, changes, caller):
+    fixture = dict(_native_fixture(caller), **changes)
+    monkeypatch.setenv("NICO_PROVIDER_RELEASE_COMMISSION", json.dumps(fixture))
+    monkeypatch.setattr(provider_live_acceptance, "build_collector", lambda *_: pytest.fail("client constructed"))
+    with pytest.raises(provider_live_acceptance.LiveAcceptanceError, match="not_commissioned"):
+        provider_live_acceptance.run_acceptance(provider=caller, repository="", revision="",
+            access_mode="anonymous_public", release_fixture=True, workflow_tree=_RELEASE_TREE)
+
+
+@pytest.mark.parametrize("status", [200, 203, 302, 404, 429, 503])
+def test_ambiguous_or_failed_azure_repository_is_not_denial(monkeypatch, status):
+    fixture = _native_fixture("azure_devops")
+    monkeypatch.setattr("nico.provider_live_clients.BaseProviderClient._delay", lambda *args: 0)
+    def respond(request):
+        assert request.url.path == f"/owned/{_NATIVE_GUID}/_apis/git/repositories/{_NATIVE_GUID}"
+        return httpx.Response(status, json={"value": []})
+    with pytest.raises((provider_live_acceptance.ProviderClientError, provider_live_acceptance.LiveAcceptanceError)):
+        _commissioned_proof(monkeypatch, fixture, respond)
+
+
+def test_release_project_id_must_come_from_provider_before_source_reads(monkeypatch):
+    fixture = _native_fixture("gitlab")
+    requests = []
+
+    def missing_id(request):
+        requests.append(request.url.path)
+        return httpx.Response(200, json={"path_with_namespace": "owned/repo"})
+
+    with pytest.raises(provider_live_acceptance.ProviderClientError, match="repository_mismatch"):
+        _commissioned_proof(monkeypatch, fixture, missing_id)
+    assert requests == ["/api/v4/projects/17"]
+
+
+def test_manual_proofs_gate_both_modes_and_bind_the_receipt():
+    import yaml
+
+    workflow = yaml.safe_load(Path(".github/workflows/provider-live-acceptance.yml").read_text())
+    for job_name in ("anonymous-public", "authenticated-read-only"):
+        job = workflow["jobs"][job_name]
+        commission = job["steps"][0]
+        assert job["environment"] == "provider-live-acceptance" and commission["id"] == "commission"
+        assert "NICO_PROVIDER_DISPATCH_COMMISSION_SHA256" in commission["env"]["APPROVED_SHA256"]
+        for field in ("GITHUB_RUN_NUMBER", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "GITHUB_WORKFLOW_REF",
+                      "repository_id", "revision", "access_mode", "expected_outcome"):
+            assert field in commission["run"]
+        commands = [s["run"] for s in job["steps"] if "python scripts/provider_live_acceptance.py" in s.get("run", "")]
+        assert len(commands) == 2 and all("--commissioned-repository-id" in command for command in commands)
+        assert not any(key.endswith("_TOKEN") for key in job["env"])
+
+
+@pytest.mark.parametrize("revision,repo_id", [("", "17"), ("main", "17"), ("a" * 40, "18")])
+def test_unpinned_or_mismatched_dispatch_stops_before_client(monkeypatch, revision, repo_id):
+    monkeypatch.setattr(provider_live_acceptance, "build_collector", lambda *_: pytest.fail("client constructed"))
+    with pytest.raises(provider_live_acceptance.LiveAcceptanceError, match="dispatch_target_mismatch"):
+        provider_live_acceptance.run_acceptance(
+            provider="gitlab", repository="17", revision=revision, commissioned_id=repo_id, access_mode="anonymous_public")

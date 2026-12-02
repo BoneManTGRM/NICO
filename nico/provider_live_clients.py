@@ -628,11 +628,14 @@ class GitLabClient(BaseProviderClient):
                 url += f"-{end_line}"
         return url
 
-    def collect(self, repository_id: str, *, revision: str = "") -> ProviderCollection:
+    def collect(self, repository_id: str, *, revision: str = "",
+                commissioned_id: str = "") -> ProviderCollection:
         encoded = quote(str(repository_id), safe="")
         root = f"{self.api_url}/projects/{encoded}"
         project_raw, _ = self._get(root, required=True)
         project = dict(_mapping(project_raw))
+        if commissioned_id and _text(project.get("id")) != commissioned_id:
+            raise ProviderClientError("provider_release_repository_mismatch")
         commits = self._gitlab_pages(
             f"{root}/repository/commits",
             {"ref_name": revision or _text(project.get("default_branch") or "main")},
@@ -831,13 +834,16 @@ class BitbucketCloudClient(BaseProviderClient):
                 url += f":{end_line}"
         return url
 
-    def collect(self, repository_id: str, *, revision: str = "") -> ProviderCollection:
+    def collect(self, repository_id: str, *, revision: str = "",
+                commissioned_id: str = "") -> ProviderCollection:
         if "/" not in str(repository_id):
             raise ProviderClientError("bitbucket_repository_must_be_workspace_slug")
         workspace, slug = str(repository_id).split("/", 1)
         root = f"{self.api_url}/repositories/{quote(workspace, safe='')}/{quote(slug, safe='')}"
         repository_raw, _ = self._get(root, required=True)
         repository = dict(_mapping(repository_raw))
+        if commissioned_id and _text(repository.get("uuid")) != commissioned_id:
+            raise ProviderClientError("provider_release_repository_mismatch")
         if revision:
             commit_raw, _ = self._get(
                 f"{root}/commit/{quote(revision, safe='')}",
@@ -1031,18 +1037,22 @@ class AzureDevOpsClient(BaseProviderClient):
             f"{urlencode(params)}"
         )
 
-    def collect(self, repository_id: str, *, revision: str = "") -> ProviderCollection:
+    def repository_metadata(self, repository_id: str) -> Mapping[str, Any]:
+        root = f"{self.project_url}/_apis/git/repositories/{quote(str(repository_id), safe='')}"
+        payload, _ = self._get(root, params={"api-version": "7.1"}, required=True)
+        return _mapping(payload)
+
+    def collect(self, repository_id: str, *, revision: str = "",
+                commissioned_id: str = "") -> ProviderCollection:
         encoded_repo = quote(str(repository_id), safe="")
         git_root = f"{self.project_url}/_apis/git/repositories/{encoded_repo}"
-        repository_raw, _ = self._get(
-            git_root,
-            params={"api-version": "7.1"},
-            required=True,
-        )
-        repository = dict(_mapping(repository_raw))
+        repository = dict(self.repository_metadata(repository_id))
+        if commissioned_id and _text(repository.get("id")) != commissioned_id:
+            raise ProviderClientError("provider_release_repository_mismatch")
         commits = self._azure_pages(
             f"{git_root}/commits",
-            {"$top": 100, "searchCriteria.itemVersion.version": revision} if revision else {"$top": 100},
+            {"$top": 100, "searchCriteria.itemVersion.version": revision,
+             "searchCriteria.itemVersion.versionType": "commit"} if revision else {"$top": 100},
             required=True,
         )
         if not commits:
