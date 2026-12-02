@@ -222,7 +222,7 @@ def _normalize_record(
         "trufflehog": record.get("exact_commit_match") is True,
     }.get(scanner, False)
     if valid_input_inventory(inventory, str(record.get("commit_sha") or record.get("target_commit_sha") or "")):
-        field = {"npm-audit": "node_dependency_paths", "typescript": "typescript_input_paths", "pip-audit": "python_input_paths", "cppcheck": "cpp_input_paths"}.get(scanner)
+        field = {"npm-audit": "node_dependency_paths", "typescript": "typescript_input_paths", "pip-audit": "python_input_paths", "cppcheck": "cpp_input_paths", "eslint": "eslint_source_paths"}.get(scanner)
         if field and isinstance(inventory.get(field), list) and inventory[field]:
             positive = True
     conflicting = bool(absent and positive)

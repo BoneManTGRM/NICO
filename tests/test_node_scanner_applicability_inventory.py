@@ -177,3 +177,20 @@ def test_corrupt_retained_inventory_cannot_prove_absence(tmp_path, monkeypatch):
     result = complete_assessment_evidence(canonical(artifact), expected_commit=SHA, expected_run=RUN)
     assert result['passed'] is False
     assert 'npm-audit:node_input_inventory_bytes_unverified' in result['failures']
+
+
+def test_requester_eslint_absence_needs_a_complete_checkout_observation(tmp_path):
+    from nico.node_scanner_applicability_v1 import inspect_node_inputs, justified_inapplicability
+
+    commit = "a" * 40
+    (tmp_path / "code.py").write_text("pass\n", encoding="utf-8")
+    assert not justified_inapplicability(inspect_node_inputs(tmp_path, commit), "eslint", commit)
+    observed = inspect_node_inputs(tmp_path, commit, requester_scope=True)
+    assert justified_inapplicability(observed, "eslint", commit)
+    assert not justified_inapplicability(observed, "eslint", "b" * 40)
+    assert not justified_inapplicability(dict(observed, inventory_complete=False), "eslint", commit)
+
+    (tmp_path / "script.MJS").write_text("export {};\n", encoding="utf-8")
+    observed = inspect_node_inputs(tmp_path, commit, requester_scope=True)
+    assert observed["eslint_source_paths"] == ["script.MJS"]
+    assert not justified_inapplicability(observed, "eslint", commit)

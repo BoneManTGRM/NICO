@@ -23,6 +23,8 @@ NODE_DEPENDENCY_NAMES = frozenset({
 _SHA = re.compile(r'[0-9a-f]{40}\Z')
 _TS_COMMAND = re.compile(r'(?<![\w-])(?:tsc|ts-node|tsx)(?![\w-])')
 MAX_QT_TRANSLATION_BYTES = 4 * 1024 * 1024
+# Conservative across both trusted and project-aware ESLint selection.
+ESLINT_INPUT_SUFFIXES = frozenset({'.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts'})
 
 
 # Bounded named-context subset of Qt's TS 2.0/2.1 schema
@@ -180,7 +182,8 @@ PYTHON_INPUT_NAMES = frozenset({
     'pyproject.toml', 'poetry.lock', 'pipfile', 'pipfile.lock', 'uv.lock',
     'pdm.lock', 'setup.py', 'setup.cfg', 'environment.yml', 'environment.yaml',
 })
-SOURCE_REASONS = {**REASONS, 'cppcheck':
+SOURCE_REASONS = {**REASONS, 'eslint':
+    'The complete assessed checkout contains no JavaScript or TypeScript source inputs; ESLint is not applicable.', 'cppcheck':
     'The complete assessed checkout contains no C/C++ source or header inputs; Cppcheck is not applicable.', 'pip-audit':
     'The complete assessed checkout contains no Python source, dependency manifest, or lockfile; pip-audit is not applicable. Other applicable scanners remain in scope.'}
 
@@ -190,10 +193,11 @@ def inventory_digest(inventory: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
 
 
-def inspect_node_inputs(repo: Path, commit_sha: str, *, max_entries: int = 100_000) -> dict[str, Any]:
+def inspect_node_inputs(repo: Path, commit_sha: str, *, max_entries: int = 100_000, requester_scope: bool = False) -> dict[str, Any]:
     paths: list[str] = []
     dependencies: list[str] = []
     typescript: list[str] = []
+    eslint: list[str] = []
     qt_translations: list[dict[str, Any]] = []
     python: list[str] = []
     cpp: list[str] = []
@@ -221,6 +225,8 @@ def inspect_node_inputs(repo: Path, commit_sha: str, *, max_entries: int = 100_0
                 errors.append('checkout_symlink_not_inspected')
                 continue
             lower = name.casefold()
+            if path.suffix.casefold() in ESLINT_INPUT_SUFFIXES and path.is_file():
+                eslint.append(relative)
             from nico.full_assessment_complexity_evidence import CPP_SOURCE_SUFFIXES
             if lower.endswith(CPP_SOURCE_SUFFIXES) and path.is_file():
                 cpp.append(relative)
@@ -273,6 +279,7 @@ def inspect_node_inputs(repo: Path, commit_sha: str, *, max_entries: int = 100_0
         'inspected_paths_sha256': hashlib.sha256(json.dumps(sorted(paths), ensure_ascii=False, separators=(',', ':')).encode()).hexdigest(),
         'node_dependency_paths': sorted(set(dependencies)),
         'typescript_input_paths': sorted(set(typescript)),
+        **({'eslint_source_paths': sorted(set(eslint)), 'requester_scope': True} if requester_scope else {}),
         'qt_translation_files': sorted(qt_translations, key=lambda item: item['path']),
         'python_input_paths': sorted(set(python)),
         'cpp_input_paths': sorted(set(cpp)),
@@ -322,8 +329,11 @@ def valid_input_inventory(value: Any, expected_commit: str) -> bool:
 def justified_inapplicability(value: Any, scanner: str, expected_commit: str) -> bool:
     if scanner not in SOURCE_REASONS or not valid_input_inventory(value, expected_commit):
         return False
+    if scanner == 'eslint' and value.get('requester_scope') is not True:
+        return False
     field = {'npm-audit': 'node_dependency_paths', 'typescript': 'typescript_input_paths',
-             'pip-audit': 'python_input_paths', 'cppcheck': 'cpp_input_paths'}[scanner]
+             'pip-audit': 'python_input_paths', 'cppcheck': 'cpp_input_paths',
+             'eslint': 'eslint_source_paths'}[scanner]
     return value.get(field) == []
 
 

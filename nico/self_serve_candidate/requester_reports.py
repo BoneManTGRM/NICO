@@ -123,12 +123,17 @@ class RequesterReports:
         if action == "download":
             if not self.delivery_ready:
                 return _error(503, "requester_report_storage_unavailable")
+            value = private_download(run.principal, Edition(run_id, locale),
+                                     store=self.store.for_authorized_run(run))
             if not self.store.pilot:
                 service = ordinary_routes._service(ordinary_routes._controller(request))
                 if not _current_analyzers_verified(service, run):
                     raise DownloadUnavailable()
-            value = private_download(run.principal, Edition(run_id, locale),
-                                     store=self.store.for_authorized_run(run))
+            # The PDF is only buffered. Withhold it if standing or the grant
+            # changed while loading bytes and rechecking the retained evidence.
+            if (self.authorized_run(run_id, session) != run
+                    or locale not in self.store.available_locales(run)):
+                raise DownloadUnavailable()
             response = Response(value.content, headers={**_PRIVATE, **value.headers})
         elif action == "progress":
             response = self._progress(request, run, current_session)

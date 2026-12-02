@@ -125,7 +125,11 @@ def analyzers_allow_issuance(record, canonical, *, native_verified=False):
             raw = observations[name]
             observed = _scanner_metadata(raw, scan=scan, commit=commit)
             artifact = observed["raw_artifact"]
-            if not observed["source_identity_verified"] or artifact.get("availability") != "verified":
+            if (not observed["source_identity_verified"] or artifact.get("availability") != "verified"
+                    or artifact.get("storage_backend") != "postgres"
+                    or raw.get("raw_artifact_retention_complete") is not True):
+                # A filesystem cache can support diagnostics, not prove that the
+                # same private observation survives a worker or replica change.
                 return False
             excluded = observed["applicability_observation_verified"]
             for row in rows:

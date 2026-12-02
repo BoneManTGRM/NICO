@@ -163,6 +163,8 @@ def requester_issuance_router(store, *, automatic=False, pilot=False, authorize_
             if locale not in _LANGUAGES:
                 raise DownloadUnavailable()
             edition = store.read_prepared(record=record, recipient=recipient, policy=form.policy_scope, locale=locale)
+            if not standing_current():
+                raise DownloadUnavailable()
             return Response(edition.content, media_type="application/pdf",
                             headers={**_PRIVATE, "Content-Language": locale, "X-Content-Type-Options": "nosniff"})
         if operation == "activate":

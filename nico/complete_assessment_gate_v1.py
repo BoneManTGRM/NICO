@@ -72,7 +72,7 @@ def complete_assessment_evidence(canonical: Mapping[str, Any], *, expected_commi
         if record.get('source_checkout_verified') is False:
             failures.append(name + ':assessed_source_changed_or_unverified')
         if state == "not_applicable":
-            if name not in {"npm-audit", "typescript", "pip-audit", "osv-scanner"}:
+            if name not in {"npm-audit", "typescript", "pip-audit", "eslint", "osv-scanner"}:
                 failures.append(name + ":applicability_inventory_unsupported")
             reason = record.get("applicability_reason")
             if record.get("applicable") is not False or not isinstance(reason, str) or not reason.strip():
@@ -86,7 +86,7 @@ def complete_assessment_evidence(canonical: Mapping[str, Any], *, expected_commi
                     failures.append(name + ":no_package_inventory_unverified")
                 if record.get("raw_artifact_retention_complete") is not True or not _DIGEST.fullmatch(str(record.get("raw_artifact_sha256") or "")):
                     failures.append(name + ":no_package_observation_unretained")
-            if name in {"npm-audit", "typescript", "pip-audit"}:
+            if name in {"npm-audit", "typescript", "pip-audit", "eslint"}:
                 from nico.node_scanner_applicability_v1 import justified_inapplicability, observation_bytes
                 inventory = record.get("applicability_evidence") or {}
                 if not justified_inapplicability(inventory, name, expected_commit):
