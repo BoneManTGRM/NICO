@@ -47,7 +47,9 @@ def complete_assessment_tools(requested: Any) -> list[str]:
 
 
 def start_snapshot_scan_with_required_tools(payload: dict[str, Any], *, worker_contract: dict | None = None,
-                                            cpp_contract: dict | None = None) -> dict[str, Any]:
+                                            cpp_contract: dict | None = None, requester_reservation: str | None = None) -> dict[str, Any]:
+    if requester_reservation is not None and (worker_contract is not None or cpp_contract is not None):
+        raise ValueError("requester_ordinary_scan_profile_mismatch")
     if worker_contract is not None and cpp_contract is not None:
         raise ValueError('worker_profiles_are_mutually_exclusive')
     request = deepcopy(payload)
@@ -63,6 +65,8 @@ def start_snapshot_scan_with_required_tools(payload: dict[str, Any], *, worker_c
         result = _ORIGINAL_START_SNAPSHOT_SCAN(request, worker_contract=worker_contract)
     elif cpp_contract is not None:
         result = _ORIGINAL_START_SNAPSHOT_SCAN(request, cpp_contract=cpp_contract)
+    elif requester_reservation is not None:
+        result = _ORIGINAL_START_SNAPSHOT_SCAN(request, requester_reservation=requester_reservation)
     else:
         result = _ORIGINAL_START_SNAPSHOT_SCAN(request)
     if isinstance(result, dict):

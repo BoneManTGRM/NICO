@@ -391,7 +391,8 @@ def start_scan(payload: dict[str, Any]) -> dict[str, Any]:
 
 def get_scan(scan_id: str) -> dict[str, Any]:
     cached = SCAN_JOBS.get(scan_id)
-    if cached and not cached.get("worker_job_id") and not cached.get('cpp_worker_child'):
+    if (cached and not cached.get("worker_job_id") and not cached.get('cpp_worker_child')
+            and not cached.get("requester_execution")):
         return cached
     # Remote workers publish through PostgreSQL. A serving process's queued copy
     # cannot override a completion, cancellation or disappearance after restart.

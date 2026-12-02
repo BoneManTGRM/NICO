@@ -56,6 +56,7 @@ from nico.comprehensive_run_record import (
 )
 from nico.comprehensive_run_store import (
     BrowserProjectionBuilder,
+    ComprehensiveRunConflict,
     ComprehensiveRunStore,
 )
 from nico.comprehensive_stage_adapter import CapabilityExecutor, bind_capability_executors
@@ -717,6 +718,18 @@ class ComprehensiveRunService:
             ):
                 if field in record:
                     context[field] = deepcopy(record[field])
+            if stage_id == _SCANNER_SOURCE_STAGE_ID:
+                from nico.self_serve_candidate.run_identity import is_requester_run_id
+
+                if is_requester_run_id(identity["run_id"]):
+                    reservation = self.load_public_intake(identity["run_id"])
+                    if reservation and "requester_binding" in reservation["payload"]:
+                        bound = reservation["payload"]
+                        if (reservation["status"] != "accepted" or reservation["accepted_commit_sha"] != identity["commit_sha"]
+                                or bound["requester_binding"]["source_commit"] != identity["commit_sha"]
+                                or any(bound[key] != identity[key] for key in ("run_id", "customer_id", "project_id", "repository"))):
+                            raise ComprehensiveRunConflict("requester_scan_reservation_mismatch")
+                        context["requester_scan_reservation"] = reservation["request_sha256"]
             if stage_id == FINAL_REPORT_STAGE_ID:
                 return self._final_report_publication.advance(record, executor, context)
             if stage_id in BACKGROUND_STAGE_IDS:

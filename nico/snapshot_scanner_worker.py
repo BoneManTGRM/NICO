@@ -288,7 +288,7 @@ def _finding_summary(results: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _persist_snapshot_scan(record: dict[str, Any], store=None) -> bool:
     active = store if store is not None else STORE
-    if record.get('cpp_worker_child'):
+    if record.get('cpp_worker_child') or record.get('requester_execution'):
         from nico.assessment_cpp_integration import publish_cpp_parent
         if not publish_cpp_parent(record, getattr(active, 'adapter', active)):
             return False
@@ -597,7 +597,7 @@ def _run_snapshot_scan(scan_id: str, payload: dict[str, Any], *, execution_recor
 
 
 def start_snapshot_scan(payload: dict[str, Any], *, worker_contract: dict | None = None,
-                        cpp_contract: dict | None = None) -> dict[str, Any]:
+                        cpp_contract: dict | None = None, requester_reservation: str | None = None) -> dict[str, Any]:
     if worker_contract is not None and cpp_contract is not None:
         raise ValueError('mutually_exclusive_worker_profiles')
     if not payload.get("authorized"):
@@ -694,6 +694,19 @@ def start_snapshot_scan(payload: dict[str, Any], *, worker_contract: dict | None
         "max_repo_bytes": base.MAX_REPO_BYTES,
         "human_review_required": True,
     }
+    if requester_reservation is not None:
+        if worker_contract is not None or cpp_contract is not None:
+            raise ValueError("requester_ordinary_scan_profile_mismatch")
+        from nico.self_serve_candidate.scanner_dispatch import reserve, start_pending
+
+        job = reserve(STORE.adapter, job, requester_reservation)
+        if job["status"] == "queued" and job["requester_execution"] == "pending":
+            # Multiple wakes may race. Only the thread that claims the row
+            # executes; a lost wake can be retried for this same scan.
+            threading.Thread(
+                target=start_pending, args=(STORE.adapter, job, dict(payload), _run_snapshot_scan), daemon=True,
+            ).start()
+        return job
     if worker_contract is not None:
         # Internal profile selection only. Public payload fields cannot
         # choose a contract or cause a serving process to execute assessed code.

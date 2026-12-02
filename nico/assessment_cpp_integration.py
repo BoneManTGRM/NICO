@@ -146,7 +146,7 @@ def enqueue_cpp_child(parent, contract, adapter):
 
 
 def publish_cpp_parent(value, adapter):
-    """Fence stale ordinary writes after recovery or operator close.
+    """Fence commissioned parent and requester scanner writes after recovery or close.
 
     The thread keeps its own starting recovery generation. It cannot adopt a
     newer generation from the shared cache and overwrite that generation.
@@ -158,7 +158,7 @@ def publish_cpp_parent(value, adapter):
         if not current or current.get('status') not in {'queued', 'running'}:
             return False
         if any(current.get(key) != value.get(key) for key in (
-                *_CONTEXT, 'cpp_worker_child', 'tools_requested', 'recovery',
+                *_CONTEXT, 'cpp_worker_child', 'requester_execution', 'tools_requested', 'recovery',
                 'authorized_by', 'authorization_scope')):
             return False
         retained = deepcopy(value)
