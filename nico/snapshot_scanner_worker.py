@@ -367,12 +367,19 @@ def _run_snapshot_scan(scan_id: str, payload: dict[str, Any], *, execution_recor
                 "true" if payload.get("provider_credential_used") is True else "false"
             )
         try:
-            repo_path, actual_commit_sha, clone_notes = clone_repository_at_snapshot(
-                str(payload.get("repository") or ""),
-                str(payload.get("snapshot_commit_sha") or ""),
-                workspace_root,
-                env,
-            )
+            if job.get("requester_execution"):
+                from nico.self_serve_candidate.github_source_identity import checkout_requester_scan
+
+                repo_path, actual_commit_sha, clone_notes = checkout_requester_scan(job, workspace_root, env)
+                if repo_path:
+                    job["verified_checkout_source"] = deepcopy(job["requester_source"])
+            else:
+                repo_path, actual_commit_sha, clone_notes = clone_repository_at_snapshot(
+                    str(payload.get("repository") or ""),
+                    str(payload.get("snapshot_commit_sha") or ""),
+                    workspace_root,
+                    env,
+                )
             unavailable_notes.extend(clone_notes)
             if repo_path:
                 size_observation = base.repository_size_observation(repo_path)
@@ -699,6 +706,9 @@ def start_snapshot_scan(payload: dict[str, Any], *, worker_contract: dict | None
             raise ValueError("requester_ordinary_scan_profile_mismatch")
         from nico.self_serve_candidate.scanner_dispatch import reserve, start_pending
 
+        if payload.get("provider_access_mode") != "anonymous_public" or payload.get("provider_credential_used") is not False:
+            raise ValueError("requester_scanner_access_unverified")
+        job["requester_source"] = payload["requester_source"]
         job = reserve(STORE.adapter, job, requester_reservation)
         if job["status"] == "queued" and job["requester_execution"] == "pending":
             # Multiple wakes may race. Only the thread that claims the row

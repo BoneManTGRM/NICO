@@ -68,6 +68,12 @@ def _bound_rows(record, canonical):
                    for k in ("run_id", "repository", "customer_id", "project_id"))
             or any(scan.get(k) != identity["commit_sha"] for k in ("snapshot_commit_sha", "actual_commit_sha"))):
         return None
+    snapshot = stages["immutable_repository_snapshot"]["snapshot"]
+    source = snapshot["requester_source"]
+    if (scan.get("requester_execution") != "started" or not scan.get("requester_execution_started_at")
+            or scan.get("snapshot_id") != snapshot["snapshot_id"] or snapshot.get("provider_access_observed") is not True
+            or scan.get("requester_source") != source or scan.get("verified_checkout_source") != source):
+        return None
     sections = (canonical, canonical.get("assessment", {}))
     populations = [_rows(section, key) for section in sections for key in (
         "requested_scanner_records", "scanner_execution_records", "not_applicable_scanner_records")]
@@ -76,6 +82,11 @@ def _bound_rows(record, canonical):
         return None
     stage_rows = _rows(dep, "scanner_execution_records")
     observations = _rows(scan, "scanner_results")
+    from nico.snapshot_scanner_worker import _requested_tool_names
+
+    expected = _requested_tool_names({})
+    if sorted(scan.get("tools_requested", [])) != sorted(expected) or set(observations) != set(expected):
+        return None
     requested = set(observations) | set(stage_rows)
     for section in (*sections, scanner, scan, *(value.get("live_scanner_evidence", {}) for value in sections)):
         if any(section.get(key) for key in ("timed_out_tools", "unavailable_tools", "failed_tools", "skipped_tools")):

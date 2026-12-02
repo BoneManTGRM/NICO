@@ -70,6 +70,45 @@ def source_receipt(context, commit, tree):
             "commit_sha": commit, "tree_sha": tree}
 
 
+def checkout_requester_scan(job, workspace, env):
+    """Check the numeric GitHub identity around the exact-ancestry fetch, before any analyzer runs."""
+    from nico.scanner_determinism_v1 import clone_repository_at_snapshot
+    from nico.snapshot_scanner_worker import _git
+
+    receipt = job["requester_source"]
+    commit = job["snapshot_commit_sha"]
+    source = source_receipt({**job, "commit_sha": commit, "requester_github_repository_id": receipt["repository_id"]},
+                            commit, receipt["tree_sha"])
+    if (receipt != source or job.get("provider_access_mode") != "anonymous_public"
+            or job.get("provider_credential_used") is not False):
+        raise ValueError("requester_scanner_source_mismatch")
+    client = PublicRequesterGitHub(source["repository"], source["repository_id"])
+
+    def verify_identity():
+        metadata, error = client.get_repo(source["repository"])
+        if error or not client.verifies(metadata):
+            raise ValueError("requester_scanner_repository_unverified")
+        obj, error = client.get_json(client.repo_url(source["repository"], "/git/commits/" + commit))
+        if error or not isinstance(obj, dict) or obj.get("sha") != commit or obj.get("tree", {}).get("sha") != source["tree_sha"]:
+            raise ValueError("requester_scanner_commit_unverified")
+
+    verify_identity()
+    # The smart HTTP endpoint uses owner/name. Disallow redirects and inherited Git
+    # credentials or URL rewrites. Fetch only objects reachable from the accepted commit.
+    git_env = {**env, "NICO_PROVIDER_ACCESS_MODE": "anonymous_public", "NICO_PROVIDER_CREDENTIAL_USED": "false",
+               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0",
+               "GIT_ALLOW_PROTOCOL": "https", "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "http.followRedirects",
+               "GIT_CONFIG_VALUE_0": "false", "GIT_CONFIG_KEY_1": "credential.helper", "GIT_CONFIG_VALUE_1": ""}
+    path, actual, _ = clone_repository_at_snapshot(source["repository"], commit, workspace, git_env)
+    if path is None or actual != commit:
+        raise ValueError("requester_scanner_checkout_unverified")
+    tree = _git(["git", "rev-parse", "HEAD^{tree}"], cwd=path, env=git_env, timeout=30)
+    if tree.returncode or tree.stdout.strip() != source["tree_sha"]:
+        raise ValueError("requester_scanner_tree_unverified")
+    verify_identity()
+    return path, actual, []
+
+
 def source_verified(record):
     identity = record["identity"]
     stages = record["stage_results"]

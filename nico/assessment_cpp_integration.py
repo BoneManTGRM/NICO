@@ -159,7 +159,7 @@ def publish_cpp_parent(value, adapter):
             return False
         if any(current.get(key) != value.get(key) for key in (
                 *_CONTEXT, 'cpp_worker_child', 'requester_execution', 'tools_requested', 'recovery',
-                'authorized_by', 'authorization_scope')):
+                'authorized_by', 'authorization_scope', 'requester_source')):
             return False
         retained = deepcopy(value)
         # Liveness is independently patched while a tool runs. Preserve the

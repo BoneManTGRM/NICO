@@ -231,6 +231,19 @@ def scanner_suite_provider(context: dict[str, Any]) -> dict[str, Any]:
             "repository_snapshot": snapshot,
             "repository_evidence": _repo(context),
         })
+    requester_source = None
+    if reservation:
+        from nico.self_serve_candidate.github_source_identity import source_receipt
+
+        if scan_id and scan_id != requester_scan_id(reservation):
+            return _result(context, "blocked", reason="requester_existing_scan_reconciliation_required")
+        requester_source = source_receipt(context, snapshot.get("commit_sha"), snapshot.get("tree_sha"))
+        if (snapshot.get("provider_access_observed") is not True or snapshot.get("access_mode") != "anonymous_public"
+                or snapshot.get("credential_used") is not False or snapshot.get("requester_source") != requester_source
+                or _repo(context).get("requester_source") != requester_source):
+            return _result(context, "blocked", reason="requester_scanner_source_unverified")
+        if cpp_contract is not None:
+            return _result(context, "blocked", reason="requester_native_release_required")
     launch_options = {}
     if cpp_contract is not None:
         launch_options["cpp_contract"] = cpp_contract
@@ -247,6 +260,7 @@ def scanner_suite_provider(context: dict[str, Any]) -> dict[str, Any]:
             "authorization_scope": "authorized defensive repository assessment",
             "snapshot_id": snapshot.get("snapshot_id"),
             "snapshot_commit_sha": snapshot.get("commit_sha"),
+            **({"requester_source": requester_source} if reservation else {}),
             "provider_access_mode": (
                 snapshot.get("access_mode")
                 or snapshot.get("provider_access_mode")

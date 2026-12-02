@@ -9,6 +9,7 @@ from .scanner_lineage import lock_requester_scan_lineage
 _BINDING_FIELDS = (
     "scan_id", "run_id", "customer_id", "project_id", "repository", "snapshot_id", "snapshot_commit_sha",
     "provider_access_mode", "provider_credential_used", "authorized_by", "authorization_scope", "tools_requested",
+    "requester_source",
 )
 
 
