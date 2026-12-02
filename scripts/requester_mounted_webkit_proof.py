@@ -143,8 +143,15 @@ def _backend(directory, port):
 
     if os.environ.get("NICO_REQUESTER_HANDOFF_ENABLED") == "1":
         from nico.admin_security import ADMIN_TOKEN_ENV, COMPREHENSIVE_OPERATOR_PASSWORD_ENV, SARA_OPERATOR_PASSWORD_ENV
-        from nico.self_serve_candidate import report_issuance
-        from tests.test_self_serve_report_issuance import eligible_requester_package, retain_transport_observation
+        from nico.self_serve_candidate import analyzer_evidence, report_issuance
+        from tests.test_self_serve_report_issuance import (
+            eligible_requester_package, isolated_transport_lookup, retain_transport_observation,
+        )
+        from nico.storage import MemoryAdapter
+
+        # Use the owned proof's isolated scanner population even if application storage is configured.
+        fixture_scans = MemoryAdapter()
+        analyzer_evidence._retained_scan = isolated_transport_lookup(fixture_scans)
 
         assert all(name not in os.environ for name in (
             ADMIN_TOKEN_ENV, COMPREHENSIVE_OPERATOR_PASSWORD_ENV, SARA_OPERATOR_PASSWORD_ENV,
@@ -183,10 +190,9 @@ def _backend(directory, port):
             with closing(connect()) as connection, connection:
                 connection.execute("INSERT INTO fixture_jobs VALUES (?, ?, ?)", (run_id, OWNER, identity["report_language"]))
             from nico import comprehensive_scanner_inventory_v1 as inventory
-            from nico.storage import STORE
 
             inventory.DEFAULT_RAW_ROOT = directory / "synthetic-scanner-capture"
-            scanner = retain_transport_observation(inventory.DEFAULT_RAW_ROOT, identity, STORE.adapter)
+            scanner = retain_transport_observation(inventory.DEFAULT_RAW_ROOT, identity, fixture_scans)
             for stage in COMPREHENSIVE_STAGES[len(record["completed_stages"]):]:
                 result = {"status": "complete", "summary": stage}
                 if stage == "immutable_repository_snapshot":

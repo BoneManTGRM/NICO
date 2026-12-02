@@ -37,6 +37,14 @@ def _succeeded(row, *, verified_capture=False):
             and row.get("source_checkout_verified") is not False and not explicit_execution_deficit(row))
 
 
+def _retained_scan(scan_id):
+    # Comprehensive reservations and scanner receipts use distinct storage adapters.
+    # A healthy reservation store cannot qualify the scanner service's memory fallback.
+    if not STORE.persistence_available:
+        return None
+    return STORE.get("scanner_runs", scan_id)
+
+
 def _bound_rows(record, canonical):
     identity = record["identity"]
     if any(canonical.get("identity", {}).get(k) != identity[k] for k in ("run_id", "repository", "commit_sha")):
@@ -51,7 +59,7 @@ def _bound_rows(record, canonical):
         return None
     scan_id, = references
     # A browser projection and an in-process worker cache may outlive a revoked or replaced receipt.
-    scan = STORE.get("scanner_runs", scan_id)
+    scan = _retained_scan(scan_id)
     if (not isinstance(scan, Mapping) or scan.get("scan_id") != scan_id
             or scan.get("status") != "complete" or scan.get("snapshot_match") is not True
             or any(not identity.get(k) or scan.get(k) != identity[k]

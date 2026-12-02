@@ -28,6 +28,20 @@ from tests.test_comprehensive_review_decision_v1 import _review_ready_record
 from tests.test_v2_premium_report_renderer import _package
 
 
+def isolated_transport_lookup(store):
+    from nico.storage import MemoryAdapter
+
+    if type(store) is not MemoryAdapter:
+        raise AssertionError("fixture lookup requires an isolated memory store")
+
+    def lookup(scan_id):
+        if not scan_id.startswith("synthetic-comprun_"):
+            raise AssertionError("fixture scanner identifier required")
+        return store.get("scanner_runs", scan_id)
+
+    return lookup
+
+
 def retain_transport_observation(root, identity, store):
     """A synthetic Bandit capture for isolated transport tests, never a release assessment."""
     import gzip
@@ -99,6 +113,7 @@ def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
     fixture_store = MemoryAdapter()
     root = tmp_path / "scanner-capture"
     monkeypatch.setattr(analyzer_evidence, "STORE", fixture_store)
+    monkeypatch.setattr(analyzer_evidence, "_retained_scan", isolated_transport_lookup(fixture_store))
     monkeypatch.setattr(inventory, "DEFAULT_RAW_ROOT", root)
     scanner = retain_transport_observation(root, identity, fixture_store)
     record = eligible_requester_record(identity, "synthetic-requester-edition", scanner=scanner)
@@ -228,3 +243,14 @@ def test_requester_analyzers_require_current_bound_complete_observations(tmp_pat
     store.put("scanner_runs", scan_id, scan)
     (tmp_path / "scanner-capture" / (scan_id + ".json.gz")).unlink()
     assert not analyzer_evidence.analyzers_allow_issuance(record, canonical)
+
+
+def test_volatile_scanner_storage_cannot_authorize_private_issuance(monkeypatch):
+    from types import SimpleNamespace
+    from nico.self_serve_candidate import analyzer_evidence
+
+    def unexpected_read(*args):
+        raise AssertionError("volatile scanner receipts cannot establish retained evidence")
+
+    monkeypatch.setattr(analyzer_evidence, "STORE", SimpleNamespace(persistence_available=False, get=unexpected_read))
+    assert analyzer_evidence._retained_scan("scanner-run") is None
