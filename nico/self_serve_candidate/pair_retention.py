@@ -12,6 +12,7 @@ from .sealed_readback import SealedPdf
 
 
 _VERIFIED = "physical_pair_verified_at_utc"
+_CLEANED = "physical_pair_cleaned_at_utc"
 
 
 def verified_time(value: str) -> datetime:
@@ -22,6 +23,8 @@ def verified_time(value: str) -> datetime:
 
 def check_retention(authority: dict) -> None:
     """Remove valid retention metadata before comparing the immutable grant identity."""
+    if _CLEANED in authority:
+        raise ValueError("requester_pair_unavailable")
     if _VERIFIED in authority:
         start = verified_time(authority.pop(_VERIFIED))
         now = datetime.now(UTC)
@@ -47,6 +50,13 @@ class PhysicalPairReceipt(BaseModel):
     commit_sha: Annotated[str, Field(pattern=r"^[0-9a-f]{40}$", max_length=40)]
     verified_at_utc: str
     editions: dict[Literal["en", "es-MX"], SavedEdition]
+
+
+def _verify_retained_pair(cur, receipt):
+    for locale, seal in receipt.editions.items():
+        if read_edition(cur, dialect="postgres", run_id=receipt.run_id, revision=receipt.revision,
+                        locale=locale, expected=SealedPdf(seal.sha256, seal.size)) is None:
+            raise ValueError("retained_edition_mismatch")
 
 
 def maintain_pair(connect, receipt: PhysicalPairReceipt, *, operation: Literal["confirm", "expire"]):
@@ -80,12 +90,12 @@ def maintain_pair(connect, receipt: PhysicalPairReceipt, *, operation: Literal["
         now = datetime.now(UTC)
         if start > now or (_VERIFIED in authority and verified_time(authority[_VERIFIED]) != start):
             raise ValueError("verification_time_mismatch")
+        if _CLEANED in authority and (_VERIFIED not in authority or state != "revoked"
+                                      or not deadline <= verified_time(authority[_CLEANED]) <= now):
+            raise ValueError("retention_cleanup_mismatch")
         if operation == "confirm":
             if _VERIFIED not in authority:
-                for locale, seal in receipt.editions.items():
-                    if read_edition(cur, dialect="postgres", run_id=receipt.run_id, revision=receipt.revision,
-                                    locale=locale, expected=SealedPdf(seal.sha256, seal.size)) is None:
-                        raise ValueError("retained_edition_mismatch")
+                _verify_retained_pair(cur, receipt)
                 # Older workers reject the extra authority field, including on rollback.
                 authority[_VERIFIED] = receipt.verified_at_utc
                 cur.execute("""UPDATE nico_self_serve_report_grants SET authority_json=%s
@@ -96,15 +106,25 @@ def maintain_pair(connect, receipt: PhysicalPairReceipt, *, operation: Literal["
             cur.execute("""SELECT locale, digest, size FROM nico_self_serve_retained_editions
                            WHERE run_id=%s AND revision=%s FOR UPDATE""", key)
             retained = {lang: {"sha256": digest, "size": size} for lang, digest, size in cur.fetchall()}
-            if retained != seals and not (state == "revoked" and not retained):
-                raise ValueError("retained_pair_mismatch")
-            if retained:
-                cur.execute("""UPDATE nico_self_serve_report_grants SET state='revoked'
-                               WHERE run_id=%s AND revision=%s""", key)
+            if _CLEANED in authority:
+                if retained:
+                    raise ValueError("retained_pair_reappeared")
+            else:
+                if retained != seals:
+                    raise ValueError("retained_pair_mismatch")
+                # Read the original bytes under both edition locks. Stale matching
+                # digest columns alone do not establish which files would be deleted.
+                _verify_retained_pair(cur, receipt)
+                authority[_CLEANED] = now.isoformat().replace("+00:00", "Z")
+                cur.execute("""UPDATE nico_self_serve_report_grants SET state='revoked', authority_json=%s
+                               WHERE run_id=%s AND revision=%s""", (json.dumps(authority), *key))
                 for locale, seal in receipt.editions.items():
                     cur.execute("""DELETE FROM nico_self_serve_retained_editions
                                    WHERE run_id=%s AND revision=%s AND locale=%s AND digest=%s AND size=%s""",
                                 (*key, locale, seal.sha256, seal.size))
                     if cur.rowcount != 1:
                         raise ValueError("retained_pair_changed")
-    return {"verified_at_utc": start.isoformat(), "expires_at_utc": deadline.isoformat()}
+    result = {"verified_at_utc": authority[_VERIFIED], "expires_at_utc": deadline.isoformat().replace("+00:00", "Z")}
+    if _CLEANED in authority:
+        result["cleaned_at_utc"] = authority[_CLEANED]
+    return result
