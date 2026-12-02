@@ -22,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.owned_requester_proof && 'owned-requester-proof' || 'stable-v11' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'workflow_dispatch' && inputs.owned_requester_proof && '-owned-requester-proof' || '-stable-v11' }}
   cancel-in-progress: true
 
 jobs:
