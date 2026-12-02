@@ -134,7 +134,7 @@ def _backend(directory, port):
     if os.environ.get("NICO_REQUESTER_HANDOFF_ENABLED") == "1":
         from nico.admin_security import ADMIN_TOKEN_ENV, COMPREHENSIVE_OPERATOR_PASSWORD_ENV, SARA_OPERATOR_PASSWORD_ENV
         from nico.self_serve_candidate import report_issuance
-        from tests.test_self_serve_report_issuance import eligible_requester_package
+        from tests.test_self_serve_report_issuance import eligible_requester_package, retain_transport_observation
 
         assert all(name not in os.environ for name in (
             ADMIN_TOKEN_ENV, COMPREHENSIVE_OPERATOR_PASSWORD_ENV, SARA_OPERATOR_PASSWORD_ENV,
@@ -172,14 +172,19 @@ def _backend(directory, port):
             assert identity["customer_id"] == f"github-user-{OWNER}"
             with closing(connect()) as connection, connection:
                 connection.execute("INSERT INTO fixture_jobs VALUES (?, ?, ?)", (run_id, OWNER, identity["report_language"]))
+            from nico import comprehensive_scanner_inventory_v1 as inventory
+            from nico.storage import STORE
+
+            inventory.DEFAULT_RAW_ROOT = directory / "synthetic-scanner-capture"
+            scanner = retain_transport_observation(inventory.DEFAULT_RAW_ROOT, identity, STORE.adapter)
             for stage in COMPREHENSIVE_STAGES[len(record["completed_stages"]):]:
                 result = {"status": "complete", "summary": stage}
                 if stage == "immutable_repository_snapshot":
                     result["snapshot"] = {"tree_sha": "b" * 40}
                 if stage == "dependency_security_static_analysis":
-                    result["scan_id"] = "synthetic-review"
+                    result.update(scan_id=scanner["scan_id"], scanner_execution_records=[scanner])
                 if stage == FINAL_REPORT_STAGE_ID:
-                    package = eligible_requester_package(identity, "synthetic-" + run_id)
+                    package = eligible_requester_package(identity, "synthetic-" + run_id, scanner=scanner)
                     result.update(report_package=package, assessment=package["json"]["assessment"])
                 if stage == "client_acceptance_pending":
                     result["status"] = "review_required"
