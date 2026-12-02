@@ -8,6 +8,7 @@ from contextlib import closing
 from functools import partial
 from hashlib import sha256
 from multiprocessing import get_context
+import json
 import os
 from uuid import uuid4
 import sqlite3
@@ -61,11 +62,27 @@ def _statement(sql):
     return sql.replace("?", "%s") if POSTGRES else sql
 
 
-def _start_worker(path, delivery_ready):
+class _RetainedFixtureScan:
+    """Read the transport observation from the same disposable SQL as the two test workers."""
+    def __init__(self, path):
+        self.path = path
+
+    def __call__(self, scan_id):
+        assert scan_id.startswith("synthetic-comprun_")
+        with closing(_connect(self.path)) as connection:
+            row = connection.execute(_statement("SELECT payload FROM fixture_scans WHERE id=?"), (scan_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+
+def _start_worker(path, delivery_ready, raw_root):
     # The spawn start method creates each app, provider client, session map, and
     # process lock from scratch. Only the database is shared between workers.
     global _client, _provider, _now
     _now = 100
+    from nico import comprehensive_scanner_inventory_v1 as inventory
+    from nico.self_serve_candidate import analyzer_evidence
+    analyzer_evidence._retained_scan = _RetainedFixtureScan(path)
+    inventory.DEFAULT_RAW_ROOT = raw_root
     _provider = SyntheticGitHub()
 
     connect = partial(_connect, path)
@@ -125,15 +142,16 @@ def _provider_change(*, advance_clock=0, head=None, revoked=False):
 
 
 class Workers:
-    def __init__(self, path):
+    def __init__(self, path, raw_root):
         self.path = path
+        self.raw_root = raw_root
         self.pools = []
         self.worker = None
         self.lose_response = False
 
     def start(self, *, delivery_ready=True):
         pool = ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"), initializer=_start_worker,
-                                   initargs=(self.path, delivery_ready))
+                                   initargs=(self.path, delivery_ready, self.raw_root))
         self.pools.append(pool)
         return pool
 
@@ -155,7 +173,7 @@ class Workers:
 @pytest.fixture
 def workers(tmp_path):
     path = "requester_proof_" + uuid4().hex if POSTGRES else tmp_path / "ordinary.sqlite"
-    workers = Workers(path)
+    workers = Workers(path, tmp_path / "synthetic-scanner-capture")
     try:
         with closing(_connect(path)) as conn:
             if POSTGRES:
@@ -167,6 +185,7 @@ def workers(tmp_path):
                 schemas = (oauth_state_store.SQLITE_SCHEMA, prefill_store.SQLITE_SCHEMA, bilingual_seal.SQLITE_SCHEMA)
             for schema in (*schemas, GRANT_SCHEMA):
                 conn.execute(schema)
+            conn.execute("CREATE TABLE fixture_scans (id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
             conn.execute("CREATE TABLE fixture_dispatch (run_id TEXT NOT NULL)")
             conn.commit()
         ComprehensiveRunStore(partial(_connect, path), dialect=DIALECT).ensure_schema()
@@ -288,8 +307,26 @@ def test_requester_reads_progress_and_only_active_exact_bilingual_editions(worke
         canonical = ComprehensiveRunStore(connect, dialect=DIALECT)
         record = canonical.load(run_id)
         # Advance only synthetic results through the canonical record's revision checks.
+        from nico.storage import MemoryAdapter
+        from tests.test_self_serve_report_issuance import eligible_requester_package, retain_transport_observation
+
+        fixture_store = MemoryAdapter()
+        scanner = retain_transport_observation(workers.raw_root, record["identity"], fixture_store)
+        scan_id = scanner["scan_id"]
+        with closing(connect()) as conn:
+            conn.execute(_statement("INSERT INTO fixture_scans (id,payload) VALUES (?,?)"),
+                         (scan_id, json.dumps(fixture_store.get("scanner_runs", scan_id))))
+            conn.commit()
+
+        stages = {
+            "dependency_security_static_analysis": {"scan_id": scan_id, "scanner_execution_records": [scanner]},
+            "final_comprehensive_report_generation": {
+                "report_package": eligible_requester_package(record["identity"], "synthetic-recovery-pair", scanner=scanner),
+            },
+        }
         for index, stage in enumerate(COMPREHENSIVE_STAGES):
-            advanced = apply_comprehensive_stage_result(record, stage_id=stage, result={"status": "complete"})
+            result = {"status": "complete", **stages.get(stage, {})}
+            advanced = apply_comprehensive_stage_result(record, stage_id=stage, result=result)
             record = canonical.save(advanced, expected_revision=record["revision"])
             if index == 0:
                 progress = browser.post("progress", json={"run_id": run_id})
