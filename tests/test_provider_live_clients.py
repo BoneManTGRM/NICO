@@ -401,7 +401,7 @@ def test_gitlab_anonymous_public_collection_sends_no_authorization_header() -> N
                 200,
                 json=[{"path": "README.md", "id": "f" * 40, "type": "blob"}],
             )
-        if path.endswith("/projects/group%2Frepo"):
+        if request.url.raw_path.split(b"?", 1)[0].endswith(b"/projects/group%2Frepo"):
             return httpx.Response(
                 200,
                 json={
@@ -441,7 +441,7 @@ def test_anonymous_provider_session_cookie_is_never_replayed() -> None:
         seen_headers.append(request.headers)
         assert "cookie" not in request.headers
         path = request.url.path
-        if path.endswith("/projects/group%2Frepo"):
+        if request.url.raw_path.split(b"?", 1)[0].endswith(b"/projects/group%2Frepo"):
             return httpx.Response(
                 200,
                 headers={"Set-Cookie": "provider-session=anonymous; Path=/"},
@@ -500,3 +500,32 @@ def test_anonymous_required_source_auth_challenge_is_not_retried() -> None:
     with pytest.raises(Exception, match="provider_read_only_authentication_required"):
         collector.collect("group/private")
     assert requests == 1
+
+
+@pytest.mark.parametrize("other", [
+    "https://api.bitbucket.org/2.0/repositories/other/repo/src/revision/?page=2",
+    "https://api.bitbucket.org:8443/2.0/repositories/owned/repo/src/revision/?page=2",
+])
+def test_bitbucket_continuation_stays_on_pinned_resource(other):
+    requests = []
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json={"values": [], "next": other})
+    with BitbucketCloudClient(credential_reference=_reference("bitbucket", "api.bitbucket.org"),
+                              client=httpx.Client(transport=httpx.MockTransport(respond))) as collector:
+        with pytest.raises(ProviderClientError, match="provider_pagination_scope_mismatch"):
+            collector._bitbucket_pages("https://api.bitbucket.org/2.0/repositories/owned/repo/src/revision/")
+    assert len(requests) == 1
+
+
+def test_gitlab_mismatched_name_stops_before_any_source_request():
+    requests = []
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json={"id": 23, "path_with_namespace": "someone/else"})
+    with httpx.Client(transport=httpx.MockTransport(respond), auth=("unrelated", "credential")) as transport:
+        collector = GitLabClient(credential_reference=_reference("gitlab", "gitlab.com"),
+                                 client=transport, access_mode="anonymous_public")
+        with pytest.raises(ProviderClientError, match="provider_repository_identity_mismatch"):
+            collector.collect("owned/repo", revision="a" * 40)
+    assert len(requests) == 1 and "authorization" not in requests[0].headers

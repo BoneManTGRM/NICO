@@ -4,10 +4,12 @@ import hashlib
 import json
 import re
 import time
+from functools import wraps
+from threading import Lock
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Sequence
-from urllib.parse import quote, urlencode
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 
 import httpx
 
@@ -121,6 +123,13 @@ def _list(value: Any) -> list[Mapping[str, Any]]:
     return [item for item in value if isinstance(item, Mapping)]
 
 
+def _page_items(payload: Any, key: str | None = None) -> list[Mapping[str, Any]]:
+    values = payload if key is None else _mapping(payload).get(key)
+    if not isinstance(values, list) or any(not isinstance(row, Mapping) for row in values):
+        raise ProviderClientError("provider_pagination_response_invalid")
+    return values
+
+
 def _snapshot_manifest_sha256(
     provider: ProviderKind,
     repository_id: str,
@@ -130,7 +139,7 @@ def _snapshot_manifest_sha256(
     entries = [
         {
             "path": _text(item.get("path")),
-            "object_id": _text(item.get("id") or item.get("object_id") or item.get("commitId")),
+            "object_id": _text(item.get("objectId") or item.get("id") or item.get("object_id") or item.get("commitId")),
             "type": _text(item.get("type") or item.get("gitObjectType") or item.get("kind")),
             "size": _int(item.get("size"), -1),
         }
@@ -159,7 +168,7 @@ def _capability_status(
     }
 
 
-_IMMUTABLE_REVISION_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
+_IMMUTABLE_REVISION_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 
 
 def _immutable_revision(requested: str, observed: Any) -> str:
@@ -173,6 +182,52 @@ def _immutable_revision(requested: str, observed: Any) -> str:
         if actual != expected:
             raise ProviderClientError("provider_snapshot_revision_mismatch")
     return actual
+
+
+def _bound_repository_metadata(provider, locator, metadata, *, project=""):
+    """Verify the provider's immutable repository ID and the requested name or ID."""
+    identifier = metadata.get("uuid" if provider is ProviderKind.BITBUCKET else "id")
+    if type(identifier) not in (int, str) or not str(identifier).strip():
+        raise ProviderClientError("provider_repository_identity_mismatch")
+    immutable = str(identifier)
+    requested = str(locator).casefold()
+    if provider is ProviderKind.GITLAB:
+        name = _text(metadata.get("path_with_namespace"))
+        matches = requested in {immutable.casefold(), name.casefold()}
+    elif provider is ProviderKind.BITBUCKET:
+        workspace, _, slug = requested.partition("/")
+        owner = _mapping(metadata.get("workspace"))
+        name = _text(metadata.get("slug"))
+        full_name = _text(metadata.get("full_name"))
+        workspace_name = _text(owner.get("slug"))
+        if full_name:
+            namespace, _, native_slug = full_name.partition("/")
+            if ((name and name.casefold() != native_slug.casefold())
+                    or (workspace_name and workspace_name.casefold() != namespace.casefold())):
+                raise ProviderClientError("provider_repository_identity_mismatch")
+            workspace_name, name = namespace, native_slug
+        matches = (bool(workspace and slug)
+                   and workspace in {workspace_name.casefold(), _text(owner.get("uuid")).casefold()}
+                   and slug in {name.casefold(), immutable.casefold()})
+    else:
+        owner = _mapping(metadata.get("project"))
+        matches = (bool(project) and str(project).casefold() in {
+            _text(owner.get("name")).casefold(), _text(owner.get("id")).casefold()}
+            and requested in {_text(metadata.get("name")).casefold(), immutable.casefold()})
+    if not requested or not matches:
+        raise ProviderClientError("provider_repository_identity_mismatch")
+    return immutable
+
+
+def _collection_scope(method):
+    @wraps(method)
+    def collect(self, *args, **kwargs):
+        # Shared synchronizers can reuse one collector on multiple repositories.
+        # Keep fallback credentials, capability limitations and counters local to each request.
+        with self._collection_lock:
+            self._start_collection()
+            return method(self, *args, **kwargs)
+    return collect
 
 
 class BaseProviderClient:
@@ -217,12 +272,6 @@ class BaseProviderClient:
         self.credential = credential
         self.credential_reference = reference
         self.requested_access_mode = requested_mode
-        self._active_credential = (
-            credential
-            if requested_mode is ProviderAccessMode.AUTHENTICATED_READ_ONLY
-            else None
-        )
-        self._auth_fallback_attempted = False
         self.retry_policy = retry_policy or RetryPolicy()
         self.retry_policy.validate()
         self._client = client or httpx.Client(
@@ -233,12 +282,21 @@ class BaseProviderClient:
         self._owns_client = client is None
         self._sleeper = sleeper
         self._activity_callback = activity_callback or (lambda: None)
+        self._collection_lock = Lock()
+        self._start_collection()
+
+    def _start_collection(self) -> None:
+        self._active_credential = (
+            self.credential if self.requested_access_mode is ProviderAccessMode.AUTHENTICATED_READ_ONLY else None
+        )
+        self._auth_fallback_attempted = False
         self.requests_made = 0
         self.pages_fetched = 0
         self.rate_limit_state: dict[str, str] = {}
         self.collection_limitations: list[str] = []
         self.capability_status: list[dict[str, str]] = []
         self.pagination_complete = True
+        self._repository_page_paths: set[tuple[str, ...]] = set()
 
     @property
     def credential_used(self) -> bool:
@@ -315,19 +373,15 @@ class BaseProviderClient:
                 # Provider APIs are stateless evidence boundaries. Some public
                 # endpoints (notably Azure DevOps) set anonymous session cookies;
                 # never replay them as implicit authentication on later reads.
-                self._client.cookies.clear()
-                response = self._client.get(
-                    url,
-                    # Empty params must not erase a provider next-page URL query.
-                    params=dict(params) if params else None,
-                    headers={
-                        **authorization_headers(self._active_credential),
-                        "Accept": "application/json",
-                        "User-Agent": "nico-provider-collector/2",
-                    },
+                request = self._client.build_request(
+                    "GET", url, params=dict(params) if params else None,
+                    headers={"Accept": "application/json", "User-Agent": "nico-provider-collector/2"},
                     timeout=self.retry_policy.timeout_seconds,
-                    follow_redirects=False,
                 )
+                for key in ("Cookie", "Authorization", "PRIVATE-TOKEN", "Proxy-Authorization"):
+                    request.headers.pop(key, None)
+                request.headers.update(authorization_headers(self._active_credential))
+                response = self._client.send(request, auth=None, follow_redirects=False)
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 last_error = ProviderClientError(
                     "provider_network_unavailable",
@@ -443,6 +497,26 @@ class BaseProviderClient:
                 return output
             current_url, current_params = following
             assert_url_allowed(self.credential_reference, current_url)
+            # A continuation can select another page of this operation only.
+            # Keep enterprise endpoints' explicitly configured ports and API paths.
+            start, target = urlsplit(url), urlsplit(current_url)
+            if ((target.scheme, target.netloc, target.path.rstrip("/")) !=
+                    (start.scheme, start.netloc, start.path.rstrip("/"))
+                    or target.username is not None or target.password is not None or target.fragment):
+                raise ProviderClientError("provider_pagination_scope_mismatch")
+            if not current_params:
+                fields = parse_qsl(target.query, keep_blank_values=True)
+                query = dict(fields)
+                pagination_keys = {"page", "pagelen", "per_page", "start", "continuationToken", "after", "before", "ctx"}
+                if len(query) != len(fields) or set(query) - set(params or {}) - pagination_keys:
+                    raise ProviderClientError("provider_pagination_scope_mismatch")
+                for key, value in (params or {}).items():
+                    if key in {"page", "pagelen", "per_page", "start", "continuationToken"}:
+                        continue
+                    if key in query and query[key] != str(value):
+                        raise ProviderClientError("provider_pagination_scope_mismatch")
+                    query[key] = str(value)
+                current_url = target._replace(query=urlencode(query)).geturl()
         raise ProviderClientError("provider_pagination_limit_exceeded")
 
     def _optional_collection(
@@ -490,6 +564,8 @@ class BaseProviderClient:
         else:
             state = CapabilityState.COLLECTION_FAILED
             reason = f"{capability.value} evidence collection failed"
+        if exc.code.startswith("provider_pagination_") or exc.retryable:
+            self.pagination_complete = False
         self._set_capability(capability, state, reason)
         self.collection_limitations.append(reason)
 
@@ -543,8 +619,9 @@ class BaseProviderClient:
 
     @staticmethod
     def _require_source_tree(values: Sequence[Mapping[str, Any]]) -> None:
-        valid = [item for item in values if _text(item.get("path"))]
-        if not valid:
+        paths = [item.get("path") for item in values]
+        if (not paths or any(not isinstance(path, str) or not path.strip("/") for path in paths)
+                or len(paths) != len(set(paths))):
             raise ProviderClientError("provider_required_source_evidence_unavailable")
 
     def _collection(
@@ -597,7 +674,7 @@ class GitLabClient(BaseProviderClient):
         return self._paginate(
             url=url,
             params=base_params,
-            items=_list,
+            items=_page_items,
             next_page=following,
             required=required,
         )
@@ -628,6 +705,7 @@ class GitLabClient(BaseProviderClient):
                 url += f"-{end_line}"
         return url
 
+    @_collection_scope
     def collect(self, repository_id: str, *, revision: str = "",
                 commissioned_id: str = "") -> ProviderCollection:
         encoded = quote(str(repository_id), safe="")
@@ -636,6 +714,8 @@ class GitLabClient(BaseProviderClient):
         project = dict(_mapping(project_raw))
         if commissioned_id and _text(project.get("id")) != commissioned_id:
             raise ProviderClientError("provider_release_repository_mismatch")
+        immutable_repository_id = _bound_repository_metadata(self.provider, repository_id, project)
+        root = f"{self.api_url}/projects/{quote(immutable_repository_id, safe='')}"
         commits = self._gitlab_pages(
             f"{root}/repository/commits",
             {"ref_name": revision or _text(project.get("default_branch") or "main")},
@@ -711,7 +791,6 @@ class GitLabClient(BaseProviderClient):
         ):
             self._set_capability(capability, CapabilityState.SUPPORTED)
         collected_at = _utc_now()
-        immutable_repository_id = _text(project.get("id") or repository_id)
         payload = {
             "instance_url": self.base_url,
             "project": project,
@@ -766,12 +845,22 @@ class BitbucketCloudClient(BaseProviderClient):
             next_url = _text(_mapping(payload).get("next"))
             if not next_url:
                 return None
-            return next_url, {}
+            target, start = urlsplit(next_url), urlsplit(url)
+            # Bitbucket can render the same repository as workspace/slug or with
+            # its UUID. Consume the cursor on our immutable, already-bound path.
+            segments = tuple(unquote(part) for part in target.path.rstrip("/").split("/"))
+            pinned = tuple(unquote(part) for part in start.path.rstrip("/").split("/"))
+            for alias in self._repository_page_paths:
+                if (segments[:len(alias)] == alias and pinned[:len(alias)] in self._repository_page_paths
+                        and segments[len(alias):] == pinned[len(alias):]):
+                    target = target._replace(path=start.path)
+                    break
+            return target.geturl(), {}
 
         return self._paginate(
             url=url,
             params={"pagelen": 100, **dict(params or {})},
-            items=lambda payload: _list(_mapping(payload).get("values")),
+            items=lambda payload: _page_items(payload, "values"),
             next_page=following,
             required=required,
         )
@@ -795,8 +884,10 @@ class BitbucketCloudClient(BaseProviderClient):
             for entry in entries:
                 item = dict(entry)
                 item_path = _text(item.get("path"))
-                if not item_path:
-                    continue
+                if (not item_path
+                        or (path and not item_path.startswith(path + "/"))
+                        or any(part in {"", ".", ".."} for part in item_path.split("/"))):
+                    raise ProviderClientError("provider_required_source_evidence_unavailable")
                 output.append(item)
                 if _text(item.get("type")).lower() in {
                     "commit_directory",
@@ -834,6 +925,7 @@ class BitbucketCloudClient(BaseProviderClient):
                 url += f":{end_line}"
         return url
 
+    @_collection_scope
     def collect(self, repository_id: str, *, revision: str = "",
                 commissioned_id: str = "") -> ProviderCollection:
         if "/" not in str(repository_id):
@@ -844,6 +936,15 @@ class BitbucketCloudClient(BaseProviderClient):
         repository = dict(_mapping(repository_raw))
         if commissioned_id and _text(repository.get("uuid")) != commissioned_id:
             raise ProviderClientError("provider_release_repository_mismatch")
+        immutable_repository_id = _bound_repository_metadata(self.provider, repository_id, repository)
+        owner = _mapping(repository.get("workspace"))
+        provider_name = _text(repository.get("full_name")).partition("/")
+        workspaces = {workspace, _text(owner.get("uuid")), _text(owner.get("slug")), provider_name[0]}
+        repositories = {slug, immutable_repository_id, _text(repository.get("slug")), provider_name[2]}
+        base_parts = tuple(urlsplit(f"{self.api_url}/repositories").path.split("/"))
+        self._repository_page_paths = {(*base_parts, owner_id, repo_id) for owner_id in workspaces if owner_id
+                                       for repo_id in repositories if repo_id}
+        root = f"{self.api_url}/repositories/{quote(workspace, safe='')}/{quote(immutable_repository_id, safe='')}"
         if revision:
             commit_raw, _ = self._get(
                 f"{root}/commit/{quote(revision, safe='')}",
@@ -933,7 +1034,6 @@ class BitbucketCloudClient(BaseProviderClient):
             "Bitbucket Cloud does not expose a repository release object equivalent through this acquisition path",
         )
         collected_at = _utc_now()
-        immutable_repository_id = _text(repository.get("uuid") or repository_id)
         payload = {
             "instance_url": self.base_url,
             "repository": repository,
@@ -1006,7 +1106,7 @@ class AzureDevOpsClient(BaseProviderClient):
         return self._paginate(
             url=url,
             params=base_params,
-            items=lambda payload: _list(_mapping(payload).get("value")),
+            items=lambda payload: _page_items(payload, "value"),
             next_page=following,
             required=required,
         )
@@ -1042,13 +1142,14 @@ class AzureDevOpsClient(BaseProviderClient):
         payload, _ = self._get(root, params={"api-version": "7.1"}, required=True)
         return _mapping(payload)
 
+    @_collection_scope
     def collect(self, repository_id: str, *, revision: str = "",
                 commissioned_id: str = "") -> ProviderCollection:
-        encoded_repo = quote(str(repository_id), safe="")
-        git_root = f"{self.project_url}/_apis/git/repositories/{encoded_repo}"
         repository = dict(self.repository_metadata(repository_id))
         if commissioned_id and _text(repository.get("id")) != commissioned_id:
             raise ProviderClientError("provider_release_repository_mismatch")
+        immutable_repository_id = _bound_repository_metadata(self.provider, repository_id, repository, project=self.project)
+        git_root = f"{self.project_url}/_apis/git/repositories/{quote(immutable_repository_id, safe='')}"
         commits = self._azure_pages(
             f"{git_root}/commits",
             {"$top": 100, "searchCriteria.itemVersion.version": revision,
@@ -1085,7 +1186,11 @@ class AzureDevOpsClient(BaseProviderClient):
             # anonymous caller may see metadata but not enumerate source. The
             # root is not a source inventory and must not produce an empty,
             # misleading assessment.
-            return [item for item in values if _text(item.get("path")).strip("/")]
+            if any(not isinstance(item.get("path"), str) or not item["path"]
+                   or (item.get("commitId") is not None and _text(item["commitId"]).casefold() != exact_revision)
+                   for item in values):
+                raise ProviderClientError("provider_required_source_evidence_unavailable")
+            return [item for item in values if item["path"] != "/"]
 
         source_tree = load_source_tree()
         if (
@@ -1180,7 +1285,6 @@ class AzureDevOpsClient(BaseProviderClient):
             "Azure release evidence uses a separate authorized service boundary and was not configured",
         )
         collected_at = _utc_now()
-        immutable_repository_id = _text(repository.get("id") or repository_id)
         payload = {
             "instance_url": self.base_url,
             "organization": self.organization,

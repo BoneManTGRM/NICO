@@ -366,7 +366,7 @@ def test_rate_limit_headers_are_retained_without_credentials() -> None:
         return httpx.Response(
             200,
             headers=headers,
-            json={"id": 1, "path": "repo", "namespace": "group", "default_branch": "main"},
+            json={"id": 1, "path": "repo", "path_with_namespace": "group/repo", "namespace": "group", "default_branch": "main"},
         )
 
     collector = GitLabClient(
