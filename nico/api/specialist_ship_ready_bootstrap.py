@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+import logging
 import os
 import re
 import time
@@ -15,6 +16,12 @@ from nico.comprehensive_release_provenance_v1 import (
     comprehensive_release_provenance,
     install_comprehensive_release_provenance,
 )
+
+# Managed startup can invoke Uvicorn without the Docker command's flags.
+# Both loggers format raw HTTP fields, including on a rejected callback.
+# Keep lifecycle, error, and bounded operational health signals enabled.
+logging.getLogger("uvicorn.access").disabled = True
+logging.getLogger("uvicorn.asgi").disabled = True
 
 # Install deterministic report boundaries before the established production
 # bootstrap imports and captures report builders.
