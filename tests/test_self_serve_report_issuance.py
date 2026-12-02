@@ -28,15 +28,43 @@ from tests.test_comprehensive_review_decision_v1 import _review_ready_record
 from tests.test_v2_premium_report_renderer import _package
 
 
-def eligible_requester_package(identity, report_id):
+def retain_transport_observation(root, identity, store):
+    """A synthetic Bandit capture for isolated transport tests, never a release assessment."""
+    import gzip
+    from nico.storage import MemoryAdapter
+
+    # Do not write this synthetic capture into a cloud/application database.
+    if not isinstance(store, MemoryAdapter):
+        raise AssertionError("synthetic transport observations require isolated memory storage")
+    raw = b'{"fixture":"NICO synthetic transport observation","results":[],"errors":[]}'
+    encoded = gzip.compress(raw, mtime=0)
+    root.mkdir(parents=True, exist_ok=True)
+    scan_id = "synthetic-" + identity["run_id"]
+    key = scan_id + ".json.gz"
+    (root / key).write_bytes(encoded)
+    artifact = {"storage_key": key, "sha256": sha256(raw).hexdigest(), "gzip_sha256": sha256(encoded).hexdigest(),
+                "retained_bytes": len(raw), "gzip_bytes": len(encoded), "redacted": True}
+    binding = {k: identity[k] for k in ("run_id", "repository", "customer_id", "project_id", "commit_sha")}
+    row = {**binding, "scan_id": scan_id, "scanner_name": "bandit", "status": "completed", "state": "completed",
+           "completed": True, "verified": True, "verified_complete": True, "verified_for_this_report": True,
+           "current_run": True, "exact_commit_match": True, "execution_observed_for_this_report": True,
+           "output_capture_complete": True, "returncode_valid": True, "exit_code": 0, "findings": [],
+           "raw_artifact": artifact, "raw_artifact_sha256": artifact["sha256"], "raw_artifact_retention_complete": True}
+    store.put("scanner_runs", scan_id, {**binding, "scan_id": scan_id, "status": "complete", "snapshot_match": True,
+                                       "actual_commit_sha": identity["commit_sha"], "snapshot_commit_sha": identity["commit_sha"],
+                                       "tools_requested": ["bandit"], "scanner_results": [row]})
+    # Private storage locators stay in the retained row, outside both report editions.
+    return {key: value for key, value in row.items() if key != "raw_artifact"}
+
+
+def eligible_requester_package(identity, report_id, *, scanner):
     """Build the ordinary report and its work counts from a clean synthetic scan."""
     language = identity["report_language"]
     document = _package(language)["json"]
     document["report_id"] = report_id
     document["identity"].update(identity)
     document["canonical_findings"] = []
-    scanner = document["scanner_execution_records"][0]
-    scanner.update(status="completed_no_findings", state="completed_no_findings", findings=[])
+    document["scanner_execution_records"] = [scanner]
     register = providers.build_canonical_scanner_finding_register(
         {"scanner_results": [scanner], "snapshot_commit_sha": identity["commit_sha"]}, identity["commit_sha"],
     )
@@ -44,14 +72,16 @@ def eligible_requester_package(identity, report_id):
     return rebuild_client_artifacts({"json": document, "report_id": report_id})
 
 
-def eligible_requester_record(identity, report_id):
+def eligible_requester_record(identity, report_id, *, scanner):
     record = create_comprehensive_run_record(authorized=True, **{k: identity[k] for k in (
         "run_id", "repository", "commit_sha", "evidence_ledger_id", "customer_id", "project_id",
         "assessment_depth", "report_language",
     )})
-    package = eligible_requester_package(record["identity"], report_id)
+    package = eligible_requester_package(record["identity"], report_id, scanner=scanner)
     for stage in COMPREHENSIVE_STAGES:
         result = {"status": "complete"}
+        if stage == "dependency_security_static_analysis":
+            result.update(scan_id=scanner["scan_id"], scanner_execution_records=[scanner])
         if stage == FINAL_REPORT_STAGE_ID:
             result.update(report_package=package, assessment=package["json"]["assessment"])
         record = apply_comprehensive_stage_result(record, stage_id=stage, result=result)
@@ -63,7 +93,15 @@ def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
     record = _review_ready_record()
     identity = record["identity"]
     identity.update(run_id=run_id, customer_id="github-user-12", project_id="github-repository-78")
-    record = eligible_requester_record(identity, "synthetic-requester-edition")
+    from nico import comprehensive_scanner_inventory_v1 as inventory
+    from nico.self_serve_candidate import analyzer_evidence
+    from nico.storage import MemoryAdapter
+    fixture_store = MemoryAdapter()
+    root = tmp_path / "scanner-capture"
+    monkeypatch.setattr(analyzer_evidence, "STORE", fixture_store)
+    monkeypatch.setattr(inventory, "DEFAULT_RAW_ROOT", root)
+    scanner = retain_transport_observation(root, identity, fixture_store)
+    record = eligible_requester_record(identity, "synthetic-requester-edition", scanner=scanner)
 
     def connect():
         return sqlite3.connect(tmp_path / "issuance.sqlite")
@@ -161,3 +199,32 @@ def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
             assert not reports.available_locales(bound)
 
     asyncio.run(scenario())
+
+
+
+def test_requester_analyzers_require_current_bound_complete_observations(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from nico.comprehensive_review_decision_v1 import report_package_from_record
+    from nico.self_serve_candidate import analyzer_evidence
+
+    _, _, record, _, _, _, _ = issuer_fixture(tmp_path, monkeypatch, automatic=True)
+    canonical = report_package_from_record(record)["json"]
+    assert analyzer_evidence.analyzers_allow_issuance(record, canonical)
+    identity = record["identity"]
+    scan_id = "synthetic-" + identity["run_id"]
+    store = analyzer_evidence.STORE
+    scan = store.get("scanner_runs", scan_id)
+    for update in ({"run_id": "different-run"}, {"actual_commit_sha": "0" * 40},
+                   {"tools_requested": ["bandit", "semgrep"]}, {"timed_out_tools": ["bandit"]}):
+        store.put("scanner_runs", scan_id, {**scan, **update})
+        assert not analyzer_evidence.analyzers_allow_issuance(record, canonical)
+    for update in ({"status": "skipped"}, {"state": "failed"}, {"verified_for_this_report": False},
+                   {"output_truncated": True}, {"returncode_valid": False}, {"timed_out": True},
+                   {"execution_observed_for_this_report": False}, {"status": "not_applicable", "applicable": False}):
+        changed = deepcopy(scan)
+        changed["scanner_results"][0].update(update)
+        store.put("scanner_runs", scan_id, changed)
+        assert not analyzer_evidence.analyzers_allow_issuance(record, canonical)
+    store.put("scanner_runs", scan_id, scan)
+    (tmp_path / "scanner-capture" / (scan_id + ".json.gz")).unlink()
+    assert not analyzer_evidence.analyzers_allow_issuance(record, canonical)

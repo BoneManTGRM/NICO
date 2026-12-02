@@ -11,6 +11,7 @@ from starlette.concurrency import run_in_threadpool
 from nico import comprehensive_api_routes as ordinary_routes
 from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
 
+from .analyzer_evidence import analyzers_allow_issuance
 from .direct_return import PROTOCOL, backend_request
 from .download_binding import DownloadUnavailable, Edition, Principal, private_download
 from .github_standing_client import check_requester
@@ -19,6 +20,16 @@ from .ordinary_intake import RequesterContinuation
 from .prefill_http import _PRIVATE, _error, _read_form
 from .provider_download import VerifiedSession
 from .report_store import RequesterReportStore
+
+
+def _current_analyzers_verified(service, run):
+    from nico.comprehensive_review_decision_v1 import report_package_from_record
+
+    record = service.load_read_only(run.run_id)
+    return (record.get("revision") == run.revision and record.get("integrity_sha256") == run.integrity
+            and record.get("identity", {}).get("repository") == run.repository
+            and record["identity"].get("run_id") == run.run_id and record["identity"].get("commit_sha") == run.commit
+            and analyzers_allow_issuance(record, report_package_from_record(record).get("json")))
 
 
 class _RunForm(BaseModel):
@@ -97,9 +108,12 @@ class RequesterReports:
             ordinary_routes.dispatch_browser_continuation(guarded, run_id=run.run_id, payload={})
         else:
             status = "blocked"
+        locales = self.store.available_locales(run) if self.delivery_ready else []
+        if locales and not self.store.pilot and not _current_analyzers_verified(service, run):
+            locales = []
         return JSONResponse({"run_id": run.run_id, "status": status,
                              "completed_stages": len(completed), "total_stages": len(COMPREHENSIVE_STAGES),
-                             "available_locales": self.store.available_locales(run) if self.delivery_ready else []},
+                             "available_locales": locales},
                             headers=_PRIVATE)
 
     def read(self, request, *, run_id, locale, action, session, current_session=None):
@@ -109,6 +123,10 @@ class RequesterReports:
         if action == "download":
             if not self.delivery_ready:
                 return _error(503, "requester_report_storage_unavailable")
+            if not self.store.pilot:
+                service = ordinary_routes._service(ordinary_routes._controller(request))
+                if not _current_analyzers_verified(service, run):
+                    raise DownloadUnavailable()
             value = private_download(run.principal, Edition(run_id, locale),
                                      store=self.store.for_authorized_run(run))
             response = Response(value.content, headers={**_PRIVATE, **value.headers})

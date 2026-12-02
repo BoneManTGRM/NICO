@@ -15,6 +15,7 @@ from nico.comprehensive_review_decision_v1 import (
 )
 from nico.comprehensive_same_run_locale_report_v1 import _assemble_target, _validate_status_canonical_identity
 
+from .analyzer_evidence import analyzers_allow_issuance
 from .bilingual_seal import RetainedEdition
 from .download_binding import DownloadUnavailable, Principal
 from .issuer_policy import IssuerPolicy, bound_native_policy, current_native_policy, native_issuer_origin
@@ -83,6 +84,8 @@ def _sealed_pair(record, payload, *, pilot=False):
             "client_delivery_allowed", "updated_at", "review_history",
         ) if key in record},
     })
+    if not pilot and not analyzers_allow_issuance(context, localized["json"]):
+        raise DownloadUnavailable()
     ordinary.require_automated_delivery_authorization(context, payload)
     pair = []
     for language, edition, identity in (
@@ -140,6 +143,13 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
             raise DownloadUnavailable()
         payload = form.model_dump()
         assert_expected_review_artifact_identity(record, form.expected_artifact_identity)
+        canonical = report_package_from_record(record)["json"]
+
+        def evidence_current():
+            return pilot or analyzers_allow_issuance(record, canonical)
+
+        if not evidence_current():
+            raise DownloadUnavailable()
         ordinary.require_automated_delivery_authorization(record, payload)
         if operation.startswith("read-"):
             locale = operation.removeprefix("read-")
@@ -153,14 +163,16 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
                 raise DownloadUnavailable()
             expected = {lang: SealedPdf(seal.sha256, seal.size) for lang, seal in form.editions.items()}
             store.activate_pair(record=record, recipient=recipient, expected=expected, policy=form.policy_scope,
-                                authorize=lambda: bound_native_policy(request, form.policy_scope))
+                                authorize=lambda: bound_native_policy(request, form.policy_scope) and evidence_current())
             return {"state": "active", "human_reviewed": False}
         previous = store.prepared_pair(record=record, recipient=recipient, policy=form.policy_scope)
         if previous:
             seals = {ed.locale: {"sha256": ed.binding.sha256_hex, "size": ed.binding.size} for ed in previous}
         else:
-            seals = store.prepare_pair(record=record, recipient=recipient, editions=_sealed_pair(record, payload, pilot=pilot),
-                                       policy=form.policy_scope)
+            editions = _sealed_pair(record, payload, pilot=pilot)
+            if not evidence_current():
+                raise DownloadUnavailable()
+            seals = store.prepare_pair(record=record, recipient=recipient, editions=editions, policy=form.policy_scope)
         return {"editions": seals, "human_reviewed": False}
 
     @router.post("/candidates")
