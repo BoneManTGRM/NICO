@@ -15,13 +15,18 @@ from nico.self_serve_candidate.oauth_state_store import SQLITE_SCHEMA as STATE_S
 from nico.self_serve_candidate.prefill_store import SQLITE_SCHEMA as PREFILL_SCHEMA
 from nico.self_serve_candidate.runtime_mount import install_requester_prefill
 
-ORIGIN = "https://nico.example"
-PREFIX = "/requester/self-serve"
+ORIGIN = "https://nico.front.test"
+BACKEND = "https://nico.back.test"
+BASE = "/requester/self-serve"
+PREFIX = BASE + "/direct-v1"
+HEADERS = {"X-Nico-Requester-Protocol": "direct-return-v1", "Origin": ORIGIN}
 CONFIG = {
     "NICO_REQUESTER_PREFILL_ENABLED": "1",
     "NICO_REQUESTER_PREFILL_RETENTION_VERIFIED": "1",
     "NICO_REQUESTER_ORIGIN": ORIGIN,
-    "NICO_REQUESTER_GITHUB_CALLBACK": ORIGIN + PREFIX + "/callback",
+    "NICO_REQUESTER_DIRECT_RETURN_ENABLED": "1",
+    "NICO_REQUESTER_BACKEND_ORIGIN": BACKEND,
+    "NICO_REQUESTER_GITHUB_CALLBACK": BACKEND + BASE + "/railway-callback",
     "NICO_REQUESTER_GITHUB_CLIENT_ID": "fixture_id",
     "NICO_REQUESTER_GITHUB_CLIENT_SECRET": "fixture",
     "NICO_REQUESTER_TERMS_REVISION": "ordinary-v1",
@@ -61,9 +66,9 @@ class RuntimeMount(unittest.TestCase):
         }
 
     def routes(self):
-        return {path for suffix in ("/sign-in", "/callback", "/prefill")
-                if (path := PREFIX + suffix) and TestClient(self.app, base_url=ORIGIN).request(
-                    "POST" if suffix == "/sign-in" else "GET", path).status_code != 404}
+        return {path for suffix in ("/sign-in", "/complete", "/prefill")
+                if (path := PREFIX + suffix) and TestClient(self.app, base_url=BACKEND, headers=HEADERS).request(
+                    "GET" if suffix == "/prefill" else "POST", path).status_code != 404}
 
     def install(self, env):
         with patch.dict(os.environ, env, clear=True):
@@ -106,7 +111,13 @@ class RuntimeMount(unittest.TestCase):
         self.assertEqual(self.routes(), set())
 
     def test_mismatched_callback_or_non_durable_store_never_connects(self):
-        self.assertFalse(self.install({**CONFIG, "NICO_REQUESTER_GITHUB_CALLBACK": "https://other.example/return"}))
+        for override in ({"NICO_REQUESTER_GITHUB_CALLBACK": ORIGIN + BASE + "/callback"},
+                         {"NICO_REQUESTER_DIRECT_RETURN_ENABLED": "0"},
+                         {"NICO_REQUESTER_BACKEND_ORIGIN": ORIGIN},
+                         {"NICO_REQUESTER_BACKEND_ORIGIN": "https://other.example",
+                          "NICO_REQUESTER_GITHUB_CALLBACK": "https://other.example" + BASE + "/railway-callback"},
+                         {"NICO_REQUESTER_GITHUB_CALLBACK": "https://other.example/return"}):
+            self.assertFalse(self.install({**CONFIG, **override}))
         self.app.state.comprehensive_runtime["survives_container_replacement_verified"] = False
         self.assertFalse(self.install(CONFIG))
         self.assertEqual(self.calls, 0)
@@ -127,9 +138,9 @@ class RuntimeMount(unittest.TestCase):
         self.assertTrue(self.install(CONFIG))
         self.assertEqual(tuple(self.app.routes), routes_after_first_install)
         self.assertEqual(self.calls, 1)
-        paths = {PREFIX + suffix for suffix in ("/sign-in", "/callback", "/prefill")}
+        paths = {PREFIX + suffix for suffix in ("/sign-in", "/complete", "/prefill")}
         self.assertEqual(self.routes(), paths)
-        self.assertEqual(TestClient(self.app, base_url=ORIGIN).get(PREFIX + "/prefill").status_code, 204)
+        self.assertEqual(TestClient(self.app, base_url=BACKEND, headers=HEADERS).get(PREFIX + "/prefill").status_code, 204)
 
     def _commission_reports(self, *, prepared, extra_config=None):
         from nico.comprehensive_run_store import ComprehensiveRunStore
@@ -177,7 +188,7 @@ class RuntimeMount(unittest.TestCase):
 
     def test_missing_report_tables_preserve_intake_and_fail_private_reads_closed(self):
         self._commission_reports(prepared=False)
-        client = TestClient(self.app, base_url=ORIGIN)
+        client = TestClient(self.app, base_url=BACKEND, headers=HEADERS)
         run_id = "comprun_5251" + "e" * 28
         progress = client.post(PREFIX + "/progress", json={"run_id": run_id}, headers={"origin": ORIGIN})
         self.assertEqual(progress.status_code, 401)
@@ -189,7 +200,7 @@ class RuntimeMount(unittest.TestCase):
 
     def test_prepared_report_tables_mount_private_and_internal_paths(self):
         self._commission_reports(prepared=True)
-        client = TestClient(self.app, base_url=ORIGIN)
+        client = TestClient(self.app, base_url=BACKEND, headers=HEADERS)
         run_id = "comprun_5251" + "e" * 28
         for suffix, extra in (("progress", {}), ("download", {"locale": "en"})):
             response = client.post(PREFIX + "/" + suffix, json={"run_id": run_id, **extra},
@@ -222,7 +233,7 @@ class RuntimeMount(unittest.TestCase):
         form = {"repository": "Example/Fixture", "full_name": "Fixture Author",
                 "permission_attested": True, "terms_shown": "ordinary-v1", "locale": "es-MX"}
         headers = {"Origin": ORIGIN}
-        client = TestClient(self.app, base_url=ORIGIN)
+        client = TestClient(self.app, base_url=BACKEND, headers=HEADERS)
         self.assertEqual(client.post(PREFIX + "/sign-in", json=form, headers=headers).status_code, 503)
         with patch.object(_Retention, "interval", 0.02), client:
             self.assertEqual(sizes(), (1, 1))

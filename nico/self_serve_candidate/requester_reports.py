@@ -11,6 +11,7 @@ from starlette.concurrency import run_in_threadpool
 from nico import comprehensive_api_routes as ordinary_routes
 from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
 
+from .direct_return import PROTOCOL, backend_request
 from .download_binding import DownloadUnavailable, Edition, Principal, private_download
 from .github_standing_client import check_requester
 from .issuer_policy import pinned_request_scope
@@ -122,12 +123,15 @@ class RequesterReports:
             raise PermissionError()
         return response
 
-    def router(self, ordinary, *, browser_origin):
-        router = APIRouter(prefix="/requester/self-serve")
+    def router(self, ordinary, *, browser_origin, direct=None):
+        router = APIRouter(prefix="/requester/self-serve/direct-v1" if direct else "/requester/self-serve")
 
         async def handle(request, action, model):
             from .requester_handoff import FreshSignInRequired
 
+            if direct and (not backend_request(request, direct.backend)
+                           or request.headers.getlist("x-nico-requester-protocol") != [PROTOCOL]):
+                return _error(403, "invalid_transport")
             if request.headers.getlist("origin") != [browser_origin] or request.url.query:
                 return _error(403, "origin_not_allowed")
             sites = request.headers.getlist("sec-fetch-site")
