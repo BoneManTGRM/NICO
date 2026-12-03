@@ -739,21 +739,35 @@ jobs:
         run: |
           set -euo pipefail
           exec 3>&1 >/dev/null 2>&1
+          phase=setup
+          trap 'status=$?; if (( status != 0 )); then printf "NICO TypeScript preparation failed: phase=%s exit=%d\n" "$phase" "$status" >&3; fi' EXIT
           tools="$GITHUB_WORKSPACE/tools/owned-typecheck-install/commissioned"
           stage="$RUNNER_TEMP/nico-typegen-stage"
           runtime="$RUNNER_TEMP/nico-typegen-runtime"
           cache="$RUNNER_TEMP/nico-typegen-cache"
           work=$(mktemp -d "$RUNNER_TEMP/nico-typegen-download.XXXXXX")
           run_clean() { /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$work" "$@"; }
+          phase=stage-owned-source
           run_clean python3 -I "$tools/stage_source.py" "$GITHUB_WORKSPACE" "$stage"
+          phase=fetch-node
           run_clean curl --disable --silent --show-error --fail --proto '=https' --connect-timeout 6 --max-time 60 --max-filesize 83886080 --output "$work/node.tar.xz" https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz
+          phase=fetch-npm
           run_clean curl --disable --silent --show-error --fail --proto '=https' --connect-timeout 6 --max-time 60 --max-filesize 16777216 --output "$work/npm.tgz" https://registry.npmjs.org/npm/-/npm-10.8.2.tgz
+          phase=verify-runtime-archives
           run_clean python3 -I "$tools/verify_archives.py" "$work/node.tar.xz" "$work/npm.tgz" > "$work/tools.json"
+          phase=extract-runtime
           run_clean python3 -I "$tools/unpack_runtime.py" "$work/node.tar.xz" "$work/npm.tgz" "$runtime"
+          phase=validate-runtime-shape
           test -z "$(find -P "$runtime" -type l -print -quit)"
+          phase=seal-runtime-owner
           sudo -n -- chown --recursive --no-dereference -P 0:0 "$runtime"
+          phase=fetch-locked-dependencies
           run_clean python3 -I "$tools/fetch_lock_archives.py" "$stage/web/package-lock.json" "$work/locked"
+          phase=assemble-locked-archive
           run_clean tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf "$work/archives.tar" -C "$work/locked" .
+          phase=seed-offline-cache
           run_clean python3 -I "$tools/seed_cache.py" "$stage/web/package-lock.json" "$work/archives.tar" "$cache"
+          phase=isolated-generation
           bash "$tools/launch_generation.sh" "$stage" "$runtime" "$cache" "$tools" 95d70649d89920d2076cc59d027ebe602d8b68b8e781915015a120350c85389f
+          phase=bounded-receipt
           python3 -I "$tools/summarize_draft.py" "$stage" >&3

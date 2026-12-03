@@ -95,7 +95,8 @@ def test_nico_ci_isolates_every_test_file_and_preserves_one_final_gate() -> None
     assert "--timeout=" not in workflow
     assert "--timeout-method=" not in workflow
     assert "--maxfail" not in workflow
-    assert "-x" not in workflow
+    # Match a short option token, not fragments of archive names such as linux-x64.
+    assert re.search(r"""(?:^|[\s\"'[(,;=])-x[A-Za-z]*(?=$|[\s\"'\]),;|&])""", workflow) is None
 
     assert 'PYTHONFAULTHANDLER: "1"' in shards
     assert "if: always()" in shards

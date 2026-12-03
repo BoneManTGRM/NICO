@@ -81,10 +81,29 @@ def run(stage, node, approved_inventory):
             and not receipt.exists() and not receipt.is_symlink())
     home = stage / "typegen-home"
     home.mkdir(mode=0o700)
+    # The pinned generator normalizes a project config before writing declarations.
+    # This temporary stage is only for generation, never the exact compiler input.
+    config = web / "tsconfig.json"
+    original_config = read(config, MAX)
+    require(hashlib.sha256(original_config).hexdigest() == files["tsconfig.json"])
+    expected_generator_config = json.loads(original_config)
+    options = expected_generator_config["compilerOptions"]
+    includes = expected_generator_config["include"]
+    require(options.get("jsx") == "preserve" and type(includes) is list
+            and ".next/types/**/*.ts" in includes and ".next/dev/types/**/*.ts" not in includes)
+    options["jsx"] = "react-jsx"
+    includes.append(".next/dev/types/**/*.ts")
     subprocess.run([str(node), str(entry), "typegen"], cwd=web, check=True, timeout=120,
                    env={"LANG": "C.UTF-8", "CI": "true", "HOME": str(home),
                         "NEXT_TELEMETRY_DISABLED": "1", "PATH": os.defpath},
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Allow exactly the two Next 16.3.5 config adjustments, then restore the
+    # original bytes. Unknown changes and every other changed source fail closed.
+    require(json.loads(read(config, MAX)) == expected_generator_config)
+    original_path = stage / "source-tsconfig-restore.json"
+    with original_path.open("xb") as out:
+        out.write(original_config)
+    original_path.replace(config)
     for name, value in files.items():
         require(digest(web / name, 4 * 1024**2) == value)
     require(listed_source(web) == set(files))
