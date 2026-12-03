@@ -80,6 +80,7 @@ class WorkerTransport:
         self.url = backend.rstrip("/") + "/internal/assessment-workers/" + job_id
         self.job_id, self.release_revision = job_id, release_revision
         self.token_provider = token_provider
+        self.dispatch_proof = None
         self.session = session if session is not None else requests.Session()
         self.session.trust_env = False
 
@@ -149,6 +150,8 @@ class WorkerTransport:
     def _post_inline(self, operation, payload):
         if operation not in {"claim", "heartbeat", "receipt", "artifact", "fail"} or not isinstance(payload, dict):
             raise ValueError("worker_operation_invalid")
+        if operation == "claim" and self.dispatch_proof is not None:
+            payload = {**payload, "dispatch_proof": self.dispatch_proof}
         body = canonical_bytes(payload)
         maximum = (MAX_ARTIFACT_REQUEST_BYTES if operation == "artifact" else
                    8 * 1024 * 1024 if operation == "receipt" else 4096)
@@ -282,6 +285,9 @@ def _receipt(job, result, *, acquisition=None):
             'freeze_point':acquisition['freeze_point'],'excluded_count':len(excluded),
             'excluded_sha256':hashlib.sha256(canonical_bytes(excluded)).hexdigest(),
             'image_manifest':acquisition['image_manifest'],'image_config_id':acquisition['image_config_id']}
+        if 'requester_repository_id' in acquisition:
+            receipt['provisioning'].update(requester_repository_id=acquisition['requester_repository_id'],
+                                          requester_source_transport=acquisition['requester_source_transport'])
     elif isinstance(acquisition, dict) and acquisition.get('schema') == 'nico.github_https_input_materialization.v1':
         receipt['provisioning'] = {key: acquisition[key] for key in (
             'commit_sha', 'tree_sha', 'population_sha256', 'required_count', 'materialized_count',

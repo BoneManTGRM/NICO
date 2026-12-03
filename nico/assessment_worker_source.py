@@ -13,6 +13,7 @@ import multiprocessing
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import tarfile
 import tempfile
 import time
@@ -20,6 +21,7 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
+from nico.assessment_cpp_production_selection import requester_source_repository_id
 from nico.assessment_worker_consumer import _unique_object
 
 MAX_BYTES = 16 * 1024 * 1024
@@ -30,7 +32,7 @@ MAX_ATTRIBUTE_FILES = 64
 MAX_EXPORT_SUBST_FILES = 32
 
 
-def _archive_originals(name, revision, stage, entries, checkpoint, deadline, download):
+def _archive_originals(name, revision, stage, entries, checkpoint, deadline, download, *, blob_api=None):
     """Plan exact-blob acquisition before reading an export-substituted archive.
 
     Only literal relative export-subst paths are supported. Other attribute
@@ -55,7 +57,8 @@ def _archive_originals(name, revision, stage, entries, checkpoint, deadline, dow
                 or type(size) is not int or not 0 <= size <= maximum):
             raise ValueError('worker_source_type_or_size_invalid')
         output = stage / ('original-' + str(requests_made))
-        url = 'https://raw.githubusercontent.com/' + name + '/' + revision + '/' + quote(path, safe='/')
+        url = (blob_api + 'blobs/' + entry['sha'] if blob_api is not None else
+               'https://raw.githubusercontent.com/' + name + '/' + revision + '/' + quote(path, safe='/'))
         download(url, output, limit=max(1, size), checkpoint=checkpoint, deadline=deadline)
         requests_made += 1
         if output.is_symlink() or not output.is_file() or output.stat().st_size != size:
@@ -96,7 +99,10 @@ def _download_child(url, destination, limit):
     session.trust_env = False
     response = None
     try:
-        accept = 'application/octet-stream' if urlsplit(url).netloc == 'codeload.github.com' else 'application/vnd.github+json'
+        parsed = urlsplit(url)
+        accept = 'application/octet-stream' if parsed.netloc == 'codeload.github.com' else 'application/vnd.github+json'
+        if parsed.netloc == "api.github.com" and re.fullmatch(r"/repositories/[1-9][0-9]*/git/blobs/[0-9a-f]{40}", parsed.path):
+            accept = "application/vnd.github.raw+json"
         response = session.get(url, headers={'Accept': accept,
             'Accept-Encoding': 'identity'}, timeout=(2, 5), allow_redirects=False, stream=True)
         if response.status_code != 200 or response.headers.get('Content-Encoding', 'identity') != 'identity':
@@ -174,7 +180,7 @@ def _archive_fits(entries, maximum):
 
 
 def _materialize_archive(name, revision, stage, entries, population, inputs,
-                         checkpoint, deadline, download):
+                         checkpoint, deadline, download, *, blob_api=None):
     """Stream a pinned GitHub archive; never extract paths, links or special files.
 
     Regular members use tree-verified archive bytes, except declared export-subst
@@ -182,7 +188,7 @@ def _materialize_archive(name, revision, stage, entries, population, inputs,
     written, with an independent SHA256 check. Tar padding, extended headers and trailing data share one expansion
     budget. No failed archive silently falls back to a different acquisition.
     """
-    originals, extra_requests = _archive_originals(name, revision, stage, entries, checkpoint, deadline, download)
+    originals, extra_requests = _archive_originals(name, revision, stage, entries, checkpoint, deadline, download, blob_api=blob_api)
     archive_path = stage / 'source.tar.gz'
     url = 'https://codeload.github.com/' + name + '/tar.gz/' + revision
     download(url, archive_path, limit=MAX_ARCHIVE_BYTES, checkpoint=checkpoint, deadline=deadline)
@@ -364,6 +370,9 @@ def acquire_public_github_inputs(job, root, checkpoint, *, download=download_pub
     deadline = time.monotonic() + min(300, max(0, job['deadline_epoch'] - time.time()))
     name = owner + '/' + project
     api = 'https://api.github.com/repos/' + name + '/git/'
+    requester_id = requester_source_repository_id(identity)
+    if requester_id is not None:
+        api = f"https://api.github.com/repositories/{requester_id}/git/"
     checkpoint()
     with tempfile.TemporaryDirectory(prefix='.nico-source-', dir=root) as temporary:
         stage = Path(temporary)
@@ -374,6 +383,13 @@ def acquire_public_github_inputs(job, root, checkpoint, *, download=download_pub
             if not isinstance(value, dict):
                 raise ValueError('worker_source_metadata_invalid')
             return value
+        def verify_requester_repository(filename):
+            repo = metadata(f"https://api.github.com/repositories/{requester_id}", filename, 1024 * 1024)
+            if (type(repo.get("id")) is not int or repo["id"] != requester_id or repo.get("full_name") != name
+                    or repo.get("private") is not False or repo.get("visibility") != "public"):
+                raise ValueError("worker_requester_repository_mismatch")
+        if requester_id is not None:
+            verify_requester_repository("repository.json")
         commit = metadata(api + 'commits/' + revision, 'commit.json', 1024 * 1024)
         tree_sha = (commit.get('tree') or {}).get('sha', '')
         if commit.get('sha') != revision or not re.fullmatch(r'[0-9a-f]{40}', tree_sha):
@@ -384,7 +400,11 @@ def acquire_public_github_inputs(job, root, checkpoint, *, download=download_pub
         entries = {}
         for entry in tree['tree']:
             path = entry.get('path') if isinstance(entry, dict) else None
-            if not isinstance(path, str) or path in entries:
+            if (not isinstance(path, str) or not path or len(path) > 1000
+                    or path.startswith('/') or ':' in path or '\\' in path
+                    or PurePosixPath(path).as_posix() != path
+                    or any(part in {'.', '..', '.git'} for part in path.split('/'))
+                    or any(ord(c) < 32 or ord(c) == 127 for c in path) or path in entries):
                 raise ValueError('worker_source_tree_invalid')
             entries[path] = entry
         excluded = []
@@ -422,22 +442,37 @@ def acquire_public_github_inputs(job, root, checkpoint, *, download=download_pub
         use_archive = (profile in {'cpp-full-project-v1', 'cpp-configure-first-v2'}
             and len(population) >= ARCHIVE_MINIMUM_POPULATION and _archive_fits(entries, maximum))
         if use_archive:
+            # Codeload only accepts names. Verify the returned bytes against the numeric
+            # tree and bracket transport with identity checks before releasing the workspace.
             transport = _materialize_archive(name, revision, stage, entries, population, inputs,
-                                             checkpoint, deadline, download)
+                                             checkpoint, deadline, download, blob_api=api if requester_id else None)
+            if requester_id is not None:
+                verify_requester_repository("repository-after.json")
+                current = metadata(api + 'commits/' + revision, 'commit-after.json', 1024 * 1024)
+                if current.get("sha") != revision or (current.get("tree") or {}).get("sha") != tree_sha:
+                    raise ValueError("worker_source_revision_mismatch")
+                transport["network_requests"] += 3
         else:
+            verified_blobs = {}
             for path, digest in sorted(population.items()):
                 checkpoint()
                 entry = entries[path]
                 output = inputs / path
                 output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                url = 'https://raw.githubusercontent.com/' + name + '/' + revision + '/' + quote(path, safe='/')
-                download(url, output, limit=max(1, entry['size']), checkpoint=checkpoint, deadline=deadline)
+                if requester_id is not None and entry['sha'] in verified_blobs:
+                    shutil.copyfile(verified_blobs[entry['sha']], output)
+                else:
+                    url = (api + 'blobs/' + entry['sha'] if requester_id is not None else
+                           'https://raw.githubusercontent.com/' + name + '/' + revision + '/' + quote(path, safe='/'))
+                    download(url, output, limit=max(1, entry['size']), checkpoint=checkpoint, deadline=deadline)
                 raw = output.read_bytes()
                 oid = hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw, usedforsecurity=False).hexdigest()
                 digest256 = hashlib.sha256(raw).hexdigest()
                 if (len(raw) != entry['size'] or oid != entry['sha']
                         or (digest is not None and digest256 != digest)):
                     raise ValueError('worker_source_digest_mismatch')
+                if requester_id is not None:
+                    verified_blobs[oid] = output
                 if digest is None:
                     population[path] = digest256
                 if raw.startswith(b'version https://git-lfs.github.com/spec/v1'):
@@ -455,4 +490,7 @@ def acquire_public_github_inputs(job, root, checkpoint, *, download=download_pub
         'required_count': len(population), 'materialized_count': len(population), 'source_bytes': total,
         'analyzed_count': None, 'authorized': False, 'assessed_code_executed': False,
         **({'freeze_point': 'after_materialization_before_configuration', 'excluded_entries': excluded} if derive_population else {}),
+        **({'requester_repository_id': requester_id,
+            'requester_source_transport': 'verified_archive' if use_archive else 'repository_id_blobs'}
+           if requester_id is not None else {}),
         **({'transport': transport} if transport is not None else {})}

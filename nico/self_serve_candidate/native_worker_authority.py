@@ -13,6 +13,20 @@ class NativeSessionUnavailable(PermissionError):
     """A pinned run exists but this serving worker has no live requester locator."""
 
 
+def current_requester_worker_release(identity, image):
+    from nico.github_actions_proof_auth_v1 import expected_release_sha
+
+    if environ.get("NICO_CPP_CONFIGURE_FIRST_ENABLED") != REQUESTER_CTEST_MODE:
+        return False
+    try:
+        serving_release = expected_release_sha()
+    except ValueError:
+        return False
+    qualification = _settings(environ, serving_release)
+    return (qualification is not None and identity.release_revision == serving_release
+            and qualification["image_config_id"] == image)
+
+
 def require_requester_claim(identity, contract, connection, checker):
     from nico.assessment_worker_jobs import JobConflict, _digest
     from nico.comprehensive_run_store import _decode_json_object_payload

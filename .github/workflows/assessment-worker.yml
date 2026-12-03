@@ -8,6 +8,10 @@ on:
         description: Already-authorized immutable NICO worker job ID
         required: true
         type: string
+      dispatch_correlation:
+        description: Optional correlation for backend-dispatched requester jobs
+        required: false
+        type: string
 
 permissions:
   contents: read

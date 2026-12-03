@@ -376,6 +376,7 @@ class ComprehensiveRunStore:
         now_epoch: float | None = None,
         lease_seconds: float = 300.0,
         updated_at: str,
+        retry_verified_requester: bool = False,
     ) -> dict[str, Any]:
         """Atomically bind and lease one public intake before provider I/O."""
 
@@ -448,28 +449,30 @@ class ComprehensiveRunStore:
                 )
             if str(existing[1]).strip().casefold() != normalized_hash:
                 raise ComprehensiveRunConflict("public_intake_idempotency_conflict")
-            if str(existing[2]) != "acquiring" or float(existing[4]) > now:
+            if retry_verified_requester and existing[2] == "failed" and existing[7]:
+                # Terminal rows deliberately discard private form data. Only a
+                # freshly verified, hash-identical requester may restore it.
+                if (not isinstance(payload.get("requester_binding"), Mapping)
+                        or _decode_json_object_payload(existing[10]) != _terminal_public_intake_payload(payload)):
+                    raise ComprehensiveRunConflict("public_intake_idempotency_conflict")
+                cursor.execute(
+                    f"""UPDATE nico_comprehensive_intake_reservations
+                        SET status='acquiring', lease_id={p}, lease_until_epoch={p}, attempt_count=attempt_count+1,
+                            updated_at={p}, failure_code='', failure_retryable={p}, payload={p}
+                        WHERE run_id={p} AND request_sha256={p} AND status='failed' AND failure_retryable={p}""",
+                    (lease_id, lease_until, str(updated_at), False, serialized,
+                     normalized_run_id, normalized_hash, True),
+                )
+            elif existing[2] == "acquiring" and float(existing[4]) <= now:
+                cursor.execute(
+                    f"""UPDATE nico_comprehensive_intake_reservations
+                        SET lease_id={p}, lease_until_epoch={p}, attempt_count=attempt_count+1, updated_at={p}
+                        WHERE run_id={p} AND request_sha256={p} AND status='acquiring' AND lease_until_epoch<={p}""",
+                    (lease_id, lease_until, str(updated_at), normalized_run_id, normalized_hash, now),
+                )
+            else:
                 connection.commit()
                 return self._intake_reservation_row(existing)
-
-            cursor.execute(
-                f"""
-                UPDATE nico_comprehensive_intake_reservations
-                SET lease_id = {p}, lease_until_epoch = {p},
-                    attempt_count = attempt_count + 1, updated_at = {p}
-                WHERE run_id = {p} AND request_sha256 = {p}
-                  AND status = {p} AND lease_until_epoch <= {p}
-                """,
-                (
-                    lease_id,
-                    lease_until,
-                    str(updated_at),
-                    normalized_run_id,
-                    normalized_hash,
-                    "acquiring",
-                    now,
-                ),
-            )
             claimed = int(cursor.rowcount or 0) == 1
             cursor.execute(select_statement, (normalized_run_id,))
             row = cursor.fetchone()

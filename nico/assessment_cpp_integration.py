@@ -39,6 +39,7 @@ def _identity(parent, child, job):
                 or parent['scan_id'] != parent_scan_id(parent, identity.contract_sha256, identity.release_revision)
                 or any(parent.get(key) != value for key, value in scope.items())
                 or any(child.get(key) != value for key, value in expected.items())
+                or child.get("requester_source") != parent.get("requester_source")
                 or child.get('tools_requested') != ['cppcheck'] or 'cpp_worker_child' in child
                 or job.get('job_id') != identity.job_id or job.get('identity') != asdict(identity)
                 or _digest(job.get('contract')) != identity.contract_sha256):
@@ -123,8 +124,9 @@ def read_cpp_composition(parent, store, read_scan):
     return compose_cpp_scan(parent, child, job)
 
 
-def enqueue_cpp_child(parent, contract, adapter):
+def enqueue_cpp_child(parent, contract, adapter, *, expected_parent_scan_id=None):
     """Atomically retain both rows and their link before one external dispatch."""
+    from nico.assessment_cpp_production_selection import requester_native_context
     from nico.assessment_worker_receipts import prepare_snapshot_scan, validate_contract
     from nico.github_actions_proof_auth_v1 import expected_release_sha
     from nico.assessment_worker_dispatch import dispatch_if_enabled
@@ -133,7 +135,11 @@ def enqueue_cpp_child(parent, contract, adapter):
     if 'cppcheck' in parent['tools_requested'] or 'worker_job_id' in parent or 'cpp_worker_child' in parent:
         raise ValueError('cpp_child_requires_ordinary_parent')
     parent['scan_id'] = parent_scan_id(parent, _digest(contract), expected_release_sha())
+    if expected_parent_scan_id is not None and parent['scan_id'] != expected_parent_scan_id:
+        raise JobConflict('requester_native_parent_changed')
     child = deepcopy(parent)
+    if requester_native_context(parent):
+        parent['requester_execution'] = 'pending'
     child.update(parent_scan_id=parent['scan_id'], tools_requested=['cppcheck'])
     child, contract, identity = prepare_snapshot_scan(child, contract)
     parent['cpp_worker_child'] = child_binding(parent, identity)
@@ -146,7 +152,7 @@ def enqueue_cpp_child(parent, contract, adapter):
 
 
 def publish_cpp_parent(value, adapter):
-    """Fence stale ordinary writes after recovery or operator close.
+    """Fence commissioned parent and requester scanner writes after recovery or close.
 
     The thread keeps its own starting recovery generation. It cannot adopt a
     newer generation from the shared cache and overwrite that generation.
@@ -158,8 +164,8 @@ def publish_cpp_parent(value, adapter):
         if not current or current.get('status') not in {'queued', 'running'}:
             return False
         if any(current.get(key) != value.get(key) for key in (
-                *_CONTEXT, 'cpp_worker_child', 'tools_requested', 'recovery',
-                'authorized_by', 'authorization_scope')):
+                *_CONTEXT, 'cpp_worker_child', 'requester_execution', 'tools_requested', 'recovery',
+                'authorized_by', 'authorization_scope', 'requester_source')):
             return False
         retained = deepcopy(value)
         # Liveness is independently patched while a tool runs. Preserve the

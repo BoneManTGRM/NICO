@@ -325,6 +325,39 @@ def test_store_validates_hash_size_leases_and_scrubs_terminal_payload(
     }
 
 
+def test_failed_reservation_reclaim_requires_matching_verified_retryable_request(tmp_path: Path) -> None:
+    store = ComprehensiveRunStore(lambda: sqlite3.connect(tmp_path / "retry.db"), dialect="sqlite")
+    store.ensure_schema()
+    run_id = "comprun_66666666666666666666666666666666"
+    payload = {"run_id": run_id, "requester_binding": {"actor_id": 42}, "human_evidence": {"note": "private"}}
+
+    def reserve(request_payload, *, verified=False):
+        return store.reserve_public_intake(
+            run_id=run_id, request_sha256=_public_intake_payload_sha256(request_payload),
+            payload=request_payload, retry_verified_requester=verified, updated_at="2026-08-31T00:00:00Z",
+        )
+
+    def fail(lease, *, retryable):
+        return store.fail_public_intake(
+            run_id=run_id, lease_id=lease, failure_code="fixture", retryable=retryable,
+            updated_at="2026-08-31T00:00:01Z",
+        )
+
+    first = reserve(payload, verified=True)
+    assert fail(first["lease_id"], retryable=True)
+    assert reserve(payload)["status"] == "failed"
+    with pytest.raises(ComprehensiveRunConflict):
+        reserve({**payload, "requester_binding": {"actor_id": 43}}, verified=True)
+    retry = reserve(payload, verified=True)
+    assert retry["lease_owner"] and retry["attempt_count"] == 2 and retry["payload"] == payload
+    assert not reserve(payload, verified=True)["lease_owner"]
+    assert not fail(first["lease_id"], retryable=False)
+    assert fail(retry["lease_id"], retryable=False)
+    terminal = reserve(payload, verified=True)
+    assert terminal["status"] == "failed" and not terminal["lease_owner"]
+    assert "human_evidence" not in terminal["payload"]
+
+
 def test_concurrent_stale_reclaim_has_exactly_one_owner(tmp_path: Path) -> None:
     database = tmp_path / "stale.db"
     seed = ComprehensiveRunStore(lambda: sqlite3.connect(database, timeout=10), dialect="sqlite")

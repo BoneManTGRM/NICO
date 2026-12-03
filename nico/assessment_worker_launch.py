@@ -134,6 +134,21 @@ def run(job_id, backend, reference):
     reference = image_reference(reference, repository)
     registry_token = os.environ.pop('NICO_WORKER_IMAGE_PULL_TOKEN', None)
     transport = WorkerTransport(backend, job_id, revision, ActionsWorkerToken(job_id))
+    event_file = os.environ.get("GITHUB_EVENT_PATH")
+    if event_file:
+        from nico.assessment_worker_dispatch_recovery import claim_proof, verifier
+        with open(event_file, "rb") as stream:
+            raw = stream.read(131073)
+        if len(raw) > 131072:
+            raise ValueError("worker_event_invalid")
+        inputs = json.loads(raw, object_pairs_hook=_unique_object)["inputs"]
+        correlation = inputs.get("dispatch_correlation")
+        if correlation:
+            if inputs.get("job_id") != job_id:
+                raise ValueError("worker_dispatch_correlation_invalid")
+            worker = ":".join(("github", os.environ["GITHUB_REPOSITORY_ID"], os.environ["GITHUB_RUN_ID"],
+                              os.environ["GITHUB_RUN_ATTEMPT"]))
+            transport.dispatch_proof = claim_proof(verifier(correlation), job_id, revision, worker)
 
     def acquire(job, root, checkpoint):
         from nico.assessment_worker_source import acquire_public_github_inputs

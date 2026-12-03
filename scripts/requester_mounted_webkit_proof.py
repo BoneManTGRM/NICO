@@ -4,6 +4,7 @@ from hashlib import sha256
 from io import BytesIO
 from http import HTTPStatus
 from http.client import HTTPSConnection
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from secrets import token_bytes
@@ -38,7 +39,12 @@ from tests.test_self_serve_requester_handoff import (
 )
 
 _ORIGIN = "https://nico.front.test"
-_CALLBACK = "/requester/self-serve/callback"
+_BACKEND = "https://nico.back.test"
+_START = "/requester/self-serve/railway-start"
+_CALLBACK = "/requester/self-serve/railway-callback"
+_COMPLETE = "/requester/self-serve/complete"
+_COMPLETION_COOKIE = "__Host-nico_requester_completion"
+_OAUTH_COOKIE = "__Host-nico_requester_oauth"
 _PROVIDER = "https://github.com/login/oauth/authorize?"
 _PREFILL = "/requester/self-serve/prefill"
 _ACCEPT = "/requester/self-serve/accept"
@@ -58,8 +64,12 @@ const connect = Socket.prototype.connect;
 Socket.prototype.connect = function (...args) {
   let o = args[0];
   if (Array.isArray(o)) o = o[0];
-  if (typeof o !== 'object' || o.host !== '127.0.0.1' || String(o.port) !== back)
+  if (typeof o !== 'object' || o.host !== 'nico.back.test' || String(o.port) !== '443')
     throw new Error('non-fixture connection rejected');
+  // Preserve TLS hostname verification and the public Host field while
+  // connecting exclusively to the local backend.
+  o.host = '127.0.0.1';
+  o.port = Number(back);
   return connect.apply(this, args);
 };
 const application = next({dev:false, hostname:'nico.front.test', port:443, customServer:true});
@@ -109,12 +119,13 @@ def _backend(directory, port, *, owned_native_scan=None):
     from nico.self_serve_candidate.ordinary_intake import accept_ordinary_request
     from nico.self_serve_candidate.report_store import GRANT_SCHEMA, RequesterReportStore
 
-    github = SyntheticGitHub(callback=_ORIGIN + _CALLBACK)
+    github = SyntheticGitHub(callback=_BACKEND + _CALLBACK, require_pkce_code=owned_native_scan is not None)
 
     def provider_client():
         github.commit = (directory / "simulated-github-head").read_text(encoding="ascii")
         if owned_native_scan and (directory / "revoke-synthetic-owner").exists():
             github.revoked.add(OWNER)
+        github.commit_objects[github.commit] = {"__typename": "Commit", "oid": github.commit}
         return httpx.Client(transport=httpx.MockTransport(github))
 
     def exchange(client_id, secret, redirect, code, pending):
@@ -122,9 +133,9 @@ def _backend(directory, port, *, owned_native_scan=None):
             return exchange_github_actor(client, client_id=client_id, client_secret=secret,
                                          code=code, pending=pending, configured_redirect=redirect)
 
-    def target(session, intake):
+    def target(session, intake, *, pinned_commit=None):
         with provider_client() as client:
-            return resolve_target(client, session, app_id=APP, repository=intake.repository)
+            return resolve_target(client, session, app_id=APP, repository=intake.repository, pinned_commit=pinned_commit)
 
     storage = ComprehensiveRunStore(connect, dialect="sqlite")
     storage.ensure_schema()
@@ -135,8 +146,18 @@ def _backend(directory, port, *, owned_native_scan=None):
 
     if os.environ.get("NICO_REQUESTER_HANDOFF_ENABLED") == "1":
         from nico.admin_security import ADMIN_TOKEN_ENV, COMPREHENSIVE_OPERATOR_PASSWORD_ENV, SARA_OPERATOR_PASSWORD_ENV
-        from nico.self_serve_candidate import report_issuance
-        from tests.test_self_serve_report_issuance import eligible_requester_package, owned_source_stages
+        from nico.self_serve_candidate import analyzer_evidence, report_issuance
+        from tests.test_self_serve_report_issuance import (
+            eligible_requester_package, isolated_transport_lookup, ordinary_delivery_evidence_complete,
+            owned_source_stages, retain_transport_observation,
+        )
+        from nico.storage import MemoryAdapter
+
+        # The native worker stores its owned evidence through the real PostgreSQL adapter.
+        if owned_native_scan is None:
+            fixture_scans = MemoryAdapter()
+            analyzer_evidence._retained_scan = isolated_transport_lookup(fixture_scans)
+
 
         assert all(name not in os.environ for name in (
             ADMIN_TOKEN_ENV, COMPREHENSIVE_OPERATOR_PASSWORD_ENV, SARA_OPERATOR_PASSWORD_ENV,
@@ -163,8 +184,8 @@ def _backend(directory, port, *, owned_native_scan=None):
 
         def inert_job(run_id, payload, *, browser_projection):
             assert browser_projection is True and payload == {}
-            # Keep ordinary stages inert. The separate native qualification supplies
-            # its single owned worker result after the real requester is admitted.
+            # The transport-only control supplies a local observation. Native qualification
+            # retains the actual ordinary scanner population and the linked C/C++ child.
             record = service.load_read_only(run_id)
             identity = record["identity"]
             reservation = service.load_public_intake(run_id)
@@ -175,21 +196,35 @@ def _backend(directory, port, *, owned_native_scan=None):
             with closing(connect()) as connection, connection:
                 connection.execute("INSERT INTO fixture_jobs VALUES (?, ?, ?)", (run_id, OWNER, identity["report_language"]))
             native = owned_native_scan(identity, reservation) if owned_native_scan else None
-            source = owned_source_stages(identity["commit_sha"], **(
+            source = owned_source_stages(identity, **(
                 {"tree": native["tree"], "paths": native["paths"]} if native else {}))
+            if native and native.get("checkout_source"):
+                snapshot = source["immutable_repository_snapshot"]["snapshot"]
+                if native["checkout_source"] != snapshot["requester_source"]:
+                    raise ValueError("owned_native_checkout_source_mismatch")
+                snapshot["provider_access_observed"] = True
+            if native is None:
+                from nico import comprehensive_scanner_inventory_v1 as inventory
+
+                inventory.DEFAULT_RAW_ROOT = directory / "synthetic-scanner-capture"
+                scanner = retain_transport_observation(inventory.DEFAULT_RAW_ROOT, identity, fixture_scans)
+                scanner_stage = {"scan_id": scanner["scan_id"], "scanner_execution_records": [scanner]}
+            else:
+                scanner = None
+                scanner_stage = native["scanner_stage"]
             for stage in COMPREHENSIVE_STAGES[len(record["completed_stages"]):]:
                 result = {"status": "complete", "summary": stage, **source.get(stage, {})}
                 if stage == "dependency_security_static_analysis":
-                    result["scan_id"] = native["scanner"]["scan_id"] if native and native["scanner"] else "synthetic-review"
-                    if native and native["scanner"]:
-                        result["scanner_execution_records"] = [native["scanner"]]
+                    result.update(scanner_stage)
                 if stage == FINAL_REPORT_STAGE_ID:
-                    package = eligible_requester_package(identity, "synthetic-" + run_id, native=native)
+                    package = eligible_requester_package(identity, "synthetic-" + run_id, scanner=scanner, native=native)
                     result.update(report_package=package, assessment=package["json"]["assessment"])
                 if stage == "client_acceptance_pending":
                     result["status"] = "review_required"
                 updated = apply_comprehensive_stage_result(record, stage_id=stage, result=result)
                 record = storage.save(updated, expected_revision=record["revision"])
+            if native is None and not ordinary_delivery_evidence_complete(service.load_read_only(run_id)):
+                (directory / f"incomplete-parent-{run_id}").touch()
 
         def no_acquisition(*args, **kwargs):
             raise AssertionError("the synthetic dispatcher must never acquire source")
@@ -242,7 +277,7 @@ def _observe_accept_retry(app, directory):
             print(event, file=log)
 
     async def observed(scope, receive, send):
-        if scope["type"] != "http" or scope["path"] != _ACCEPT or scope["method"] != "POST":
+        if scope["type"] != "http" or scope["path"] != "/requester/self-serve/direct-v1/accept" or scope["method"] != "POST":
             return await app(scope, receive, send)
         record("received")
 
@@ -293,16 +328,18 @@ def _prove_accept_retry(page, directory, submission, run_id, locale):
     assert receipt == "original", "retry_different_run"
 
 
-def _proxy(front):
+def _proxy(front, back):
+    ports = {"nico.front.test:443": front, "nico.back.test:443": back}
+
     class Proxy(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
 
         def do_CONNECT(self):
-            if self.path != "nico.front.test:443":
+            if self.path not in ports:
                 self.send_error(HTTPStatus.FORBIDDEN)
                 return
-            with socket.create_connection(("127.0.0.1", front), timeout=5) as app:
+            with socket.create_connection(("127.0.0.1", ports[self.path]), timeout=5) as app:
                 self.send_response_only(200, "Connection established")
                 self.end_headers()
                 peers = self.connection, app
@@ -349,46 +386,73 @@ def _stop(process):
             process.wait(timeout=5)
 
 
-def _wire_proof(front, cert, path, locale, commissioned):
-    """Inspect TLS wire headers from Next on a fresh synthetic flow."""
-    context = ssl.create_default_context(cafile=str(cert))
+def _wire_cookie(headers, name, *, age, same_site):
+    matches = [value for value in headers.get_all("Set-Cookie", []) if value.startswith(name + "=")]
+    assert len(matches) == 1, "fixture_cookie_count"
+    raw = matches[0]
+    parsed = SimpleCookie()
+    parsed.load(raw)
+    assert set(parsed) == {name}, "fixture_cookie_parse"
+    assert bool(parsed[name].value) == (age > 0), "fixture_cookie_value"
+    attrs = {part.strip().lower() for part in raw.split(";")[1:]}
+    assert attrs == {"path=/", "secure", "httponly", f"max-age={age}", f"samesite={same_site}"}
+    return raw.split(";", 1)[0]
 
-    def request(method, target, *, body=None, headers=None):
-        with closing(HTTPSConnection("127.0.0.1", front, context=context, timeout=8)) as connection:
-            connection.request(method, target, body=body, headers={"Host": "nico.front.test", **(headers or {})})
+
+def _wire_proof(front, back, cert, path, locale, commissioned):
+    """Inspect independent TLS responses from the two mounted fixture origins."""
+    context = ssl.create_default_context(cafile=str(cert))
+    ports = {_ORIGIN: front, _BACKEND: back}
+
+    def request(origin, method, target, *, body=None, headers=None):
+        with closing(HTTPSConnection("127.0.0.1", ports[origin], context=context, timeout=8)) as connection:
+            connection.request(method, target, body=body, headers={"Host": urlsplit(origin).netloc, **(headers or {})})
             with closing(connection.getresponse()) as response:
                 return response.status, response.headers, response.read(16384)
 
+    status, _, _ = request(_ORIGIN, "GET", "/requester/self-serve/callback")
+    assert 400 <= status < 500, "legacy_frontend_callback_open"
     status, headers, body = request(
-        "POST", "/requester/self-serve/sign-in",
+        _ORIGIN, "POST", "/requester/self-serve/sign-in",
         body=json.dumps({"repository": FORM["repository"], "full_name": "Fixture Wire",
                          "permission_attested": True, "terms_shown": "ordinary-v1", "locale": locale}),
         headers={"Origin": _ORIGIN, "Content-Type": "application/json"},
     )
-    assert status == 200, "wire_sign_in_failed"
-    authorization = urlsplit(json.loads(body)["authorization_url"])
-    assert authorization.scheme == "https" and authorization.hostname == "github.com"
-    states = parse_qs(authorization.query)
-    assert states["redirect_uri"] == [_ORIGIN + _CALLBACK]
-    start_cookie, = headers.get_all("Set-Cookie", [])
-    status, headers, _ = request(
-        "GET", _CALLBACK + "?" + urlencode({"code": "owner", "state": states["state"][0]}),
-        headers={"Cookie": start_cookie.split(";", 1)[0]},
-    )
-    assert status == 303 and headers.get("Location") == path, "wire_callback_failed"
-    cookies = headers.get_all("Set-Cookie", [])
-    assert len(cookies) == 2, "wire_callback_requires_two_set_cookie_fields"
-    issued = [c for c in cookies if c.startswith(_receipt_name(commissioned) + "=")]
-    cleared = [c for c in cookies if c.startswith("__Host-nico_requester_oauth=;")]
-    assert len(issued) == len(cleared) == 1, "wire_callback_cookie_roles_missing"
-    for raw, age, mode in ((issued[0], "120", "strict"), (cleared[0], "0", "lax")):
-        attributes = {part.strip().lower() for part in raw.split(";")[1:]}
-        assert attributes == {"path=/", "secure", "httponly", f"max-age={age}", f"samesite={mode}"}
-    status, _, _ = request("GET", _PREFILL, headers={
-        "Cookie": issued[0].split(";", 1)[0], "Sec-Fetch-Site": "same-origin",
-    })
+    assert status == 200 and len(headers.get_all("Set-Cookie", [])) == 1, "wire_sign_in_failed"
+    finish = _wire_cookie(headers, _COMPLETION_COOKIE, age=300, same_site="lax")
+    launch = json.loads(body)
+    assert set(launch) == {"action", "launch", "protocol"} and launch["protocol"] == "direct-return-v1"
+    assert launch["action"] == _BACKEND + _START
+    form = urlencode({"launch": launch["launch"]})
+    launch_headers = {"Origin": _ORIGIN, "Content-Type": "application/x-www-form-urlencoded"}
+    status, headers, _ = request(_BACKEND, "POST", _START, body=form, headers=launch_headers)
+    assert status == 303 and len(headers.get_all("Set-Cookie", [])) == 1
+    oauth = _wire_cookie(headers, _OAUTH_COOKIE, age=300, same_site="lax")
+    authorization = urlsplit(headers["Location"])
+    assert (authorization.scheme, authorization.netloc, authorization.path) == (
+        "https", "github.com", "/login/oauth/authorize")
+    args = parse_qs(authorization.query)
+    assert args["redirect_uri"] == [_BACKEND + _CALLBACK] and args["code_challenge_method"] == ["S256"]
+    assert len(args["code_challenge"]) == 1 and len(args["code_challenge"][0]) == 43
+    assert request(_BACKEND, "POST", _START, body=form, headers=launch_headers)[0] == 403
+
+    callback = _CALLBACK + "?" + urlencode({"code": "owner", "state": args["state"][0]})
+    status, headers, _ = request(_BACKEND, "GET", callback, headers={"Cookie": oauth})
+    assert status == 303 and headers["Location"] == _ORIGIN + _COMPLETE
+    assert headers["Referrer-Policy"] == "no-referrer" and len(headers.get_all("Set-Cookie", [])) == 1
+    _wire_cookie(headers, _OAUTH_COOKIE, age=0, same_site="lax")
+    assert request(_BACKEND, "GET", callback, headers={"Cookie": oauth})[0] == 403
+
+    status, headers, _ = request(_ORIGIN, "GET", _COMPLETE, headers={"Cookie": finish})
+    assert status == 303 and headers.get("Location") == path, "wire_completion_failed"
+    assert len(headers.get_all("Set-Cookie", [])) == 2, "wire_completion_cookie_count"
+    issued = _wire_cookie(headers, _receipt_name(commissioned), age=120, same_site="strict")
+    _wire_cookie(headers, _COMPLETION_COOKIE, age=0, same_site="lax")
+    status, _, _ = request(_ORIGIN, "GET", _COMPLETE, headers={"Cookie": finish})
+    assert 400 <= status < 500, "wire_completion_replayed"
+    status, _, _ = request(_ORIGIN, "GET", _PREFILL, headers={"Cookie": issued, "Sec-Fetch-Site": "same-origin"})
     assert status == 200, "wire_fixture_not_consumed"
-    print(f"Two distinct Next callback cookie headers verified for {locale}", flush=True)
+    print(f"Mounted direct return and one-time completion verified for {locale}", flush=True)
 
 
 def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_commit, initially_unapproved):
@@ -401,13 +465,21 @@ def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_co
             url = urlsplit(route.request.url)
             if route.request.url.startswith(_PROVIDER):
                 args = parse_qs(url.query)
-                assert args["redirect_uri"] == [_ORIGIN + _CALLBACK]
-                callback = _ORIGIN + _CALLBACK + "?" + urlencode(
+                assert args["redirect_uri"] == [_BACKEND + _CALLBACK]
+                callback = _BACKEND + _CALLBACK + "?" + urlencode(
                     {"code": account, "state": args["state"][0]},
                 )
                 route.fulfill(status=200, content_type="text/html",
                               body='<a id="fixture-return" href="' + callback.replace("&", "&amp;") + '">Return</a>')
             elif f"{url.scheme}://{url.netloc}" == _ORIGIN:
+                assert url.path not in ("/requester/self-serve/callback", _CALLBACK)
+                assert not {"code", "state"}.intersection(parse_qs(url.query))
+                referrer = urlsplit(route.request.headers.get("referer", ""))
+                assert referrer.path != _CALLBACK
+                if url.path == _COMPLETE:
+                    assert not url.query
+                route.continue_()
+            elif f"{url.scheme}://{url.netloc}" == _BACKEND and url.path in (_START, _CALLBACK):
                 route.continue_()
             else:
                 route.abort()
@@ -428,17 +500,20 @@ def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_co
         box.check()
         submit.click()
         page.wait_for_url(_PROVIDER + "**")
-        before = {cookie["name"] for cookie in context.cookies(_ORIGIN)}
-        assert "__Host-nico_requester_oauth" in before, "browser_binding_cookie_not_received"
-        with page.expect_response(lambda r: r.url.startswith(_ORIGIN + _CALLBACK + "?")) as redirect:
+        front_cookies = {c["name"] for c in context.cookies(_ORIGIN)}
+        railway_cookies = {c["name"] for c in context.cookies(_BACKEND)}
+        assert _COMPLETION_COOKIE in front_cookies and _OAUTH_COOKIE not in front_cookies
+        assert _OAUTH_COOKIE in railway_cookies and _COMPLETION_COOKIE not in railway_cookies
+        with page.expect_response(lambda r: r.url.startswith(_BACKEND + _CALLBACK + "?")) as redirect:
             page.locator("#fixture-return").click()
         response = redirect.value
-        assert response.status == 303
+        assert response.status == 303 and response.headers["location"] == _ORIGIN + _COMPLETE
         reported = sum(item["name"].lower() == "set-cookie" for item in response.headers_array())
         print(f"WebKit protocol reported {reported} callback cookie field(s) for {locale}", flush=True)
         page.wait_for_url(_ORIGIN + path)
         jar = {cookie["name"]: cookie for cookie in context.cookies(_ORIGIN)}
-        assert "__Host-nico_requester_oauth" not in jar, "browser_oauth_binding_not_cleared"
+        assert _COMPLETION_COOKIE not in jar and _OAUTH_COOKIE not in jar
+        assert _OAUTH_COOKIE not in {c["name"] for c in context.cookies(_BACKEND)}, "browser_oauth_binding_not_cleared"
         receipt = jar.get(_receipt_name(commissioned))
         assert receipt and receipt["secure"] and receipt["httpOnly"] and receipt["sameSite"] == "Strict", (
             "browser_prefill_cookie_not_accepted"
@@ -508,7 +583,7 @@ def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_co
         link = "Volver a mi evaluación con GitHub" if locale == "es-MX" else "Return to my assessment with GitHub"
         page.get_by_role("button", name=link).click()
         page.wait_for_url(_PROVIDER + "**")
-        with page.expect_response(lambda r: r.url.startswith(_ORIGIN + _CALLBACK + "?")) as denied:
+        with page.expect_response(_ORIGIN + _COMPLETE) as denied:
             page.locator("#fixture-return").click()
         assert denied.value.status == 404
         print(f"NICO issued the exact bilingual pair for the original requester: {locale}", flush=True)
@@ -530,7 +605,7 @@ def _prove_private_return(context, page, path, locale, run_id, approved):
     else:
         page.get_by_role("button", name="Return to my assessment with GitHub").click()
     page.wait_for_url(_PROVIDER + "**")
-    with page.expect_response(lambda r: r.url.startswith(_ORIGIN + _CALLBACK + "?")) as returned:
+    with page.expect_response(_ORIGIN + _COMPLETE) as returned:
         page.locator("#fixture-return").click()
     assert returned.value.status == 200
     assert returned.value.headers["content-type"].startswith("text/html")
@@ -647,6 +722,9 @@ def _wait_for_approved(directory, run_id, expected_commit):
             _require_fixture_worker(directory, run_id)
             if (directory / "native-denied").exists():
                 raise AssertionError("the native issuer rejected the owned worker report")
+            if (directory / f"incomplete-parent-{run_id}").is_file():
+                from tests.test_self_serve_report_issuance import INCOMPLETE_PARENT
+                raise AssertionError(INCOMPLETE_PARENT)
             active = db.execute("SELECT 1 FROM nico_self_serve_report_grants WHERE run_id=? AND state='active'",
                                 (run_id,)).fetchone()
             if active:
@@ -709,17 +787,18 @@ def _mounted_proof(root, web, browser, commissioned):
             raise RuntimeError("fixture_port_collision")
         subprocess.run(
             ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-noenc", "-days", "1",
-             "-subj", "/CN=nico.front.test", "-addext", "subjectAltName=DNS:nico.front.test,IP:127.0.0.1",
+             "-subj", "/CN=nico.front.test", "-addext", "subjectAltName=DNS:nico.front.test,DNS:nico.back.test,IP:127.0.0.1",
              "-keyout", str(directory / "key"), "-out", str(directory / "cert")],
             check=True, timeout=15, capture_output=True,
         )
         env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL") if k in os.environ}
         env.update(
-            NICO_REQUESTER_ORIGIN=_ORIGIN, NICO_REQUESTER_GITHUB_CALLBACK=_ORIGIN + _CALLBACK,
+            NICO_REQUESTER_ORIGIN=_ORIGIN, NICO_REQUESTER_GITHUB_CALLBACK=_BACKEND + _CALLBACK,
+            NICO_REQUESTER_DIRECT_RETURN_ENABLED="1",
             NICO_REQUESTER_ENTRY_ENABLED="1", NICO_REQUESTER_PREFILL_ENABLED="1",
             NICO_REQUESTER_PREFILL_RETENTION_VERIFIED="1", NICO_REQUESTER_TERMS_REVISION="ordinary-v1",
             NICO_REQUESTER_GITHUB_CLIENT_ID="fixture_id", NICO_REQUESTER_GITHUB_CLIENT_SECRET="fixture",
-            NICO_REQUESTER_BACKEND_ORIGIN=f"https://127.0.0.1:{back}",
+            NICO_REQUESTER_BACKEND_ORIGIN=_BACKEND,
             NEXT_TELEMETRY_DISABLED="1", NODE_ENV="production", NODE_EXTRA_CA_CERTS=str(directory / "cert"),
         )
         if commissioned:
@@ -737,7 +816,7 @@ def _mounted_proof(root, web, browser, commissioned):
             process = subprocess.Popen(command, cwd=cwd, env=child_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             stack.callback(_stop, process)
             _ready(process, port)
-        proxy = _proxy(front)
+        proxy = _proxy(front, back)
         stack.callback(proxy.server_close)
         stack.callback(proxy.shutdown)
         address = f"http://127.0.0.1:{proxy.server_port}"
@@ -748,7 +827,7 @@ def _mounted_proof(root, web, browser, commissioned):
             # The synthetic default branch advances between admissions. The
             # NICO policy remains the same; each grant must pin its own run.
             (directory / "simulated-github-head").write_text(commit, encoding="ascii")
-            _wire_proof(front, directory / "cert", path, locale, commissioned)
+            _wire_proof(front, back, directory / "cert", path, locale, commissioned)
             run_id = _prove(browser, address, path, locale, commissioned, directory,
                             expected_commit=commit, initially_unapproved=not expected_jobs)
             if commissioned:
@@ -765,4 +844,15 @@ if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--backend":
         _backend(Path(sys.argv[2]), int(sys.argv[3]))
     else:
-        main()
+        try:
+            main()
+        except Exception as exc:
+            # Browser exceptions can embed full request URLs, cookies or form fields.
+            # Preserve the failing proof line without publishing those diagnostics.
+            trace = exc.__traceback__
+            line = 0
+            while trace is not None:
+                if trace.tb_frame.f_code.co_filename == __file__:
+                    line = trace.tb_lineno
+                trace = trace.tb_next
+            raise SystemExit(f"Mounted requester proof failed at local line {line}") from None

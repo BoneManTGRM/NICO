@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import subprocess
 import sys
@@ -36,6 +37,30 @@ def unexpected_skip(case: ET.Element) -> bool:
     return not reason or skipped.get("type") != "pytest.skip" or skipped.get("message") != reason
 
 
+def failed_source_lines(cases: list[ET.Element], file: str | None) -> str:
+    """Only source line numbers leave CI, never JUnit attributes or payloads."""
+    if not file:
+        return ""
+    module = Path(file).with_suffix("").as_posix().replace("/", ".")
+    names = {
+        case.get("name", "").partition("[")[0]
+        for case in cases
+        if (case.get("classname", "") == module or case.get("classname", "").startswith(module + "."))
+        and (case.find("failure") is not None or case.find("error") is not None)
+    }
+    if not names:
+        return ""
+    try:
+        source = subprocess.check_output(["git", "show", "HEAD:" + file], stderr=subprocess.DEVNULL)
+        tree = ast.parse(source)
+    except (OSError, subprocess.CalledProcessError, SyntaxError, ValueError):
+        return ""
+    lines = sorted({node.lineno for node in ast.walk(tree)
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.name.startswith("test_") and node.name in names})
+    return "; test definition lines: " + ", ".join(map(str, lines[:8])) if lines else ""
+
+
 def verify_report(path: Path, *, file: str | None = None) -> int:
     root = ET.parse(path).getroot()
     suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
@@ -50,7 +75,7 @@ def verify_report(path: Path, *, file: str | None = None) -> int:
         raise ValueError("JUnit case population is incomplete")
     if (suite.get("errors") != "0" or suite.get("failures") != "0"
             or suite.get("skipped") != str(sum(case.find("skipped") is not None for case in cases))):
-        raise ValueError("JUnit outcome totals are failed or inconsistent")
+        raise ValueError("JUnit outcome totals are failed or inconsistent" + failed_source_lines(cases, file))
     module = Path(file).with_suffix("").as_posix().replace("/", ".") if file else None
     deferred = 0
     for case in cases:

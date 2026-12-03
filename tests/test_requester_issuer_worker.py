@@ -13,7 +13,7 @@ from reportlab.pdfgen import canvas
 from nico.self_serve_candidate import issuer_worker as worker
 from nico.self_serve_candidate.issuer_policy import IssuerPolicy, current_native_policy
 from nico.self_serve_candidate.report_store import GRANT_SCHEMA, RequesterReportStore
-from tests.test_self_serve_report_issuance import issuer_fixture
+from tests.test_self_serve_report_issuance import INCOMPLETE_PARENT, issuer_fixture, ordinary_delivery_evidence_complete
 
 
 def policy_for(commit):
@@ -108,6 +108,11 @@ def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, mo
                     policy_file.write_text(json.dumps(policy | changes))
                     assert await tick(**changes) == {"activated": 0, "blocked": 0, "next_after": None}
                 policy_file.write_text(json.dumps(policy))
+                if not ordinary_delivery_evidence_complete(record):
+                    assert await tick() == {"activated": 0, "blocked": 1, "next_after": None}
+                    assert not store.available_locales(bound)
+                    assert not store.prepared_pair(record=record, recipient=recipient)
+                    raise AssertionError(INCOMPLETE_PARENT)
                 for mode in ("tamper", "draft"):
                     assert await tick() == {"activated": 0, "blocked": 1, "next_after": None}
                     assert not store.available_locales(bound)

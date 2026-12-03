@@ -1,80 +1,16 @@
 """Require retained, same-run C/C++ evidence before automated report issuance."""
 from hashlib import sha256
-from itertools import chain
-import re
 
 from nico.assessment_cpp_configure_first_contract import PROFILE
 from nico.assessment_cpp_configure_first_projection import BASE_CONFIGURE_FIRST_ARTIFACTS
 from nico.assessment_worker_receipts import canonical_bytes
-from nico.node_scanner_applicability_v1 import justified_inapplicability
 from nico.configure_first_report import _bound_ctest_summary
-from nico.full_assessment_complexity_evidence import CPP_SOURCE_SUFFIXES
 from nico.native_build_report_status import (
-    _bound_build, _digest, _mapping, _names, _observed_build, _replay_outcomes_valid, _source_present,
+    _bound_build, _digest, _mapping, _names, _observed_build, _replay_outcomes_valid,
 )
-from nico.scanner_applicability_v1 import _repository_signals
-
-
-def _native_rows(section, key="scanner_execution_records"):
-    return [row for row in section.get(key) or [] if isinstance(row, dict)
-            and (row.get("scanner_name") or row.get("tool")) == "cppcheck"]
-
-
-def _snapshot_tree(stages, commit):
-    snapshot = _mapping(_mapping(stages.get("immutable_repository_snapshot")).get("snapshot"))
-    tree = snapshot.get("tree_sha")
-    if (snapshot.get("status") == "attached" and snapshot.get("exact_commit_verified") is True
-            and snapshot.get("commit_sha") == commit and re.fullmatch("[a-f0-9]{40}", str(commit))
-            and isinstance(tree, str) and re.fullmatch("[a-f0-9]{40}", tree)):
-        return tree
-    return None
-
-
-def _confirmed_ordinary(stages, commit, tree):
-    if not tree:
-        return False
-    repository = _mapping(_mapping(stages.get("repository_and_delivery_evidence")).get("repository_evidence"))
-    manifest = repository.get("execution_input_manifest")
-    if manifest is None:
-        # Legacy records may predate the execution manifest. Accept the stored
-        # exact-commit, complete scanner inventory only for an explicit exclusion.
-        scanners = _mapping(stages.get("dependency_security_static_analysis"))
-        rows = _native_rows(scanners) + _native_rows(scanners, "not_applicable_scanner_records")
-        return any(row.get("applicable") is False and row.get("commit_sha") == commit
-                   and justified_inapplicability(row.get("applicability_evidence"), "cppcheck", commit)
-                   for row in rows)
-    manifest = _mapping(manifest)
-    paths = manifest.get("inventory_paths")
-    return (manifest.get("schema") == "nico.snapshot-execution-inputs.v1"
-            and manifest.get("inventory_complete") is True and manifest.get("snapshot_identity_verified") is True
-            and manifest.get("snapshot_commit_sha") == commit and manifest.get("snapshot_tree_sha") == tree
-            and isinstance(paths, list) and all(isinstance(path, str) and path for path in paths)
-            and paths == sorted(set(paths)) and "CMakeLists.txt" not in paths
-            and manifest.get("manifest_sha256") == sha256(canonical_bytes(
-                {key: value for key, value in manifest.items() if key != "manifest_sha256"})).hexdigest())
-
-
-def _native_inputs(stages, canonical, commit):
-    repository = _mapping(_mapping(stages.get("repository_and_delivery_evidence")).get("repository_evidence"))
-    manifest = _mapping(repository.get("execution_input_manifest"))
-    lists = (manifest.get(key) for key in ("inventory_paths", "selected_paths", "unverified_paths"))
-    paths = chain(_mapping(manifest.get("members")), *(items for items in lists if isinstance(items, list)))
-    if any(isinstance(path, str) and path.lower().endswith(CPP_SOURCE_SUFFIXES) for path in paths):
-        return True
-    if _source_present(canonical, commit) or _repository_signals(canonical)["cpp_source"]:
-        return True
-    scanner = _mapping(stages.get("dependency_security_static_analysis"))
-    if canonical.get("cpp_worker_child") or scanner.get("cpp_worker_child") or _source_present(scanner, commit):
-        return True
-    for section in (scanner, canonical, _mapping(canonical.get("assessment"))):
-        for key in ("requested_scanner_records", "scanner_execution_records", "not_applicable_scanner_records"):
-            for row in _native_rows(section, key):
-                count = _mapping(row.get("cppcheck_source_coverage")).get("requested_target_count")
-                if (row.get("cpp_build_evidence") or row.get("worker_provenance")
-                        or row.get("applicable") is True or row.get("applicability_state") == "applicable"
-                        or row.get("completed") is True or type(count) is int and count > 0):
-                    return True
-    return False
+from nico.self_serve_candidate.source_scope import _confirmed_ordinary, _native_inputs, _native_rows, _snapshot_tree
+from nico.snapshot_execution_inputs import verified_inventory_paths
+from nico.v2_scanner_reconciliation import explicit_execution_deficit
 
 
 def _all_tests_passed(result, required):
@@ -98,13 +34,23 @@ def _finding_population_matches(row, projection):
             and sha256(canonical_bytes(findings)).hexdigest() == digest)
 
 
+def _successful_observation(row):
+    return (row.get("status") in ("completed", "completed_clean", "completed_with_findings", "completed_no_findings")
+            and not explicit_execution_deficit(row)
+            and row.get("timed_out") is False and row.get("output_truncated") is False
+            and type(row.get("exit_code")) is int and row["exit_code"] == 0
+            and all(row.get(key) is True for key in (
+                "completed", "verified_for_this_report", "verified_complete",
+                "returncode_valid", "output_capture_complete", "raw_artifact_capture_complete")))
+
+
 def _qualified(row, canonical, identity):
     build = _mapping(row.get("cpp_build_evidence"))
     provenance = _mapping(row.get("worker_provenance"))
-    if (build.get("profile") != PROFILE or not _bound_build(canonical, row) or not _observed_build(row)
+    if (not _successful_observation(row) or build.get("profile") != PROFILE
+            or not _bound_build(canonical, row) or not _observed_build(row)
             or not all(identity.get(key) for key in ("customer_id", "project_id", "repository"))
-            or not _bound_build({"identity": identity}, row)
-            or not all(row.get(key) is True for key in ("completed", "verified_for_this_report", "verified_complete"))):
+            or not _bound_build({"identity": identity}, row)):
         return False
     projection = _mapping(provenance.get("canonical_projection"))
     artifacts = _mapping(provenance.get("native_artifacts"))
@@ -114,7 +60,16 @@ def _qualified(row, canonical, identity):
         return False
     coverage = _mapping(row.get("cppcheck_source_coverage"))
     contexts = coverage.get("required_context_count")
-    if (coverage.get("all_repository_configurations_analyzed") is not True
+    compiler = _mapping(build.get("compilation_scope"))
+    if (type(compiler.get("required_contexts")) is not int or type(compiler.get("checked_contexts")) is not int
+            or compiler["required_contexts"] != compiler["checked_contexts"]
+            or compiler["checked_contexts"] != build.get("configured_invocations")
+            or compiler["checked_contexts"] != contexts
+            or not _digest(compiler.get("compiler_sha256"))
+            or compiler["compiler_sha256"] != projection.get("compiler_native_sha256")
+            or not _digest(compiler.get("database_sha256"))
+            or compiler["database_sha256"] != projection.get("compilation_database_sha256")
+            or coverage.get("all_repository_configurations_analyzed") is not True
             or type(contexts) is not int or contexts <= 0 or type(coverage.get("analyzed_context_count")) is not int
             or coverage["analyzed_context_count"] != contexts
             or not _digest(coverage.get("population_sha256"))
@@ -198,10 +153,39 @@ def _retained_bytes_verified(original, identity, contract):
     return True
 
 
-def _confirmed_worker_result(row, tree):
+def _confirmed_parent_scope(stage, parent, child, job, identity):
+    from nico.assessment_cpp_integration import _identity as verified_child_identity
+    from nico.comprehensive_client_readiness_v59 import _tool
+    from nico.snapshot_scanner_worker import _requested_tool_names
+
+    # The native worker is commissioned for Cppcheck only. The assessment stage
+    # points to the ordinary scanner parent, which the dispatcher links to that job.
+    if (not parent or parent.get("scan_id") != stage["scan_id"]
+            or parent.get("status") != "complete" or parent.get("snapshot_match") is not True
+            or parent.get("actual_commit_sha") != identity.revision
+            or any(parent.get(key) for key in ("failed_tools", "timed_out_tools", "unavailable_tools", "skipped_tools"))
+            or verified_child_identity(parent, child, job) != identity):
+        return False
+    expected = sorted(_requested_tool_names({}))
+    if (sorted(parent["tools_requested"]) != expected
+            or sorted(_tool(row) for row in parent["scanner_results"]) != expected):
+        return False
+    sources = {name: parent["scan_id"] for name in expected}
+    sources["cppcheck"] = identity.scan_id
+    scanner = stage.get("scanner", {})
+    records = stage["scanner_execution_records"]
+    return (scanner.get("scan_id", parent["scan_id"]) == parent["scan_id"]
+            and ("tools_requested" not in scanner or sorted(scanner["tools_requested"]) == sorted(sources))
+            and sorted(_tool(record) for record in records) == sorted(sources)
+            and all(record["scan_id"] == sources[_tool(record)] for record in records))
+
+
+def _confirmed_worker_result(row, tree, stage):
     """Read the exact completed job and server-published scanner result. Never dispatch."""
-    from nico.assessment_worker_jobs import JobConflict, JobIdentity, WorkerJobs
+    from nico.assessment_cpp_production_selection import requester_source_repository_id
+    from nico.assessment_worker_jobs import JobConflict, JobIdentity, WorkerJobs, original_dispatch_matches
     from nico.assessment_worker_receipts import validate_contract
+    from nico.self_serve_candidate.native_worker_authority import current_requester_worker_release
     from nico.storage import STORE, PostgresAdapter
 
     if not isinstance(STORE.adapter, PostgresAdapter):
@@ -218,6 +202,21 @@ def _confirmed_worker_result(row, tree):
         # Validate with this release's worker contract parser. A report cannot
         # opt itself into a producer/schema that the installed worker lacks.
         contract = validate_contract(job["contract"])
+        requester_id = requester_source_repository_id(provenance["identity"])
+        if requester_id is not None:
+            acquisition = _mapping(provenance.get("provisioning"))
+            if (type(acquisition.get("requester_repository_id")) is not int
+                    or acquisition["requester_repository_id"] != requester_id
+                    or acquisition.get("requester_source_transport") not in ("repository_id_blobs", "verified_archive")
+                    or acquisition.get("commit_sha") != identity.revision or acquisition.get("tree_sha") != tree
+                    or acquisition.get("population_sha256") != row["cppcheck_source_coverage"].get("population_sha256")):
+                return False
+        if (requester_id is not None
+                and (not current_requester_worker_release(identity, contract["image_digest"])
+                     or not original_dispatch_matches(job, provenance.get("worker_id"))
+                     or job.get("worker_id") != provenance.get("worker_id")
+                     or type(job.get("attempts")) is not int or job["attempts"] != 1)):
+            return False
         if (sha256(canonical_bytes(contract)).hexdigest() != identity.contract_sha256
                 or provenance.get("contract_sha256") != identity.contract_sha256
                 or provenance.get("release_revision") != identity.release_revision
@@ -231,7 +230,13 @@ def _confirmed_worker_result(row, tree):
             return False
         scan = STORE.adapter.get("scanner_runs", identity.scan_id)
         if (not scan or scan.get("worker_job_id") != identity.job_id
+                or scan.get("status") != "complete" or scan.get("snapshot_match") is not True
                 or scan.get("receipt_sha256") != job["receipt_sha256"] or scan.get("actual_commit_sha") != identity.revision):
+            return False
+        if not stage.get("scan_id") or scan.get("parent_scan_id") != stage["scan_id"]:
+            return False
+        parent = STORE.adapter.get("scanner_runs", stage["scan_id"])
+        if not _confirmed_parent_scope(stage, parent, scan, job, identity):
             return False
         original = _native_rows(scan, "scanner_results")
         if len(original) != 1:
@@ -242,10 +247,10 @@ def _confirmed_worker_result(row, tree):
             "scan_id", "run_id", "commit_sha", "raw_artifact_sha256", "worker_provenance",
             "cppcheck_source_coverage", "cpp_build_evidence", "scanner_tool_version",
             "finding_count"))
+            and _successful_observation(original[0])
             and original[0].get("compact_record") is not True
             and _finding_population_matches(original[0], provenance["canonical_projection"])
             and original[0].get("raw_artifact_retention_complete") is True
-            and original[0].get("verified_complete") is True
             and _retained_bytes_verified(original[0], identity, contract))
     except (JobConflict, KeyError, TypeError, ValueError):
         return False
@@ -258,9 +263,12 @@ def _bound_scope_allows_issuance(record, canonical):
     tree = _snapshot_tree(stages, commit)
     if not _native_inputs(stages, canonical, commit):
         return _confirmed_ordinary(stages, commit, tree)
-    if not tree:
+    repository = _mapping(_mapping(stages.get("repository_and_delivery_evidence")).get("repository_evidence"))
+    paths = verified_inventory_paths(repository.get("execution_input_manifest"), commit, tree)
+    if paths is None or "CMakeLists.txt" not in paths:
         return False
-    retained = _native_rows(_mapping(stages.get("dependency_security_static_analysis")))
+    stage = _mapping(stages.get("dependency_security_static_analysis"))
+    retained = _native_rows(stage)
     reported = _native_rows(canonical)
     if len(retained) != 1 or len(reported) != 1:
         return False
@@ -270,8 +278,9 @@ def _bound_scope_allows_issuance(record, canonical):
               "execution_observed_for_this_report", "raw_artifact_retention_complete", "raw_artifact_sha256",
               "cpp_build_evidence", "cppcheck_source_coverage", "worker_provenance",
               "scanner_tool_version", "findings", "finding_count", "canonical_findings_projected")
-    return (all(retained[0].get(field) == reported[0].get(field) for field in fields)
-            and _qualified(reported[0], canonical, identity) and _confirmed_worker_result(reported[0], tree))
+    return (_successful_observation(retained[0])
+            and all(retained[0].get(field) == reported[0].get(field) for field in fields)
+            and _qualified(reported[0], canonical, identity) and _confirmed_worker_result(reported[0], tree, stage))
 
 
 def native_evidence_allows_issuance(record, canonical):

@@ -216,8 +216,16 @@ def scanner_suite_provider(context: dict[str, Any], *, app: FastAPI | None = Non
     if snapshot.get("status") != "attached":
         return _result(context, "blocked", reason="attached_snapshot_required")
     scan_id = _scan_id(context)
+    from nico.self_serve_candidate.scanner_dispatch import scan_id as requester_scan_id
+
+    reservation = context.get("requester_scan_reservation")
+    pending_requester = bool(reservation and scan_id == requester_scan_id(reservation))
+    known_scan = get_scan(scan_id) if scan_id and not pending_requester else None
+    pending_native = bool(reservation and known_scan and known_scan.get("cpp_worker_child")
+                          and known_scan.get("ordinary_scan_status") == "queued"
+                          and known_scan.get("requester_execution") == "pending")
     cpp_contract = None
-    if not scan_id:
+    if not scan_id or pending_native:
         from nico.assessment_cpp_production_selection import requester_native_context, select_configure_first_contract
         from nico.self_serve_candidate.native_worker_authority import NativeSessionUnavailable
         from nico.self_serve_candidate.run_identity import is_requester_run_id
@@ -246,7 +254,32 @@ def scanner_suite_provider(context: dict[str, Any], *, app: FastAPI | None = Non
                            summary="Resume this assessment with GitHub to authorize the queued native checks.")
         except PermissionError:
             return _result(context, "blocked", reason="requester_native_execution_denied")
-    scan = get_scan(scan_id) if scan_id else start_snapshot_scan(
+    requester_source = None
+    if reservation:
+        from nico.self_serve_candidate.github_source_identity import source_receipt
+
+        if (scan_id and scan_id != requester_scan_id(reservation)
+                and not (known_scan and known_scan.get("cpp_worker_child")
+                         and known_scan.get("requester_source") == snapshot.get("requester_source")
+                         and all(known_scan.get(key) == context[key] for key in ("run_id", "customer_id", "project_id", "repository"))
+                         and known_scan.get("snapshot_commit_sha") == context["commit_sha"]
+                         and known_scan.get("snapshot_id") == snapshot.get("snapshot_id"))):
+            return _result(context, "blocked", reason="requester_existing_scan_reconciliation_required")
+        requester_source = source_receipt(context, snapshot.get("commit_sha"), snapshot.get("tree_sha"))
+        if (snapshot.get("provider_access_observed") is not True or snapshot.get("access_mode") != "anonymous_public"
+                or snapshot.get("credential_used") is not False or snapshot.get("requester_source") != requester_source
+                or _repo(context).get("requester_source") != requester_source):
+            return _result(context, "blocked", reason="requester_scanner_source_unverified")
+    launch_options = {}
+    if cpp_contract is not None:
+        launch_options["cpp_contract"] = cpp_contract
+    elif pending_native:
+        return _result(context, "blocked", reason="requester_native_scope_changed", scan_id=scan_id)
+    elif reservation:
+        launch_options["requester_reservation"] = reservation
+    if pending_native:
+        launch_options["expected_parent_scan_id"] = scan_id
+    scan = known_scan if known_scan is not None and not pending_native else start_snapshot_scan(
         {
             "repository": context["repository"],
             "authorized": True,
@@ -257,6 +290,7 @@ def scanner_suite_provider(context: dict[str, Any], *, app: FastAPI | None = Non
             "authorization_scope": "authorized defensive repository assessment",
             "snapshot_id": snapshot.get("snapshot_id"),
             "snapshot_commit_sha": snapshot.get("commit_sha"),
+            **({"requester_source": requester_source} if reservation else {}),
             "provider_access_mode": (
                 snapshot.get("access_mode")
                 or snapshot.get("provider_access_mode")
@@ -272,9 +306,19 @@ def scanner_suite_provider(context: dict[str, Any], *, app: FastAPI | None = Non
             ),
             "tools": [],
         },
-        **({"cpp_contract": cpp_contract} if cpp_contract is not None else {}),
+        **launch_options,
     )
     status = _text(scan.get("status"), 40).lower()
+    if (reservation and status == "recovery_required"
+            and all(scan.get(field) == context[field] for field in ("run_id", "repository", "customer_id", "project_id"))
+            and scan.get("snapshot_commit_sha") == context["commit_sha"]
+            and scan.get("snapshot_id") == snapshot.get("snapshot_id")
+            and scan.get("scan_id") == (scan_id or requester_scan_id(reservation))):
+        # Recovery is an operator action on this scanner. Keep its parent
+        # resumable while the original execution awaits an explicit decision.
+        return _result(context, "running", reason="scanner_recovery_required",
+                       scan_id=scan["scan_id"], scanner_status=status,
+                       summary="The recorded scanner is awaiting operator recovery.")
     if status in {"queued", "running"}:
         return _result(context, "running", summary="The modern scanner suite is executing against the exact immutable commit.", scan_id=scan.get("scan_id"), scanner={"scan_id": scan.get("scan_id"), "status": status, "current_stage": scan.get("current_stage"), "active_tool": scan.get("active_tool"), "progress_percent": scan.get("progress_percent"), "snapshot_commit_sha": scan.get("snapshot_commit_sha")}, evidence={"scan_id": scan.get("scan_id"), "active_tool": scan.get("active_tool"), "progress_percent": scan.get("progress_percent"), "snapshot_commit_sha": scan.get("snapshot_commit_sha")})
     if verified_execution_limit(scan, context["commit_sha"]):

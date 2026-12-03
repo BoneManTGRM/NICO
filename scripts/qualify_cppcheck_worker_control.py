@@ -191,7 +191,7 @@ def owned_tls_api(client, calls):
 
 
 def consume_control(plan, git_dir, tree, revision, source_sha, evidence, *, requester_scope=None, acquire=None,
-                    requester_claim_check=None):
+                    requester_claim_check=None, start_requester_parent=None):
     """Real consumer, authenticated local HTTP and PostgreSQL; synthetic issuer.
 
     Only the existing disposable CI database and owned source are used. The
@@ -204,7 +204,7 @@ def consume_control(plan, git_dir, tree, revision, source_sha, evidence, *, requ
     from nico import assessment_worker_auth as auth
     from nico.assessment_worker_api import install_assessment_worker_api
     from nico.assessment_worker_consumer import WorkerTransport, consume_one_job, local_git_inputs
-    from nico.assessment_worker_jobs import WorkerJobs
+    from nico.assessment_worker_jobs import JobIdentity, WorkerJobs
     from nico.scanner_raw_artifact_storage_v1 import read_scanner_artifact
     from nico.scanner_worker import get_scan
     from nico.snapshot_scanner_worker import start_snapshot_scan
@@ -221,22 +221,37 @@ def consume_control(plan, git_dir, tree, revision, source_sha, evidence, *, requ
     claim_settings = nullcontext()
     if requester_claim_check is not None:
         from nico.self_serve_candidate import native_worker_authority
-        from nico.assessment_cpp_production_selection import REQUESTER_CTEST_MODE
+        from scripts.owned_requester_cpp_source import owned_qualification_settings
         app.state.requester_native_worker_authorized = SimpleNamespace(require=requester_claim_check)
         # Exercise the real claim contract validator with a synthetic qualification.
         # Replace only this test application's claim settings, never process dispatch.
-        claim_settings = patch.object(native_worker_authority, "environ", {
-            "NICO_CPP_CONFIGURE_FIRST_ENABLED": REQUESTER_CTEST_MODE, "NICO_ASSESSMENT_WORKER_DISPATCH_ENABLED": "1",
-            "NICO_CPP_CONFIGURE_FIRST_QUALIFIED_RELEASE": source_sha, "NICO_CPP_CONFIGURE_FIRST_IMAGE_CONFIG_ID": plan["image_digest"],
-            "NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_RUN_ID": "1",
-            "NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_ARTIFACT_SHA256": hashlib.sha256(canonical_bytes(plan)).hexdigest(),
-        })
+        claim_settings = patch.object(native_worker_authority, "environ", owned_qualification_settings(source_sha, plan))
     scope = requester_scope or {'repository': 'owned/in-memory-control', 'customer_id': 'owned-ci-control',
         'project_id': 'cppcheck-smoke', 'run_id': 'owned-control-' + uuid4().hex}
-    scan = start_snapshot_scan({**scope, 'authorized': True, 'authorized_by': 'owned_native_control',
-        'authorization_scope': 'owned C/C++ native control with frozen source and configuration',
-        'snapshot_id': 'owned-snapshot', 'snapshot_commit_sha': revision,
-        'provider_access_mode': 'anonymous_public', 'provider_credential_used': False}, worker_contract=plan)
+    if requester_scope is None:
+        scan = start_snapshot_scan({**scope, 'authorized': True, 'authorized_by': 'owned_native_control',
+            'authorization_scope': 'owned C/C++ native control with frozen source and configuration',
+            'snapshot_id': 'owned-snapshot', 'snapshot_commit_sha': revision,
+            'provider_access_mode': 'anonymous_public', 'provider_credential_used': False}, worker_contract=plan)
+    else:
+        if start_requester_parent is None:
+            raise ValueError('requester_parent_scan_required')
+        parent = start_requester_parent()
+        binding = parent['cpp_worker_child']
+        scan = STORE.get('scanner_runs', binding['identity']['scan_id'])
+        if (scan['parent_scan_id'] != parent['scan_id'] or scan['worker_job_id'] != binding['worker_job_id']
+                or scan['tools_requested'] != ['cppcheck'] or not parent['tools_requested']):
+            raise ValueError('requester_parent_child_binding_invalid')
+        # Only the existing isolated control database and synthetic signing
+        # key participate. Record the local issuer's run as its dispatch reply.
+        # Production dispatch remains explicitly outside this hosted proof.
+        identity = JobIdentity(**binding['identity'])
+        jobs = WorkerJobs(STORE.adapter)
+        nonce = jobs.reserve_dispatch(identity, 'BoneManTGRM/NICO', repository_id='123456')
+        if nonce is None:
+            raise ValueError('owned_dispatch_already_reserved')
+        jobs.finish_dispatch(identity, nonce, 'accepted', run_id=12345678)
+        evidence['parent_scan_id'] = parent['scan_id']
     job_id = scan['worker_job_id']
     calls = []
 

@@ -47,6 +47,33 @@ def test_contract_tests_do_not_consume_the_native_job_execution_budget():
     assert not any(s.get('continue-on-error') for job in jobs.values() for s in job['steps'])
 
 
+def test_ordinary_full_project_review_is_closed_before_external_acquisition_and_exports():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/cpp-full-project-integration.yml").read_bytes())
+    guard = workflow["env"]["ORDINARY_REQUESTER_REVIEW"]
+    assert "github.event.pull_request.head.repo.full_name == github.repository" in guard
+    assert "github.head_ref == 'fix/ordinary-direct-return-privacy'" in guard and "github.base_ref == 'main'" in guard
+    assert "github.ref == 'refs/heads/fix/ordinary-direct-return-privacy'" in guard
+    jobs = workflow["jobs"]
+    decision = jobs["owned-project-integration"]["steps"][0]
+    assert decision["if"] == "env.ORDINARY_REQUESTER_REVIEW == 'true'" and "exit 1" in decision["run"]
+    assert not decision.get("continue-on-error") and not jobs["owned-project-integration"].get("continue-on-error")
+    assert jobs["project-baseline-qualification"]["needs"] == ["owned-project-integration"]
+    assert jobs["project-baseline-qualification"]["if"] == (
+        "github.event_name != 'workflow_dispatch' || github.ref != "
+        "'refs/heads/qualification/owned-requester-evidence'"
+    )
+    for job in jobs.values():
+        for step in job["steps"]:
+            if "git archive" in step.get("run", ""):
+                assert "env.ORDINARY_REQUESTER_REVIEW != 'true'" in step["if"]
+            if step.get("uses", "").startswith("actions/upload-artifact@"):
+                if step["with"]["path"] == "llvm-inventory-verified.json":
+                    assert job is jobs["llvm-toolchain-inventory"] and step["if"] == "success()"
+                    assert "--bounded-receipt llvm-inventory-verified.json" in job["steps"][-2]["run"]
+                else:
+                    assert "env.ORDINARY_REQUESTER_REVIEW != 'true'" in step["if"]
+
+
 def test_hard_interruption_retains_unproven_attempt_and_never_implies_execution(tmp_path):
     output = tmp_path / 'interrupted-control'
     # Abrupt exit models a CI cancellation where finally/atexit cannot run.
@@ -171,7 +198,10 @@ def test_owned_requester_dispatch_restricts_execution_to_existing_owned_jobs():
     assert pdfs['name'] == 'Verified private PDF hashes ${{ steps.retained.outputs.pdfs }}'
     assert all(step["if"] == "env.OWNED_REQUESTER_ONLY == 'true'" for step in [producer, header, pdfs])
     for step in after_fixture[3:]:
-        assert step['if'] in (restricted, "always() && " + restricted)
+        if step.get('uses', '').startswith('actions/upload-artifact@'):
+            assert step['if'] == "always() && " + restricted + " && env.ORDINARY_REQUESTER_REVIEW != 'true'"
+        else:
+            assert step['if'] == restricted
     commands = [s for s in jobs['contract-regressions']['steps'] if 'run' in s]
     assert {s['if'] for s in commands} == {normal, owned, "env.OWNED_NATIVE_REVIEW == 'true'"}
 

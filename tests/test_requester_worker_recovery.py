@@ -8,6 +8,7 @@ from contextlib import closing
 from functools import partial
 from hashlib import sha256
 from multiprocessing import get_context
+import json
 import os
 from uuid import uuid4
 import sqlite3
@@ -61,11 +62,27 @@ def _statement(sql):
     return sql.replace("?", "%s") if POSTGRES else sql
 
 
-def _start_worker(path, delivery_ready):
+class _RetainedFixtureScan:
+    """Read the transport observation from the same disposable SQL as the two test workers."""
+    def __init__(self, path):
+        self.path = path
+
+    def __call__(self, scan_id):
+        assert scan_id.startswith("synthetic-comprun_")
+        with closing(_connect(self.path)) as connection:
+            row = connection.execute(_statement("SELECT payload FROM fixture_scans WHERE id=?"), (scan_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+
+def _start_worker(path, delivery_ready, raw_root):
     # The spawn start method creates each app, provider client, session map, and
     # process lock from scratch. Only the database is shared between workers.
     global _client, _provider, _now
     _now = 100
+    from nico import comprehensive_scanner_inventory_v1 as inventory
+    from nico.self_serve_candidate import analyzer_evidence
+    analyzer_evidence._retained_scan = _RetainedFixtureScan(path)
+    inventory.DEFAULT_RAW_ROOT = raw_root
     _provider = SyntheticGitHub()
 
     connect = partial(_connect, path)
@@ -78,9 +95,9 @@ def _start_worker(path, delivery_ready):
             return exchange_github_actor(client, client_id="fixture_id", client_secret="fixture",
                                          code=code, pending=pending, configured_redirect=CALLBACK)
 
-    def resolve(session, intake):
+    def resolve(session, intake, *, pinned_commit=None):
         with provider_client() as client:
-            return resolve_target(client, session, app_id=APP, repository=intake.repository)
+            return resolve_target(client, session, app_id=APP, repository=intake.repository, pinned_commit=pinned_commit)
 
     def inert_dispatch(_controller, *, run_id, payload):
         with closing(connect()) as conn:
@@ -125,15 +142,16 @@ def _provider_change(*, advance_clock=0, head=None, revoked=False):
 
 
 class Workers:
-    def __init__(self, path):
+    def __init__(self, path, raw_root):
         self.path = path
+        self.raw_root = raw_root
         self.pools = []
         self.worker = None
         self.lose_response = False
 
     def start(self, *, delivery_ready=True):
         pool = ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"), initializer=_start_worker,
-                                   initargs=(self.path, delivery_ready))
+                                   initargs=(self.path, delivery_ready, self.raw_root))
         self.pools.append(pool)
         return pool
 
@@ -155,7 +173,7 @@ class Workers:
 @pytest.fixture
 def workers(tmp_path):
     path = "requester_proof_" + uuid4().hex if POSTGRES else tmp_path / "ordinary.sqlite"
-    workers = Workers(path)
+    workers = Workers(path, tmp_path / "synthetic-scanner-capture")
     try:
         with closing(_connect(path)) as conn:
             if POSTGRES:
@@ -167,6 +185,7 @@ def workers(tmp_path):
                 schemas = (oauth_state_store.SQLITE_SCHEMA, prefill_store.SQLITE_SCHEMA, bilingual_seal.SQLITE_SCHEMA)
             for schema in (*schemas, GRANT_SCHEMA):
                 conn.execute(schema)
+            conn.execute("CREATE TABLE fixture_scans (id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
             conn.execute("CREATE TABLE fixture_dispatch (run_id TEXT NOT NULL)")
             conn.commit()
         ComprehensiveRunStore(partial(_connect, path), dialect=DIALECT).ensure_schema()
@@ -288,8 +307,30 @@ def test_requester_reads_progress_and_only_active_exact_bilingual_editions(worke
         canonical = ComprehensiveRunStore(connect, dialect=DIALECT)
         record = canonical.load(run_id)
         # Advance only synthetic results through the canonical record's revision checks.
+        from nico.storage import MemoryAdapter
+        from tests.test_self_serve_report_issuance import (
+            INCOMPLETE_PARENT, eligible_requester_package, ordinary_delivery_evidence_complete,
+            owned_source_stages, retain_transport_observation,
+        )
+
+        fixture_store = MemoryAdapter()
+        scanner = retain_transport_observation(workers.raw_root, record["identity"], fixture_store)
+        scan_id = scanner["scan_id"]
+        with closing(connect()) as conn:
+            conn.execute(_statement("INSERT INTO fixture_scans (id,payload) VALUES (?,?)"),
+                         (scan_id, json.dumps(fixture_store.get("scanner_runs", scan_id))))
+            conn.commit()
+
+        stages = {
+            **owned_source_stages(record["identity"]),
+            "dependency_security_static_analysis": {"scan_id": scan_id, "scanner_execution_records": [scanner]},
+            "final_comprehensive_report_generation": {
+                "report_package": eligible_requester_package(record["identity"], "synthetic-recovery-pair", scanner=scanner),
+            },
+        }
         for index, stage in enumerate(COMPREHENSIVE_STAGES):
-            advanced = apply_comprehensive_stage_result(record, stage_id=stage, result={"status": "complete"})
+            result = {"status": "complete", **stages.get(stage, {})}
+            advanced = apply_comprehensive_stage_result(record, stage_id=stage, result=result)
             record = canonical.save(advanced, expected_revision=record["revision"])
             if index == 0:
                 progress = browser.post("progress", json={"run_id": run_id})
@@ -313,6 +354,11 @@ def test_requester_reads_progress_and_only_active_exact_bilingual_editions(worke
             return browser.post("download", json={"run_id": run_id, "locale": locale})
 
         assert record["terminal"] is True
+        # Use the reader in the worker that owns this test connection and its raw capture directory.
+        if not second.submit(ordinary_delivery_evidence_complete, canonical.load(run_id)).result(timeout=45):
+            for locale in ("en", "es-MX"):
+                assert download(locale).status_code in (403, 404)
+            raise AssertionError(INCOMPLETE_PARENT)
         editions = []
         for locale, title in (("en", "Automated report"), ("es-MX", "Informe automatizado")):
             content = sample_pdf(f"{title} | {run_id} | Human reviewed: No")
@@ -384,3 +430,81 @@ def test_legacy_schema_preserves_actor_bound_progress_before_pdf_setup(workers):
         pending = browser.post("download", json={"run_id": run_id, "locale": "en"})
         assert pending.status_code == 503
         assert pending.json()["reason"] == "requester_report_storage_unavailable"
+
+
+@pytest.mark.skipif(not POSTGRES, reason="requires the existing disposable PostgreSQL proof")
+def test_scanner_queue_ack_loss_claims_one_execution_for_the_same_scope(workers):
+    from psycopg.rows import dict_row
+    from psycopg.types.json import Jsonb
+
+    from nico.self_serve_candidate import scanner_dispatch as dispatch
+    from nico.storage import POSTGRES_SCHEMA, PostgresAdapter
+
+    class OwnedAdapter(PostgresAdapter):
+        def __init__(self):
+            self._jsonb = Jsonb
+
+        def _connect(self):
+            connection = _connect(workers.path)
+            connection.row_factory = dict_row
+            return connection
+
+    adapter = OwnedAdapter()
+    with adapter._connect() as database:
+        database.execute(POSTGRES_SCHEMA)
+
+    from tests.test_self_serve_report_issuance import owned_source_stages
+
+    request_hash = "sha256:" + "7" * 64
+    initial = dict(run_id="comprun_5251" + "0" * 28, repository="owned/fixture",
+                   customer_id="github-user-12", project_id="github-repository-78", snapshot_id="fixture-snapshot", snapshot_commit_sha="8" * 40,
+                   provider_access_mode="anonymous_public", provider_credential_used=False,
+                   authorized_by="owner", authorization_scope="owned fixture", tools_requested=["nico-static"],
+                   status="queued")
+    stages = owned_source_stages({**initial, "commit_sha": initial["snapshot_commit_sha"]})
+    initial["requester_source"] = stages["immutable_repository_snapshot"]["snapshot"]["requester_source"]
+    pending = dispatch.reserve(adapter, initial, request_hash)
+    assert dispatch.reserve(adapter, initial, request_hash) == pending
+    assert pending["requester_execution"] == "pending"
+    seen = []
+
+    def record(scan, _, *, execution_record):
+        assert execution_record["requester_execution"] == "started"
+        seen.append((scan, execution_record["requester_execution_started_at"]))
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda _: dispatch.start_pending(adapter, pending, {}, record), range(8)))
+    started = dispatch.reserve(adapter, initial, request_hash)
+    assert seen == [(started["scan_id"], started["requester_execution_started_at"])]
+    assert started["status"] == "running"
+    with pytest.raises(ValueError, match="binding_mismatch"):
+        dispatch.reserve(adapter, {**initial, "repository": "changed/source"}, request_hash)
+    with pytest.raises(ValueError, match="reconciliation_required"):
+        dispatch.reserve(adapter, initial, "sha256:" + "9" * 64)
+
+
+@pytest.mark.parametrize("other_run,expected", [(False, "running"), (True, "blocked")])
+def test_scanner_recovery_keeps_only_the_bound_requester_assessment_pending(monkeypatch, other_run, expected):
+    from nico import comprehensive_native_providers as native
+    from nico.self_serve_candidate.scanner_dispatch import scan_id
+
+    reservation = "sha256:" + "a" * 64
+    identifier = scan_id(reservation)
+    from tests.test_self_serve_report_issuance import owned_source_stages
+
+    source = dict(run_id="run-original", customer_id="github-user-12", project_id="github-repository-78", repository="owned/repo")
+    commit = "b" * 40
+    stages = owned_source_stages({**source, "commit_sha": commit})
+    snapshot = stages["immutable_repository_snapshot"]["snapshot"]
+    snapshot["provider_access_observed"] = True
+    stages["dependency_security_static_analysis"] = {"scan_id": identifier}
+    context = dict(**source, commit_sha=commit, evidence_ledger_id="ledger", requester_scan_reservation=reservation,
+                   requester_github_repository_id=snapshot["requester_source"]["repository_id"], prior_stage_results=stages)
+    scan = dict(**source, scan_id=identifier, status="recovery_required", snapshot_commit_sha=commit,
+                snapshot_id=snapshot["snapshot_id"], requester_source=snapshot["requester_source"])
+    if other_run:
+        scan["run_id"] = "another-run"
+    monkeypatch.setattr(native, "start_snapshot_scan", lambda *args, **kwargs: scan)
+    result = native.scanner_suite_provider(context)
+    assert result["status"] == expected
+    assert result["client_delivery_allowed"] is False

@@ -1,15 +1,15 @@
 """Disposable owned-fixture lease checks. No external worker is dispatched."""
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import quote
 
-from nico.assessment_cpp_production_selection import REQUESTER_CTEST_MODE
 from nico.assessment_worker_jobs import JobConflict, JobIdentity, JobLimits, WorkerJobs
 from nico.assessment_worker_receipts import canonical_bytes
 from nico.self_serve_candidate import native_worker_authority
-from scripts.owned_requester_cpp_source import FIXTURES
+from scripts.owned_requester_cpp_source import FIXTURES, owned_qualification_settings
 
 HOSTED_DATABASE = "postgresql://nico:nico@127.0.0.1:5432/nico"
 
@@ -51,19 +51,25 @@ def claim_owned_fixture(adapter, scope, contract, revision, release, *, authoriz
                 worker_job_id=identity.job_id, provider_access_mode="anonymous_public", provider_credential_used=False)
     initial = jobs.enqueue(identity, JobLimits(**contract["limits"]), contract=contract, scan=scan)
     assert initial["status"] == "queued" and initial["attempts"] == 0 and not initial.get("dispatch")
-    nonce = jobs.reserve_dispatch(identity, scope["repository"])
-    assert nonce and jobs.reserve_dispatch(identity, scope["repository"]) is None
-    # The qualification owns a local worker, with no external transport request.
-    settings = {
-        "NICO_CPP_CONFIGURE_FIRST_ENABLED": REQUESTER_CTEST_MODE,
-        "NICO_ASSESSMENT_WORKER_DISPATCH_ENABLED": "1",
-        "NICO_CPP_CONFIGURE_FIRST_QUALIFIED_RELEASE": release,
-        "NICO_CPP_CONFIGURE_FIRST_IMAGE_CONFIG_ID": contract["image_digest"],
-        "NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_RUN_ID": "1",
-        "NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_ARTIFACT_SHA256": contract_sha,
-    }
+    # A lost stage response cannot commission a second worker on another release.
+    changed = replace(identity, release_revision=("b" if release[0] != "b" else "a") * 40,
+                      scan_id="owned-replacement-" + scope["run_id"])
+    try:
+        jobs.enqueue(changed, JobLimits(**contract["limits"]), contract=contract,
+                     scan={**scan, "scan_id": changed.scan_id, "worker_job_id": changed.job_id})
+    except JobConflict as exc:
+        assert str(exc) == "requester_existing_scan_reconciliation_required"
+    else:
+        raise AssertionError("second worker lineage accepted")
+    assert jobs.get(changed) is None
+    nonce = jobs.reserve_dispatch(identity, "BoneManTGRM/NICO", repository_id="123456")
+    assert nonce and jobs.reserve_dispatch(identity, "BoneManTGRM/NICO", repository_id="123456") is None
+    # The qualification owns a local worker. Its synthetic dispatch acknowledgement
+    # and lease live only in the disposable database, without an external request.
+    jobs.finish_dispatch(identity, nonce, "accepted", run_id=12345678)
+    settings = owned_qualification_settings(release, contract)
     with patch.object(native_worker_authority, "environ", settings):
-        worker = "owned-local-fixture-worker"
+        worker = "github:123456:12345678:1"
         nonce = sha256((identity.job_id + worker).encode()).hexdigest()
         kwargs = {"claim_nonce": nonce, "requester_authorized": SimpleNamespace(require=authorized)}
         claimed = jobs.claim(identity, worker, **kwargs)

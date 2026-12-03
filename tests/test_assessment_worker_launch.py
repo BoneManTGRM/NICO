@@ -199,7 +199,9 @@ def test_dedicated_workflow_accepts_only_job_identity_and_keeps_narrow_permissio
     workflow = yaml.safe_load(Path('.github/workflows/assessment-worker.yml').read_text())
     trigger = workflow.get('on', workflow.get(True))
     assert set(trigger) == {'workflow_dispatch'}
-    assert set(trigger['workflow_dispatch']['inputs']) == {'job_id'}
+    assert set(trigger['workflow_dispatch']['inputs']) == {'job_id', 'dispatch_correlation'}
+    assert trigger['workflow_dispatch']['inputs']['dispatch_correlation']['required'] is False
+    assert 'dispatch_correlation' not in workflow['run-name']
     assert workflow['permissions'] == {'contents': 'read', 'id-token': 'write'}
     assert workflow['jobs']['consume']['permissions'] == {'contents': 'read', 'id-token': 'write', 'packages': 'read'}
     assert workflow['jobs']['consume']['timeout-minutes'] == 155

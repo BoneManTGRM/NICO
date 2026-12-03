@@ -8,6 +8,7 @@ from nico.comprehensive_run_store import _decode_json_object_payload
 
 from .bilingual_seal import RetainedEdition, read_edition, stage_bilingual
 from .download_binding import DownloadSnapshot, DownloadUnavailable, Edition, Grant, Principal
+from .pair_retention import check_retention
 from .provider_download import RepositoryScope
 from .run_identity import is_requester_run_id
 from .sealed_readback import SealedPdf
@@ -199,6 +200,10 @@ class RequesterReportStore:
         authority = json.loads(row[1])
         if not isinstance(authority, dict):
             raise DownloadUnavailable()
+        try:
+            check_retention(authority)
+        except (ValueError, OverflowError):
+            raise DownloadUnavailable() from None
         # Grants from before native issuance were prepared under the legacy operator.
         issuer = authority.pop("issuer", "legacy")
         allowed = (self._native_issuer,) if self.pilot else (self._native_issuer, "legacy")
@@ -224,7 +229,7 @@ class RequesterReportStore:
             grant = self._grant(cur, run, lock=True, expected_issuer=self._native_issuer if policy is not None else "legacy")
             return tuple(self._retained(cur, run, lang, grant[1][lang]) for lang in LOCALES) if grant else ()
 
-    def prepare_pair(self, *, record, recipient, editions, policy=None):
+    def prepare_pair(self, *, record, recipient, editions, policy=None, authorize=None):
         with self._transaction(write=True) as cur:
             run = self._issuer_run(cur, record, recipient, policy)
             existing = self._grant(cur, run, lock=True, expected_issuer=self._native_issuer if policy is not None else "legacy")
@@ -236,6 +241,8 @@ class RequesterReportStore:
             if not existing:
                 authority = asdict(run)
                 if policy is not None:
+                    if authorize is None or authorize() is not True:
+                        raise DownloadUnavailable()
                     authority["issuer"] = self._native_issuer
                 cur.execute(_PREPARE.replace("?", self.p),
                             (run.run_id, run.revision, json.dumps(authority), json.dumps(seals)))

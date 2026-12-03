@@ -6,6 +6,8 @@ import threading
 from contextlib import contextmanager
 from typing import Any, Iterator, Mapping
 
+from nico.self_serve_candidate.run_identity import is_requester_run_id
+
 VERSION = "nico.comprehensive_browser_continuation_dispatch.v1"
 
 _ACTIVE_RUNS: set[str] = set()
@@ -25,8 +27,12 @@ def _log_continuation_failure(run_id: str, exc: BaseException) -> None:
     try:
         code = str(exc).split(":", 1)[0]
         kind = type(exc).__name__
+        identity = {"run_id": run_id}
+        if is_requester_run_id(run_id):
+            # Match the bounded requester start event without exposing its run locator.
+            identity = {"run_sha256": hashlib.sha256(run_id.encode("ascii")).hexdigest()}
         print("NICO_BROWSER_CONTINUATION_FAILURE " + json.dumps({
-            "run_id": run_id,
+            **identity,
             "error_code": code if code in _SAFE_FAILURE_CODES else "unrecognized",
             "error_type": kind if kind in {"ValueError", "RuntimeError", "TypeError", "MemoryError", "ComprehensiveRunConflict"} else "unrecognized",
             "content_retained": False,
@@ -149,7 +155,8 @@ def dispatch_browser_continuation(
 
     threading.Thread(
         target=invoke,
-        name=f"nico-browser-continuation-{normalized_run_id[-12:]}",
+        name=("nico-requester-continuation" if is_requester_run_id(normalized_run_id)
+              else f"nico-browser-continuation-{normalized_run_id[-12:]}"),
         daemon=True,
     ).start()
     return {

@@ -111,19 +111,17 @@ def clone_repository_at_snapshot(
     return repo_path, actual_sha, []
 
 
+# The production requester producer and private issuance use the same population.
+# This is distinct from the generic assessment wrapper's legacy built-in tools.
+REQUESTER_PARENT_ANALYZERS = (
+    "pip-audit", "npm-audit", "osv-scanner", "bandit", "semgrep",
+    "eslint", "typescript", "gitleaks", "trufflehog",
+)
+
+
 def _requested_tool_names(payload: dict[str, Any]) -> list[str]:
     requested = [str(item or "").strip().lower() for item in payload.get("tools") or [] if str(item or "").strip()]
-    names = requested or [
-        "pip-audit",
-        "npm-audit",
-        "osv-scanner",
-        "bandit",
-        "semgrep",
-        "eslint",
-        "typescript",
-        "gitleaks",
-        "trufflehog",
-    ]
+    names = requested or REQUESTER_PARENT_ANALYZERS
     return list(dict.fromkeys(names))
 
 
@@ -288,7 +286,7 @@ def _finding_summary(results: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _persist_snapshot_scan(record: dict[str, Any], store=None) -> bool:
     active = store if store is not None else STORE
-    if record.get('cpp_worker_child'):
+    if record.get('cpp_worker_child') or record.get('requester_execution'):
         from nico.assessment_cpp_integration import publish_cpp_parent
         if not publish_cpp_parent(record, getattr(active, 'adapter', active)):
             return False
@@ -367,12 +365,19 @@ def _run_snapshot_scan(scan_id: str, payload: dict[str, Any], *, execution_recor
                 "true" if payload.get("provider_credential_used") is True else "false"
             )
         try:
-            repo_path, actual_commit_sha, clone_notes = clone_repository_at_snapshot(
-                str(payload.get("repository") or ""),
-                str(payload.get("snapshot_commit_sha") or ""),
-                workspace_root,
-                env,
-            )
+            if job.get("requester_execution"):
+                from nico.self_serve_candidate.github_source_identity import checkout_requester_scan
+
+                repo_path, actual_commit_sha, clone_notes = checkout_requester_scan(job, workspace_root, env)
+                if repo_path:
+                    job["verified_checkout_source"] = deepcopy(job["requester_source"])
+            else:
+                repo_path, actual_commit_sha, clone_notes = clone_repository_at_snapshot(
+                    str(payload.get("repository") or ""),
+                    str(payload.get("snapshot_commit_sha") or ""),
+                    workspace_root,
+                    env,
+                )
             unavailable_notes.extend(clone_notes)
             if repo_path:
                 size_observation = base.repository_size_observation(repo_path)
@@ -382,7 +387,9 @@ def _run_snapshot_scan(scan_id: str, payload: dict[str, Any], *, execution_recor
                 from nico.scanner_package_inventory_v1 import inspect_package_sources
                 workspace = WorkerWorkspace(
                     root=workspace_root,
-                    node_input_inventory=inspect_node_inputs(repo_path, actual_commit_sha),
+                    node_input_inventory=inspect_node_inputs(
+                        repo_path, actual_commit_sha, requester_scope=bool(job.get("requester_execution")),
+                    ),
                     package_input_inventory=inspect_package_sources(repo_path, actual_commit_sha),
                 )
                 job["current_stage"] = "scanner_suite"
@@ -596,12 +603,34 @@ def _run_snapshot_scan(scan_id: str, payload: dict[str, Any], *, execution_recor
     )
 
 
+def _wake_requester_scan(job, payload):
+    from nico.self_serve_candidate.scanner_dispatch import start_pending
+
+    if job["status"] == "queued" and job["requester_execution"] == "pending":
+        # Competing wakes claim one durable row inside the scheduled thread.
+        threading.Thread(target=start_pending, args=(STORE.adapter, job, dict(payload), _run_snapshot_scan),
+                         daemon=True).start()
+
+
 def start_snapshot_scan(payload: dict[str, Any], *, worker_contract: dict | None = None,
-                        cpp_contract: dict | None = None) -> dict[str, Any]:
+                        cpp_contract: dict | None = None, requester_reservation: str | None = None,
+                        expected_parent_scan_id: str | None = None) -> dict[str, Any]:
+    if expected_parent_scan_id is not None and cpp_contract is None:
+        raise ValueError("requester_native_parent_requires_contract")
     if worker_contract is not None and cpp_contract is not None:
         raise ValueError('mutually_exclusive_worker_profiles')
     if not payload.get("authorized"):
         return {"status": "blocked", "error": "Explicit authorization is required before snapshot-bound scanner execution."}
+    if requester_reservation is not None and (worker_contract is not None or cpp_contract is not None):
+        raise ValueError("requester_ordinary_scan_profile_mismatch")
+    from nico.assessment_cpp_production_selection import requester_native_context
+
+    requester_parent = requester_reservation is not None or (
+        cpp_contract is not None and requester_native_context(payload)
+    )
+    if requester_parent:
+        # Parent only. The separately bound child still receives only Cppcheck.
+        payload = {**payload, "tools": list(REQUESTER_PARENT_ANALYZERS)}
     repository = str(payload.get("repository") or "")
     commit_sha = str(payload.get("snapshot_commit_sha") or "").lower()
     snapshot_id = str(payload.get("snapshot_id") or "")
@@ -694,6 +723,16 @@ def start_snapshot_scan(payload: dict[str, Any], *, worker_contract: dict | None
         "max_repo_bytes": base.MAX_REPO_BYTES,
         "human_review_required": True,
     }
+    if requester_parent:
+        if payload.get("provider_access_mode") != "anonymous_public" or payload.get("provider_credential_used") is not False:
+            raise ValueError("requester_scanner_access_unverified")
+        job["requester_source"] = payload["requester_source"]
+    if requester_reservation is not None:
+        from nico.self_serve_candidate.scanner_dispatch import reserve
+
+        job = reserve(STORE.adapter, job, requester_reservation)
+        _wake_requester_scan(job, payload)
+        return job
     if worker_contract is not None:
         # Internal profile selection only. Public payload fields cannot
         # choose a contract or cause a serving process to execute assessed code.
@@ -701,28 +740,33 @@ def start_snapshot_scan(payload: dict[str, Any], *, worker_contract: dict | None
         job = enqueue_snapshot_scan(job, worker_contract, STORE.adapter)
         base.SCAN_JOBS[job["scan_id"]] = job
         return job
+    created = True
     if cpp_contract is not None:
         from nico.assessment_cpp_integration import enqueue_cpp_child
-        job, created = enqueue_cpp_child(job, cpp_contract, STORE.adapter)
+        job, created = enqueue_cpp_child(job, cpp_contract, STORE.adapter, expected_parent_scan_id=expected_parent_scan_id)
         scan_id = job['scan_id']
-        if not created:
-            return base.get_scan(scan_id)
     else:
         STORE.put("scanner_runs", scan_id, job)
-    base.SCAN_JOBS[scan_id] = job
-    STORE.audit(
-        "scanner.snapshot_queued",
-        {
-            "scan_id": scan_id,
-            "run_id": job.get("run_id"),
-            "repository": repository,
-            "snapshot_id": snapshot_id,
-            "snapshot_commit_sha": commit_sha,
-            "tools_requested": job["tools_requested"],
-        },
-        customer_id=job["customer_id"],
-        project_id=job["project_id"],
-    )
+    if created:
+        base.SCAN_JOBS[scan_id] = job
+        STORE.audit(
+            "scanner.snapshot_queued",
+            {
+                "scan_id": scan_id,
+                "run_id": job.get("run_id"),
+                "repository": repository,
+                "snapshot_id": snapshot_id,
+                "snapshot_commit_sha": commit_sha,
+                "tools_requested": job["tools_requested"],
+            },
+            customer_id=job["customer_id"],
+            project_id=job["project_id"],
+        )
+    if job.get('requester_execution'):
+        _wake_requester_scan(job, payload)
+        return base.get_scan(scan_id)
+    if not created:
+        return base.get_scan(scan_id)
     thread_options = {'kwargs': {'execution_record': deepcopy(job)}} if job.get('cpp_worker_child') else {}
     threading.Thread(target=_run_snapshot_scan, args=(scan_id, dict(payload)), daemon=True, **thread_options).start()
     return job

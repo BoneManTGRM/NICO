@@ -180,8 +180,11 @@ with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     (root / 'README.md').write_text('Explicit test checkout without Node inputs.')
     inventory = inspect_node_inputs(root, f['SHA'])
+# This comprehensive proof excludes only these technologies. The shared
+# reasons also include requester-only ESLint, which remains completed here.
+exclusion_tools = {'pip-audit', 'npm-audit', 'typescript'}
 for record in raw:
-    if record['tool'] in REASONS:
+    if record['tool'] in exclusion_tools:
         record.update(status='not_applicable', applicable=False,
                       applicability_reason=REASONS[record['tool']],
                       applicability_evidence=inventory,

@@ -144,18 +144,29 @@ def export_metadata(sha, tree):
 
 def verify(sha, tree, get=api):
     require(all(re.fullmatch(r"[a-f0-9]{40}", v) for v in (sha, tree)), "invalid_pr_head")
+    def require_current_ref():
+        ref = get(f"git/ref/heads/{BRANCH}")
+        target = ref.get("object") if isinstance(ref, dict) else None
+        require(isinstance(target, dict) and ref.get("ref") == f"refs/heads/{BRANCH}"
+                and target.get("type") == "commit" and target.get("sha") == sha,
+                "owned_branch_head_changed")
+
+    require_current_ref()
     runs = get(f"actions/workflows/{WORKFLOW}/runs?branch={BRANCH}&event=workflow_dispatch&head_sha={sha}&per_page=100")
     require(runs["total_count"] == len(FIXTURES) and len(runs["workflow_runs"]) == runs["total_count"],
             "complete_owned_runs_unavailable")
     observed = {}
+    run_ids = set()
     for run in runs["workflow_runs"]:
         run_id, attempt = run["id"], run["run_attempt"]
-        require(all(type(i) is int and i > 0 for i in (run_id, attempt))
+        require(type(run_id) is int and run_id > 0 and run_id not in run_ids
+                and type(attempt) is int and attempt == 1
                 and run["head_repository"]["full_name"] == REPO and run["head_branch"] == BRANCH
                 and run["head_sha"] == sha and run["event"] == "workflow_dispatch"
                 and run["path"] == f".github/workflows/{WORKFLOW}"
                 and run["status"] == "completed" and run["conclusion"] == "success",
                 "unexpected_or_unsuccessful_owned_run")
+        run_ids.add(run_id)
         jobs = get(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
         expected = {"contract-regressions": "success", "owned-project-integration": "success",
                     "exact-source": "skipped", "project-baseline-qualification": "skipped",
@@ -181,6 +192,7 @@ def verify(sha, tree, get=api):
         observed[variant] = {"run_id": run_id, "attempt": attempt, "job_id": native["id"],
                              "receipt_sha256": commitment, "pdf_sha256": pdfs}
     require(set(observed) == set(FIXTURES), "complete_owned_matrix_unavailable")
+    require_current_ref()
     return observed
 
 

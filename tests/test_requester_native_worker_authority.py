@@ -81,6 +81,7 @@ def test_worker_rechecks_each_held_claim_under_lock_with_same_nonce(control):
     job = replace(identity(), run_id=RUN, repository_id=SCOPE[1], revision=COMMIT,
                   customer_id=SCOPE[3], project_id=SCOPE[4])
     raw = {"status": "queued", "deadline_epoch": 100, "attempts": 0, "limits": {"lease_seconds": 30, "max_attempts": 1}}
+    raw["dispatch"] = {"state": "accepted", "run_id": 456, "repository_id": "123"}
     raw["contract"] = configure_first_contract(SCHEMA_V4, "8" * 40, IMAGE)
     job = replace(job, contract_sha256=_digest(raw["contract"]))
     state = SimpleNamespace(locked=False)
@@ -102,21 +103,35 @@ def test_worker_rechecks_each_held_claim_under_lock_with_same_nonce(control):
     worker._now = lambda connection: 10
     control.handoff.reports.can_continue.side_effect = shared_at_lock
     kwargs = {"claim_nonce": "e"*64, "requester_authorized": control}
+    from nico.assessment_worker_jobs import DispatchAcknowledgementPending
+
+    accepted = raw["dispatch"]
+    raw["dispatch"] = {"state": "pending", "reserved_epoch": 9}
+    with pytest.raises(DispatchAcknowledgementPending):
+        worker.claim(job, "github:123:456:1", **kwargs)
+    for uncertain in (None, {"state": "unknown"}, {**accepted, "run_id": None}):
+        raw["dispatch"] = uncertain
+        with pytest.raises(JobConflict, match="dispatch_identity_unverified"):
+            worker.claim(job, "github:123:456:1", **kwargs)
+    raw["dispatch"] = accepted
+    for wrong in ("github:124:456:1", "github:123:654:1", "github:123:456:2"):
+        with pytest.raises(JobConflict, match="dispatch_identity_unverified"):
+            worker.claim(job, wrong, **kwargs)
     state.granted = False
     with pytest.raises(JobConflict):
-        worker.claim(job, "owned-worker", **kwargs)
+        worker.claim(job, "github:123:456:1", **kwargs)
     assert raw["attempts"] == 0 and raw["status"] == "queued"
     state.granted = True
-    assert worker.claim(job, "owned-worker", **kwargs)["attempts"] == 1
-    assert worker.claim(job, "owned-worker", **kwargs)["attempts"] == 1
+    assert worker.claim(job, "github:123:456:1", **kwargs)["attempts"] == 1
+    assert worker.claim(job, "github:123:456:1", **kwargs)["attempts"] == 1
     state.granted = False
     with pytest.raises(JobConflict):
-        worker.claim(job, "owned-worker", **kwargs)
+        worker.claim(job, "github:123:456:1", **kwargs)
     assert raw["attempts"] == 1
     state.granted = True
     raw["contract"]["configuration"]["schema"] = "nico.cpp-configure-first-contract.v3"
     with pytest.raises(JobConflict, match="qualification_required"):
-        worker.claim(job, "owned-worker", **kwargs)
+        worker.claim(job, "github:123:456:1", **kwargs)
 
 
 def test_only_explicit_unclaimed_wait_retries_on_same_job_within_immutable_deadline(monkeypatch):
@@ -146,6 +161,7 @@ def test_wait_receipt_requires_no_lease_and_zero_attempts(control):
     job = replace(identity(), run_id=RUN, repository_id=SCOPE[1], revision=COMMIT,
                   customer_id=SCOPE[3], project_id=SCOPE[4])
     row = {"status": "queued", "attempts": 0, "deadline_epoch": 185, "limits": {"wall_seconds": 200}}
+    row["dispatch"] = {"state": "accepted", "run_id": 456, "repository_id": "123"}
     row["contract"] = configure_first_contract(SCHEMA_V4, "8" * 40, IMAGE)
     job = replace(job, contract_sha256=_digest(row["contract"]))
     worker = object.__new__(WorkerJobs)
@@ -153,11 +169,11 @@ def test_wait_receipt_requires_no_lease_and_zero_attempts(control):
     worker._now = lambda _: 103
     control.handoff.native_session_key.return_value = None
     with pytest.raises(NativeSessionUnavailable) as waiting:
-        worker.claim(job, "owned-worker", requester_authorized=control)
+        worker.claim(job, "github:123:456:1", requester_authorized=control)
     assert waiting.value.args == (82,)
     row.update(status="running", attempts=1)
     with pytest.raises(JobConflict):
-        worker.claim(job, "owned-worker", requester_authorized=control)
+        worker.claim(job, "github:123:456:1", requester_authorized=control)
 
 
 def test_prefix_collision_preserves_canonical_manual_work_and_rejects_private_or_unknown(control):
@@ -217,3 +233,19 @@ def test_all_claim_checkers_enforce_release_mode_and_image(control, monkeypatch,
     with pytest.raises(JobConflict, match="qualification_required"):
         require_requester_claim(job, contract, None, verifier)
     verifier.require.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["none", "disabled", "other_release", "other_image"])
+def test_completed_requester_worker_requires_its_current_serving_qualification(control, monkeypatch, change):
+    from nico.self_serve_candidate.native_worker_authority import current_requester_worker_release
+
+    worker = identity()
+    monkeypatch.setenv("RAILWAY_GIT_COMMIT_SHA", worker.release_revision)
+    image = IMAGE
+    if change == "disabled":
+        monkeypatch.delenv("NICO_CPP_CONFIGURE_FIRST_ENABLED")
+    elif change == "other_release":
+        monkeypatch.setenv("RAILWAY_GIT_COMMIT_SHA", "0" * 40)
+    elif change == "other_image":
+        image = "sha256:" + "0" * 64
+    assert current_requester_worker_release(worker, image) is (change == "none")

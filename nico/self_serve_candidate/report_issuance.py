@@ -15,6 +15,8 @@ from nico.comprehensive_review_decision_v1 import (
 )
 from nico.comprehensive_same_run_locale_report_v1 import _assemble_target, _validate_status_canonical_identity
 
+from .analyzer_evidence import analyzers_allow_issuance
+from nico.native_automated_issuance import native_evidence_allows_issuance
 from .bilingual_seal import RetainedEdition
 from .download_binding import DownloadUnavailable, Principal
 from .issuer_policy import IssuerPolicy, bound_native_policy, current_native_policy, native_issuer_origin
@@ -94,6 +96,8 @@ def _sealed_pair(record, payload, *, pilot=False):
         ) if key in record},
     })
     ordinary.require_automated_delivery_authorization(context, payload, pilot=pilot)
+    if not pilot and not analyzers_allow_issuance(context, localized["json"], native_verified=True):
+        raise DownloadUnavailable()
     pair = []
     for language, edition, identity in (
         (source, record, expected), (other, context, review_artifact_identity(context)),
@@ -106,7 +110,7 @@ def _sealed_pair(record, payload, *, pilot=False):
     return tuple(pair)
 
 
-def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRouter:
+def requester_issuance_router(store, *, automatic=False, pilot=False, authorize_requester=None) -> APIRouter:
     router = APIRouter(prefix="/internal/requester-reports", include_in_schema=False)
 
     if not automatic or store.pilot != pilot:
@@ -148,14 +152,39 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
                     "repository": record["identity"]["repository"], "commit_sha": record["identity"]["commit_sha"]}
         if actor != form.recipient_actor_id:
             raise DownloadUnavailable()
+
+        def standing_current():
+            return (callable(authorize_requester) and authorize_requester(run_id, actor) is True
+                    and bound_native_policy(request, form.policy_scope))
+
+        if operation != "activate" and not standing_current():
+            raise DownloadUnavailable()
         payload = form.model_dump()
         assert_expected_review_artifact_identity(record, form.expected_artifact_identity)
+        canonical = report_package_from_record(record)["json"]
         ordinary.require_automated_delivery_authorization(record, payload, pilot=pilot)
+        def evidence_current():
+            return pilot or (native_evidence_allows_issuance(record, canonical)
+                             and analyzers_allow_issuance(record, canonical, native_verified=True))
+
+        if not evidence_current():
+            raise DownloadUnavailable()
         if operation.startswith("read-"):
             locale = operation.removeprefix("read-")
             if locale not in _LANGUAGES:
                 raise DownloadUnavailable()
             edition = store.read_prepared(record=record, recipient=recipient, policy=form.policy_scope, locale=locale)
+            latest, latest_actor = source(request, run_id)
+            if latest_actor != actor:
+                raise DownloadUnavailable()
+            assert_expected_review_artifact_identity(latest, form.expected_artifact_identity)
+            latest_canonical = report_package_from_record(latest)["json"]
+            ordinary.require_automated_delivery_authorization(latest, payload, pilot=pilot)
+            if not pilot and not (native_evidence_allows_issuance(latest, latest_canonical)
+                                  and analyzers_allow_issuance(latest, latest_canonical, native_verified=True)):
+                raise DownloadUnavailable()
+            if not standing_current():
+                raise DownloadUnavailable()
             return Response(edition.content, media_type="application/pdf",
                             headers={**_PRIVATE, "Content-Language": locale, "X-Content-Type-Options": "nosniff"})
         if operation == "activate":
@@ -163,14 +192,15 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
                 raise DownloadUnavailable()
             expected = {lang: SealedPdf(seal.sha256, seal.size) for lang, seal in form.editions.items()}
             store.activate_pair(record=record, recipient=recipient, expected=expected, policy=form.policy_scope,
-                                authorize=lambda: bound_native_policy(request, form.policy_scope))
+                                authorize=lambda: evidence_current() and standing_current())
             return {"state": "active", "human_reviewed": False}
         previous = store.prepared_pair(record=record, recipient=recipient, policy=form.policy_scope)
         if previous:
             seals = {ed.locale: {"sha256": ed.binding.sha256_hex, "size": ed.binding.size} for ed in previous}
         else:
-            seals = store.prepare_pair(record=record, recipient=recipient, editions=_sealed_pair(record, payload, pilot=pilot),
-                                       policy=form.policy_scope)
+            editions = _sealed_pair(record, payload, pilot=pilot)
+            seals = store.prepare_pair(record=record, recipient=recipient, editions=editions, policy=form.policy_scope,
+                                       authorize=lambda: evidence_current() and standing_current())
         return {"editions": seals, "human_reviewed": False}
 
     @router.post("/candidates")

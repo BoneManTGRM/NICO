@@ -362,9 +362,9 @@ def test_mismatch_control_requires_a_passing_original_and_the_specific_real_deni
     run = "comprun_5251" + "7" * 28
     commit = FIXTURES["mixed"].commit
     binding = {"run_id": run, "revision": commit if defect != "wrong-source" else FIXTURES["c-only"].commit}
-    row = {"run_id": run, "commit_sha": commit, "worker_provenance": {"identity": binding}}
+    row = {"scanner_name": "cppcheck", "run_id": run, "commit_sha": commit, "worker_provenance": {"identity": binding}}
     record = {"identity": {"run_id": run, "commit_sha": commit}, "stage_results": {
-        "dependency_security_static_analysis": {"scanner_execution_records": [row]}}}
+        "dependency_security_static_analysis": {"scanner_execution_records": [{"scanner_name": "bandit"}, row]}}}
     before = deepcopy(record)
     def authorize(candidate, payload):
         if defect == "already-invalid":

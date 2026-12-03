@@ -37,7 +37,7 @@ def test_terminal_progress_explains_only_the_owned_native_pair_without_grants(tm
     if native:
         assert payload["delivery_notice"] == "native_build_unverified"
     else:
-        assert "delivery_notice" not in payload
+        assert payload["delivery_notice"] == "analyzer_evidence_unverified"
     assert store.available_locales(run) == []
     github.revoked.add(OWNER)
     with pytest.raises(DownloadUnavailable):

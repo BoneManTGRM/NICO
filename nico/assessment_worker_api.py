@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import hmac
+import time
 import re
 import asyncio
 from threading import BoundedSemaphore
@@ -9,8 +11,11 @@ from threading import BoundedSemaphore
 from fastapi import FastAPI, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
+from nico.assessment_cpp_production_selection import requester_native_context
 from nico.assessment_worker_auth import JOB_ID, verify_worker_token
-from nico.assessment_worker_jobs import JobConflict, JobIdentity, WorkerJobs
+from nico.assessment_worker_jobs import (
+    DispatchAcknowledgementPending, JobConflict, JobIdentity, WorkerJobs, original_dispatch_matches,
+)
 from nico.storage import STORE, PostgresAdapter
 
 PREFIX = "/internal/assessment-workers"
@@ -41,13 +46,39 @@ def _invoke(operation, authority, body, requester_authorized=None):
     if identity.release_revision != authority.release_revision:
         raise HTTPException(409, "worker_release_mismatch")
     if operation == "claim":
-        if body:
+        dispatch = job.get("dispatch") or {}
+        recovery = dispatch.get("recovery")
+        if recovery:
+            from nico.assessment_worker_dispatch_recovery import claim_proof, observed_original
+            proof = body.get("dispatch_proof")
+            if (set(body) != {"dispatch_proof"} or not isinstance(proof, str) or not re.fullmatch(r"[0-9a-f]{64}", proof)
+                    or authority.actor_id != str(recovery["actor_id"])
+                    or not hmac.compare_digest(proof, claim_proof(recovery["verifier"], identity.job_id,
+                                                                 identity.release_revision, authority.worker_id))):
+                raise JobConflict("worker_dispatch_identity_unverified")
+            if (dispatch.get("state") in {"unknown", "pending"} and job["status"] == "queued" and job["attempts"] == 0
+                    and (dispatch["state"] == "unknown" or time.time() - dispatch["reserved_epoch"] >= 30)):
+                try:
+                    observed = observed_original(job, authority.worker_id, authority.actor_id)
+                except Exception:
+                    observed = False
+                if observed:
+                    jobs.confirm_observed_dispatch(identity, dispatch, observed, authority.worker_id)
+                else:
+                    # Allow bounded provider propagation. No lease or dispatch is created.
+                    remaining = int(job["deadline_epoch"] - time.time())
+                    if remaining > 0 and time.time() - dispatch["reserved_epoch"] < 120:
+                        raise DispatchAcknowledgementPending(remaining)
+                    raise JobConflict("worker_dispatch_identity_unverified")
+        elif body:
             raise ValueError("worker_request_invalid")
         result = jobs.claim(identity, authority.worker_id, claim_nonce=authority.nonce_sha256,
                             requester_authorized=requester_authorized)
         if result is None:
             raise JobConflict("worker_job_not_claimable")
     else:
+        if requester_native_context(job["identity"]) and not original_dispatch_matches(job, authority.worker_id):
+            raise JobConflict("worker_dispatch_identity_unverified")
         lease = body.get("lease_id")
         if not isinstance(lease, str) or not re.fullmatch(r"[0-9a-f]{32}", lease):
             raise ValueError("worker_lease_invalid")
@@ -112,8 +143,10 @@ async def _authenticated_request(request, job_id, operation, token):
             raise ValueError("worker_request_invalid")
         checker = getattr(request.app.state, "requester_native_worker_authorized", None)
         return await run_in_threadpool(_invoke, operation, authority, body, checker)
-    except NativeSessionUnavailable as pending:
-        raise HTTPException(425, "worker_requester_session_pending", headers={
+    except (DispatchAcknowledgementPending, NativeSessionUnavailable) as pending:
+        detail = ("worker_dispatch_acknowledgement_pending" if isinstance(pending, DispatchAcknowledgementPending)
+                  else "worker_requester_session_pending")
+        raise HTTPException(425, detail, headers={
             "Retry-After": "5", "X-NICO-Unclaimed-Seconds": str(pending.args[0])}) from None
     except JobConflict:
         raise HTTPException(409, "worker_job_conflict") from None

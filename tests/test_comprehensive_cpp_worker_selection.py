@@ -50,11 +50,9 @@ def context(runtime=False):
         "exact_commit_verified": True, "access_mode": "anonymous_public",
         "credential_used": False,
     }
-    evidence = {"execution_input_manifest": {
-        "schema": "nico.snapshot-execution-inputs.v1", "snapshot_commit_sha": COMMIT,
-        "snapshot_tree_sha": TREE, "snapshot_identity_verified": True,
-        "inventory_complete": True, "inventory_paths": paths,
-    }}
+    from nico.snapshot_execution_inputs import execution_input_manifest
+    profile = {"tree_sha": TREE, "tree_collection_succeeded": True, "tree_paths": paths}
+    evidence = {"execution_input_manifest": execution_input_manifest(profile, snapshot)}
     return {
         "run_id": "comprun_cpp_selection", "repository": "example/project",
         "commit_sha": COMMIT, "evidence_ledger_id": "ledger_cpp",
@@ -165,9 +163,10 @@ def test_scoped_requester_uses_qualified_ctest_contract_at_ordinary_entry(config
     value["run_id"] = "comprun_5251" + "1" * 28
     stages = value["prior_stage_results"]
     snapshot = stages["immutable_repository_snapshot"]["snapshot"]
-    manifest = stages["repository_and_delivery_evidence"]["repository_evidence"]["execution_input_manifest"]
-    snapshot["tree_sha"] = manifest["snapshot_tree_sha"] = FIXTURE_TREE
-    manifest["inventory_paths"] = paths
+    from nico.snapshot_execution_inputs import execution_input_manifest
+    snapshot["tree_sha"] = FIXTURE_TREE
+    profile = {"tree_sha": FIXTURE_TREE, "tree_collection_succeeded": True, "tree_paths": paths}
+    stages["repository_and_delivery_evidence"]["repository_evidence"]["execution_input_manifest"] = execution_input_manifest(profile, snapshot)
     expected = (value["run_id"], value["repository"], COMMIT, value["customer_id"], value["project_id"])
     calls = []
 
@@ -183,7 +182,7 @@ def test_scoped_requester_uses_qualified_ctest_contract_at_ordinary_entry(config
 
 
 @pytest.mark.parametrize("failure", ["no_verifier", "denied", "truthy", "wrong_commit", "wrong_repo",
-                                      "wrong_release", "malformed_inventory", "incomplete", "off", "session_unavailable", "nonrequester"])
+                                      "wrong_release", "malformed_inventory", "altered_inventory", "incomplete", "off", "session_unavailable", "nonrequester"])
 def test_requester_mode_never_falls_back_to_unscoped_execution(configured, monkeypatch, failure):
     from nico.assessment_cpp_production_selection import REQUESTER_CTEST_MODE
 
@@ -215,6 +214,8 @@ def test_requester_mode_never_falls_back_to_unscoped_execution(configured, monke
             monkeypatch.setenv("NICO_CPP_CONFIGURE_FIRST_QUALIFIED_RELEASE", "0" * 40)
         elif failure == "malformed_inventory":
             manifest["inventory_paths"].append({})
+        elif failure == "altered_inventory":
+            manifest["inventory_paths"].append("x.cpp")
         elif failure == "incomplete":
             manifest["inventory_complete"] = False
         elif failure == "off":

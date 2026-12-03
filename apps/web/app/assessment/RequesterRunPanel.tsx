@@ -3,7 +3,7 @@
 import type {NativeDeliveryNotice} from "./requesterSignInTransport";
 import {useEffect, useRef, useState} from "react";
 import {downloadBlob} from "./downloadBlob";
-import {readRequesterPdf, readRequesterProgress, RequesterAuthenticationRequired, RequesterReadDenied, requesterRecoveryURL} from "./requesterSignInTransport";
+import {postRequesterLaunch, readRequesterPdf, readRequesterProgress, RequesterAuthenticationRequired, RequesterReadDenied, requesterRecoveryLaunch} from "./requesterSignInTransport";
 import type {RequesterLocale, RequesterProgress} from "./requesterSignInTransport";
 
 const copy = {
@@ -11,6 +11,7 @@ const copy = {
     waiting: "The assessment is complete. Checking for approved PDFs.",
     withheld: "Both automated PDFs are withheld.",
     notice: {
+      analyzer_evidence_unverified: "NICO could not verify complete evidence for every required analyzer on this assessment.",
       native_checks_unverified: "NICO could not verify passing compiler, CTest, ASan, UBSan, and isolated replay evidence for this commit and assessment.",
       native_scope_unverified: "The retained repository inventory could not confirm whether C/C++ checks apply to this commit.",
       native_baseline_failed: "At least one baseline CTest case failed in the assessed project.",
@@ -32,6 +33,7 @@ const copy = {
     waiting: "La evaluación ha terminado. Buscando los PDF aprobados.",
     withheld: "Los dos PDF automatizados están retenidos.",
     notice: {
+      analyzer_evidence_unverified: "NICO no pudo verificar la evidencia completa de todos los analizadores requeridos para esta evaluación.",
       native_checks_unverified: "NICO no pudo confirmar para esta revisión y evaluación que la compilación, las pruebas de CTest con y sin ASan y UBSan, y las repeticiones aisladas se completaran correctamente.",
       native_scope_unverified: "El inventario conservado del repositorio no permite confirmar si esta revisión requiere comprobaciones de C/C++.",
       native_baseline_failed: "Al menos una prueba base de CTest falló en el proyecto evaluado.",
@@ -180,10 +182,10 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
     const tab = language ? window.open("about:blank", "_blank") : null;
     if (tab) tab.opener = null;
     try {
-      const url = await requesterRecoveryURL(fetch, {
+      const launch = await requesterRecoveryLaunch(fetch, {
         action: language ? "download" : "progress", run_id: runId, locale: language || locale,
       });
-      (tab || window).location.assign(url);
+      postRequesterLaunch(tab || window, launch);
     } catch {
       tab?.close();
       setError(labels.authError);

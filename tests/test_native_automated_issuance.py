@@ -52,6 +52,8 @@ def _native_row(identity):
         scanner_name="cppcheck", tool="cppcheck", status="completed", completed=True, verified_complete=True,
         scanner_tool_version="2.17.1", findings=[], finding_count=0, canonical_findings_projected=True,
         verified_for_this_report=True, execution_observed_for_this_report=True, current_run=True,
+        output_capture_complete=True, raw_artifact_capture_complete=True, returncode_valid=True, exit_code=0,
+        timed_out=False, output_truncated=False,
         exact_commit_match=True, raw_artifact_retention_complete=True, raw_artifact_sha256=receipt, scan_id=scan_id,
         cppcheck_source_coverage=dict(repository_build_executed=True, all_repository_configurations_analyzed=True,
             required_context_count=2, analyzed_context_count=2, required_contexts_sha256=_digest(["unit", "integration"]),
@@ -59,7 +61,9 @@ def _native_row(identity):
         worker_provenance=dict(identity=binding, profile=profile, receipt_sha256=receipt,
                                native_artifacts=artifacts, canonical_projection=projection),
         cpp_build_evidence=dict(profile=profile, compiled=True, tests_executed=True, tests_passed=True,
-            compilation_database_sha256=database, configured_invocations=2, tests_discovered_count=2,
+            compilation_database_sha256=database, configured_invocations=2,
+            compilation_scope=dict(required_contexts=2, checked_contexts=2, compiler_sha256=digests["compiler"],
+                                   database_sha256=database), tests_discovered_count=2,
             tests_executed_count=2, tests_passed_count=2, tests_skipped_count=0,
             baseline_native_evidence=dict(counts, collection_complete=True, tests_passed=True, failed=[],
                 native_exit_code=0, junit_sha256=_digest("baseline junit"), ctest_log_sha256=_digest("baseline log"),
@@ -70,23 +74,32 @@ def _native_row(identity):
 
 @pytest.mark.parametrize("defect", [
     "compiler", "static", "baseline", "runtime", "database", "environment", "other_commit", "other_run", "different_report", "spurious_zero", "missing_population",
-    "missing_asan", "incomplete_ubsan", "failed_replay", "unbound_replay", "failed_baseline", "uncompiled_target", "partial_population",
+    "partial_compiler", "timed_out", "failed_scanner", "stale_inventory", "missing_asan", "incomplete_ubsan", "failed_replay", "unbound_replay", "failed_baseline", "uncompiled_target", "partial_population",
 ])
 def test_incomplete_retained_or_localized_evidence_blocks_issuance(defect, monkeypatch):
     # Exercise projection validation separately from the mandatory independent
     # worker-store read. A complete-looking projection alone is covered below.
-    monkeypatch.setattr(issuance, "_confirmed_worker_result", lambda row, tree: True)
+    monkeypatch.setattr(issuance, "_confirmed_worker_result", lambda row, tree, stage: True)
     identity = dict(run_id="owned-run", repository="owned/control", commit_sha="a" * 40,
                     project_id="project", customer_id="customer")
     row = _native_row(identity)
     canonical = {"identity": identity, "scanner_execution_records": [row]}
     stage = {"scanner_execution_records": [row]}
-    record = {"identity": identity, "stage_results": {**requester.owned_source_stages(identity["commit_sha"]),
-                                                      "dependency_security_static_analysis": stage}}
+    stages = requester.owned_source_stages(identity["commit_sha"], paths=["CMakeLists.txt", "source.c"])
+    record = {"identity": identity, "stage_results": {**stages, "dependency_security_static_analysis": stage}}
     assert native_evidence_allows_issuance(record, canonical)
     build, provenance = row["cpp_build_evidence"], row["worker_provenance"]
     scope = build["runtime_scope"]
-    if defect in ("compiler", "static", "baseline", "runtime"):
+    if defect == "partial_compiler":
+        build["compilation_scope"]["checked_contexts"] = 1
+    elif defect == "timed_out":
+        row["timed_out"] = True
+    elif defect == "failed_scanner":
+        row["status"] = "failed"
+    elif defect == "stale_inventory":
+        evidence = stages["repository_and_delivery_evidence"]["repository_evidence"]
+        evidence["execution_input_manifest"]["snapshot_tree_sha"] = "c" * 40
+    elif defect in ("compiler", "static", "baseline", "runtime"):
         del provenance["native_artifacts"][f"project-{defect}-evidence"]
     elif defect == "database":
         provenance["native_artifacts"]["project-compilation-database"]["sha256"] = _digest("other db")
@@ -144,7 +157,7 @@ def test_report_cannot_claim_new_replay_contract_for_an_existing_baseline_job(mo
     monkeypatch.setattr(STORE, "adapter", adapter)
     monkeypatch.setattr(WorkerJobs, "get", lambda jobs, identity: job if identity == source else None)
     assert issuance._qualified(row, {"identity": identity}, identity)
-    assert not issuance._confirmed_worker_result(row, plan["configuration"]["expected_tree_sha"])
+    assert not issuance._confirmed_worker_result(row, plan["configuration"]["expected_tree_sha"], {})
     adapter.get.assert_not_called()
 
 
@@ -159,6 +172,8 @@ def test_persisted_worker_evidence_is_read_again_before_issuance(tmp_path, monke
     import sqlite3
     from unittest.mock import Mock
     from nico import scanner_raw_artifact_storage_v1 as storage
+    from nico.assessment_cpp_integration import child_binding, parent_scan_id
+    from nico.snapshot_scanner_worker import _requested_tool_names
     from nico.assessment_worker_jobs import JobIdentity, WorkerJobs
     from nico.storage import PostgresAdapter, STORE
     from tests.test_cpp_configure_first_contract import owned_ctest_contract
@@ -194,32 +209,53 @@ def test_persisted_worker_evidence_is_read_again_before_issuance(tmp_path, monke
     row["worker_provenance"].update(identity=asdict(source), job_id=source.job_id, contract_sha256=source.contract_sha256,
                                     configuration_sha256=_digest(plan["configuration"]), image_digest=plan["image_digest"],
                                     release_revision=source.release_revision)
-    job = dict(status="completed", receipt_sha256=row["raw_artifact_sha256"], native_artifacts=artifacts, contract=plan)
+    job = dict(job_id=source.job_id, identity=asdict(source), status="completed",
+               receipt_sha256=row["raw_artifact_sha256"], native_artifacts=artifacts, contract=plan)
+    ordinary = _requested_tool_names({})
+    context = dict(scope, snapshot_commit_sha=source.revision, actual_commit_sha=source.revision,
+                   status="complete", snapshot_match=True)
+    parent = dict(context, tools_requested=ordinary, scanner_results=[{"tool": name} for name in ordinary])
+    parent_id = parent_scan_id(parent, source.contract_sha256, source.release_revision)
+    parent["scan_id"] = parent_id
+    parent["cpp_worker_child"] = child_binding(parent, source)
+    child = dict(context, tools_requested=["cppcheck"], scan_id=source.scan_id, parent_scan_id=parent_id,
+                 worker_job_id=source.job_id, receipt_sha256=job["receipt_sha256"], scanner_results=[row])
     adapter = Mock(spec=PostgresAdapter)
-    adapter.get.return_value = dict(worker_job_id=source.job_id, actual_commit_sha=source.revision,
-                                    receipt_sha256=job["receipt_sha256"], scanner_results=[row])
+    scans = {parent_id: parent, source.scan_id: child}
+    adapter.get.side_effect = lambda collection, key: scans.get(key) if collection == "scanner_runs" else None
     monkeypatch.setattr(STORE, "adapter", adapter)
     monkeypatch.setattr(WorkerJobs, "get", lambda jobs, identity: job if identity == source else None)
     compact, = compact_scanner_records(dict(scan_id=source.scan_id, scanner_results=[row]), commit_sha=source.revision)
     assert "canonical_findings_projected" not in compact and compact["raw_findings_embedded"] is False
-    stage = dict(scanner_execution_records=[compact])
-    record = {"identity": scope, "stage_results": {**requester.owned_source_stages(source.revision, paths=["source.c"]),
-                                                   "dependency_security_static_analysis": stage}}
+    stage = dict(scan_id=parent_id, scanner_execution_records=[
+        *({"tool": name, "scan_id": parent_id} for name in ordinary), compact,
+    ])
+    stages = requester.owned_source_stages(source.revision, paths=["CMakeLists.txt", "source.c"])
+    record = {"identity": scope, "stage_results": {**stages, "dependency_security_static_analysis": stage}}
     canonical = {"identity": scope, "scanner_execution_records": [deepcopy(compact)]}
     assert native_evidence_allows_issuance(record, canonical)
+    # A complete child cannot replace the assessment parent, point to a different
+    # worker, or account for a missing ordinary analyzer in the retained stage.
+    for replacement in (dict(stage, scan_id=source.scan_id, scanner_execution_records=[compact]),
+                        dict(stage, scanner_execution_records=stage["scanner_execution_records"][1:])):
+        changed = dict(record, stage_results={**record["stage_results"], "dependency_security_static_analysis": replacement})
+        assert not native_evidence_allows_issuance(changed, canonical)
+    scans[parent_id] = dict(parent, cpp_worker_child={**parent["cpp_worker_child"], "worker_job_id": "another"})
+    assert not native_evidence_allows_issuance(record, canonical)
+    scans[parent_id] = parent
     # A Cppcheck observation cannot disappear when the report retains only counts.
     row["findings"].append({"rule_id": "owned_control"})
     assert not native_evidence_allows_issuance(record, canonical)
     row["findings"].clear()
-    assert issuance._confirmed_worker_result(row, plan["configuration"]["expected_tree_sha"])
-    assert not issuance._confirmed_worker_result(row, "e" * 40)
+    assert issuance._confirmed_worker_result(row, plan["configuration"]["expected_tree_sha"], stage)
+    assert not issuance._confirmed_worker_result(row, "e" * 40, stage)
     for field in ("image_digest", "configuration_sha256", "contract_sha256", "release_revision"):
         mismatch = deepcopy(row)
         mismatch["worker_provenance"][field] = "e" * 64
-        assert not issuance._confirmed_worker_result(mismatch, plan["configuration"]["expected_tree_sha"])
+        assert not issuance._confirmed_worker_result(mismatch, plan["configuration"]["expected_tree_sha"], stage)
     mismatch = deepcopy(row)
     mismatch["scanner_tool_version"] = "another tool version"
-    assert not issuance._confirmed_worker_result(mismatch, plan["configuration"]["expected_tree_sha"])
+    assert not issuance._confirmed_worker_result(mismatch, plan["configuration"]["expected_tree_sha"], stage)
     with db.connect() as conn:
         if defect == "missing":
             conn.execute("DELETE FROM scanner_raw_artifacts WHERE artifact_id=?", (ids[target],))
@@ -228,7 +264,7 @@ def test_persisted_worker_evidence_is_read_again_before_issuance(tmp_path, monke
                          (ids[target],))
         else:
             conn.execute("UPDATE scanner_raw_artifacts SET run_id='other-run' WHERE artifact_id=?", (ids[target],))
-    assert not issuance._confirmed_worker_result(row, plan["configuration"]["expected_tree_sha"])
+    assert not issuance._confirmed_worker_result(row, plan["configuration"]["expected_tree_sha"], stage)
 
 
 @pytest.mark.parametrize(("paths", "allowed"), [
@@ -268,90 +304,69 @@ def test_missing_or_stale_native_scope_cannot_default_to_ordinary(defect):
 @pytest.mark.parametrize(("language", "variant"), [
     ("en", None), ("es-MX", None), ("en", "cpp-only"), ("es-MX", "c-only"), ("en", "mixed"),
 ])
-def test_worker_corroboration_controls_both_editions(language, variant, monkeypatch, tmp_path):
+def test_worker_corroboration_does_not_replace_the_parent_scan(language, variant, monkeypatch, tmp_path):
     import sqlite3
     from unittest.mock import Mock
+    from nico.comprehensive_review_decision_v1 import report_package_from_record
     from scripts.owned_requester_cpp_source import FIXTURES
-    from scripts.qualify_owned_requester_native import _observe_native_authorization
 
     worker_confirmed = variant is not None
     if worker_confirmed:
         # Receipt/storage binding has its own real artifact-store regression above.
-        monkeypatch.setattr(issuance, "_confirmed_worker_result", lambda row, tree: tree == "b" * 40)
-    original_package = requester._package
+        monkeypatch.setattr(issuance, "_confirmed_worker_result", lambda row, tree, stage: tree == "b" * 40)
     original_record = requester.eligible_requester_record
-    original_apply = requester.apply_comprehensive_stage_result
 
-    def source_record(identity, report_id):
-        if worker_confirmed:
-            # Keep the fixture reservation and both report projections on this pin.
-            identity["commit_sha"] = FIXTURES[variant].commit
-        identity = dict(identity, report_language=language)
+    def source_record(identity, report_id, *, scanner):
         raw = _native_row(identity)
         row, = compact_scanner_records(dict(scan_id=raw["scan_id"], scanner_results=[raw]),
                                        commit_sha=identity["commit_sha"])
-
-        def package(locale):
-            value = original_package(locale)
-            value["json"]["scanner_execution_records"] = [deepcopy(row)]
-            return value
-
-        def apply(record, *, stage_id, result):
-            if stage_id == "dependency_security_static_analysis":
-                result = dict(result, scanner_execution_records=[row])
-            return original_apply(record, stage_id=stage_id, result=result)
-
-        with monkeypatch.context() as setup:
-            setup.setattr(requester, "_package", package)
-            setup.setattr(requester, "apply_comprehensive_stage_result", apply)
-            return original_record(identity, report_id)
+        native = {
+            "paths": ["CMakeLists.txt", "source.c"],
+            "scanner_stage": {"scan_id": scanner["scan_id"], "scanner_execution_records": [scanner, row]},
+        }
+        return original_record(identity, report_id, scanner=scanner, native=native)
 
     monkeypatch.setattr(requester, "eligible_requester_record", source_record)
-    app, store, record, _, _, _, recipient = requester.issuer_fixture(tmp_path, monkeypatch, automatic=True)
+    app, store, record, _, _, _, recipient = requester.issuer_fixture(
+        tmp_path, monkeypatch, automatic=True,
+        commit=FIXTURES[variant].commit if worker_confirmed else None, language=language,
+    )
     policy = requester._enable_issuer(tmp_path, monkeypatch, record)
 
     async def sweep():
         async with native_issuer_client(app) as client:
             return await reconcile_requester_reports(client, policy=policy)
 
+    canonical = report_package_from_record(record)["json"]
+    assert native_evidence_allows_issuance(record, canonical) is worker_confirmed
     if worker_confirmed:
-        observer = _observe_native_authorization(
-            tmp_path, variant, missing=False, authorize=requester.ordinary.require_automated_delivery_authorization,
-        )
-        monkeypatch.setattr(requester.ordinary, "require_automated_delivery_authorization", observer)
-        run = record["identity"]["run_id"]
-        for control in ("mismatch-denied", "wrong-run-denied", "missing-row-denied"):
-            if control == "wrong-run-denied":
-                (tmp_path / "test-wrong-run").touch()
-            elif control == "missing-row-denied":
-                (tmp_path / "test-missing-evidence").touch()
-            with monkeypatch.context() as held:
-                renderer = Mock(side_effect=AssertionError("mismatch reached renderer"))
-                held.setattr(requester.report_issuance, "_prepare_automated_delivery_pdf", renderer)
-                result = asyncio.run(sweep())
-                assert result["blocked"] == 1 and result["activated"] == 0
-                assert (tmp_path / f"{control}-{run}").is_file()
-                renderer.assert_not_called()
-            with sqlite3.connect(tmp_path / "issuance.sqlite") as db:
-                assert db.execute("SELECT COUNT(*) FROM nico_self_serve_report_grants").fetchone() == (0,)
-                assert db.execute("SELECT COUNT(*) FROM nico_self_serve_retained_editions").fetchone() == (0,)
-            for locale in ("en", "es-MX"):
-                with pytest.raises(DownloadUnavailable):
-                    private_download(recipient, Edition(run, locale), store=store.for_authorized_run(store.bound_run(run, recipient)))
-        (tmp_path / "restore-verified-evidence").touch()
+        # Vary only the child evidence in the retained assessment. The parent
+        # fixture is intentionally incomplete for end-to-end delivery.
+        for field in ("revision", "run_id", None):
+            changed = deepcopy(record)
+            rows = changed["stage_results"]["dependency_security_static_analysis"]["scanner_execution_records"]
+            child, = [row for row in rows if row["scanner_name"] == "cppcheck"]
+            if field is None:
+                rows.remove(child)
+            else:
+                binding = child["worker_provenance"]["identity"]
+                last = "1" if binding[field][-1] != "1" else "2"
+                binding[field] = binding[field][:-1] + last
+            assert not native_evidence_allows_issuance(changed, canonical)
 
+    # A corroborated worker row passes its own native predicate. This isolated
+    # transport fixture still has just one ordinary analyzer, so neither edition
+    # can reach the renderer or obtain a grant.
+    renderer = Mock(side_effect=AssertionError("partial parent reached renderer"))
+    monkeypatch.setattr(requester.report_issuance, "_prepare_automated_delivery_pdf", renderer)
     result = asyncio.run(sweep())
-    assert result["activated"] == int(worker_confirmed) and result["blocked"] == int(not worker_confirmed)
+    assert result["activated"] == 0 and result["blocked"] == 1
+    renderer.assert_not_called()
+    with sqlite3.connect(tmp_path / "issuance.sqlite") as db:
+        assert db.execute("SELECT COUNT(*) FROM nico_self_serve_report_grants").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM nico_self_serve_retained_editions").fetchone() == (0,)
     run_id = record["identity"]["run_id"]
     bound = store.bound_run(run_id, recipient)
-    if worker_confirmed:
-        assert set(store.available_locales(bound)) == {"en", "es-MX"}
-        for locale in ("en", "es-MX"):
-            edition = Edition(run_id, locale)
-            first = private_download(recipient, edition, store=store.for_authorized_run(bound))
-            second = private_download(recipient, edition, store=store.for_authorized_run(bound))
-            assert first.content.startswith(b"%PDF-") and first.content == second.content
-        return
     assert store.available_locales(bound) == []
     for locale in ("en", "es-MX"):
         with pytest.raises(DownloadUnavailable):

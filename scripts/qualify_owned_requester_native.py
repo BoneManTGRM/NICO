@@ -22,7 +22,7 @@ from pypdf import PdfReader
 
 from nico.self_serve_candidate.run_identity import is_requester_run_id
 from scripts import requester_mounted_webkit_proof as mounted
-from scripts.owned_requester_cpp_source import FIXTURES, IMAGE_CONFIG, IMAGE_MANIFEST, owned_source
+from scripts.owned_requester_cpp_source import FIXTURES, IMAGE_CONFIG, IMAGE_MANIFEST, owned_parent_checkout, owned_qualification_settings, owned_source
 from scripts.qualify_cppcheck_worker_control import consume_control
 
 DATABASE = "postgresql://nico:nico@127.0.0.1:5432/nico"
@@ -182,7 +182,8 @@ def _observe_native_authorization(root, variant, *, missing, authorize):
                 return
             stages = record["stage_results"]
             static = stages["dependency_security_static_analysis"]
-            row, = static["scanner_execution_records"]
+            rows = static["scanner_execution_records"]
+            row, = [item for item in rows if item.get("scanner_name") == "cppcheck"]
             proof = row["worker_provenance"]
             binding = proof["identity"]
             assert row["run_id"] == binding["run_id"] == run
@@ -191,7 +192,7 @@ def _observe_native_authorization(root, variant, *, missing, authorize):
                 # Keep the authenticated worker and its completed scan unchanged.
                 # Remove only the retained result from this issuer input.
                 marker = "missing-row-denied"
-                rows = []
+                changed_rows = [item for item in rows if item is not row]
             else:
                 changed_binding = dict(binding)
                 if (root / "test-wrong-run").exists():
@@ -201,9 +202,10 @@ def _observe_native_authorization(root, variant, *, missing, authorize):
                 else:
                     marker = "mismatch-denied"
                     changed_binding["revision"] = other
-                rows = [{**row, "worker_provenance": {**proof, "identity": changed_binding}}]
+                changed = {**row, "worker_provenance": {**proof, "identity": changed_binding}}
+                changed_rows = [changed if item is row else item for item in rows]
             record = {**record, "stage_results": {**stages, "dependency_security_static_analysis": {
-                **static, "scanner_execution_records": rows}}}
+                **static, "scanner_execution_records": changed_rows}}}
         else:
             marker = "native-denied"
 
@@ -240,11 +242,60 @@ def _denied_pair(client, db, run, *, missing=False):
     return counts
 
 
+def _start_owned_parent(scope, fixture, paths, contract, release, fixture_claim):
+    from nico.assessment_cpp_production_selection import select_configure_first_contract
+    from nico.comprehensive_native_providers import start_snapshot_scan
+    from tests.test_self_serve_report_issuance import owned_source_stages
+
+    stages = owned_source_stages({**scope, "commit_sha": fixture.commit}, tree=fixture.tree, paths=paths)
+    snapshot = dict(stages["immutable_repository_snapshot"]["snapshot"], repository=scope["repository"],
+                    provider="github", access_mode="anonymous_public", credential_used=False)
+    selected = select_configure_first_contract({
+        "status": "complete", "repository_snapshot": snapshot,
+        "repository_evidence": stages["repository_and_delivery_evidence"]["repository_evidence"],
+    }, environ=owned_qualification_settings(release, contract), release_revision=release, requester_run=True,
+       authorize_requester=lambda src: fixture_claim(scope["run_id"], src["repository"], src["commit_sha"],
+                                                    scope["customer_id"], scope["project_id"]))
+    if selected != contract:
+        raise ValueError("owned_native_selection_unverified")
+    return start_snapshot_scan(dict(scope, authorized=True, authorized_by="comprehensive_native_provider",
+        authorization_scope="authorized defensive repository assessment", snapshot_id=snapshot["snapshot_id"],
+        snapshot_commit_sha=fixture.commit, requester_source=snapshot["requester_source"], provider_access_mode="anonymous_public",
+        provider_credential_used=False, tools=[]), cpp_contract=selected)
+
+
+def _owned_scanner_stage(scan, fixture):
+    from nico.comprehensive_retained_scanner_evidence_v1 import compact_scanner_records
+    from nico.scanner_evidence_pipeline_v1 import REQUIRED_EVIDENCE_TOOLS
+
+    # get_scan verifies both retained scans, the child receipt and the exact parent binding.
+    if (scan["ordinary_scan_status"] != "complete" or scan["cpp_worker_status"] != "complete"
+            or scan["actual_commit_sha"] != fixture.commit or scan["snapshot_match"] is not True):
+        raise ValueError("owned_parent_scan_unverified")
+    records = compact_scanner_records(scan, commit_sha=fixture.commit)
+    if (set(scan["tools_requested"]) != {item["scanner_name"] for item in records}
+            or set(scan["tools_requested"]) != {*REQUIRED_EVIDENCE_TOOLS, "cppcheck"}
+            or len(records) != len(scan["tools_requested"])
+            or any(scan.get(key) for key in ("unavailable_tools", "failed_tools", "timed_out_tools"))
+            or any(item["finding_count"] != 0 or (
+                item["verified_complete"] is not True and item["status"] != "not_applicable")
+                for item in records)):
+        raise ValueError("owned_clean_parent_scope_unverified")
+    fields = ("scan_id", "status", "tools_requested", "tools_run", "failed_tools", "timed_out_tools", "unavailable_tools")
+    return {"scan_id": scan["scan_id"], "scanner_execution_records": records,
+            "scanner": {key: scan[key] for key in fields}}
+
+
 def _backend(root, port, image, variant="cpp-only"):
     from nico import comprehensive_api_routes as ordinary
 
     fixture = FIXTURES[variant]
     contract, acquire, paths = owned_source(root, IMAGE_CONFIG, variant=variant)
+    if image != "missing":
+        from nico.v2_snapshot_scanner_authority import install_v2_snapshot_scanner_authority
+
+        if not install_v2_snapshot_scanner_authority()["bound"]:
+            raise ValueError("owned_parent_scanner_authority_unavailable")
     release = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     ordinary.require_automated_delivery_authorization = _observe_native_authorization(
         root, variant, missing=image == "missing", authorize=ordinary.require_automated_delivery_authorization,
@@ -267,7 +318,8 @@ def _backend(root, port, image, variant="cpp-only"):
             if monotonic() >= deadline:
                 raise AssertionError("requester did not resume the in-flight assessment")
             sleep(.05)
-        row = None
+        scanner_stage = {}
+        checkout_source = None
         def fixture_claim(run_id, repository, commit_sha, customer_id, project_id):
             return (run_id == scope["run_id"] and repository == scope["repository"] and commit_sha == fixture.commit
                     and customer_id == scope["customer_id"] and project_id == scope["project_id"]
@@ -286,8 +338,21 @@ def _backend(root, port, image, variant="cpp-only"):
             proof = {}
 
             try:
-                receipt = consume_control(contract, None, fixture.tree, fixture.commit, release, proof,
-                                          requester_scope=scope, acquire=acquire, requester_claim_check=fixture_claim)
+                from nico.scanner_worker import get_scan
+
+                with owned_parent_checkout(root, fixture):
+                    receipt = consume_control(contract, None, fixture.tree, fixture.commit, release, proof,
+                        requester_scope=scope, acquire=acquire, requester_claim_check=fixture_claim,
+                        start_requester_parent=lambda: _start_owned_parent(scope, fixture, paths, contract, release, fixture_claim))
+                    deadline = monotonic() + 240
+                    scan = get_scan(proof["parent_scan_id"])
+                    while scan["status"] in {"running", "queued"} and monotonic() < deadline:
+                        sleep(.2)
+                        scan = get_scan(proof["parent_scan_id"])
+                scanner_stage = _owned_scanner_stage(scan, fixture)
+                checkout_source = scan["verified_checkout_source"]
+                if not checkout_source or checkout_source != scan.get("requester_source"):
+                    raise ValueError("owned_parent_checkout_unverified")
                 row = proof["published_scanner_record"]
                 assert all(row.get(field) == value for field, value in scope.items())
                 assert row["commit_sha"] == fixture.commit and row["raw_artifact_sha256"] == receipt["receipt_sha256"]
@@ -319,27 +384,86 @@ def _backend(root, port, image, variant="cpp-only"):
             temporary = root / "worker-confirmed.tmp"
             temporary.write_text(json.dumps(summary))
             temporary.replace(root / "worker-confirmed")
-        return {"tree": fixture.tree, "paths": paths, "scanner": row}
+        return {"tree": fixture.tree, "paths": paths, "scanner_stage": scanner_stage, "checkout_source": checkout_source}
 
-    mounted._backend(root, port, owned_native_scan=native)
+    # Exercise the same current-release check as the claim in this loopback
+    # process. Keep real process dispatch and production configuration untouched.
+    from unittest.mock import patch
+    from nico.scanner_raw_artifact_storage_v1 import ScannerArtifactStore
+    from nico.self_serve_candidate import native_worker_authority
+
+    get_artifact = ScannerArtifactStore.get
+
+    def read_owned_artifact(store, artifact_id, *, limit):
+        stored = get_artifact(store, artifact_id, limit=limit)
+        if stored is not None and stored["binding"]["scanner_name"] == "cppcheck:project-compiler-evidence":
+            run = stored["binding"]["run_id"]
+            if is_requester_run_id(run) and (root / f"withhold-compiler-{run}").exists():
+                (root / f"compiler-read-withheld-{run}").touch()
+                return None
+        return stored
+
+    with patch.object(ScannerArtifactStore, "get", read_owned_artifact), patch.object(
+            native_worker_authority, "environ", owned_qualification_settings(release, contract)):
+        mounted._backend(root, port, owned_native_scan=native)
+
+
+def _navigate(client, url, *, params=None, cookie=None):
+    request = client.build_request("GET", url, params=params, headers={"Sec-Fetch-Site": "cross-site"})
+    del request.headers["Origin"]
+    if cookie is not None:
+        request.headers["Cookie"] = cookie
+    return client.send(request)
+
+
+def _finish_sign_in(client, response, actor, locale):
+    assert response.status_code == 200
+    launch = response.json()
+    assert set(launch) == {"protocol", "action", "launch"} and launch["protocol"] == "direct-return-v1"
+    assert launch["action"] == mounted._BACKEND + mounted._START
+    assert re.fullmatch(r"[A-Za-z0-9_-]{43}", launch["launch"])
+    completion = client.cookies.get(mounted._COMPLETION_COOKIE, domain=urlsplit(mounted._ORIGIN).hostname)
+    assert completion
+    started = client.post(launch["action"], data={"launch": launch["launch"]},
+                          headers={"Sec-Fetch-Site": "cross-site"})
+    assert started.status_code == 303 and mounted._COMPLETION_COOKIE not in started.request.headers.get("cookie", "")
+    authorization = urlsplit(started.headers["location"])
+    assert (authorization.scheme, authorization.netloc, authorization.path) == ("https", "github.com", "/login/oauth/authorize")
+    args = parse_qs(authorization.query)
+    callback = mounted._BACKEND + mounted._CALLBACK
+    assert args["redirect_uri"] == [callback] and args["code_challenge_method"] == ["S256"]
+    challenge, = args["code_challenge"]
+    state, = args["state"]
+    assert re.fullmatch(r"[A-Za-z0-9_-]{43}", challenge) and re.fullmatch(r"[A-Za-z0-9_-]{43}", state)
+    # The owned provider binds this code to the challenge and checks the
+    # verifier when the backend exchanges the code after frontend completion.
+    params = {"code": actor + "." + challenge, "state": state}
+    returned = _navigate(client, callback, params=params)
+    assert returned.status_code == 303 and returned.headers["location"] == mounted._ORIGIN + mounted._COMPLETE
+    assert returned.headers["referrer-policy"] == "no-referrer"
+    oauth = returned.request.headers["cookie"]
+    assert oauth.startswith(mounted._OAUTH_COOKIE + "=") and ";" not in oauth
+    assert _navigate(client, callback, params=params, cookie=oauth).status_code == 403
+    finished = _navigate(client, returned.headers["location"])
+    assert mounted._OAUTH_COOKIE not in finished.request.headers["cookie"]
+    path = "/es/requester/assessment" if locale == "es-MX" else "/requester/assessment"
+    assert finished.status_code == 303 and finished.headers["location"] == path
+    assert _navigate(client, mounted._ORIGIN + mounted._COMPLETE,
+                     cookie=mounted._COMPLETION_COOKIE + "=" + completion).status_code == 403
 
 
 def _session(client, actor):
-    response = client.post(ROUTE + "sign-in", json=mounted.FORM)
-    assert response.status_code == 200
-    state = parse_qs(urlsplit(response.json()["authorization_url"]).query)["state"][0]
-    assert client.get(mounted._CALLBACK, params={"code": actor, "state": state}).status_code == 303
-    prefill = client.get(mounted._PREFILL).json()
+    _finish_sign_in(client, client.post(ROUTE + "sign-in", json=mounted.FORM), actor, mounted.FORM["locale"])
+    restored = client.get(mounted._PREFILL)
+    assert restored.status_code == 200
+    prefill = restored.json()
     assert {key: prefill[key] for key in mounted.FORM} == mounted.FORM
     return prefill
 
 
 def _restore(client, run, locale):
     response = client.post(ROUTE + "recover", json={"action": "resume", "run_id": run, "locale": locale})
-    assert response.status_code == 200
-    state = parse_qs(urlsplit(response.json()["authorization_url"]).query)["state"][0]
-    callback = client.get(mounted._CALLBACK, params={"code": "owner", "state": state})
-    assert callback.status_code == 303
+    _finish_sign_in(client, response, "owner", locale)
     restored = client.get(mounted._PREFILL)
     assert restored.status_code == 200
     assert (restored.json()["run_id"], restored.json()["locale"]) == (run, locale)
@@ -437,20 +561,29 @@ def qualify(image, variant="cpp-only"):
         raise RuntimeError("requires the isolated CI fixture Postgres service")
     with ExitStack() as stack:
         root = Path(stack.enter_context(TemporaryDirectory(prefix="nico-owned-requester-native-")))
+        web = Path(__file__).resolve().parents[1] / "apps/web"
+        if not (web / ".next/BUILD_ID").is_file() or any(
+                (web / name).exists() for name in (".env", ".env.local", ".env.production", ".env.production.local")):
+            raise RuntimeError("owned_native_requires_built_frontend_without_dotenv")
         port = mounted._port()
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-noenc", "-days", "1",
-                        "-subj", "/CN=nico.front.test", "-addext", "subjectAltName=IP:127.0.0.1",
+                        "-subj", "/CN=nico.front.test", "-addext", "subjectAltName=DNS:nico.front.test,DNS:nico.back.test,IP:127.0.0.1",
                         "-keyout", str(root / "key"), "-out", str(root / "cert")],
                        capture_output=True, check=True, timeout=15)
         mounted._write_policy(root, mounted.OWNER)
         (root / "simulated-github-head").write_text(fixture.commit)
-        origin = f"https://127.0.0.1:{port}"
         env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
-        env.update(NICO_REQUESTER_ORIGIN=mounted._ORIGIN, NICO_REQUESTER_GITHUB_CALLBACK=mounted._ORIGIN + mounted._CALLBACK,
+        env.update(NICO_REQUESTER_ORIGIN=mounted._ORIGIN, NICO_REQUESTER_GITHUB_CALLBACK=mounted._BACKEND + mounted._CALLBACK,
+                   NICO_REQUESTER_DIRECT_RETURN_ENABLED="1",
                    NICO_REQUESTER_ENTRY_ENABLED="1", NICO_REQUESTER_PREFILL_ENABLED="1", NICO_REQUESTER_HANDOFF_ENABLED="1",
                    NICO_REQUESTER_PREFILL_RETENTION_VERIFIED="1", NICO_REQUESTER_TERMS_REVISION="ordinary-v1",
                    NICO_REQUESTER_GITHUB_CLIENT_ID="fixture_id", NICO_REQUESTER_GITHUB_CLIENT_SECRET="fixture",
-                   NICO_REQUESTER_BACKEND_ORIGIN=origin, NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED="1",
+                   NICO_REQUESTER_BACKEND_ORIGIN=mounted._BACKEND)
+        front_env = env.copy()
+        front_env.pop("NICO_REQUESTER_GITHUB_CLIENT_SECRET")
+        front_env.update(NEXT_TELEMETRY_DISABLED="1", NODE_ENV="production", NODE_EXTRA_CA_CERTS=str(root / "cert"))
+        env.update(NICO_ENABLE_FULL_HISTORY_SECRET_SCAN="true", NICO_SCANNER_RAW_ARTIFACT_ROOT=str(root / "private-scanner-artifacts"),
+                   NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED="1",
                    NICO_REQUESTER_ISSUER_POLICY_FILE=str(root / "issuer-policy.json"))
         if os.environ.get("NICO_TEST_DATABASE_URL") == DATABASE:
             env["NICO_TEST_DATABASE_URL"] = DATABASE
@@ -461,9 +594,20 @@ def qualify(image, variant="cpp-only"):
         stack.callback(mounted._stop, proc)
         mounted._ready(proc, port)
 
+        front = mounted._port()
+        server = subprocess.Popen(["node", "-e", mounted._FRONT, str(front), str(port), str(root / "cert"), str(root / "key")],
+                                  cwd=web, env=front_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        stack.callback(mounted._stop, server)
+        mounted._ready(server, front)
+        proxy = mounted._proxy(front, port)
+        stack.callback(proxy.server_close)
+        stack.callback(proxy.shutdown)
+        tls = ssl.create_default_context(cafile=str(root / "cert"))
+
         def client():
-            return stack.enter_context(httpx.Client(base_url=origin, verify=ssl.create_default_context(cafile=str(root / "cert")),
-                trust_env=False, follow_redirects=False, timeout=15, headers={"Origin": mounted._ORIGIN, "Sec-Fetch-Site": "same-origin"}))
+            return stack.enter_context(httpx.Client(base_url=mounted._ORIGIN, proxy=f"http://127.0.0.1:{proxy.server_port}",
+                verify=tls, trust_env=False, follow_redirects=False, timeout=20,
+                headers={"Origin": mounted._ORIGIN, "Sec-Fetch-Site": "same-origin"}))
 
         owner = client()
         form = _session(owner, "owner")
@@ -524,6 +668,21 @@ def qualify(image, variant="cpp-only"):
                 _verify_native_pdf(downloaded, locale, run, fixture.commit)
             else:
                 assert owner.post(ROUTE + "download", json=body).status_code == 404
+        if positive:
+            # The original grant and both PDFs stay intact. Withhold only this
+            # assessment's retained compiler artifact, then restore normal reads
+            # before testing requester revocation independently.
+            withheld = root / f"withhold-compiler-{run}"
+            withheld.touch()
+            try:
+                assert mounted._approved_bytes(root, run, fixture.commit) == retained
+                for locale in ("en", "es-MX"):
+                    assert owner.post(ROUTE + "download", json={"run_id": run, "locale": locale}).status_code == 404
+                assert (root / f"compiler-read-withheld-{run}").is_file()
+            finally:
+                withheld.unlink()
+            for locale in ("en", "es-MX"):
+                _verify_repeated_download(owner, run, locale, retained[locale])
         (root / "revoke-synthetic-owner").touch()
         assert owner.post(ROUTE + "progress", json={"run_id": run}).status_code == 404
         for locale in ("en", "es-MX"):

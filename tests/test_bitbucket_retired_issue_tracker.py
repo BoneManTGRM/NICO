@@ -16,14 +16,14 @@ REVISION = "b" * 40
 def _collector(*, issue_status: int = 410, pull_status: int = 200,
                root_status: int = 200, authenticated: bool = False):
     observed: list[httpx.Request] = []
-    root = "/2.0/repositories/workspace/repo"
+    root = "/2.0/repositories/workspace/repo-uuid"
 
     def handler(request: httpx.Request) -> httpx.Response:
         observed.append(request)
         assert request.method == "GET"
         assert request.url.host == "api.bitbucket.org"
         path = request.url.path
-        if path == root:
+        if path == "/2.0/repositories/workspace/repo":
             return httpx.Response(root_status, json={
                 "uuid": "repo-uuid", "slug": "repo", "is_private": authenticated,
                 "workspace": {"slug": "workspace"}, "mainbranch": {"name": "main"},

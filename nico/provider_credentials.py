@@ -159,6 +159,8 @@ def assert_url_allowed(reference: CredentialReference, url: str) -> None:
     host = (parsed.hostname or "").lower()
     if parsed.scheme != "https":
         raise CredentialError("provider_endpoint_https_required")
+    if parsed.username is not None or parsed.password is not None or parsed.fragment:
+        raise CredentialError("provider_endpoint_identity_invalid")
     allowed = {item.lower() for item in reference.allowed_hosts}
     if host not in allowed:
         raise CredentialError("provider_endpoint_host_not_allowed")
@@ -167,6 +169,10 @@ def assert_url_allowed(reference: CredentialReference, url: str) -> None:
 def authorization_headers(credential: ResolvedCredential | None) -> dict[str, str]:
     if credential is None:
         return {}
+    # A collection may span pages, retries, or the deadline in a resolved reference.
+    issues = validate_reference(credential.reference)
+    if issues:
+        raise CredentialError(",".join(issues))
     token = credential.secret.reveal()
     scheme = credential.reference.scheme
     if scheme is CredentialScheme.PRIVATE_TOKEN:

@@ -1,0 +1,85 @@
+"""Read one ordinary requester proof's real, durable scanner evidence in CI."""
+from __future__ import annotations
+
+import argparse
+import re
+from pathlib import Path
+
+from scripts.owned_requester_proof_preflight import FIXTURE, commissioned_source, verify
+
+
+def readback(run_id: str, reservation_hash: str, sha: str, tree: str) -> dict:
+    commissioned = commissioned_source()
+    if (sha, tree) != (commissioned.commit, commissioned.tree):
+        raise ValueError("owned_ordinary_source_pin_mismatch")
+    import psycopg
+
+    from nico.comprehensive_review_decision_v1 import report_package_from_record
+    from nico.comprehensive_run_store import ComprehensiveRunStore
+    from nico.self_serve_candidate import analyzer_evidence
+    from nico.self_serve_candidate.scanner_dispatch import scan_id
+    from nico.snapshot_scanner_worker import REQUESTER_PARENT_ANALYZERS
+    from nico.storage import STORE, PostgresAdapter
+
+    if not re.fullmatch(r"comprun_[0-9a-f]{32}", run_id):
+        raise ValueError("invalid_proof_assessment")
+    if not isinstance(STORE.adapter, PostgresAdapter) or not STORE.persistence_available:
+        raise ValueError("durable_proof_store_unavailable")
+    expected_scan = scan_id(reservation_hash)
+    project = f"github-repository-{commissioned.repository_id}"
+    # Run-store reads require tuple rows; the scanner adapter uses dict rows.
+    store = ComprehensiveRunStore(
+        lambda: psycopg.connect(FIXTURE, options="-c default_transaction_read_only=on"),
+        dialect="postgres",
+    )
+    record = store.load_without_maintenance(run_id)
+    identity = record["identity"]
+    source = record["stage_results"]["immutable_repository_snapshot"]["snapshot"]["requester_source"]
+    if (identity["run_id"] != run_id or identity["repository"] != commissioned.repository
+            or identity["project_id"] != project or identity["commit_sha"] != sha
+            or source["repository_id"] != int(commissioned.repository_id) or source["tree_sha"] != tree):
+        raise ValueError("owned_proof_assessment_binding_mismatch")
+
+    def one_scan():
+        with STORE.adapter._connect() as db:
+            rows = db.execute(
+                """SELECT scan_id, status, payload FROM scanner_runs
+                   WHERE customer_id=%s AND project_id=%s AND payload->>'run_id'=%s
+                   LIMIT 2""",
+                (identity["customer_id"], project, run_id),
+            ).fetchall()
+        if len(rows) != 1 or rows[0]["scan_id"] != expected_scan or rows[0]["status"] != "complete":
+            raise ValueError("owned_proof_durable_scan_not_unique_and_complete")
+        return rows[0]["payload"]
+
+    before = one_scan()
+    canonical = report_package_from_record(record)["json"]
+    bound = analyzer_evidence._bound_rows(record, canonical)
+    if (bound is None or bound[0] != before or set(bound[2]) != set(REQUESTER_PARENT_ANALYZERS)
+            or not analyzer_evidence.analyzers_allow_issuance(record, canonical)):
+        raise ValueError("owned_proof_issuer_did_not_accept_retained_observations")
+    if one_scan() != before or store.load_without_maintenance(run_id) != record:
+        raise ValueError("owned_proof_changed_during_readback")
+    return record
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--checkout", type=Path, required=True)
+    parser.add_argument("--sha", required=True)
+    parser.add_argument("--tree", required=True)
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--reservation-hash", required=True)
+    args = parser.parse_args()
+    try:
+        # Before imports hydrate any storage adapter.
+        verify(args.checkout, args.sha, args.tree)
+        readback(args.run_id, args.reservation_hash, commissioned_source().commit, commissioned_source().tree)
+    except Exception:
+        # The runner never prints SQL details, report data, or tool output.
+        raise SystemExit("Owned requester evidence readback failed") from None
+    print("One durable owned requester scan satisfied the analyzer issuance gate")
+
+
+if __name__ == "__main__":
+    main()

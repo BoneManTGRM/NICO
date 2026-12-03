@@ -113,7 +113,8 @@ def collect(kind, monkeypatch, tmp_path, files=None, *, truncated=False, missing
             target = tmp_path / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(value, encoding="utf-8")
-        snapshot["provider"] = "gitlab"
+        snapshot.update(provider="gitlab", access_mode="anonymous_public", credential_used=False,
+                        snapshot_id=hosted_collector.repository_snapshot_id(context["run_id"], context["repository"]))
         monkeypatch.setattr(hosted_collector, "checkout_hosted_provider_snapshot",
                             lambda *args, **kwargs: (tmp_path, SHA, []))
         monkeypatch.setattr(hosted_collector, "_load_collection", lambda *args: {})

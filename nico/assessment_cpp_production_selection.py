@@ -77,6 +77,15 @@ def requester_native_context(context):
                  or str(context.get("project_id", "")).startswith("github-repository-")))
 
 
+def requester_source_repository_id(context):
+    if not requester_native_context(context):
+        return None
+    match = re.fullmatch(r"github-repository-([1-9][0-9]{0,18})", str(context.get("project_id", "")))
+    if not match or int(match[1]) >= 2**63:
+        raise ValueError("worker_requester_repository_invalid")
+    return int(match[1])
+
+
 def select_configure_first_contract(repo_step, *, environ=None, release_revision=None,
                                     authorize_requester=None, requester_run=False):
     if not isinstance(repo_step,dict) or repo_step.get('status')!='complete':
@@ -119,6 +128,10 @@ def select_configure_first_contract(repo_step, *, environ=None, release_revision
     if environ.get('NICO_CPP_CONFIGURE_FIRST_ENABLED') == REQUESTER_CTEST_MODE:
         # A complete inventory nominates a candidate for configuration. Only the
         # worker's actual compiler database establishes native target membership.
+        from nico.snapshot_execution_inputs import verified_inventory_paths
+
+        if verified_inventory_paths(manifest, snapshot["commit_sha"], snapshot["tree_sha"]) is None:
+            return None
         if authorize_requester is None or authorize_requester(snapshot) is not True:
             return None
         schema = SCHEMA_V4

@@ -60,14 +60,16 @@ COMMIT = "bc" * 20
 class SyntheticGitHub:
     """Two valid repository admins can sign in independently. Only one owns the run."""
 
-    def __init__(self, *, callback=CALLBACK):
+    def __init__(self, *, callback=CALLBACK, require_pkce_code=False):
         self.callback = callback
+        self.require_pkce_code = require_pkce_code
         self.tokens = {actor: "ghu_" + str(actor) * 15 for actor in (OWNER, COLLEAGUE)}
         self.revoked = set()
         self.admin = True
         self.visibility = "PUBLIC"
         self.repo_id = REPOSITORY
         self.commit = COMMIT
+        self.commit_objects = {COMMIT: {"__typename": "Commit", "oid": COMMIT}}
         self.installation = INSTALLATION
         self.exchanges = 0
 
@@ -78,7 +80,15 @@ class SyntheticGitHub:
             params = parse_qs(request.content.decode())
             assert params["redirect_uri"] == [self.callback]
             assert len(params["code_verifier"][0]) == 43
-            actor = {"owner": OWNER, "colleague": COLLEAGUE}[params["code"][0]]
+            code, = params["code"]
+            if self.require_pkce_code:
+                from base64 import urlsafe_b64encode
+                from hashlib import sha256
+
+                code, challenge = code.split(".", 1)
+                verifier, = params["code_verifier"]
+                assert urlsafe_b64encode(sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode() == challenge
+            actor = {"owner": OWNER, "colleague": COLLEAGUE}[code]
             self.exchanges += 1
             return httpx.Response(200, json={
                 "access_token": self.tokens[actor], "token_type": "bearer", "scope": "", "expires_in": 28800,
@@ -89,10 +99,21 @@ class SyntheticGitHub:
         if actor is None or actor in self.revoked:
             return httpx.Response(401)
         if request.method == "POST" and path == "/graphql":
-            assert json.loads(request.content)["variables"] == {"owner": "Example", "name": "Project"}
+            query = json.loads(request.content)
+            variables = dict(query["variables"])
+            oid = variables.pop("oid", None)
+            assert variables == {"owner": "Example", "name": "Project"}
+            if oid is None:
+                assert "defaultBranchRef" in query["query"]
+                target = {"__typename": "Commit", "oid": self.commit}
+                self.commit_objects[self.commit] = target
+                fields = {"defaultBranchRef": {"target": target}}
+            else:
+                assert "object(oid: $oid)" in query["query"] and "defaultBranchRef" not in query["query"]
+                fields = {"object": self.commit_objects.get(oid)}
             return httpx.Response(200, json={"data": {"repository": {
-                "databaseId": self.repo_id, "visibility": self.visibility, "nameWithOwner": FORM["repository"], "owner": {"databaseId": 90},
-                "defaultBranchRef": {"target": {"__typename": "Commit", "oid": self.commit}},
+                "databaseId": self.repo_id, "visibility": self.visibility, "nameWithOwner": FORM["repository"],
+                "owner": {"databaseId": 90}, **fields,
             }}})
         assert request.method == "GET"
         repo = {
@@ -191,8 +212,8 @@ class RequesterHandoffTest(unittest.TestCase):
                     delivery_ready=False, pinned_scope=pinned_scope,
                 )
             handoff = OrdinaryRequesterHandoff(
-                resolve_target=lambda session, intake: resolve_target(
-                    self.provider, session, app_id=APP, repository=intake.repository),
+                resolve_target=lambda session, intake, *, pinned_commit=None: resolve_target(
+                    self.provider, session, app_id=APP, repository=intake.repository, pinned_commit=pinned_commit),
                 accept=accept_ordinary_request, store=prefill, clock=clock, key=b"independent synthetic requester proof",
                 pilot_scope=pilot_scope, pinned_scope=pinned_scope, reports=reports,
             )
@@ -557,6 +578,36 @@ class RequesterHandoffTest(unittest.TestCase):
         self.assertEqual(self.starts, [run_id])
         self.assertEqual(self.service.load_public_intake(run_id)["status"], "accepted")
 
+    def test_verified_retry_after_lost_create_receipt_uses_the_committed_run(self):
+        handoff, _ = self.sign_in(self.owner)
+        controller = self.app.state.comprehensive_api_controller
+        create = controller.start
+
+        def lose_create_receipt(payload):
+            create(payload)
+            raise ConnectionError("fixture lost the committed create receipt")
+
+        with patch.object(controller, "start", lose_create_receipt):
+            first = self.accept(self.owner, handoff)
+        self.assertEqual(first.status_code, 503)
+        run_id, = self.starts
+        failed = self.service.load_public_intake(run_id)
+        self.assertEqual(failed["status"], "failed")
+        self.assertTrue(failed["failure_retryable"])
+        self.assertNotIn("human_evidence", failed["payload"])
+        self.assertEqual(self.jobs, [])
+
+        retry = self.accept(self.owner, handoff)
+        self.assertEqual(retry.status_code, 200, retry.text)
+        self.assertEqual(retry.json(), {"run_id": run_id})
+        self.assertTrue(self.job_started.wait(5))
+        self.assertEqual(self.jobs, [run_id])
+        self.assertEqual(self.starts, [run_id])
+        complete = self.service.load_public_intake(run_id)
+        self.assertEqual((complete["status"], complete["attempt_count"]), ("accepted", 2))
+        self.assertEqual(complete["request_sha256"], failed["request_sha256"])
+        self.assertEqual(complete["payload"], failed["payload"])
+
     def test_lost_dispatch_acknowledgment_retries_existing_job_and_run(self):
         handoff, _ = self.sign_in(self.owner)
         dispatch = ordinary.dispatch_browser_continuation
@@ -570,6 +621,7 @@ class RequesterHandoffTest(unittest.TestCase):
         self.assertEqual(first.status_code, 503)
         self.assertNotIn("run_id", first.json())
         self.assertTrue(self.job_started.wait(5))
+        self.github.commit = "e" * 40
         retry = self.accept(self.owner, handoff)
         self.assertEqual(retry.status_code, 200, retry.text)
         self.assertEqual(self.jobs, [retry.json()["run_id"]])
@@ -611,8 +663,35 @@ class RequesterHandoffTest(unittest.TestCase):
         self.assertEqual(self.accept(self.owner, handoff).status_code, 403)
         self.assertEqual(self.starts, [])
 
+    def test_advanced_default_branch_keeps_the_pending_form_on_its_original_commit(self):
+        handoff, _ = self.sign_in(self.owner)
+        self.github.commit = "d" * 40
+        self.assertEqual(self.owner.get(PREFIX + "/prefill").status_code, 200)
+        accepted = self.accept(self.owner, handoff)
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        run_id = accepted.json()["run_id"]
+        self.assertEqual(self.service.load_public_intake(run_id)["accepted_commit_sha"], COMMIT)
+        self.assertEqual(self.starts, [run_id])
+
+    def test_accepted_prefill_hides_saved_fields_without_current_repository_access(self):
+        handoff, _ = self.sign_in(self.owner)
+        run_id = self.accept(self.owner, handoff).json()["run_id"]
+        self.github.revoked.add(OWNER)
+        self.assertEqual(self.owner.get(PREFIX + "/prefill").status_code, 204)
+        # The second worker only holds the original session's durable locator.
+        other = FastAPI()
+        self.install(other)
+        resumed = self.browser(other)
+        resumed.cookies.update(self.owner.cookies)
+        self.assertEqual(resumed.get(PREFIX + "/prefill").json(),
+                         {"run_id": run_id, "locale": FORM["locale"], "recovered": True})
+
     def test_pinned_repository_commit_and_installation_must_still_match(self):
-        for name, changed in (("repo_id", 79), ("commit", "d" * 40), ("installation", 35)):
+        for name, changed in (
+            ("repo_id", 79), ("installation", 35), ("visibility", "PRIVATE"), ("commit_objects", {}),
+            ("commit_objects", {COMMIT: {"__typename": "Commit", "oid": "d" * 40}}),
+            ("commit_objects", {COMMIT: {"__typename": "Tree", "oid": COMMIT}}),
+        ):
             with self.subTest(name=name):
                 handoff, _ = self.sign_in(self.owner)
                 with patch.object(self.github, name, changed):

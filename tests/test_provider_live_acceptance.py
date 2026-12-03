@@ -530,3 +530,41 @@ def test_ambiguous_or_failed_azure_repository_is_not_denial(monkeypatch, status)
         return httpx.Response(status, json={"value": []})
     with pytest.raises((provider_live_acceptance.ProviderClientError, provider_live_acceptance.LiveAcceptanceError)):
         _commissioned_proof(monkeypatch, fixture, respond)
+
+
+def test_release_project_id_must_come_from_provider_before_source_reads(monkeypatch):
+    fixture = _native_fixture("gitlab")
+    requests = []
+
+    def missing_id(request):
+        requests.append(request.url.path)
+        return httpx.Response(200, json={"path_with_namespace": "owned/repo"})
+
+    with pytest.raises(provider_live_acceptance.ProviderClientError, match="repository_mismatch"):
+        _commissioned_proof(monkeypatch, fixture, missing_id)
+    assert requests == ["/api/v4/projects/17"]
+
+
+def test_manual_proofs_gate_both_modes_and_bind_the_receipt():
+    import yaml
+
+    workflow = yaml.safe_load(Path(".github/workflows/provider-live-acceptance.yml").read_text())
+    for job_name in ("anonymous-public", "authenticated-read-only"):
+        job = workflow["jobs"][job_name]
+        commission = job["steps"][0]
+        assert job["environment"] == "provider-live-acceptance" and commission["id"] == "commission"
+        assert "NICO_PROVIDER_DISPATCH_COMMISSION_SHA256" in commission["env"]["APPROVED_SHA256"]
+        for field in ("GITHUB_RUN_NUMBER", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "GITHUB_WORKFLOW_REF",
+                      "repository_id", "revision", "access_mode", "expected_outcome"):
+            assert field in commission["run"]
+        commands = [s["run"] for s in job["steps"] if "python scripts/provider_live_acceptance.py" in s.get("run", "")]
+        assert len(commands) == 2 and all("--commissioned-repository-id" in command for command in commands)
+        assert not any(key.endswith("_TOKEN") for key in job["env"])
+
+
+@pytest.mark.parametrize("revision,repo_id", [("", "17"), ("main", "17"), ("a" * 40, "18")])
+def test_unpinned_or_mismatched_dispatch_stops_before_client(monkeypatch, revision, repo_id):
+    monkeypatch.setattr(provider_live_acceptance, "build_collector", lambda *_: pytest.fail("client constructed"))
+    with pytest.raises(provider_live_acceptance.LiveAcceptanceError, match="dispatch_target_mismatch"):
+        provider_live_acceptance.run_acceptance(
+            provider="gitlab", repository="17", revision=revision, commissioned_id=repo_id, access_mode="anonymous_public")

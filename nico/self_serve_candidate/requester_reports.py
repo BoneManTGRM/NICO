@@ -11,6 +11,8 @@ from starlette.concurrency import run_in_threadpool
 from nico import comprehensive_api_routes as ordinary_routes
 from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
 
+from .analyzer_evidence import analyzers_allow_issuance
+from .direct_return import PROTOCOL, backend_request
 from .download_binding import DownloadUnavailable, Edition, Principal, private_download
 from .github_standing_client import check_requester
 from .issuer_policy import pinned_request_scope
@@ -51,24 +53,32 @@ def _native_gap(canonical, identity):
 
 
 def _native_delivery_notice(service, run, source):
-    """Explain an absent pair on the authenticated progress route without issuing editions."""
+    """Check the current evidence behind the exact revision visible to the requester."""
     from nico.native_automated_issuance import _native_inputs, native_evidence_allows_issuance
 
-    # Most progress reads use the compact browser projection. Only a terminal
-    # revision with no active grant needs the retained assessment to explain it.
+    # Browser progress projections omit the retained stages needed for delivery.
     if "stage_results" not in source:
         source = service.load_read_only(run.run_id)
-    if source.get("revision") != run.revision or source.get("integrity_sha256") != run.integrity:
-        raise ValueError("requester_progress_changed")
+    retained_identity = source.get("identity")
+    if (source.get("revision") != run.revision or source.get("integrity_sha256") != run.integrity
+            or not isinstance(retained_identity, dict)
+            or retained_identity.get("repository") != run.repository
+            or retained_identity.get("run_id") != run.run_id
+            or retained_identity.get("commit_sha") != run.commit):
+        raise DownloadUnavailable()
     stage = source["stage_results"].get("final_comprehensive_report_generation", {})
     package = stage.get("report_package") or stage.get("reports") or {}
     canonical = package.get("json") if isinstance(package, dict) else None
-    if not isinstance(canonical, dict):
-        canonical = {}
+    identity = canonical.get("identity") if isinstance(canonical, dict) else None
+    if (not isinstance(identity, dict) or identity.get("run_id") != run.run_id
+            or identity.get("commit_sha") != run.commit or identity.get("repository") != run.repository):
+        return {"delivery_notice": "native_scope_unverified"}
     if not native_evidence_allows_issuance(source, canonical):
         if not _native_inputs(source["stage_results"], canonical, source["identity"]["commit_sha"]):
             return {"delivery_notice": "native_scope_unverified"}
         return {"delivery_notice": _native_gap(canonical, source["identity"])}
+    if not analyzers_allow_issuance(source, canonical, native_verified=True):
+        return {"delivery_notice": "analyzer_evidence_unverified"}
     return {}
 
 
@@ -88,7 +98,7 @@ class RequesterReports:
         self.delivery_ready = delivery_ready
         self._pinned_scope = pilot_scope or pinned_scope
 
-    def _authorized(self, run_id, session):
+    def authorized_run(self, run_id, session):
         if type(session) is not VerifiedSession:
             raise PermissionError()
         principal = Principal("https://github.com", str(session.actor_id))
@@ -103,7 +113,7 @@ class RequesterReports:
         return run
 
     def authorized_resume(self, request, run_id, session):
-        self._authorized(run_id, session)
+        self.authorized_run(run_id, session)
 
     def can_continue(self, run_id, *, current_session, expected=None):
         try:
@@ -113,7 +123,7 @@ class RequesterReports:
                 if current_session is None:
                     return False
                 session = current_session(run_id)
-                current = self._authorized(run_id, session)
+                current = self.authorized_run(run_id, session)
                 if current_session(run_id) != session:
                     return False
             else:
@@ -150,15 +160,17 @@ class RequesterReports:
             status = "blocked"
         locales = self.store.available_locales(run) if self.delivery_ready else []
         notice = {}
-        if status == "completed" and self.delivery_ready and not self.store.pilot and not locales:
+        if status == "completed" and self.delivery_ready and not self.store.pilot:
             notice = _native_delivery_notice(service, run, source)
+            if notice:
+                locales = []
         return JSONResponse({"run_id": run.run_id, "status": status,
                              "completed_stages": len(completed), "total_stages": len(COMPREHENSIVE_STAGES),
                              "available_locales": locales, **notice},
                             headers=_PRIVATE)
 
     def read(self, request, *, run_id, locale, action, session, current_session=None):
-        run = self._authorized(run_id, session)
+        run = self.authorized_run(run_id, session)
         if current_session is not None and current_session(run_id) != session:
             raise PermissionError()
         if action == "download":
@@ -166,6 +178,15 @@ class RequesterReports:
                 return _error(503, "requester_report_storage_unavailable")
             value = private_download(run.principal, Edition(run_id, locale),
                                      store=self.store.for_authorized_run(run))
+            if not self.store.pilot:
+                service = ordinary_routes._service(ordinary_routes._controller(request))
+                if _native_delivery_notice(service, run, {}):
+                    raise DownloadUnavailable()
+            # The PDF is only buffered. Withhold it if standing or the grant
+            # changed while loading bytes and rechecking the retained evidence.
+            if (self.authorized_run(run_id, session) != run
+                    or locale not in self.store.available_locales(run)):
+                raise DownloadUnavailable()
             response = Response(value.content, headers={**_PRIVATE, **value.headers})
         elif action == "progress":
             response = self._progress(request, run, current_session)
@@ -178,12 +199,15 @@ class RequesterReports:
             raise PermissionError()
         return response
 
-    def router(self, ordinary, *, browser_origin):
-        router = APIRouter(prefix="/requester/self-serve")
+    def router(self, ordinary, *, browser_origin, direct=None):
+        router = APIRouter(prefix="/requester/self-serve/direct-v1" if direct else "/requester/self-serve")
 
         async def handle(request, action, model):
             from .requester_handoff import FreshSignInRequired
 
+            if direct and (not backend_request(request, direct.backend)
+                           or request.headers.getlist("x-nico-requester-protocol") != [PROTOCOL]):
+                return _error(403, "invalid_transport")
             if request.headers.getlist("origin") != [browser_origin] or request.url.query:
                 return _error(403, "origin_not_allowed")
             sites = request.headers.getlist("sec-fetch-site")

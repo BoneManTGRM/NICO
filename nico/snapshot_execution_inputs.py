@@ -23,6 +23,28 @@ def matches_tree(record: dict, entry: dict) -> bool:
             and type(entry.get('size')) is int and record['bytes'] == entry['size'])
 
 
+def _manifest_digest(fields: dict) -> str:
+    return hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+
+
+def verified_inventory_paths(manifest, commit, tree):
+    """Return the retained inventory only when its source and contents are bound."""
+    if (not isinstance(manifest, dict) or manifest.get("schema") != "nico.snapshot-execution-inputs.v1"
+            or manifest.get("snapshot_identity_verified") is not True or manifest.get("inventory_complete") is not True
+            or not re.fullmatch(r"[0-9a-f]{40}", str(commit)) or manifest.get("snapshot_commit_sha") != commit
+            or not re.fullmatch(r"[0-9a-f]{40}", str(tree)) or manifest.get("snapshot_tree_sha") != tree):
+        return None
+    paths = manifest.get("inventory_paths")
+    if (not isinstance(paths, list) or not all(isinstance(path, str) and path for path in paths)
+            or paths != sorted(set(paths))):
+        return None
+    try:
+        digest = _manifest_digest({k: v for k, v in manifest.items() if k != "manifest_sha256"})
+    except (TypeError, ValueError):
+        return None
+    return paths if manifest.get("manifest_sha256") == digest else None
+
+
 def execution_input_manifest(profile: dict, snapshot: dict) -> dict:
     """Freeze acquired member identities without promoting missing raw bytes."""
     selected = sorted(set(profile.get('raw_input_selected_paths') or []) | set(profile.get('files') or {}))
@@ -48,6 +70,5 @@ def execution_input_manifest(profile: dict, snapshot: dict) -> dict:
                                              and set(selected) <= set(profile.get('tree_paths') or [])),
         'assessment_contract_selected': False,
         'scope': 'Acquisition identities for selected report inputs; no execution or whole-repository assessment claim.'}
-    result['manifest_sha256'] = hashlib.sha256(json.dumps(result, sort_keys=True,
-        separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+    result['manifest_sha256'] = _manifest_digest(result)
     return result

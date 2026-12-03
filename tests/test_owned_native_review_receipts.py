@@ -79,7 +79,8 @@ def test_each_failed_evidence_case_requires_its_own_zero_output_counts(control, 
                                      "skipped_fixture", "incomplete_step", "no_mismatch", "wrong_json_type", "leaked_grant", "missing_control",
                                      "different_tree", "wrong_attempt", "missing_locale", "missing_population", "stale_schema", "metadata_truncated",
                                      "missed_resume", "duplicate_assessment", "wrong_run_control", "lost_lease", "published_skipped",
-                                     "metadata_skipped", "metadata_missing", "metadata_duplicate", "metadata_pdf_changed", "metadata_literal", "metadata_attempt"])
+                                     "metadata_skipped", "metadata_missing", "metadata_duplicate", "metadata_pdf_changed", "metadata_literal", "metadata_attempt",
+                                     "branch_moved", "rerun", "duplicate_run"])
 def test_closed_protected_pr_evidence(mutation):
     runs, responses = runs_and_responses()
     j = responses["actions/runs/1/attempts/1/jobs?per_page=100"]["jobs"]
@@ -111,7 +112,18 @@ def test_closed_protected_pr_evidence(mutation):
     if mutation == "missing_population": runs.pop()
     if mutation == "stale_schema": responses[k] = responses[k].replace("proof.v4", "proof.v3")
 
+    if mutation == "rerun":
+        runs[0]["run_attempt"] = 2
+    if mutation == "duplicate_run":
+        runs[1]["id"] = runs[0]["id"]
+    ref_reads = 0
+
     def get(path):
+        nonlocal ref_reads
+        if path == f"git/ref/heads/{gate.BRANCH}":
+            ref_reads += 1
+            return {"ref": f"refs/heads/{gate.BRANCH}", "object": {
+                "type": "commit", "sha": "f"*40 if mutation == "branch_moved" and ref_reads == 2 else SHA}}
         if path.startswith("actions/workflows/"):
             return {"total_count": len(runs), "workflow_runs": copy.deepcopy(runs)}
         if "/jobs?" in path:

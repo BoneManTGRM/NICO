@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from nico.provider_live_clients import _snapshot_manifest_sha256
+from nico.provider_neutral_contract import ProviderKind as NeutralProviderKind
 from nico.hosted_provider_comprehensive_runtime_v1 import (
     _access_mode,
     _clone_spec,
@@ -33,6 +35,9 @@ class MemoryStore:
         self.data[(collection, item_id)] = value
         return value
 
+    def retain_evidence_once(self, item_id: str, value: dict):
+        return self.data.setdefault(("evidence_items", item_id), value)
+
     def audit(self, action: str, payload: dict, *, customer_id: str = "", project_id: str = "") -> None:
         self.audits.append((action, payload, customer_id, project_id))
 
@@ -49,17 +54,23 @@ class FakeCollection:
         self.rate_limit_state = {}
         self.collection_limitations = ()
         self.payload = {
+            "instance_url": "https://gitlab.com", "collected_at": self.collected_at,
+            "access_mode": self.access_mode, "credential_used": self.credential_used, "pagination_complete": True,
             "revision": revision,
-            "repository": {"id": self.repository_id, "name": "repo"},
+            "project": {"id": self.repository_id, "name": "repo", "path_with_namespace": "group/repo"},
             "source_tree": [{"path": "src/app.py", "id": "f" * 40, "type": "blob"}],
         }
+
+        self.payload["snapshot_manifest_sha256"] = _snapshot_manifest_sha256(
+            NeutralProviderKind.GITLAB, self.payload["project"]["id"], revision, self.payload["source_tree"],
+        )
 
     def adapt(self):
         envelope = SimpleNamespace(
             access=SimpleNamespace(read_only=True),
             snapshot=SimpleNamespace(
                 revision=self.revision,
-                source_fingerprint="sha256:" + "a" * 64,
+                source_fingerprint=self.payload["snapshot_manifest_sha256"],
             ),
             identity=SimpleNamespace(
                 repository_id=self.repository_id,

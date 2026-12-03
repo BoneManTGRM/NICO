@@ -11,6 +11,7 @@ import multiprocessing
 import os
 from pathlib import Path
 import re
+import secrets
 import tempfile
 import time
 
@@ -88,7 +89,7 @@ def _dispatch_token(repository, repository_id, mode, session, headers, signer):
             response.close()
 
 
-def _submit(job_id, repository, repository_id, *, session=None, signer=None, mode=None):
+def _submit(job_id, repository, repository_id, *, session=None, signer=None, mode=None, dispatch_correlation=None):
     """No retry here: submission may have succeeded before its response was lost."""
     if (not JOB_ID.fullmatch(job_id)
             or not re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+', repository)
@@ -105,18 +106,24 @@ def _submit(job_id, repository, repository_id, *, session=None, signer=None, mod
         token = _dispatch_token(repository, repository_id, mode, session, headers, signer)
         if not token:
             return {'state': 'rejected', 'run_id': None}
+        inputs = {"job_id": job_id}
+        if dispatch_correlation is not None:
+            if not re.fullmatch(r"[0-9a-f]{64}", dispatch_correlation):
+                return {"state": "rejected", "run_id": None}
+            inputs["dispatch_correlation"] = dispatch_correlation
         dispatched = True
         response = session.post('https://api.github.com/repos/' + repository + '/actions/workflows/assessment-worker.yml/dispatches',
             headers={**headers, 'Authorization': 'Bearer ' + token},
-            json={'ref': 'main', 'inputs': {'job_id': job_id}},
+            json={'ref': 'main', 'inputs': inputs},
             timeout=(2, 5), allow_redirects=False, stream=True)
-        if response.status_code == 204:  # Older supported GitHub response, no run identity claim.
-            return {'state': 'accepted', 'run_id': None}
         if response.status_code == 200:
             value = json.loads(read_response(response, limit=65536, deadline=time.monotonic() + 8),
                                object_pairs_hook=_unique_object)
             run_id = value.get('workflow_run_id')
-            if type(run_id) is int and 1 <= run_id < 10**20:
+            url_path = f'{repository}/actions/runs/{run_id}'.lower()
+            if (type(run_id) is int and 1 <= run_id < 10**20
+                    and str(value.get('run_url', '')).lower() == 'https://api.github.com/repos/' + url_path
+                    and str(value.get('html_url', '')).lower() == 'https://github.com/' + url_path):
                 return {'state': 'accepted', 'run_id': run_id}
             return {'state': 'unknown', 'run_id': None}
         # Server errors can happen after enqueue; only explicit client refusals
@@ -131,22 +138,22 @@ def _submit(job_id, repository, repository_id, *, session=None, signer=None, mod
             session.close()
 
 
-def _submission_child(destination, job_id, repository, repository_id, mode):
+def _submission_child(destination, job_id, repository, repository_id, mode, correlation):
     try:
-        result = _submit(job_id, repository, repository_id, mode=mode)
+        result = _submit(job_id, repository, repository_id, mode=mode, dispatch_correlation=correlation)
         Path(destination).write_text(json.dumps(result))
     except Exception:
         pass  # The parent records unknown; no exception or token is logged.
 
 
-def submit_once(job_id, repository, repository_id, *, deadline_epoch, mode):
+def submit_once(job_id, repository, repository_id, *, deadline_epoch, mode, dispatch_correlation=None):
     timeout = min(30, max(0, deadline_epoch - time.time()))
     if timeout <= 0:
         return {'state': 'rejected', 'run_id': None}
     with tempfile.TemporaryDirectory(prefix='nico-dispatch-') as temporary:
         destination = Path(temporary) / 'result.json'
         process = multiprocessing.get_context('spawn').Process(target=_submission_child,
-            args=(destination, job_id, repository, repository_id, mode))
+            args=(destination, job_id, repository, repository_id, mode, dispatch_correlation))
         try:
             process.start()
             process.join(timeout)
@@ -171,11 +178,27 @@ def submit_once(job_id, repository, repository_id, *, deadline_epoch, mode):
 def dispatch_existing_job(jobs, job, repository, repository_id, *, submit=submit_once):
     identity = JobIdentity(**job['identity'])
     mode = authentication_mode()
-    reservation = jobs.reserve_dispatch(identity, repository, authentication_mode=mode)
+    # Preserve a rejected submission receipt for a missing deployment ID.
+    bound_id = repository_id if re.fullmatch(r'[1-9][0-9]{0,19}', repository_id or '') else None
+    options = {}
+    submission = {}
+    from nico.assessment_cpp_production_selection import requester_native_context
+    if requester_native_context(job["identity"]):
+        if job.get("dispatch") is not None:
+            return jobs.get(identity)
+        from nico.assessment_worker_dispatch_recovery import observe_before_dispatch, verifier
+        # No provider submission has been made if these preparatory reads fail.
+        anchor = observe_before_dispatch(repository, bound_id, mode)
+        # Workflow inputs may be visible to repository members. This opaque
+        # value is usable only with independent, original-run and actor proof.
+        correlation = secrets.token_hex(32)
+        options["recovery"] = {**anchor, "verifier": verifier(correlation)}
+        submission["dispatch_correlation"] = correlation
+    reservation = jobs.reserve_dispatch(identity, repository, repository_id=bound_id, authentication_mode=mode, **options)
     if reservation is None:
         return jobs.get(identity)
     try:
-        result = submit(identity.job_id, repository, repository_id, deadline_epoch=job['deadline_epoch'], mode=mode)
+        result = submit(identity.job_id, repository, repository_id, deadline_epoch=job['deadline_epoch'], mode=mode, **submission)
     except Exception:
         result = {'state': 'unknown', 'run_id': None}
     return jobs.finish_dispatch(identity, reservation, result['state'], run_id=result['run_id'])

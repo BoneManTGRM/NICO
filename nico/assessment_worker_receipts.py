@@ -20,6 +20,7 @@ from pathlib import PurePosixPath
 import xml.etree.ElementTree as ET
 
 from nico.assessment_cpp_configure_first_contract import RUNTIME_SCHEMAS, maximum_wall_seconds
+from nico.assessment_cpp_production_selection import requester_native_context, requester_source_repository_id
 from nico.assessment_worker_jobs import JobConflict, JobIdentity, JobLimits, WorkerJobs, _digest
 from nico.cppcheck_native_output import NativeOutputRedactionRequired, parse_native
 from nico.scanner_raw_artifact_storage_v1 import ScannerArtifactStore
@@ -123,6 +124,13 @@ def _validate_provisioning(identity, contract, value, target_hashes=None):
         required={'schema','source_method','commit_sha','tree_sha','population_sha256','required_count',
             'materialized_count','source_bytes','freeze_point','excluded_count','excluded_sha256',
             'image_manifest','image_config_id'}
+        requester_id = requester_source_repository_id(asdict(identity))
+        if requester_id is not None:
+            required.update(("requester_repository_id", "requester_source_transport"))
+            if (not isinstance(value, dict) or type(value.get("requester_repository_id")) is not int
+                    or value["requester_repository_id"] != requester_id
+                    or value.get("requester_source_transport") not in ("repository_id_blobs", "verified_archive")):
+                raise ValueError("worker_requester_repository_mismatch")
         repository = os.getenv('NICO_ASSESSMENT_WORKER_REPOSITORY', 'BoneManTGRM/NICO')
         image_prefix = 'ghcr.io/' + repository.lower() + '/assessment-cppcheck@sha256:'
         if (not isinstance(value,dict) or set(value)!=required or value['schema']!='nico.worker-provisioning.v2'
@@ -169,8 +177,8 @@ def validate_receipt(identity: JobIdentity, contract: dict, lease: str, worker: 
                 "configuration_sha256", "target_hashes", "native", "native_sha256"}
     if not isinstance(receipt, dict) or set(receipt) not in (required, required | {'provisioning'}):
         raise ValueError("worker_receipt_schema_invalid")
-    if 'provisioning' in receipt:
-        _validate_provisioning(identity, contract, receipt['provisioning'], receipt.get('target_hashes'))
+    if 'provisioning' in receipt or requester_native_context(asdict(identity)):
+        _validate_provisioning(identity, contract, receipt.get('provisioning'), receipt.get('target_hashes'))
     if receipt["schema"] not in {"nico.worker-native-receipt.v1", "nico.worker-native-receipt.v2", "nico.worker-native-receipt.v3", "nico.worker-native-receipt.v4", "nico.worker-native-receipt.v5", "nico.worker-native-receipt.v6", "nico.worker-native-receipt.v7"}:
         raise ValueError("worker_receipt_schema_invalid")
     if (receipt['schema'].endswith('.v3')) != (contract['profile'] == 'cpp-configured-v1'):
@@ -365,7 +373,15 @@ def _configure_first_record(identity, contract, receipt, encoded):
     if native.get('complete_execution') is True:
         discovered=native['tests_discovered_count']
         passed=native['tests_passed_count']
-        if (discovered < 1 or native['tests_executed_count'] != discovered
+        contexts = native['configured_invocations']
+        if (contexts < 1 or native['project_compiler_complete'] is not True or native['project_static_complete'] is not True
+                or any(native[key] != contexts for key in (
+                    'project_compiler_required_count', 'project_compiler_checked_count',
+                    'project_static_required_count', 'project_static_analyzed_count'))
+                or native['project_compiler_required_sha256'] != native['project_compiler_checked_sha256']
+                or native['project_compiler_required_sha256'] != native['project_static_required_sha256']
+                or native['project_static_required_sha256'] != native['project_static_analyzed_sha256']
+                or discovered < 1 or native['tests_executed_count'] != discovered
                 or native['tests_executed_sha256'] != native['tests_discovered_sha256']
                 or native['tests_skipped_count'] != 0 or passed > discovered
                 or native['tests_passed'] is not (passed == discovered)
