@@ -128,8 +128,15 @@ def materialize(stage, node, npm, cache, approved_npm, approved_npm_tree):
         need(not target.exists() and not target.is_symlink())
     home = stage / "npm-home"
     home.mkdir(mode=0o700)
+    # npm tracks loaded config sources by filename and rejects duplicates.
+    # Keep both layers empty without pointing them at the same /dev/null.
+    user_config = home / "user.npmrc"
+    global_config = home / "global.npmrc"
+    for config in (user_config, global_config):
+        fd = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
     env = {"LANG": "C.UTF-8", "CI": "true", "HOME": str(home), "PATH": os.defpath,
-           "NPM_CONFIG_USERCONFIG": os.devnull, "NPM_CONFIG_GLOBALCONFIG": os.devnull}
+           "NPM_CONFIG_USERCONFIG": str(user_config), "NPM_CONFIG_GLOBALCONFIG": str(global_config)}
     eligible, excluded = compatible_packages(packages)
     need(cache.is_absolute() and cache.resolve(strict=True) == cache
          and (cache / "_cacache" / "content-v2" / "sha512").is_dir())

@@ -37,7 +37,7 @@ commands="$temp/_runner_file_commands"
 [[ "$stage" != "$runtime" && "$stage" != "$cache" && "$cache" != "$runtime" ]]
 [[ "${GITHUB_SHA:-}" =~ ^[a-f0-9]{40}$ && "${GITHUB_WORKFLOW_SHA:-}" =~ ^[a-f0-9]{40}$ ]]
 [[ "$(git --no-replace-objects -C "$gitroot" rev-parse HEAD)" == "$GITHUB_SHA" ]]
-[[ "$(sha256sum "$reviewed/materialize_deps.py" | cut -d' ' -f1)" == 2459b87217034764793067df65875076da24444df00468e5d77ce50df34b8e03 ]]
+[[ "$(sha256sum "$reviewed/materialize_deps.py" | cut -d' ' -f1)" == 4ea0052ce72ce1aa151ea38cb229b9a91835e26bec903ef75a3e0f3899ec114d ]]
 [[ "$(sha256sum "$reviewed/generate_types.py" | cut -d' ' -f1)" == 50ce8c750406dd0c33a7b6e6c7292dde114366a88a288800cf2f69e5194795d2 ]]
 [[ "$5" == 95d70649d89920d2076cc59d027ebe602d8b68b8e781915015a120350c85389f ]]
 [[ "$(sha256sum "$stage/source-inventory.json" | cut -d' ' -f1)" == "$5" ]]
