@@ -211,7 +211,7 @@ def verified_execution_limit(scan: dict[str, Any], commit_sha: str) -> bool:
     )
 
 
-def scanner_suite_provider(context: dict[str, Any]) -> dict[str, Any]:
+def scanner_suite_provider(context: dict[str, Any], *, owned_proof_compiler=None) -> dict[str, Any]:
     snapshot = _snapshot(context)
     if snapshot.get("status") != "attached":
         return _result(context, "blocked", reason="attached_snapshot_required")
@@ -249,6 +249,10 @@ def scanner_suite_provider(context: dict[str, Any]) -> dict[str, Any]:
         launch_options["cpp_contract"] = cpp_contract
     elif reservation:
         launch_options["requester_reservation"] = reservation
+        if owned_proof_compiler is not None:
+            launch_options["owned_proof_compiler"] = owned_proof_compiler
+    if owned_proof_compiler is not None and not reservation:
+        return _result(context, "blocked", reason="owned_proof_reservation_required")
     scan = get_scan(scan_id) if scan_id and not pending_requester else start_snapshot_scan(
         {
             "repository": context["repository"],

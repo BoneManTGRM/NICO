@@ -369,13 +369,12 @@ def test_provider_changes_trigger_three_public_proofs_and_azure_access_boundary(
         ("github", "success"), ("gitlab", "success"), ("bitbucket_cloud", "success"),
         ("azure_devops", "authentication_required"),
     ]
-    assert cells[0]["repository"] == provider_live_acceptance.RELEASE_REPOSITORY
-    assert cells[0]["revision"] == provider_live_acceptance.RELEASE_REVISION
-    assert all("repository" not in cell for cell in cells[1:])
+    assert all("repository" not in cell and "revision" not in cell for cell in cells)
+    assert "tgrm-sim-demo" not in str(release)
     first = release["steps"][0]
-    assert first["if"] == "matrix.provider != 'github'" and "exit 1" in first["run"]
+    assert "if" not in first and "exit 1" in first["run"]
     setting = first["env"]["NICO_PROVIDER_RELEASE_COMMISSION"]
-    assert all(key in setting for key in ("secrets.NICO_CI_GITLAB_FIXTURE", "secrets.NICO_CI_BITBUCKET_FIXTURE",
+    assert all(key in setting for key in ("secrets.NICO_CI_GITHUB_FIXTURE", "secrets.NICO_CI_GITLAB_FIXTURE", "secrets.NICO_CI_BITBUCKET_FIXTURE",
                                           "secrets.NICO_CI_AZURE_DENIAL_FIXTURE"))
     assert "inputs." not in setting
     for step in release["steps"]:

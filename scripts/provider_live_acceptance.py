@@ -262,9 +262,13 @@ class ProviderReleaseFixture:
     release_tree: str
     repository: str
     revision: str
+    source_tree: str = ""
+    inventory_fingerprint: str = ""
 
     @property
     def repository_id(self) -> str:
+        if self.provider == "github":
+            return "1282576027"
         return self.repository.rsplit("/", 1)[-1]
 
     @property
@@ -274,12 +278,39 @@ class ProviderReleaseFixture:
     @classmethod
     def commissioned(cls, provider: str, workflow_tree: str) -> ProviderReleaseFixture:
         raw = os.environ.get("NICO_PROVIDER_RELEASE_COMMISSION", "")
-        if not raw or len(raw) > 1024 or provider not in _RELEASE_REPOSITORY_FORMAT:
+        if not raw or len(raw) > 2048 or (provider != "github" and provider not in _RELEASE_REPOSITORY_FORMAT):
             raise LiveAcceptanceError("provider_release_fixture_not_commissioned")
         try:
             fields = json.loads(raw)
         except ValueError:
             raise LiveAcceptanceError("provider_release_fixture_not_commissioned") from None
+        if provider == "github":
+            expected_fields = {"provider", "release_tree", "repository", "revision", "source_tree",
+                               "inventory_fingerprint", "workflow_ref", "workflow_sha",
+                               "workflow_definition_sha", "event",
+                               "run_id", "run_attempt"}
+            event = os.environ.get("GITHUB_EVENT_NAME")
+            if (type(fields) is not dict or set(fields) != expected_fields
+                    or any(type(v) is not str for v in fields.values())
+                    or fields["provider"] != "github" or fields["repository"] != "BoneManTGRM/NICO"
+                    or os.environ.get("GITHUB_REPOSITORY") != "BoneManTGRM/NICO"
+                    or event not in {"push", "pull_request"} or fields["event"] != event
+                    or not fields["workflow_ref"].startswith(
+                        "BoneManTGRM/NICO/.github/workflows/provider-live-acceptance.yml@")
+                    or fields["workflow_ref"] != os.environ.get("GITHUB_WORKFLOW_REF")
+                    or fields["workflow_sha"] != os.environ.get("ACCEPTANCE_SHA")
+                    or fields["workflow_definition_sha"] != os.environ.get("GITHUB_WORKFLOW_SHA")
+                    or fields["release_tree"] != workflow_tree
+                    or any(not re.fullmatch(r"[a-f0-9]{40}", fields[k])
+                           for k in ("workflow_sha", "workflow_definition_sha", "release_tree",
+                                     "revision", "source_tree"))
+                    or any(not re.fullmatch(r"[1-9][0-9]{0,19}", fields[k])
+                           or fields[k] != os.environ.get("GITHUB_" + k.upper())
+                           for k in ("run_id", "run_attempt"))
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", fields["inventory_fingerprint"])):
+                raise LiveAcceptanceError("provider_release_fixture_not_commissioned")
+            return cls(**{k: fields[k] for k in (
+                "provider", "release_tree", "repository", "revision", "source_tree", "inventory_fingerprint")})
         if (type(fields) is not dict or set(fields) != {"provider", "release_tree", "repository", "revision"}
                 or any(type(v) is not str for v in fields.values())
                 or fields["provider"] != provider or not re.fullmatch(r"[a-f0-9]{40}", workflow_tree)
@@ -288,6 +319,12 @@ class ProviderReleaseFixture:
                 or not re.fullmatch("" if provider == "azure_devops" else r"[a-f0-9]{40}", fields["revision"])):
             raise LiveAcceptanceError("provider_release_fixture_not_commissioned")
         return cls(**fields)
+
+    def commitment(self) -> str:
+        fields = asdict(self)
+        if self.provider != "github":
+            del fields["source_tree"], fields["inventory_fingerprint"]
+        return _fingerprint(fields)[7:]
 
     def verify_row(self, row: Mapping[str, Any]) -> None:
         audit = row.get("request_contract", {})
@@ -303,6 +340,11 @@ class ProviderReleaseFixture:
                     or row.get("error_code") != "provider_read_only_authentication_required"
                     or row.get("http_status") not in (401, 403)):
                 raise LiveAcceptanceError("provider_receipt_azure_denial_unverified")
+        elif (self.provider == "github" and (
+            row.get("source_tree") != self.source_tree
+            or row.get("exact_source_inventory_fingerprint") != self.inventory_fingerprint
+        )):
+            raise LiveAcceptanceError("provider_release_github_source_mismatch")
         elif (row.get("provider") != ("bitbucket" if self.provider == "bitbucket_cloud" else self.provider)
                 or row.get("outcome") != EXPECTED_SUCCESS or row.get("repository_id") != self.repository_id
                 or row.get("revision") != self.revision or row.get("access_mode") != ANONYMOUS_PUBLIC
@@ -565,7 +607,13 @@ class GitHubAcceptanceClient:
         raise ProviderClientError("provider_pagination_limit_exceeded")
 
     def collect(self, repository_id: str, *, revision: str = "",
-                release_fixture: bool = False, commissioned_id: str = "") -> AcceptanceCollection:
+                release_fixture: bool = False, commissioned_id: str = "",
+                commissioned_tree: str = "") -> AcceptanceCollection:
+        if commissioned_tree and (
+            not commissioned_id or not re.fullmatch(r"[0-9a-f]{40}", revision)
+            or not re.fullmatch(r"[0-9a-f]{40}", commissioned_tree)
+        ):
+            raise LiveAcceptanceError("provider_release_fixture_not_commissioned")
         if release_fixture and (repository_id != RELEASE_REPOSITORY or revision != RELEASE_REVISION):
             raise LiveAcceptanceError("provider_release_fixture_not_commissioned")
         parts = [part for part in _text(repository_id).split("/") if part]
@@ -585,12 +633,30 @@ class GitHubAcceptanceClient:
             str(repo_payload.get("id")) != commissioned_id or repo_payload.get("full_name") != repository_id
         ):
             raise LiveAcceptanceError("provider_release_repository_mismatch")
-        default_branch = _text(repo_payload.get("default_branch")) or "main"
-        commits = self._pages(
-            f"{root}/commits",
-            {"sha": revision or default_branch, "per_page": 1},
-            required=True,
-        )
+        if commissioned_tree:
+            if repo_payload.get("private") is not False:
+                raise LiveAcceptanceError("provider_release_repository_mismatch")
+            # Read one immutable commit. The history-list endpoint would walk
+            # parents even for a pinned SHA and can hit its page limit.
+            commit_payload, _ = self._get(f"{root}/commits/{revision}", required=True)
+            if not isinstance(commit_payload, Mapping):
+                raise LiveAcceptanceError("provider_release_commit_mismatch")
+            commit_meta = commit_payload.get("commit")
+            tree_meta = commit_meta.get("tree") if isinstance(commit_meta, Mapping) else None
+            if (
+                commit_payload.get("sha") != revision or not isinstance(tree_meta, Mapping)
+                or tree_meta.get("sha") != commissioned_tree
+            ):
+                raise LiveAcceptanceError("provider_release_commit_mismatch")
+            commits = [commit_payload]
+            self.pages_fetched += 1
+        else:
+            default_branch = _text(repo_payload.get("default_branch")) or "main"
+            commits = self._pages(
+                f"{root}/commits",
+                {"sha": revision or default_branch, "per_page": 1},
+                required=True,
+            )
         exact_revision = _text(revision or (commits[0].get("sha") if commits else ""))
         if release_fixture and (
             not commits or commits[0].get("sha") != RELEASE_REVISION
@@ -908,16 +974,12 @@ def run_acceptance(*, provider: str, repository: str, revision: str, access_mode
                 or passes != 2 or (expected_outcome != EXPECTED_SUCCESS and not denial_only)
                 or not re.fullmatch("" if denial_only else r"[0-9a-f]{40}", revision)):
             raise LiveAcceptanceError("provider_dispatch_target_mismatch")
-    if release_fixture and provider != "github":
+    if release_fixture:
         native_fixture = ProviderReleaseFixture.commissioned(provider, workflow_tree)
         if (repository or revision or access_mode != ANONYMOUS_PUBLIC or passes != 2
                 or expected_outcome != native_fixture.expected_outcome):
             raise LiveAcceptanceError("provider_release_fixture_not_commissioned")
         repository, revision = native_fixture.repository, native_fixture.revision
-    elif release_fixture and (repository, revision, access_mode, expected_outcome, passes) != (
-        RELEASE_REPOSITORY, RELEASE_REVISION, ANONYMOUS_PUBLIC, EXPECTED_SUCCESS, 2
-    ):
-        raise LiveAcceptanceError("provider_release_fixture_not_commissioned")
     if passes < 2:
         raise LiveAcceptanceError("provider_acceptance_requires_two_passes")
     if access_mode == ANONYMOUS_PUBLIC:
@@ -950,8 +1012,10 @@ def run_acceptance(*, provider: str, repository: str, revision: str, access_mode
             if denial_only or (native_fixture and provider == "azure_devops"):
                 handle.collector.repository_metadata(native_repository)
                 raise LiveAcceptanceError("provider_acceptance_expected_authentication_required_but_succeeded")
-            if release_fixture and provider == "github":
-                collection = handle.collector.collect(native_repository, revision=pinned_revision, release_fixture=True)
+            if native_fixture and provider == "github":
+                collection = handle.collector.collect(
+                    native_repository, revision=pinned_revision, commissioned_id=expected_id,
+                    commissioned_tree=native_fixture.source_tree)
             elif expected_id:
                 collection = handle.collector.collect(native_repository, revision=pinned_revision, commissioned_id=expected_id)
             else:
@@ -1033,6 +1097,8 @@ def run_acceptance(*, provider: str, repository: str, revision: str, access_mode
         })
 
         if native_fixture:
+            if provider == "github":
+                runs[-1]["source_tree"] = native_fixture.source_tree
             native_fixture.verify_row(runs[-1])
 
     if credential_metadata is None:
@@ -1122,9 +1188,7 @@ def run_acceptance(*, provider: str, repository: str, revision: str, access_mode
         "client_delivery_allowed": False, "assessment_snapshot_approved": False,
     }
     if native_fixture:
-        result["release_commission_sha256"] = _fingerprint(asdict(native_fixture))[7:]
-    elif release_fixture:
-        result["verified_release_tree"] = RELEASE_TREE
+        result["release_commission_sha256"] = native_fixture.commitment()
     _assert_raw_secrets_absent(result, raw_secrets)
     return result
 
@@ -1239,9 +1303,9 @@ def write_receipt(payload: Mapping[str, Any], path: Path, *, provider: str,
         "observed_outcome": payload["observed_outcome"], "access_mode": payload["access_mode"],
         "verified_passes": 2, "evidence_sha256": sha256(evidence.read_bytes()).hexdigest(),
     }
-    if release_fixture and provider != "github":
+    if release_fixture:
         fixture = ProviderReleaseFixture.commissioned(provider, workflow_tree)
-        commitment = _fingerprint(asdict(fixture))[7:]
+        commitment = fixture.commitment()
         if (payload.get("repository") != fixture.repository or payload.get("expected_revision") != fixture.revision
                 or payload.get("release_commission_sha256") != commitment
                 or payload.get("access_mode") != ANONYMOUS_PUBLIC
@@ -1249,20 +1313,12 @@ def write_receipt(payload: Mapping[str, Any], path: Path, *, provider: str,
             raise LiveAcceptanceError("provider_receipt_fixture_mismatch")
         verify_dispatch_target(payload, provider, fixture.repository, fixture.repository_id,
                                fixture.revision, ANONYMOUS_PUBLIC, fixture.expected_outcome)
+        if provider == "github":
+            for row in runs:
+                fixture.verify_row(row)
+            receipt.update(repository_id=fixture.repository_id, source_commit=fixture.revision,
+                           source_tree=fixture.source_tree)
         receipt.update(release_commission_sha256=commitment)
-    elif release_fixture:
-        if (
-            payload.get("repository") != RELEASE_REPOSITORY
-            or payload.get("expected_revision") != RELEASE_REVISION
-            or payload.get("verified_release_tree") != RELEASE_TREE
-            or payload.get("access_mode") != ANONYMOUS_PUBLIC or payload.get("observed_outcome") != EXPECTED_SUCCESS
-            or any(item.get("repository_id") != RELEASE_REPOSITORY_ID
-                   or item.get("revision") != RELEASE_REVISION for item in runs)
-        ):
-            raise LiveAcceptanceError("provider_receipt_fixture_mismatch")
-        verify_dispatch_target(payload, provider, RELEASE_REPOSITORY, RELEASE_REPOSITORY_ID,
-                               RELEASE_REVISION, ANONYMOUS_PUBLIC, EXPECTED_SUCCESS)
-        receipt.update(repository_id=RELEASE_REPOSITORY_ID, source_commit=RELEASE_REVISION, source_tree=RELEASE_TREE)
     path.write_text(json.dumps(receipt, sort_keys=True) + "\n", encoding="utf-8")
 
 
@@ -1331,7 +1387,7 @@ def main() -> int:
             write_receipt(payload, args.receipt, provider=args.provider, workflow_tree=args.workflow_tree or "",
                           evidence=args.verify_artifact, release_fixture=args.release_fixture)
         return 0
-    if args.output is None or (not args.repository and not (args.release_fixture and args.provider != "github")):
+    if args.output is None or (not args.repository and not args.release_fixture):
         parser.error("--repository and --output are required for live proof")
     try:
         result = run_acceptance(

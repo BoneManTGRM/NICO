@@ -99,8 +99,6 @@ jobs:
       matrix:
         include:
           - provider: github
-            repository: BoneManTGRM/tgrm-sim-demo
-            revision: 45844ea26825512419e3133745bb7011ec44352c
             expected_outcome: success
           - provider: gitlab
             expected_outcome: success
@@ -110,9 +108,8 @@ jobs:
             expected_outcome: authentication_required
     steps:
       - name: Require commissioned provider target before acquisition
-        if: matrix.provider != 'github'
         env:
-          NICO_PROVIDER_RELEASE_COMMISSION: &provider_commission ${{ (matrix.provider == 'gitlab' && secrets.NICO_CI_GITLAB_FIXTURE) || (matrix.provider == 'bitbucket_cloud' && secrets.NICO_CI_BITBUCKET_FIXTURE) || (matrix.provider == 'azure_devops' && secrets.NICO_CI_AZURE_DENIAL_FIXTURE) || '' }}
+          NICO_PROVIDER_RELEASE_COMMISSION: &provider_commission ${{ (matrix.provider == 'github' && secrets.NICO_CI_GITHUB_FIXTURE) || (matrix.provider == 'gitlab' && secrets.NICO_CI_GITLAB_FIXTURE) || (matrix.provider == 'bitbucket_cloud' && secrets.NICO_CI_BITBUCKET_FIXTURE) || (matrix.provider == 'azure_devops' && secrets.NICO_CI_AZURE_DENIAL_FIXTURE) || '' }}
         run: |
           if [ -z "$NICO_PROVIDER_RELEASE_COMMISSION" ]; then
             echo "::error::This provider needs a commissioned NICO-owned fixture for its specified two-pass outcome."
@@ -140,8 +137,6 @@ jobs:
         env:
           NICO_PROVIDER_RELEASE_COMMISSION: *provider_commission
           ACCEPTANCE_PROVIDER: ${{ matrix.provider }}
-          ACCEPTANCE_REPOSITORY: ${{ matrix.repository }}
-          ACCEPTANCE_REVISION: ${{ matrix.revision }}
           ACCEPTANCE_OUTCOME: ${{ matrix.expected_outcome }}
           ACCEPTANCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
@@ -153,9 +148,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$ACCEPTANCE_SHA"
           python scripts/provider_live_acceptance.py \
             --provider "${ACCEPTANCE_PROVIDER}" \
-            --repository "${ACCEPTANCE_REPOSITORY}" \
-            --workflow-tree "$(git rev-parse HEAD^{tree})" \
-            --revision "${ACCEPTANCE_REVISION}" --release-fixture \
+            --workflow-tree "$(git rev-parse HEAD^{tree})" --release-fixture \
             --access-mode anonymous_public \
             --expected-outcome "${ACCEPTANCE_OUTCOME}" \
             --passes 2 \

@@ -47,7 +47,9 @@ def complete_assessment_tools(requested: Any) -> list[str]:
 
 
 def start_snapshot_scan_with_required_tools(payload: dict[str, Any], *, worker_contract: dict | None = None,
-                                            cpp_contract: dict | None = None, requester_reservation: str | None = None) -> dict[str, Any]:
+                                            cpp_contract: dict | None = None, requester_reservation: str | None = None, owned_proof_compiler=None) -> dict[str, Any]:
+    if owned_proof_compiler is not None and requester_reservation is None:
+        raise ValueError("owned_proof_reservation_required")
     if requester_reservation is not None and (worker_contract is not None or cpp_contract is not None):
         raise ValueError("requester_ordinary_scan_profile_mismatch")
     if worker_contract is not None and cpp_contract is not None:
@@ -69,7 +71,8 @@ def start_snapshot_scan_with_required_tools(payload: dict[str, Any], *, worker_c
     elif cpp_contract is not None:
         result = _ORIGINAL_START_SNAPSHOT_SCAN(request, cpp_contract=cpp_contract)
     elif requester_reservation is not None:
-        result = _ORIGINAL_START_SNAPSHOT_SCAN(request, requester_reservation=requester_reservation)
+        options = {} if owned_proof_compiler is None else {"owned_proof_compiler": owned_proof_compiler}
+        result = _ORIGINAL_START_SNAPSHOT_SCAN(request, requester_reservation=requester_reservation, **options)
     else:
         result = _ORIGINAL_START_SNAPSHOT_SCAN(request)
     if isinstance(result, dict):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from dataclasses import dataclass
 import os
 import re
@@ -74,6 +75,79 @@ def verify(worktree: Path, expected_checkout: str, expected_tree: str) -> None:
             or not SHA.fullmatch(source.commit) or not SHA.fullmatch(source.tree)
             or (source.commit, source.tree) == (expected_checkout, expected_tree)):
         raise ValueError("unverified_nico_only_ordinary_source")
+    verified_source = subprocess.check_output(
+        ["git", "-C", str(checkout), "rev-parse", "--verify", f"{source.commit}^{{commit}}"],
+        text=True, stderr=subprocess.DEVNULL,
+    ).strip()
+    verified_tree = subprocess.check_output(
+        ["git", "-C", str(checkout), "rev-parse", "--verify", f"{source.commit}^{{tree}}"],
+        text=True, stderr=subprocess.DEVNULL,
+    ).strip()
+    if (verified_source, verified_tree) != (source.commit, source.tree):
+        raise ValueError("commissioned_typescript_source_mismatch")
+    if (source.commit, source.tree) != (
+        "faaa10b037eb58e4175561b96dadf0d929764df4",
+        "2b34a0dcd034e872c21142b4c742b63e80c08714",
+    ):
+        raise ValueError("commissioned_typescript_source_not_approved")
+    inputs = {
+        "apps/web/next.config.js": "41f4e09e497457f5beb821c5600928da76c14d12",
+        "apps/web/package.json": "8768a9cbd64b2a1c854413f4dc2376020958a2cd",
+        "apps/web/package-lock.json": "7a4616bbd023f531925ec77f63614c80dc7e94c3",
+        "apps/web/tsconfig.json": "933f02a9990bc4710b86507da9eb3bf8b283ff22",
+        "apps/web/next-env.d.ts": "ce4e94a6b10f160ee021fe18939af160d2927dcf",
+    }
+    rows = subprocess.check_output(
+        ["git", "-C", str(checkout), "ls-tree", "--full-tree", "-z", source.tree, "--", *inputs],
+        stderr=subprocess.DEVNULL,
+    )
+    expected = {path.encode("ascii"): b"100644 blob " + oid.encode("ascii") for path, oid in inputs.items()}
+    observed = {}
+    for row in rows.split(b"\0"):
+        if not row:
+            continue
+        metadata, separator, path = row.partition(b"\t")
+        if not separator or path in observed or expected.get(path) != metadata:
+            raise ValueError("commissioned_typescript_input_mismatch")
+        observed[path] = metadata
+    if observed != expected:
+        raise ValueError("commissioned_typescript_input_missing")
+
+    # The protected producer must use only the exact NICO lock and the reviewed
+    # Next config. This preflight never installs, generates or executes inputs.
+    def read_manifest(path):
+        raw = subprocess.check_output(
+            ["git", "-C", str(checkout), "cat-file", "blob", inputs[path]],
+            stderr=subprocess.DEVNULL,
+        )
+        if not raw or len(raw) > 64 * 1024:
+            raise ValueError("commissioned_typescript_manifest_size")
+        return json.loads(raw)
+
+    package = read_manifest("apps/web/package.json")
+    lock = read_manifest("apps/web/package-lock.json")
+    if (package.get("packageManager") != "npm@10.8.2"
+            or package.get("engines", {}).get("node") != "24.x"
+            or lock.get("lockfileVersion") != 3):
+        raise ValueError("commissioned_typescript_toolchain_mismatch")
+    packages = lock.get("packages")
+    if (not isinstance(packages, dict) or len(packages) != 64
+            or packages.get("", {}).get("dependencies") != package.get("dependencies")
+            or packages.get("node_modules/next", {}).get("version") != "16.3.5"
+            or packages.get("node_modules/typescript", {}).get("version") != "6.0.3"):
+        raise ValueError("commissioned_typescript_dependency_inventory")
+    for path, entry in packages.items():
+        if not path:
+            continue
+        if (not path.startswith("node_modules/") or not isinstance(entry, dict)
+                or entry.get("link") or not isinstance(entry.get("resolved"), str)
+                or not re.fullmatch(
+                    r"https://registry\.npmjs\.org/[A-Za-z0-9@._+%/-]+\.tgz",
+                    entry["resolved"],
+                )
+                or not isinstance(entry.get("integrity"), str)
+                or not re.fullmatch(r"sha512-[A-Za-z0-9+/]{86}==", entry["integrity"])):
+            raise ValueError("commissioned_typescript_dependency_unpinned")
 
 
 def main() -> None:

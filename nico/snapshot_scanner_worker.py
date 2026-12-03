@@ -327,7 +327,7 @@ def _cleanup_control(payload: dict[str, Any]) -> dict[str, Any] | None:
     return record
 
 
-def _run_snapshot_scan(scan_id: str, payload: dict[str, Any], *, execution_record=None) -> None:
+def _run_snapshot_scan(scan_id: str, payload: dict[str, Any], *, execution_record=None, owned_proof_compiler=None) -> None:
     job = deepcopy(execution_record if execution_record is not None else base.SCAN_JOBS[scan_id])
     job.setdefault('scan_id', scan_id)
     durable = STORE.get('scanner_runs', scan_id)
@@ -416,7 +416,13 @@ def _run_snapshot_scan(scan_id: str, payload: dict[str, Any], *, execution_recor
                             }
                         else:
                             with scanner_suite_deadline(suite_deadline):
-                                result = tool_runners.run_scanner_tool(spec, workspace)
+                                if owned_proof_compiler is not None and spec.name == "typescript":
+                                    result = owned_proof_compiler.capture(
+                                        spec, workspace, job=job, scan_id=scan_id,
+                                        actual_commit_sha=actual_commit_sha,
+                                    )
+                                else:
+                                    result = tool_runners.run_scanner_tool(spec, workspace)
                             if time.monotonic() >= suite_deadline:
                                 result.update(status='timeout', execution_state='timeout', timed_out=True, completed=False,
                                               verified=False, verified_complete=False,
@@ -604,7 +610,15 @@ def _run_snapshot_scan(scan_id: str, payload: dict[str, Any], *, execution_recor
 
 
 def start_snapshot_scan(payload: dict[str, Any], *, worker_contract: dict | None = None,
-                        cpp_contract: dict | None = None, requester_reservation: str | None = None) -> dict[str, Any]:
+                        cpp_contract: dict | None = None, requester_reservation: str | None = None, owned_proof_compiler=None) -> dict[str, Any]:
+    if owned_proof_compiler is not None:
+        from nico.nico_owned_proof_compiler_v1 import OwnedProofCompiler
+        from nico.self_serve_candidate.scanner_dispatch import scan_id as reserved_scan_id
+
+        if (type(owned_proof_compiler) is not OwnedProofCompiler or requester_reservation is None
+                or owned_proof_compiler.commission.assessment_id != payload.get("run_id")
+                or owned_proof_compiler.commission.scan_id != reserved_scan_id(requester_reservation)):
+            raise ValueError("owned_proof_commission_binding_invalid")
     if worker_contract is not None and cpp_contract is not None:
         raise ValueError('mutually_exclusive_worker_profiles')
     if not payload.get("authorized"):
@@ -717,8 +731,13 @@ def start_snapshot_scan(payload: dict[str, Any], *, worker_contract: dict | None
         if job["status"] == "queued" and job["requester_execution"] == "pending":
             # Multiple wakes may race. Only the thread that claims the row
             # executes; a lost wake can be retried for this same scan.
+            execute = _run_snapshot_scan
+            if owned_proof_compiler is not None:
+                from functools import partial
+
+                execute = partial(execute, owned_proof_compiler=owned_proof_compiler)
             threading.Thread(
-                target=start_pending, args=(STORE.adapter, job, dict(payload), _run_snapshot_scan), daemon=True,
+                target=start_pending, args=(STORE.adapter, job, dict(payload), execute), daemon=True,
             ).start()
         return job
     if worker_contract is not None:

@@ -212,36 +212,111 @@ def test_release_acquisition_rejects_changed_provider_identity(stage):
     assert len(requests) == {"repository": 1, "revision": 2, "tree": 3, "truncated": 3}[stage]
 
 
+_NICO_REPOSITORY = "BoneManTGRM/NICO"
+_NICO_ID = "1282576027"
+_PIN = "d" * 40
+_ROOT_TREE = "e" * 40
+_WORKFLOW_TREE = "b" * 40
+_WORKFLOW_IDENTITY = dict(workflow_sha="a" * 40, workflow_run_id="12", workflow_run_attempt="3")
+
+
+def _commission_github(monkeypatch):
+    workflow_ref = _NICO_REPOSITORY + "/.github/workflows/provider-live-acceptance.yml@refs/pull/1/merge"
+    context = {
+        "GITHUB_REPOSITORY": _NICO_REPOSITORY, "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_WORKFLOW_REF": workflow_ref, "GITHUB_WORKFLOW_SHA": "f" * 40,
+        "ACCEPTANCE_SHA": _WORKFLOW_IDENTITY["workflow_sha"], "GITHUB_RUN_ID": "12", "GITHUB_RUN_ATTEMPT": "3",
+    }
+    for key, value in context.items():
+        monkeypatch.setenv(key, value)
+    fingerprint = acceptance._fingerprint([{
+        "repository_id": _NICO_ID, "revision": _PIN, "path": "demo.py",
+        "object_id": "c" * 40, "exact_url": f"https://github.com/{_NICO_REPOSITORY}/blob/{_PIN}/demo.py",
+    }])
+    commission = dict(provider="github", repository=_NICO_REPOSITORY, release_tree=_WORKFLOW_TREE,
+                      revision=_PIN, source_tree=_ROOT_TREE, inventory_fingerprint=fingerprint,
+                      workflow_ref=workflow_ref, workflow_sha=context["ACCEPTANCE_SHA"],
+                      workflow_definition_sha=context["GITHUB_WORKFLOW_SHA"],
+                      event="pull_request", run_id="12", run_attempt="3")
+    monkeypatch.setenv("NICO_PROVIDER_RELEASE_COMMISSION", json.dumps(commission))
+    return commission
+
+
+@pytest.mark.parametrize("field, wrong", [
+    ("workflow_ref", "wrong"), ("workflow_sha", "0" * 40), ("workflow_definition_sha", "0" * 40),
+    ("release_tree", "0" * 40), ("event", "push"), ("run_id", "13"), ("run_attempt", "4"),
+    ("repository", "another/repository"),
+])
+def test_commissioned_github_rejects_mismatched_context_before_client(monkeypatch, field, wrong):
+    commission = _commission_github(monkeypatch)
+    commission[field] = wrong
+    monkeypatch.setenv("NICO_PROVIDER_RELEASE_COMMISSION", json.dumps(commission))
+    monkeypatch.setattr(acceptance, "build_collector", lambda *_: pytest.fail("client constructed"))
+    with pytest.raises(acceptance.LiveAcceptanceError, match="not_commissioned"):
+        acceptance.run_acceptance(provider="github", repository="", revision="",
+                                  access_mode="anonymous_public", workflow_tree=_WORKFLOW_TREE,
+                                  release_fixture=True, **_WORKFLOW_IDENTITY)
+
+
+@pytest.mark.parametrize("stage,requests_expected", [("private", 1), ("revision", 2), ("root_tree", 2)])
+def test_commissioned_github_stops_before_tree_acquisition(stage, requests_expected):
+    repo = {"id": int(_NICO_ID), "full_name": _NICO_REPOSITORY, "private": stage == "private"}
+    commit = {"sha": "0" * 40 if stage == "revision" else _PIN,
+              "commit": {"tree": {"sha": "0" * 40 if stage == "root_tree" else _ROOT_TREE}}}
+    client, http, requests, _ = github_client([httpx.Response(200, json=repo), httpx.Response(200, json=commit)])
+    with http, pytest.raises(acceptance.LiveAcceptanceError, match="mismatch"):
+        client.collect(_NICO_REPOSITORY, revision=_PIN, commissioned_id=_NICO_ID, commissioned_tree=_ROOT_TREE)
+    assert len(requests) == requests_expected
+    assert not any("/git/trees/" in request.url.path for request in requests)
+
+
 def test_owned_two_pass_evidence_and_receipt(tmp_path, monkeypatch):
+    _commission_github(monkeypatch)
     clients = []
+
     def build(*args):
-        responses = [httpx.Response(200, json=part) for part in release_responses()]
+        repo, _, tree = release_responses()
+        repo.update(id=int(_NICO_ID), full_name=_NICO_REPOSITORY)
+        tree["sha"] = _ROOT_TREE
+        commit = {"sha": _PIN, "commit": {"tree": {"sha": _ROOT_TREE}}}
+        responses = [httpx.Response(200, json=part) for part in (repo, commit, tree)]
         client, http, requests, _ = github_client(responses)
         clients.append(requests)
         return acceptance.CollectorHandle(client, http, acceptance.RequestContractAudit("anonymous_public"), None,
                                           acceptance._credential_reference("github"))
     monkeypatch.setattr(acceptance, "build_collector", build)
-    ident = dict(workflow_sha="a" * 40, workflow_run_id="12", workflow_run_attempt="3")
-    raw = acceptance.run_acceptance(provider="github", repository=acceptance.RELEASE_REPOSITORY,
-                                    revision=acceptance.RELEASE_REVISION, access_mode="anonymous_public",
-                                    release_fixture=True, **ident)
-    assert len(clients) == 2 and all(len(requests) >= 3 for requests in clients)
-    assert all(requests[2].url.path.endswith("/git/trees/" + acceptance.RELEASE_TREE) for requests in clients)
+    raw = acceptance.run_acceptance(provider="github", repository="", revision="",
+                                    access_mode="anonymous_public", workflow_tree=_WORKFLOW_TREE,
+                                    release_fixture=True, **_WORKFLOW_IDENTITY)
+    assert len(clients) == 2 and all(len(requests) == 3 for requests in clients)
+    for requests in clients:
+        assert [r.url.path for r in requests] == [
+            f"/repos/{_NICO_REPOSITORY}", f"/repos/{_NICO_REPOSITORY}/commits/{_PIN}",
+            f"/repos/{_NICO_REPOSITORY}/git/trees/{_ROOT_TREE}",
+        ]
+        assert all("authorization" not in request.headers for request in requests)
     evidence, receipt = tmp_path / "private.json", tmp_path / "receipt.json"
+
     def write_receipt():
         evidence.write_text(json.dumps(raw))
-        checked = acceptance.verify_artifact(evidence, access_mode="anonymous_public", expected_outcome="success", **ident)
+        checked = acceptance.verify_artifact(evidence, access_mode="anonymous_public", expected_outcome="success",
+                                             **_WORKFLOW_IDENTITY)
         acceptance.write_receipt(checked, receipt, provider="github", evidence=evidence,
-                                 workflow_tree="b" * 40, release_fixture=True)
+                                 workflow_tree=_WORKFLOW_TREE, release_fixture=True)
+
     write_receipt()
     bounded = json.loads(receipt.read_text())
-    assert bounded["source_tree"] == acceptance.RELEASE_TREE
+    assert (bounded["repository_id"], bounded["source_commit"], bounded["source_tree"]) == (_NICO_ID, _PIN, _ROOT_TREE)
     assert "runs" not in bounded and bounded["verified_passes"] == 2
-    receipt.unlink()
-    raw["runs"][1]["repository_id"] = "1"
-    with pytest.raises(acceptance.LiveAcceptanceError, match="fixture_mismatch"):
-        write_receipt()
-    assert not receipt.exists()
+    for key, value in (("repository_id", "1"), ("source_tree", "0" * 40),
+                       ("exact_source_inventory_fingerprint", "sha256:" + "0" * 64)):
+        original = raw["runs"][1][key]
+        receipt.unlink(missing_ok=True)
+        raw["runs"][1][key] = value
+        with pytest.raises(acceptance.LiveAcceptanceError):
+            write_receipt()
+        assert not receipt.exists()
+        raw["runs"][1][key] = original
 
 
 def test_following_github_commit_page_preserves_pin_and_cursor():

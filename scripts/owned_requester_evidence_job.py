@@ -11,7 +11,12 @@ import time
 from scripts.owned_requester_proof_preflight import FIXTURE, commissioned_source, verify
 
 
-def proof(sha: str, tree: str) -> None:
+def proof(sha: str, tree: str, *, owned_proof_compiler=None) -> None:
+    from nico.nico_owned_proof_compiler_v1 import OwnedProofCompiler
+
+    # CLI deliberately supplies no unverified substitute or environment input.
+    if type(owned_proof_compiler) is not OwnedProofCompiler:
+        raise ValueError("owned_proof_compiler_commission_missing")
     import psycopg
     from fastapi import Request
 
@@ -75,6 +80,23 @@ def proof(sha: str, tree: str) -> None:
     })
     intent = sha256(f"owned-nico-ci:{run_number}:{sha}:{tree}:{source.repository_id}:{source.commit}:{source.tree}".encode("ascii")).digest()
     run_id = new_requester_run_id(intent)
+    if owned_proof_compiler.commission.assessment_id != run_id:
+        raise ValueError("owned_proof_compiler_assessment_mismatch")
+
+    from functools import partial
+    from nico.comprehensive_native_providers import scanner_suite_provider
+    from nico.comprehensive_production_capabilities import PROVIDER_STATE_KEY
+
+    # This job owns its unserved application instance. Copy its provider map,
+    # never change the base provider or a global dispatch function.
+    original = getattr(app.state, PROVIDER_STATE_KEY)
+    if original.get("scanner_suite") is not scanner_suite_provider:
+        raise ValueError("owned_proof_scanner_provider_unexpected")
+    setattr(app.state, PROVIDER_STATE_KEY, {
+        **original,
+        "scanner_suite": partial(scanner_suite_provider, owned_proof_compiler=owned_proof_compiler),
+    })
+
     intake = PendingIntake(source.repository, "NICO CI proof principal", True, "owned-ci-proof-v1")
     identity = Standing(1, 1, 1, int(source.repository_id))
 
@@ -106,6 +128,32 @@ def proof(sha: str, tree: str) -> None:
     raise TimeoutError("owned_requester_proof_did_not_finish")
 
 
+# Only fixed, source-authored outcome categories may cross the log boundary.
+_SAFE_PROOF_FAILURES = {
+    "owned_requester_proof_admission_wrong_run": b"admission",
+    "owned_requester_proof_admission_unconfirmed": b"admission",
+    "owned_requester_proof_retry_changed_run": b"reservation",
+    "owned_requester_proof_retry_changed_reservation": b"reservation",
+    "owned_requester_proof_did_not_finish": b"deadline",
+    "owned_proof_durable_scan_not_unique_and_complete": b"durable-scan",
+    "owned_proof_issuer_did_not_accept_retained_observations": b"analyzer-evidence",
+    "owned_proof_accepted_requester_reservation_mismatch": b"reservation",
+    "owned_proof_report_not_ready": b"report-readiness",
+    "owned_proof_bilingual_editions_missing": b"edition-pair",
+    "owned_proof_edition_integrity_mismatch": b"edition-integrity",
+    "owned_proof_changed_during_readback": b"readback-stability",
+    "owned_proof_assessment_changed": b"readback-stability",
+}
+
+
+def _proof_failure_category(error: Exception) -> bytes:
+    if type(error) in (ValueError, TimeoutError) and len(error.args) == 1:
+        key = error.args[0]
+        if type(key) is str and len(key) <= 80:
+            return _SAFE_PROOF_FAILURES.get(key, b"unclassified")
+    return b"unclassified"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkout", required=True, type=Path)
@@ -123,8 +171,9 @@ def main() -> None:
             os.dup2(sink.fileno(), 2)
         try:
             proof(args.sha, args.tree)
-        except Exception:
-            os.write(safe_stdout, b"Owned requester evidence job did not qualify\n")
+        except Exception as error:
+            category = _proof_failure_category(error)
+            os.write(safe_stdout, b"Owned requester evidence job did not qualify: " + category + b"\n")
             raise SystemExit(1) from None
         os.write(safe_stdout, b"One owned assessment and both unpublished PDF seals qualified\n")
     finally:

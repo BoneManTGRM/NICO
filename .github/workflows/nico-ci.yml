@@ -9,6 +9,10 @@ on:
         description: "Run only the separately commissioned owned requester proof"
         default: false
         type: boolean
+      prepare_typegen_only:
+        description: "Prepare exact owned TypeScript inputs, not qualification"
+        default: false
+        type: boolean
       proof_sha:
         description: "Reviewed full Git SHA"
         required: false
@@ -22,12 +26,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'workflow_dispatch' && inputs.owned_requester_proof && '-owned-requester-proof' || '-stable-v11' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'workflow_dispatch' && (inputs.owned_requester_proof || inputs.prepare_typegen_only) && '-owned-requester-proof' || '-stable-v11' }}
   cancel-in-progress: true
 
 jobs:
   qt_applicability:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.owned_requester_proof) }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.owned_requester_proof || inputs.prepare_typegen_only)) }}
     name: qt-applicability
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -620,7 +624,7 @@ jobs:
   test:
     name: test
     needs: [qt_applicability, quality, test_shards]
-    if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.owned_requester_proof) }}
+    if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.owned_requester_proof || inputs.prepare_typegen_only)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -637,7 +641,7 @@ jobs:
 
   owned_requester_evidence:
     name: owned-requester-evidence
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.owned_requester_proof && github.repository == 'BoneManTGRM/NICO' && github.ref == 'refs/heads/fix/ordinary-direct-return-privacy' && github.run_attempt == '1' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.owned_requester_proof && !inputs.prepare_typegen_only && github.repository == 'BoneManTGRM/NICO' && github.ref == 'refs/heads/fix/ordinary-direct-return-privacy' && github.run_attempt == '1' }}
     runs-on: ubuntu-latest
     timeout-minutes: 48
     services:
@@ -698,3 +702,58 @@ jobs:
           export NICO_ESLINT_MODULE_ROOT="$NODE_PATH"
           export NICO_ESLINT_PARSER_ENTRY="$NODE_PATH/@typescript-eslint/parser/dist/index.js"
           python -m scripts.owned_requester_evidence_job --checkout "$GITHUB_WORKSPACE" --sha "$PROOF_SHA" --tree "$PROOF_TREE"
+
+  owned_typegen_inputs:
+    name: owned-typegen-inputs
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.prepare_typegen_only && github.repository == 'BoneManTGRM/NICO' && github.ref == 'refs/heads/fix/ordinary-direct-return-privacy' && github.run_attempt == '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      PROOF_SHA: ${{ inputs.proof_sha }}
+      PROOF_TREE: ${{ inputs.proof_tree }}
+      PROOF_REQUESTED: ${{ inputs.owned_requester_proof }}
+    steps:
+      - name: Check out the exact reviewed NICO revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind the preparation-only job before acquiring input bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$PROOF_REQUESTED" = false
+          test "$GITHUB_REPOSITORY_ID" = 1282576027
+          test "$GITHUB_WORKFLOW_REF" = "BoneManTGRM/NICO/.github/workflows/nico-ci.yml@refs/heads/fix/ordinary-direct-return-privacy"
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$PROOF_SHA" = "$GITHUB_SHA"
+          test "$(git --no-replace-objects rev-parse HEAD)" = "$PROOF_SHA"
+          test "$(git --no-replace-objects rev-parse HEAD^{tree})" = "$PROOF_TREE"
+          test "$RUNNER_TEMP" = /home/runner/work/_temp
+          test "$GITHUB_WORKSPACE" = /home/runner/work/NICO/NICO
+      - name: Prepare the exact owned TypeScript inputs without running the assessment
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec 3>&1 >/dev/null 2>&1
+          tools="$GITHUB_WORKSPACE/tools/owned-typecheck-install/commissioned"
+          stage="$RUNNER_TEMP/nico-typegen-stage"
+          runtime="$RUNNER_TEMP/nico-typegen-runtime"
+          cache="$RUNNER_TEMP/nico-typegen-cache"
+          work=$(mktemp -d "$RUNNER_TEMP/nico-typegen-download.XXXXXX")
+          run_clean() { /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$work" "$@"; }
+          run_clean python3 -I "$tools/stage_source.py" "$GITHUB_WORKSPACE" "$stage"
+          run_clean curl --disable --silent --show-error --fail --proto '=https' --connect-timeout 6 --max-time 60 --max-filesize 83886080 --output "$work/node.tar.xz" https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz
+          run_clean curl --disable --silent --show-error --fail --proto '=https' --connect-timeout 6 --max-time 60 --max-filesize 16777216 --output "$work/npm.tgz" https://registry.npmjs.org/npm/-/npm-10.8.2.tgz
+          run_clean python3 -I "$tools/verify_archives.py" "$work/node.tar.xz" "$work/npm.tgz" > "$work/tools.json"
+          run_clean python3 -I "$tools/unpack_runtime.py" "$work/node.tar.xz" "$work/npm.tgz" "$runtime"
+          test -z "$(find -P "$runtime" -type l -print -quit)"
+          sudo -n -- chown --recursive --no-dereference -P 0:0 "$runtime"
+          run_clean python3 -I "$tools/fetch_lock_archives.py" "$stage/web/package-lock.json" "$work/locked"
+          run_clean tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf "$work/archives.tar" -C "$work/locked" .
+          run_clean python3 -I "$tools/seed_cache.py" "$stage/web/package-lock.json" "$work/archives.tar" "$cache"
+          bash "$tools/launch_generation.sh" "$stage" "$runtime" "$cache" "$tools" 95d70649d89920d2076cc59d027ebe602d8b68b8e781915015a120350c85389f
+          python3 -I "$tools/summarize_draft.py" "$stage" >&3
