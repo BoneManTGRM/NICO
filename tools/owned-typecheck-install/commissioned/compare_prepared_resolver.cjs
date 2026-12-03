@@ -4,7 +4,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {createHash} = require('node:crypto');
-const {planPrivateParity} = require('./nico_typecheck_private_parity_worker_v1.cjs');
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const check = ok => { if (!ok) throw Error('preparation unavailable'); };
@@ -41,8 +40,11 @@ function mount(root, pins, budget) {
 }
 
 // A caught exception discloses only the fixed acquisition phase.
-let unavailable = 70;
+let unavailable = 77;
 function compare() {
+  const {planPrivateParity} = require('./nico_typecheck_private_parity_worker_v1.cjs');
+  check(typeof planPrivateParity === 'function');
+  unavailable = 70;
   const [revision, run] = process.argv.slice(2);
   check(process.getuid() !== 0 && /^[a-f0-9]{40}$/u.test(revision) && /^[1-9][0-9]{0,19}$/u.test(run));
   // The parent sends the projection only after checking its independent hash

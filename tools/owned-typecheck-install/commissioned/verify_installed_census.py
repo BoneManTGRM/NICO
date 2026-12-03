@@ -115,10 +115,20 @@ def compare(revision, run):
     try:
         done = subprocess.run(command, input=projection, cwd="/", env={"LANG": "C.UTF-8"},
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=240)
-    except (OSError, subprocess.TimeoutExpired):
-        return 69
-    # Preserve only the sealed adapter's fixed comparison outcomes.
-    return done.returncode if done.returncode == 0 or 68 <= done.returncode <= 76 else 69
+    except subprocess.TimeoutExpired:
+        return 79
+    except OSError:
+        return 78
+    # Record only fixed process categories; never relay stderr or a raw status.
+    if done.returncode < 0:
+        if done.returncode == -6:  # SIGABRT
+            return 83
+        if done.returncode == -9:  # SIGKILL
+            return 84
+        return 80
+    if done.returncode == 1:
+        return 81
+    return done.returncode if done.returncode in (0, 68, 70, 71, 72, 73, 74, 75, 76, 77) else 82
 
 
 if __name__ == "__main__":

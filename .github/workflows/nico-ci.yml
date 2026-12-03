@@ -817,6 +817,14 @@ jobs:
               74) phase=resolver-full-host ;;
               75) phase=resolver-reduced-host ;;
               76) phase=resolver-comparison-unavailable ;;
+              77) phase=resolver-module-bootstrap ;;
+              78) phase=resolver-node-exec ;;
+              79) phase=resolver-node-deadline ;;
+              80) phase=resolver-node-signal ;;
+              81) phase=resolver-node-startup-exit ;;
+              82) phase=resolver-node-unrecognized-exit ;;
+              83) phase=resolver-node-abort ;;
+              84) phase=resolver-node-killed ;;
             esac
             exit "$status"
           fi
