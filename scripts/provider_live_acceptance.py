@@ -633,6 +633,7 @@ class GitHubAcceptanceClient:
             str(repo_payload.get("id")) != commissioned_id or repo_payload.get("full_name") != repository_id
         ):
             raise LiveAcceptanceError("provider_release_repository_mismatch")
+        default_branch = _text(repo_payload.get("default_branch")) or "main"
         if commissioned_tree:
             if repo_payload.get("private") is not False:
                 raise LiveAcceptanceError("provider_release_repository_mismatch")
@@ -651,7 +652,6 @@ class GitHubAcceptanceClient:
             commits = [commit_payload]
             self.pages_fetched += 1
         else:
-            default_branch = _text(repo_payload.get("default_branch")) or "main"
             commits = self._pages(
                 f"{root}/commits",
                 {"sha": revision or default_branch, "per_page": 1},

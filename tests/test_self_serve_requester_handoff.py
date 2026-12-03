@@ -60,16 +60,20 @@ COMMIT = "bc" * 20
 class SyntheticGitHub:
     """Two valid repository admins can sign in independently. Only one owns the run."""
 
-    def __init__(self, *, callback=CALLBACK):
+    def __init__(self, *, callback=CALLBACK, owner=OWNER, app=APP, installation=INSTALLATION,
+                 repository_id=REPOSITORY, repository=FORM["repository"], commit=COMMIT):
         self.callback = callback
-        self.tokens = {actor: "ghu_" + str(actor) * 15 for actor in (OWNER, COLLEAGUE)}
+        self.owner = owner
+        self.app = app
+        self.repository = repository
+        self.tokens = {actor: "ghu_" + str(actor).zfill(2) * 15 for actor in (owner, COLLEAGUE)}
         self.revoked = set()
         self.admin = True
         self.visibility = "PUBLIC"
-        self.repo_id = REPOSITORY
-        self.commit = COMMIT
-        self.commit_objects = {COMMIT: {"__typename": "Commit", "oid": COMMIT}}
-        self.installation = INSTALLATION
+        self.repo_id = repository_id
+        self.commit = commit
+        self.commit_objects = {commit: {"__typename": "Commit", "oid": commit}}
+        self.installation = installation
         self.exchanges = 0
 
     def __call__(self, request):
@@ -79,7 +83,7 @@ class SyntheticGitHub:
             params = parse_qs(request.content.decode())
             assert params["redirect_uri"] == [self.callback]
             assert len(params["code_verifier"][0]) == 43
-            actor = {"owner": OWNER, "colleague": COLLEAGUE}[params["code"][0]]
+            actor = {"owner": self.owner, "colleague": COLLEAGUE}[params["code"][0]]
             self.exchanges += 1
             return httpx.Response(200, json={
                 "access_token": self.tokens[actor], "token_type": "bearer", "scope": "", "expires_in": 28800,
@@ -93,7 +97,8 @@ class SyntheticGitHub:
             query = json.loads(request.content)
             variables = dict(query["variables"])
             oid = variables.pop("oid", None)
-            assert variables == {"owner": "Example", "name": "Project"}
+            owner, name = self.repository.split("/")
+            assert variables == {"owner": owner, "name": name}
             if oid is None:
                 assert "defaultBranchRef" in query["query"]
                 target = {"__typename": "Commit", "oid": self.commit}
@@ -103,19 +108,19 @@ class SyntheticGitHub:
                 assert "object(oid: $oid)" in query["query"] and "defaultBranchRef" not in query["query"]
                 fields = {"object": self.commit_objects.get(oid)}
             return httpx.Response(200, json={"data": {"repository": {
-                "databaseId": self.repo_id, "visibility": self.visibility, "nameWithOwner": FORM["repository"],
+                "databaseId": self.repo_id, "visibility": self.visibility, "nameWithOwner": self.repository,
                 "owner": {"databaseId": 90}, **fields,
             }}})
         assert request.method == "GET"
         repo = {
-            "id": self.repo_id, "full_name": FORM["repository"], "default_branch": "main",
+            "id": self.repo_id, "full_name": self.repository, "default_branch": "main",
             "owner": {"id": 90, "type": "Organization"},
             "permissions": {"admin": self.admin, "push": True, "pull": True},
         }
         if path == "/user":
             return httpx.Response(200, json={"id": actor, "type": "User"})
         if path == "/user/installations":
-            installation = {"id": self.installation, "app_id": APP, "suspended_at": None, "account": {"id": 90}}
+            installation = {"id": self.installation, "app_id": self.app, "suspended_at": None, "account": {"id": 90}}
             return httpx.Response(200, json={"total_count": 1, "installations": [installation]})
         if path == f"/user/installations/{self.installation}/repositories":
             return httpx.Response(200, json={"total_count": 1, "repositories": [repo]})

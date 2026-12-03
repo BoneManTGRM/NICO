@@ -82,13 +82,14 @@ def _stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _read_inputs(root_fd, expected):
+def _read_inputs(root_fd, expected, *, prepared_stage=False):
     # The build controller supplies the trusted repository root descriptor.
     # Open every subdirectory and leaf relative to the preceding descriptor.
     dirs = []
     try:
         directory = root_fd
-        for segment in ('apps', 'web', '.next', 'types'):
+        segments = ('web', '.next', 'types') if prepared_stage else ('apps', 'web', '.next', 'types')
+        for segment in segments:
             directory = os.open(segment, _DIRECTORY, dir_fd=directory)
             dirs.append(directory)
         directory_before = os.fstat(directory)
@@ -146,6 +147,28 @@ def seal_private_build_inputs(trusted_root_fd: int, pin: TrustedTypegenPin) -> b
     manifest = pin.manifest()
     inputs = _read_inputs(trusted_root_fd, dict(pin.generated_hashes))
     return _pack(manifest, inputs)
+
+
+def seal_prepared_owned_inputs(trusted_stage_fd: int, pin: TrustedTypegenPin) -> bytes:
+    """Seal only the four outputs independently observed on prep run 47150863312.
+
+    The caller still verifies the complete assessment source and runtime/closure.
+    This helper supplies no Commission and cannot start or approve an assessment.
+    """
+    if (type(pin) is not TrustedTypegenPin
+            or pin.producer_commit != 'd2fff0acb8638aebca8408947bea3ebec1583435'
+            or pin.target_commit != 'faaa10b037eb58e4175561b96dadf0d929764df4'
+            or pin.target_tree != '2b34a0dcd034e872c21142b4c742b63e80c08714'
+            or pin.target_receipt_sha256 != '8a23b79c8c2f0d81a1fed3e4794ed339f4f468aa2c93a6c3fc8d05d10798d2a5'
+            or pin.generated_hashes != (
+                ('cache-life.d.ts', '4f984436b10cfb43ccf7fc3114dcb851cbefa4d58b7d8ae741aaae0f6e330129'),
+                ('root-params.d.ts', 'f3387dd7800eec3c34273f7a8efad13e864598c7e8f788d321e407390989bb59'),
+                ('routes.d.ts', 'b964ddf5bc213e55e4795fb8048fc434d76694903e5ac413747351805364c7a7'),
+                ('validator.ts', '9d6a4a77ec94d611cb33ba67fd6d65d2fe84b2998c3a3ec011c8d56b7837c142'),
+            )):
+        raise ValueError('owned_typegen_preparation_pin_mismatch')
+    return _pack(pin.manifest(), _read_inputs(
+        trusted_stage_fd, dict(pin.generated_hashes), prepared_stage=True))
 
 
 def admit_private_build_inputs(raw: bytes, pin: TrustedTypegenPin, *,

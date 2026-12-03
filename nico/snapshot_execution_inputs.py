@@ -45,6 +45,48 @@ def verified_inventory_paths(manifest, commit, tree):
     return paths if manifest.get("manifest_sha256") == digest else None
 
 
+_OWNED_WEB_PIN = ("faaa10b037eb58e4175561b96dadf0d929764df4",
+                  "2b34a0dcd034e872c21142b4c742b63e80c08714")
+
+
+def _owned_web_records(paths, inventory):
+    """Project exact tree metadata only; never read source or environment bytes."""
+    selected = [path for path in paths if path.startswith("apps/web/")]
+    if not isinstance(inventory, dict) or len(selected) != 201:
+        return None
+    records = {}
+    for path in selected:
+        row = inventory.get(path)
+        if (not isinstance(row, dict) or row.get("type") != "blob"
+                or row.get("mode") not in {"100644", "100755"}
+                or not re.fullmatch(r"[0-9a-f]{40}", str(row.get("sha")))
+                or type(row.get("size")) is not int or not 0 <= row["size"] <= 4 * 1024**2):
+            return None
+        records[path] = {"oid": row["sha"], "mode": row["mode"], "size": row["size"]}
+    return records
+
+
+def accepted_owned_web_projection(manifest):
+    """Adapt a verified retained assessment manifest, not a replacement Git walk."""
+    commit, tree = _OWNED_WEB_PIN
+    paths = verified_inventory_paths(manifest, commit, tree)
+    if paths is None:
+        raise ValueError("owned_web_accepted_inventory_missing")
+    retained = manifest.get("owned_web_tree_records")
+    if not isinstance(retained, dict):
+        raise ValueError("owned_web_accepted_inventory_missing")
+    if (set(retained) != {path for path in paths if path.startswith("apps/web/")}
+            or len(retained) != 201):
+        raise ValueError("owned_web_accepted_inventory_incomplete")
+    for row in retained.values():
+        if (not isinstance(row, dict) or set(row) != {"oid", "mode", "size"}
+                or not re.fullmatch(r"[0-9a-f]{40}", str(row["oid"]))
+                or row["mode"] not in {"100644", "100755"} or type(row["size"]) is not int
+                or not 0 <= row["size"] <= 4 * 1024**2):
+            raise ValueError("owned_web_accepted_inventory_invalid")
+    return {"commit": commit, "tree": tree, "paths": deepcopy(retained)}
+
+
 def execution_input_manifest(profile: dict, snapshot: dict) -> dict:
     """Freeze acquired member identities without promoting missing raw bytes."""
     selected = sorted(set(profile.get('raw_input_selected_paths') or []) | set(profile.get('files') or {}))
@@ -70,5 +112,9 @@ def execution_input_manifest(profile: dict, snapshot: dict) -> dict:
                                              and set(selected) <= set(profile.get('tree_paths') or [])),
         'assessment_contract_selected': False,
         'scope': 'Acquisition identities for selected report inputs; no execution or whole-repository assessment claim.'}
+    if identity_verified and inventory_complete and (commit, tree) == _OWNED_WEB_PIN:
+        web_records = _owned_web_records(result["inventory_paths"], profile.get("raw_blob_inventory"))
+        if web_records is not None:
+            result["owned_web_tree_records"] = web_records
     result['manifest_sha256'] = _manifest_digest(result)
     return result

@@ -1,4 +1,4 @@
-"""NICO seals a synthetic bilingual pair and serves only its active private editions."""
+"""Bandit-only intake denials and private issuance contracts on a commissioned NICO assessment."""
 import asyncio
 from hashlib import sha256
 from io import BytesIO
@@ -137,7 +137,7 @@ def ordinary_delivery_evidence_complete(record):
 INCOMPLETE_PARENT = "Positive delivery requires the accepted checkout and all nine retained parent observations for this run."
 
 
-def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
+def _bandit_issuer_record(tmp_path, monkeypatch):
     run_id = "comprun_5251" + "e" * 28
     record = _review_ready_record()
     identity = record["identity"]
@@ -153,6 +153,23 @@ def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
     scanner = retain_transport_observation(root, identity, fixture_store)
     record = eligible_requester_record(identity, "synthetic-requester-edition", scanner=scanner)
 
+    reservation = {"run_id": run_id, "provider": "github", "repository": identity["repository"],
+                   "project_id": identity["project_id"], "customer_id": identity["customer_id"],
+                   "requester_binding": {"actor_id": 12, "app_id": 56, "installation_id": 34,
+                                         "repository_id": 78, "source_commit": identity["commit_sha"],
+                                         "request_sha256": "sha256:" + "a" * 64}}
+    return record, reservation
+
+
+def issuer_fixture(tmp_path, monkeypatch, *, automatic=False, owned=None):
+    if owned is None:
+        record, reservation = _bandit_issuer_record(tmp_path, monkeypatch)
+    else:
+        record, reservation = owned.record, owned.reservation["payload"]
+    identity = record["identity"]
+    run_id = identity["run_id"]
+    actor = reservation["requester_binding"]["actor_id"]
+
     def connect():
         return sqlite3.connect(tmp_path / "issuance.sqlite")
 
@@ -162,15 +179,13 @@ def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
         db.execute(SQLITE_SCHEMA)
         db.execute(GRANT_SCHEMA)
     service = ComprehensiveRunService(storage, {})
-    service._store.create(record)
-    reservation = {"run_id": run_id, "provider": "github", "repository": identity["repository"],
-                   "project_id": identity["project_id"], "customer_id": identity["customer_id"],
-                   "requester_binding": {"actor_id": 12, "app_id": 56, "installation_id": 34,
-                                         "repository_id": 78, "source_commit": identity["commit_sha"],
-                                         "request_sha256": "sha256:" + "a" * 64}}
-    lease = service.reserve_public_intake(run_id=run_id, request_sha256=ordinary._public_intake_request_sha256(reservation),
-                                          payload=reservation)
-    assert service.complete_public_intake(run_id=run_id, lease_id=lease["lease_id"], commit_sha=identity["commit_sha"])
+    if owned is None:
+        storage.create(record)
+        lease = service.reserve_public_intake(run_id=run_id, request_sha256=ordinary._public_intake_request_sha256(reservation),
+                                              payload=reservation)
+        assert service.complete_public_intake(run_id=run_id, lease_id=lease["lease_id"], commit_sha=identity["commit_sha"])
+    else:
+        owned.copy_to(tmp_path / "issuance.sqlite")
     reports = RequesterReportStore(connect, dialect="sqlite")
     app = FastAPI()
     app.state.comprehensive_api_controller = ComprehensiveApiController(service)
@@ -180,11 +195,11 @@ def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
     from nico.self_serve_candidate.provider_download import VerifiedSession
     from nico.self_serve_candidate.requester_handoff import OrdinaryRequesterHandoff
     from nico.self_serve_candidate.requester_reports import RequesterReports
-    from tests.test_self_serve_requester_handoff import OWNER, SyntheticGitHub
+    from tests.test_self_serve_requester_handoff import SyntheticGitHub
 
     with connect() as db:
         db.execute(PREFILL_SCHEMA)
-    provider = SyntheticGitHub()
+    provider = SyntheticGitHub(**owned.provider_scope()) if owned is not None else SyntheticGitHub()
     sessions = SqlRequesterPrefill(connect, dialect="sqlite", clock=monotonic)
     handoff = OrdinaryRequesterHandoff(
         resolve_target=None, accept=None, clock=monotonic, key=b"owned fixture only".ljust(32, b"0"),
@@ -193,7 +208,7 @@ def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
     )
 
     def resume():
-        handoff._issue(VerifiedSession(OWNER, provider.tokens[OWNER]),
+        handoff._issue(VerifiedSession(actor, provider.tokens[actor]),
                        {"run_id": run_id, "accepted": True, "locale": "en"}, "/en")
 
     resume()
@@ -206,7 +221,7 @@ def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
     sara, generic = token_urlsafe(24), token_urlsafe(24)
     monkeypatch.setenv("NICO_SARA_OPERATOR_PASSWORD", sara)
     monkeypatch.setenv("NICO_COMPREHENSIVE_OPERATOR_PASSWORD", generic)
-    principal = Principal("https://github.com", "12")
+    principal = Principal("https://github.com", str(actor))
 
     return app, reports, record, url, sara, generic, principal
 
@@ -222,13 +237,20 @@ def test_disabled_native_issuer_denies_even_former_operator_credentials(tmp_path
     assert not store.available_locales(store.bound_run(record["identity"]["run_id"], principal))
 
 
-def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
-    app, reports, record, url, _, _, principal = issuer_fixture(tmp_path, monkeypatch, automatic=True)
+def test_bandit_only_prepare_denies_both_editions(tmp_path, monkeypatch):
+    _check_private_issuance(tmp_path, monkeypatch, owned=None)
+
+
+def _check_private_issuance(tmp_path, monkeypatch, *, owned):
+    app, reports, record, url, _, _, principal = issuer_fixture(tmp_path, monkeypatch, automatic=True, owned=owned)
     for name in ("NICO_SARA_OPERATOR_PASSWORD", "NICO_COMPREHENSIVE_OPERATOR_PASSWORD", "NICO_ADMIN_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     run_id = record["identity"]["run_id"]
-    policy = {"policy": "ordinary-zero-review-en-es-MX-v1", "recipient_actor_id": 12,
-              "app_id": 56, "installation_id": 34, "repository_id": 78, "commit_sha": record["identity"]["commit_sha"]}
+    bound = reports.bound_run(run_id, principal)
+    actor = bound.actor_id
+    policy = {"policy": "ordinary-zero-review-en-es-MX-v1", "recipient_actor_id": actor,
+              "app_id": bound.scope.app_id, "installation_id": bound.scope.installation_id,
+              "repository_id": bound.scope.repository_id, "commit_sha": bound.commit}
     policy_file = tmp_path / "delegation.json"
     policy_file.write_text(json.dumps(policy))
     monkeypatch.setenv("NICO_REQUESTER_ISSUER_POLICY_FILE", str(policy_file))
@@ -245,27 +267,28 @@ def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
                             {"expected_artifact_identity": {"revision": 0}}):
                 assert (await client.post(url + "prepare", json=intent | changed)).status_code == 409
             provider = app.state.synthetic_issuer_provider
-            provider.revoked.add(12)
+            provider.revoked.add(actor)
             assert (await client.post(url + "prepare", json=intent)).status_code == 409
             assert not reports.prepared_pair(record=record, recipient=principal)
             provider.revoked.clear()
             prepared = await client.post(url + "prepare", json=intent)
-            if not ordinary_delivery_evidence_complete(record):
+            if owned is None:
+                assert not ordinary_delivery_evidence_complete(record)
                 assert prepared.status_code == 409
                 assert not reports.prepared_pair(record=record, recipient=principal)
                 assert not reports.available_locales(reports.bound_run(run_id, principal))
-                raise AssertionError(INCOMPLETE_PARENT)
+                return
+            assert ordinary_delivery_evidence_complete(record), INCOMPLETE_PARENT
             assert prepared.status_code == 200, prepared.text
             seals = prepared.json()["editions"]
             assert set(seals) == {"en", "es-MX"}
-            bound = reports.bound_run(run_id, principal)
             assert not reports.available_locales(bound)
             provider.admin = False
             assert (await client.post(url + "read-en", json=intent)).status_code == 409
             assert (await client.post(url + "activate", json=intent | {"editions": seals})).status_code == 409
             provider.admin = True
             handoff = app.state.synthetic_issuer_handoff
-            handoff._revoke(handoff.native_session_key(run_id, 12))
+            handoff._revoke(handoff.native_session_key(run_id, actor))
             assert (await client.post(url + "activate", json=intent | {"editions": seals})).status_code == 409
             assert not reports.available_locales(bound)
             app.state.synthetic_issuer_resume()

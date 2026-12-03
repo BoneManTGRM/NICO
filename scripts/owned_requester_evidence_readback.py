@@ -3,12 +3,34 @@ from __future__ import annotations
 
 import argparse
 import re
+from collections.abc import Mapping
 from pathlib import Path
 
 from scripts.owned_requester_proof_preflight import FIXTURE, commissioned_source, verify
 
 
-def readback(run_id: str, reservation_hash: str, sha: str, tree: str) -> dict:
+def _fresh_owned_typescript(raw, commission, *, run_id, scan_id, sha, tree) -> bool:
+    from nico.nico_commissioned_typescript_inputs_v1 import Commission
+
+    # Only the protected in-process driver supplies this commission. The
+    # general issuer still handles its supported retained evidence sources.
+    return (
+        type(commission) is Commission
+        and (commission.assessment_id, commission.scan_id) == (run_id, scan_id)
+        and isinstance(commission.producer_commit, str)
+        and re.fullmatch(r"[0-9a-f]{40}", commission.producer_commit) is not None
+        and isinstance(raw, Mapping)
+        and raw.get("execution_source") == "owned_confined_native_typescript"
+        and raw.get("execution_observed_for_this_report") is True
+        and raw.get("current_run") is True
+        and raw.get("native_typecheck_input_trace_verified") is True
+        and raw.get("native_typecheck_producer_commit") == commission.producer_commit
+        and raw.get("native_typecheck_target_commit") == sha
+        and raw.get("native_typecheck_target_tree") == tree
+    )
+
+
+def readback(run_id: str, reservation_hash: str, sha: str, tree: str, *, compiler_commission=None) -> dict:
     commissioned = commissioned_source()
     if (sha, tree) != (commissioned.commit, commissioned.tree):
         raise ValueError("owned_ordinary_source_pin_mismatch")
@@ -77,6 +99,10 @@ def readback(run_id: str, reservation_hash: str, sha: str, tree: str) -> dict:
     if (bound is None or bound[0] != before or set(bound[2]) != set(REQUESTER_PARENT_ANALYZERS)
             or not analyzer_evidence.analyzers_allow_issuance(record, canonical)):
         raise ValueError("owned_proof_issuer_did_not_accept_retained_observations")
+    if compiler_commission is not None and not _fresh_owned_typescript(
+        bound[2]["typescript"], compiler_commission, run_id=run_id, scan_id=expected_scan, sha=sha, tree=tree,
+    ):
+        raise ValueError("owned_proof_fresh_typescript_evidence_unverified")
     if (one_scan() != before or store.load_without_maintenance(run_id) != record
             or store.load_public_intake(run_id) != reservation):
         raise ValueError("owned_proof_changed_during_readback")

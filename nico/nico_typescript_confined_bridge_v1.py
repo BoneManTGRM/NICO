@@ -242,6 +242,33 @@ def _validated_response(raw, nonce, assessed, runtime):
     return result
 
 
+def _prepare_owned_input(*, policy, verified_producer_commit, assessed, verified_source_inventory,
+                         source_mount, private_generated_bundle, dependency_mount, compiler_lib_mount,
+                         runtime):
+    """Validate actual candidate inputs and runtime without invoking the compiler."""
+    pin = policy.typegen_pin
+    _require(assessed.repository == REPO and verified_producer_commit == policy.producer_commit == pin.producer_commit
+             and assessed.commit == pin.target_commit and assessed.tree == pin.target_tree,
+             'producer_or_assessed_identity_mismatch')
+    _require(private_generated_bundle is not None, 'generated_type_bytes_unavailable')
+    _require(dependency_mount and compiler_lib_mount, 'trusted_dependency_closure_unavailable')
+    _require(source_mount and verified_source_inventory, 'source_mount_unavailable')
+    _require(runtime is not None and runtime.compiler_version == COMPILER_VERSION, 'pinned_runtime_unavailable')
+    _require(_source_mount_matches_inventory(source_mount, verified_source_inventory),
+             'source_mount_inventory_mismatch')
+    try:
+        generated = admit_private_build_inputs(private_generated_bundle, pin, assessed_commit=assessed.commit,
+                                                assessed_tree=assessed.tree,
+                                                verified_source_inventory=dict(verified_source_inventory))
+    except (ValueError, OSError, TypeError) as exc:
+        raise BoundaryUnavailable('generated_type_bytes_unverified') from exc
+    mounts = MappingProxyType({'source': source_mount, 'generated': generated,
+                               'dependencies': dependency_mount, 'compilerLibs': compiler_lib_mount})
+    wire, nonce = _prepare_wire(policy, assessed, runtime.node_version, runtime.compiler_version, mounts)
+    _verify_runtime(runtime, immutable=True)
+    return wire, nonce
+
+
 def run_owned_native_bridge(*, policy, verified_producer_commit, assessed, verified_source_inventory,
                             source_mount, private_generated_bundle, dependency_mount, compiler_lib_mount,
                             runtime):
@@ -251,26 +278,12 @@ def run_owned_native_bridge(*, policy, verified_producer_commit, assessed, verif
     update. Source/producer receipts must already be authenticated independently.
     """
     try:
-        pin = policy.typegen_pin
-        _require(assessed.repository == REPO and verified_producer_commit == policy.producer_commit == pin.producer_commit
-                 and assessed.commit == pin.target_commit and assessed.tree == pin.target_tree,
-                 'producer_or_assessed_identity_mismatch')
-        _require(private_generated_bundle is not None, 'generated_type_bytes_unavailable')
-        _require(dependency_mount and compiler_lib_mount, 'trusted_dependency_closure_unavailable')
-        _require(source_mount and verified_source_inventory, 'source_mount_unavailable')
-        _require(runtime is not None and runtime.compiler_version == COMPILER_VERSION, 'pinned_runtime_unavailable')
-        _require(_source_mount_matches_inventory(source_mount, verified_source_inventory),
-                 'source_mount_inventory_mismatch')
-        try:
-            generated = admit_private_build_inputs(private_generated_bundle, pin, assessed_commit=assessed.commit,
-                                                    assessed_tree=assessed.tree,
-                                                    verified_source_inventory=verified_source_inventory)
-        except (ValueError, OSError, TypeError) as exc:
-            raise BoundaryUnavailable('generated_type_bytes_unverified') from exc
-        mounts = MappingProxyType({'source': source_mount, 'generated': generated,
-                                   'dependencies': dependency_mount, 'compilerLibs': compiler_lib_mount})
-        wire, nonce = _prepare_wire(policy, assessed, runtime.node_version, runtime.compiler_version, mounts)
-        _verify_runtime(runtime, immutable=True)
+        wire, nonce = _prepare_owned_input(
+            policy=policy, verified_producer_commit=verified_producer_commit, assessed=assessed,
+            verified_source_inventory=verified_source_inventory, source_mount=source_mount,
+            private_generated_bundle=private_generated_bundle, dependency_mount=dependency_mount,
+            compiler_lib_mount=compiler_lib_mount, runtime=runtime,
+        )
         raw = _capture(runtime, wire, timeout=TIMEOUT)
         native = _validated_response(raw, nonce, assessed, runtime)
         return {'outcome': 'compiler_observed', 'native_sha256': sha256(raw).hexdigest(), 'native': native,

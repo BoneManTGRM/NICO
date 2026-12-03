@@ -11,12 +11,22 @@ import time
 from scripts.owned_requester_proof_preflight import FIXTURE, commissioned_source, verify
 
 
-def proof(sha: str, tree: str, *, owned_proof_compiler=None) -> None:
+def proof(sha: str, tree: str, *, owned_proof_compiler=None, verified_compiler_material=None) -> None:
     from nico.nico_owned_proof_compiler_v1 import OwnedProofCompiler
 
     # CLI deliberately supplies no unverified substitute or environment input.
-    if type(owned_proof_compiler) is not OwnedProofCompiler:
-        raise ValueError("owned_proof_compiler_commission_missing")
+    admission = None
+    if verified_compiler_material is not None:
+        if owned_proof_compiler is not None:
+            raise ValueError("owned_proof_compiler_material_conflict")
+        from scripts.owned_compiler_admission import OwnedCompilerAdmission
+        from scripts.owned_compiler_vetted_factory import build_vetted_factory
+
+        vetted_factory = build_vetted_factory(verified_compiler_material)
+    else:
+        if type(owned_proof_compiler) is not OwnedProofCompiler:
+            raise ValueError("owned_proof_compiler_commission_missing")
+        vetted_factory = None
     import psycopg
     from fastapi import Request
 
@@ -80,7 +90,9 @@ def proof(sha: str, tree: str, *, owned_proof_compiler=None) -> None:
     })
     intent = sha256(f"owned-nico-ci:{run_number}:{sha}:{tree}:{source.repository_id}:{source.commit}:{source.tree}".encode("ascii")).digest()
     run_id = new_requester_run_id(intent)
-    if owned_proof_compiler.commission.assessment_id != run_id:
+    if vetted_factory is not None:
+        admission = OwnedCompilerAdmission(assessment_id=run_id, vetted_factory=vetted_factory)
+    elif owned_proof_compiler.commission.assessment_id != run_id:
         raise ValueError("owned_proof_compiler_assessment_mismatch")
 
     from functools import partial
@@ -94,7 +106,8 @@ def proof(sha: str, tree: str, *, owned_proof_compiler=None) -> None:
         raise ValueError("owned_proof_scanner_provider_unexpected")
     setattr(app.state, PROVIDER_STATE_KEY, {
         **original,
-        "scanner_suite": partial(scanner_suite_provider, owned_proof_compiler=owned_proof_compiler),
+        "scanner_suite": (admission.scanner_suite if admission is not None
+                          else partial(scanner_suite_provider, owned_proof_compiler=owned_proof_compiler)),
     })
 
     intake = PendingIntake(source.repository, "NICO CI proof principal", True, "owned-ci-proof-v1")
@@ -122,7 +135,14 @@ def proof(sha: str, tree: str, *, owned_proof_compiler=None) -> None:
     while time.monotonic() < deadline:
         record = service._store.load_without_maintenance(run_id)
         if record.get("terminal"):
-            assert_same_assessment_and_seals(run_id, first["request_sha256"], source.commit, source.tree)
+            commission = (admission.commission_for(first["request_sha256"]) if admission is not None
+                          else owned_proof_compiler.commission)
+            material = verified_compiler_material if admission is not None else owned_proof_compiler
+            assert_same_assessment_and_seals(
+                run_id, first["request_sha256"], source.commit, source.tree,
+                compiler_commission=commission,
+                source_material=(material.source_inventory, material.source_mount),
+            )
             return
         time.sleep(3)
     raise TimeoutError("owned_requester_proof_did_not_finish")
@@ -137,6 +157,7 @@ _SAFE_PROOF_FAILURES = {
     "owned_requester_proof_did_not_finish": b"deadline",
     "owned_proof_durable_scan_not_unique_and_complete": b"durable-scan",
     "owned_proof_issuer_did_not_accept_retained_observations": b"analyzer-evidence",
+    "owned_proof_fresh_typescript_evidence_unverified": b"analyzer-evidence",
     "owned_proof_accepted_requester_reservation_mismatch": b"reservation",
     "owned_proof_report_not_ready": b"report-readiness",
     "owned_proof_bilingual_editions_missing": b"edition-pair",

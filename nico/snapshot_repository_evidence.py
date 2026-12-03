@@ -612,6 +612,7 @@ def _public_git_profile(
             submodules: list[dict[str, str]] = []
             inventory_paths: set[str] = set()
             inventory_complete = True
+            raw_blob_inventory = {}
             for raw_record in listing.stdout.split(b"\x00"):
                 if not raw_record:
                     continue
@@ -647,6 +648,9 @@ def _public_git_profile(
                 if path and "\x00" not in path and size >= 0:
                     sizes[path] = size
                     blob_ids[path] = object_id
+                    if path.startswith("apps/web/") and fields[0] in {b"100644", b"100755"}:
+                        raw_blob_inventory[path] = {"type": "blob", "mode": fields[0].decode("ascii"),
+                                                    "sha": object_id, "size": size}
                     if fields[0] == b'120000':
                         symlink_paths.add(path)
                 else:
@@ -718,6 +722,7 @@ def _public_git_profile(
                 "raw_input_records": raw_records,
                 "raw_input_selected_paths": ordered,
                 "tree_paths": paths,
+                "raw_blob_inventory": raw_blob_inventory,
                 "root_items": sorted({path.split("/", 1)[0] for path in paths}),
                 "unavailable": unavailable,
                 "unavailable_paths": unavailable_paths,

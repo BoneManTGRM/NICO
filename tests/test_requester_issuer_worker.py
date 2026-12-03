@@ -39,11 +39,16 @@ def test_worker_requires_separate_commissioning(tmp_path, monkeypatch):
     assert not store.available_locales(store.bound_run(record["identity"]["run_id"], recipient))
 
 
-def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, monkeypatch):
-    app, store, record, url, sara, generic, recipient = issuer_fixture(tmp_path, monkeypatch, automatic=True)
+def test_bandit_only_worker_cannot_prepare_or_activate(tmp_path, monkeypatch):
+    _check_worker_issuance(tmp_path, monkeypatch, owned=None)
+
+
+def _check_worker_issuance(tmp_path, monkeypatch, *, owned):
+    app, store, record, url, sara, generic, recipient = issuer_fixture(tmp_path, monkeypatch, automatic=True, owned=owned)
     run_id = record["identity"]["run_id"]
     bound = store.bound_run(run_id, recipient)
-    policy = policy_for(bound.commit)
+    policy = dict(policy_for(bound.commit), recipient_actor_id=bound.actor_id, app_id=bound.scope.app_id,
+                  installation_id=bound.scope.installation_id, repository_id=bound.scope.repository_id)
     mode = "tamper"
     attempts = []
     fake = BytesIO()
@@ -108,11 +113,14 @@ def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, mo
                     policy_file.write_text(json.dumps(policy | changes))
                     assert await tick(**changes) == {"activated": 0, "blocked": 0, "next_after": None}
                 policy_file.write_text(json.dumps(policy))
-                if not ordinary_delivery_evidence_complete(record):
+                if owned is None:
+                    assert not ordinary_delivery_evidence_complete(record)
                     assert await tick() == {"activated": 0, "blocked": 1, "next_after": None}
                     assert not store.available_locales(bound)
                     assert not store.prepared_pair(record=record, recipient=recipient)
-                    raise AssertionError(INCOMPLETE_PARENT)
+                    assert url + "activate" not in attempts
+                    return
+                assert ordinary_delivery_evidence_complete(record), INCOMPLETE_PARENT
                 for mode in ("tamper", "draft"):
                     assert await tick() == {"activated": 0, "blocked": 1, "next_after": None}
                     assert not store.available_locales(bound)

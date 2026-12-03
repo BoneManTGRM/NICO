@@ -702,6 +702,28 @@ jobs:
           export NICO_ESLINT_MODULE_ROOT="$NODE_PATH"
           export NICO_ESLINT_PARSER_ENTRY="$NODE_PATH/@typescript-eslint/parser/dist/index.js"
           python -m scripts.owned_requester_evidence_job --checkout "$GITHUB_WORKSPACE" --sha "$PROOF_SHA" --tree "$PROOF_TREE"
+          # Private transport checks use the same retained assessment and fresh local grant stores.
+          # Keep PDF bytes, request bodies and failure details out of Actions output and artifacts.
+          umask 077
+          private_results=$(mktemp -d "$RUNNER_TEMP/requester-contracts.XXXXXXXX")
+          run_contracts() {
+            local dialect="$1"
+            shift
+            local xml="$private_results/$dialect.xml"
+            if ! python -m pytest -q "$@" --basetemp="$private_results/$dialect" --junitxml="$xml" >/dev/null 2>&1 ||
+              ! python scripts/verify_owned_ci_skips.py --require-all "$xml" >/dev/null 2>&1
+            then
+              echo "Owned requester private transport contracts failed" >&2
+              return 1
+            fi
+          }
+          suite=tests/owned_requester_assessment.py
+          NICO_1917_SYNTHETIC_POSTGRES=0 run_contracts sqlite \
+            "$suite::test_worker_recovers_prepared_and_ambiguous_activation_failures" \
+            "$suite::test_nico_activates_only_the_exact_prepared_pair" \
+            "$suite::test_requester_reads_progress_and_only_active_exact_bilingual_editions"
+          NICO_1917_SYNTHETIC_POSTGRES=1 run_contracts postgres \
+            "$suite::test_requester_reads_progress_and_only_active_exact_bilingual_editions"
 
   owned_typegen_inputs:
     name: owned-typegen-inputs
