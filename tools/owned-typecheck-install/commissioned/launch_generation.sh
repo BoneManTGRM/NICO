@@ -6,7 +6,7 @@ set -euo pipefail
 # Fixed diagnostic exits only. No command, path, environment or raw output.
 phase=40
 trap 'status=$?; if (( status != 0 )); then
-  if (( phase == 41 && ((status >= 42 && status <= 47) || (status >= 50 && status <= 55) || (status >= 60 && status <= 66) || status == 49 || status == 68 || status == 69)) )); then exit "$status"; fi
+  if (( phase == 41 && ((status >= 42 && status <= 47) || (status >= 50 && status <= 55) || (status >= 60 && status <= 66) || status == 49 || status == 68 || status == 69) )); then exit "$status"; fi
   exit "$phase"
 fi' EXIT
 mode=${6:-typegen}
