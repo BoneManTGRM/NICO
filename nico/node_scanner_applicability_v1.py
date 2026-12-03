@@ -182,7 +182,6 @@ PYTHON_INPUT_NAMES = frozenset({
     'pyproject.toml', 'poetry.lock', 'pipfile', 'pipfile.lock', 'uv.lock',
     'pdm.lock', 'setup.py', 'setup.cfg', 'environment.yml', 'environment.yaml',
 })
-ESLINT_INPUT_SUFFIXES = frozenset({".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"})
 SOURCE_REASONS = {
     **REASONS,
     "eslint": "The complete assessed checkout contains no JavaScript or TypeScript source files for ESLint.",
@@ -228,8 +227,6 @@ def inspect_node_inputs(repo: Path, commit_sha: str, *, max_entries: int = 100_0
                 errors.append('checkout_symlink_not_inspected')
                 continue
             lower = name.casefold()
-            if path.suffix.casefold() in ESLINT_INPUT_SUFFIXES and path.is_file():
-                eslint.append(relative)
             from nico.full_assessment_complexity_evidence import CPP_SOURCE_SUFFIXES
             if lower.endswith(CPP_SOURCE_SUFFIXES) and path.is_file():
                 cpp.append(relative)
@@ -240,7 +237,13 @@ def inspect_node_inputs(repo: Path, commit_sha: str, *, max_entries: int = 100_0
             if lower in NODE_DEPENDENCY_NAMES:
                 dependencies.append(relative)
             translation = _qt_translation(path, relative) if lower.endswith('.ts') else None
-            if path.suffix.lower() in ESLINT_INPUT_SUFFIXES and translation is None:
+            # Requester inventories retain the existing file-based rule. Native
+            # inventories exclude positively identified Qt translation documents.
+            if requester_scope:
+                eslint_input = path.suffix.casefold() in ESLINT_INPUT_SUFFIXES and path.is_file()
+            else:
+                eslint_input = path.suffix.lower() in ESLINT_INPUT_SUFFIXES and translation is None
+            if eslint_input:
                 eslint_sources.append(relative)
             if lower.endswith(('.ts', '.tsx', '.mts', '.cts')) or (
                 lower.startswith(('tsconfig', 'jsconfig')) and lower.endswith('.json')
@@ -286,7 +289,6 @@ def inspect_node_inputs(repo: Path, commit_sha: str, *, max_entries: int = 100_0
         'eslint_source_paths': sorted(set(eslint_sources)),
         **({'requester_scope': True} if requester_scope else {}),
         'typescript_input_paths': sorted(set(typescript)),
-        **({'eslint_source_paths': sorted(set(eslint)), 'requester_scope': True} if requester_scope else {}),
         'qt_translation_files': sorted(qt_translations, key=lambda item: item['path']),
         'python_input_paths': sorted(set(python)),
         'cpp_input_paths': sorted(set(cpp)),
