@@ -286,7 +286,9 @@ def inspect_node_inputs(repo: Path, commit_sha: str, *, max_entries: int = 100_0
         'inventory_complete': not errors, 'inspected_path_count': len(paths),
         'inspected_paths_sha256': hashlib.sha256(json.dumps(sorted(paths), ensure_ascii=False, separators=(',', ':')).encode()).hexdigest(),
         'node_dependency_paths': sorted(set(dependencies)),
-        'eslint_source_paths': sorted(set(eslint_sources)),
+        # Retain the existing sealed inventory schema for non-requester,
+        # non-native checkouts. Only scoped applicability consumes this field.
+        **({'eslint_source_paths': sorted(set(eslint_sources))} if requester_scope or cpp else {}),
         **({'requester_scope': True} if requester_scope else {}),
         'typescript_input_paths': sorted(set(typescript)),
         'qt_translation_files': sorted(qt_translations, key=lambda item: item['path']),
