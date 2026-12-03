@@ -2,8 +2,10 @@
 import hashlib
 import json
 import os
+import socket
 from pathlib import Path
 import stat
+import subprocess
 import sys
 
 EXPECTED = "a51aa0cf9114c72926593177498ccb89d0df52d4478b70fc29151927f8f59e3f"
@@ -91,10 +93,37 @@ def verify(root):
     }
     raw = (json.dumps(projection, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
     require(hashlib.sha256(raw).hexdigest() == EXPECTED)
+    return raw
+
+
+def compare(revision, run):
+    stage = Path("/home/runner/work/_temp/nico-typegen-stage")
+    node = Path("/home/runner/work/_temp/nico-typegen-runtime/node")
+    require(os.geteuid() != 0 and len(revision) == 40 and all(c in "0123456789abcdef" for c in revision)
+            and run.isascii() and run.isdecimal() and not run.startswith("0") and len(run) <= 20)
+    require({name for _, name in socket.if_nameindex()} == {"lo"})
+    status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
+    require(status["NoNewPrivs"].strip() == "1" and int(status["CapEff"], 16) == 0)
+    with os.fdopen(open_absolute(Path("/run/compare_prepared_resolver.cjs"), FILE), "rb") as driver:
+        require(os.fstat(driver.fileno()).st_uid == 0 and os.fstatvfs(driver.fileno()).f_flag & os.ST_RDONLY)
+    with os.fdopen(open_absolute(stage / "source-inventory.json", FILE), "rb") as src:
+        require(os.fstatvfs(src.fileno()).f_flag & os.ST_RDONLY)
+    projection = verify(stage / "web/node_modules")
+    command = [str(node), "--permission", "--max-old-space-size=640", "--allow-fs-read=/run",
+               f"--allow-fs-read={stage / 'source-inventory.json'}", f"--allow-fs-read={stage / 'web'}",
+               "/run/compare_prepared_resolver.cjs", revision, run]
+    try:
+        done = subprocess.run(command, input=projection, cwd="/", env={"LANG": "C.UTF-8"},
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=240)
+    except (OSError, subprocess.TimeoutExpired):
+        return 69
+    return done.returncode if done.returncode in (0, 68) else 69
 
 
 if __name__ == "__main__":
     try:
+        if len(sys.argv) == 4 and sys.argv[1] == "--compare-only":
+            raise SystemExit(compare(sys.argv[2], sys.argv[3]))
         require(len(sys.argv) == 2)
         verify(Path(sys.argv[1]))
     except Exception:

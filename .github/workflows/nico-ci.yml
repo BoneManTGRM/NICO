@@ -17,6 +17,10 @@ on:
         description: "Compare the installed owned npm namespace with the detached private reference"
         default: false
         type: boolean
+      resolver_comparison_only:
+        description: "Run only the isolated ordinary TypeScript resolver comparison"
+        default: false
+        type: boolean
       proof_sha:
         description: "Reviewed full Git SHA"
         required: false
@@ -30,12 +34,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'workflow_dispatch' && inputs.installed_census_only && '-installed-census' || github.event_name == 'workflow_dispatch' && (inputs.owned_requester_proof || inputs.prepare_typegen_only) && '-owned-requester-proof' || '-stable-v11' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'workflow_dispatch' && inputs.resolver_comparison_only && '-resolver-comparison' || github.event_name == 'workflow_dispatch' && inputs.installed_census_only && '-installed-census' || github.event_name == 'workflow_dispatch' && (inputs.owned_requester_proof || inputs.prepare_typegen_only) && '-owned-requester-proof' || '-stable-v11' }}
   cancel-in-progress: true
 
 jobs:
   qt_applicability:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.owned_requester_proof || inputs.prepare_typegen_only || inputs.installed_census_only)) }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.owned_requester_proof || inputs.prepare_typegen_only || inputs.installed_census_only || inputs.resolver_comparison_only)) }}
     name: qt-applicability
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -628,7 +632,7 @@ jobs:
   test:
     name: test
     needs: [qt_applicability, quality, test_shards]
-    if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.owned_requester_proof || inputs.prepare_typegen_only || inputs.installed_census_only)) }}
+    if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.owned_requester_proof || inputs.prepare_typegen_only || inputs.installed_census_only || inputs.resolver_comparison_only)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -645,7 +649,7 @@ jobs:
 
   owned_requester_evidence:
     name: owned-requester-evidence
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.owned_requester_proof && !inputs.prepare_typegen_only && !inputs.installed_census_only && github.repository == 'BoneManTGRM/NICO' && github.ref == 'refs/heads/fix/ordinary-direct-return-privacy' && github.run_attempt == '1' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.owned_requester_proof && !inputs.prepare_typegen_only && !inputs.installed_census_only && !inputs.resolver_comparison_only && github.repository == 'BoneManTGRM/NICO' && github.ref == 'refs/heads/fix/ordinary-direct-return-privacy' && github.run_attempt == '1' }}
     runs-on: ubuntu-latest
     timeout-minutes: 48
     services:
@@ -731,7 +735,7 @@ jobs:
 
   owned_typegen_inputs:
     name: owned-typegen-inputs
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.prepare_typegen_only || inputs.installed_census_only) && github.repository == 'BoneManTGRM/NICO' && github.ref == 'refs/heads/fix/ordinary-direct-return-privacy' && github.run_attempt == '1' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.prepare_typegen_only || inputs.installed_census_only || inputs.resolver_comparison_only) && github.repository == 'BoneManTGRM/NICO' && github.ref == 'refs/heads/fix/ordinary-direct-return-privacy' && github.run_attempt == '1' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -741,6 +745,7 @@ jobs:
       PROOF_TREE: ${{ inputs.proof_tree }}
       PROOF_REQUESTED: ${{ inputs.owned_requester_proof }}
       CENSUS_ONLY: ${{ inputs.installed_census_only }}
+      COMPARE_ONLY: ${{ inputs.resolver_comparison_only }}
       TYPEGEN_ONLY: ${{ inputs.prepare_typegen_only }}
     steps:
       - name: Check out the exact reviewed NICO revision
@@ -754,7 +759,10 @@ jobs:
         run: |
           set -euo pipefail
           test "$PROOF_REQUESTED" = false
-          if [[ "$CENSUS_ONLY" == true ]]; then test "$TYPEGEN_ONLY" = false; fi
+          case "$TYPEGEN_ONLY/$CENSUS_ONLY/$COMPARE_ONLY" in
+            true/false/false|false/true/false|false/false/true) ;;
+            *) exit 1 ;;
+          esac
           test "$GITHUB_REPOSITORY_ID" = 1282576027
           test "$GITHUB_WORKFLOW_REF" = "BoneManTGRM/NICO/.github/workflows/nico-ci.yml@refs/heads/fix/ordinary-direct-return-privacy"
           test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
@@ -796,6 +804,11 @@ jobs:
           run_clean tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf "$work/archives.tar" -C "$work/locked" .
           phase=seed-offline-cache
           run_clean python3 -I "$tools/seed_cache.py" "$stage/web/package-lock.json" "$work/archives.tar" "$cache"
+          if [[ "$COMPARE_ONLY" == true ]]; then
+            phase=resolver-comparison
+            bash "$tools/launch_generation.sh" "$stage" "$runtime" "$cache" "$tools" 95d70649d89920d2076cc59d027ebe602d8b68b8e781915015a120350c85389f comparison 3>&-
+            exit 0
+          fi
           if [[ "$CENSUS_ONLY" == true ]]; then
             phase=installed-census
             bash "$tools/launch_generation.sh" "$stage" "$runtime" "$cache" "$tools" 95d70649d89920d2076cc59d027ebe602d8b68b8e781915015a120350c85389f census
@@ -808,3 +821,6 @@ jobs:
       - name: Confirm the detached installed dependency census
         if: success() && inputs.installed_census_only
         run: echo "Installed dependency census matched the detached private reference."
+      - name: Confirm the isolated resolver comparison
+        if: success() && inputs.resolver_comparison_only
+        run: echo "The two prepared TypeScript resolver observations matched."
