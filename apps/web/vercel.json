@@ -5,6 +5,7 @@
   "outputDirectory": ".next",
   "git": {
     "deploymentEnabled": {
+      "qualification/owned-worker-boundary": false,
       "main": true,
       "qualification/owned-requester-evidence": false,
       "fix/ordinary-direct-return-privacy": false,
