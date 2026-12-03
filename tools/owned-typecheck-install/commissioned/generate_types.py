@@ -46,7 +46,13 @@ def listed_source(web):
         names.update((base / p).relative_to(web).as_posix() for p in files)
     return names
 
+# Fixed status namespace consumed by the protected launcher.
+_FAILURE_PHASE = 60
+
+
 def run(stage, node, approved_inventory):
+    global _FAILURE_PHASE
+    _FAILURE_PHASE = 60
     require(stage.resolve(strict=True) == stage and node.resolve(strict=True) == node
             and stage.is_absolute() and node.is_absolute()
             and os.getuid() != 0
@@ -57,6 +63,7 @@ def run(stage, node, approved_inventory):
             and os.statvfs(modules).f_flag & os.ST_RDONLY
             and os.statvfs(node).f_flag & os.ST_RDONLY
             and digest(node, 192 * 1024**2) == NODE_SHA)
+    _FAILURE_PHASE = 61
     manifest = read(stage / "source-inventory.json", 512 * 1024)
     require(re.fullmatch("[0-9a-f]{64}", approved_inventory) is not None
             and hashlib.sha256(manifest).hexdigest() == approved_inventory)
@@ -69,6 +76,7 @@ def run(stage, node, approved_inventory):
         relative = Path(name)
         require(not relative.is_absolute() and all(p not in ("", ".", "..") for p in relative.parts)
                 and digest(web / relative, 4 * 1024**2) == value)
+    _FAILURE_PHASE = 62
     next_pkg = modules / "next"
     ts_pkg = modules / "typescript"
     require(json.loads(read(next_pkg / "package.json", MAX)).get("version") == "16.3.5"
@@ -93,20 +101,24 @@ def run(stage, node, approved_inventory):
             and ".next/types/**/*.ts" in includes and ".next/dev/types/**/*.ts" not in includes)
     options["jsx"] = "react-jsx"
     includes.append(".next/dev/types/**/*.ts")
+    _FAILURE_PHASE = 63
     subprocess.run([str(node), str(entry), "typegen"], cwd=web, check=True, timeout=120,
                    env={"LANG": "C.UTF-8", "CI": "true", "HOME": str(home),
                         "NEXT_TELEMETRY_DISABLED": "1", "PATH": os.defpath},
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # Allow exactly the two Next 16.3.5 config adjustments, then restore the
     # original bytes. Unknown changes and every other changed source fail closed.
+    _FAILURE_PHASE = 64
     require(json.loads(read(config, MAX)) == expected_generator_config)
     original_path = stage / "source-tsconfig-restore.json"
     with original_path.open("xb") as out:
         out.write(original_config)
     original_path.replace(config)
+    _FAILURE_PHASE = 65
     for name, value in files.items():
         require(digest(web / name, 4 * 1024**2) == value)
     require(listed_source(web) == set(files))
+    _FAILURE_PHASE = 66
     types = output / "types"
     require(types.resolve(strict=True) == types and {p.name for p in types.iterdir()} == ALLOWED)
     generated = {name: read(types / name, MAX) for name in sorted(ALLOWED)}
@@ -126,4 +138,4 @@ if __name__ == "__main__":
     try:
         run(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])
     except (OSError, ValueError, TypeError, subprocess.SubprocessError):
-        raise SystemExit("Exact NICO type generation did not qualify") from None
+        raise SystemExit(_FAILURE_PHASE) from None

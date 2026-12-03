@@ -92,14 +92,22 @@ def verify_npm_tree(npm, approved_tree):
     need(hmac.compare_digest(hashlib.sha256(canonical).hexdigest(), approved_tree))
 
 
+# Fixed status namespace consumed by the protected launcher.
+_FAILURE_PHASE = 50
+
+
 def materialize(stage, node, npm, cache, approved_npm, approved_npm_tree):
+    global _FAILURE_PHASE
+    _FAILURE_PHASE = 50
     need(os.getuid() != 0 and re.fullmatch("[a-f0-9]{64}", approved_npm) is not None)
     need(os.statvfs(node).f_flag & os.ST_RDONLY and os.statvfs(npm).f_flag & os.ST_RDONLY)
     need(hashlib.sha256(read(node, 192 * 1024**2)).hexdigest() == NODE_SHA
          and hashlib.sha256(read(npm, 1024**2)).hexdigest() == approved_npm)
     # The tree pin comes only from the independently verified npm archive.
     # It is never learned from the directory about to execute.
+    _FAILURE_PHASE = 51
     verify_npm_tree(npm, approved_npm_tree)
+    _FAILURE_PHASE = 52
     source = json.loads(read(stage / "source-inventory.json", 512 * 1024))
     need((source["commit"], source["tree"]) == (SOURCE, TREE))
     web = stage / "web"
@@ -127,6 +135,7 @@ def materialize(stage, node, npm, cache, approved_npm, approved_npm_tree):
          and (cache / "_cacache" / "content-v2" / "sha512").is_dir())
     # The previous protected step must seed and verify all archives. npm is
     # deliberately offline and cannot fall back to the registry.
+    _FAILURE_PHASE = 53
     runtime = subprocess.run(
         [str(node), "-p",
          "JSON.stringify([process.platform,process.arch,Boolean(process.report.getReport().header.glibcVersionRuntime)])"],
@@ -137,10 +146,12 @@ def materialize(stage, node, npm, cache, approved_npm, approved_npm_tree):
     version = subprocess.run(head + ["--version"], cwd=home, check=True, capture_output=True,
                              timeout=10, env=env)
     need(version.stdout.strip() == b"10.8.2" and not version.stderr)
+    _FAILURE_PHASE = 54
     subprocess.run(head + ["ci", "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
                            f"--registry={REGISTRY}", "--fetch-retries=0",
                            f"--cache={cache}"], cwd=web, env=env, check=True, timeout=180,
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _FAILURE_PHASE = 55
     need(read(package, 65536) == package_raw and read(lock, 65536) == lock_raw)
     for name in excluded:
         path = web / name
@@ -165,4 +176,4 @@ if __name__ == "__main__":
     try:
         materialize(*(Path(p) for p in sys.argv[1:5]), *sys.argv[5:])
     except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError):
-        raise SystemExit("Exact NICO dependency staging did not qualify") from None
+        raise SystemExit(_FAILURE_PHASE) from None
