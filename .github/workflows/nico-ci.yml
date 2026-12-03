@@ -806,8 +806,19 @@ jobs:
           run_clean python3 -I "$tools/seed_cache.py" "$stage/web/package-lock.json" "$work/archives.tar" "$cache"
           if [[ "$COMPARE_ONLY" == true ]]; then
             phase=resolver-comparison
-            bash "$tools/launch_generation.sh" "$stage" "$runtime" "$cache" "$tools" 95d70649d89920d2076cc59d027ebe602d8b68b8e781915015a120350c85389f comparison 3>&-
-            exit 0
+            status=0
+            bash "$tools/launch_generation.sh" "$stage" "$runtime" "$cache" "$tools" 95d70649d89920d2076cc59d027ebe602d8b68b8e781915015a120350c85389f comparison 3>&- || status=$?
+            case "$status" in
+              69) phase=resolver-node-process ;;
+              70) phase=resolver-acquisition ;;
+              71) phase=resolver-common ;;
+              72) phase=resolver-full-acquisition ;;
+              73) phase=resolver-reduced-acquisition ;;
+              74) phase=resolver-full-host ;;
+              75) phase=resolver-reduced-host ;;
+              76) phase=resolver-comparison-unavailable ;;
+            esac
+            exit "$status"
           fi
           if [[ "$CENSUS_ONLY" == true ]]; then
             phase=installed-census

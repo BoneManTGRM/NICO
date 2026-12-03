@@ -40,6 +40,8 @@ function mount(root, pins, budget) {
   return bytes;
 }
 
+// A caught exception discloses only the fixed acquisition phase.
+let unavailable = 70;
 function compare() {
   const [revision, run] = process.argv.slice(2);
   check(process.getuid() !== 0 && /^[a-f0-9]{40}$/u.test(revision) && /^[1-9][0-9]{0,19}$/u.test(run));
@@ -80,6 +82,7 @@ function compare() {
   };
   check(digest(full) === scope.fullDependencyMountSha256 && digest(reduced) === scope.reducedDependencyMountSha256 &&
     digest(presence) === scope.referencePresenceSha256 && digest(libs) === scope.compilerLibMountSha256);
+  unavailable = 71;
   const inventory = read(stage, 'source-inventory.json', 512 << 10);
   check(hash(inventory) === '95d70649d89920d2076cc59d027ebe602d8b68b8e781915015a120350c85389f');
   const source = mount(web, new Map(Object.entries(JSON.parse(inventory).web_files)), 20 << 20);
@@ -93,6 +96,7 @@ function compare() {
   const entry = 'typescript/lib/typescript.js';
   check(hash(read('/run', entry, 10 << 20)) === scope.compilerSha256);
   const compiler = require('/run/' + entry);
+  unavailable = 76;
   const result = planPrivateParity({
     approvedScope: scope,
     acquireCommon: scope => ({scope, compiler, compilerSha256: scope.compilerSha256, source, generated, compilerLibs}),
@@ -101,7 +105,22 @@ function compare() {
     acquireReduced: scope => ({scope, dependencies: mount(deps, reduced, (32 << 20) - commonBytes),
       independentPins: reduced}),
   });
-  return result.phase === 'comparison' && result.outcome === 'match' ? 0 :
-    result.phase === 'comparison' && result.outcome === 'mismatch' ? 68 : 69;
+  if (result.phase === 'comparison') {
+    if (result.outcome === 'match') return 0;
+    if (result.outcome === 'mismatch') return 68;
+    return 76;
+  }
+  if (result.outcome === 'unavailable') {
+    switch (result.phase) {
+      case 'scope': return 70;
+      case 'common': return 71;
+      case 'full-reference':
+      case 'reference-presence': return 72;
+      case 'reduced-reference': return 73;
+      case 'full-host': return 74;
+      case 'reduced-host': return 75;
+    }
+  }
+  return 76;
 }
-try { process.exitCode = compare(); } catch { process.exitCode = 69; }
+try { process.exitCode = compare(); } catch { process.exitCode = unavailable; }

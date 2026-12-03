@@ -117,7 +117,8 @@ def compare(revision, run):
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=240)
     except (OSError, subprocess.TimeoutExpired):
         return 69
-    return done.returncode if done.returncode in (0, 68) else 69
+    # Preserve only the sealed adapter's fixed comparison outcomes.
+    return done.returncode if done.returncode == 0 or 68 <= done.returncode <= 76 else 69
 
 
 if __name__ == "__main__":
