@@ -32,7 +32,7 @@ function fixedScope(scope) {
 // The protected producer must authenticate the loaded compiler and the complete
 // reference namespace before lending these in-process resources. Only the fixed
 // host below creates observations. Acquisition callbacks cannot supply a trace.
-function planPrivateParity({ approvedScope, acquireCommon, acquireReference, acquireReduced }) {
+function planPrivateParity({ approvedScope, acquireCommon, acquireReference, acquireReduced, observePhase = () => {} }) {
   if (!fixedScope(approvedScope) || typeof acquireCommon !== 'function' ||
       typeof acquireReference !== 'function' || typeof acquireReduced !== 'function') {
     return { outcome: 'unavailable', phase: 'scope' };
@@ -79,15 +79,18 @@ function planPrivateParity({ approvedScope, acquireCommon, acquireReference, acq
   }
   let full, reduced;
   try {
+    observePhase("full-host");
     full = observe(fullMount.dependencies, scope.fullDependencyMountSha256, fullMount.referencePresence);
   } catch {
     return { outcome: 'unavailable', phase: 'full-host' };
   }
   try {
+    observePhase("reduced-host");
     reduced = observe(reducedMount.dependencies, scope.reducedDependencyMountSha256);
   } catch {
     return { outcome: 'unavailable', phase: 'reduced-host' };
   }
+  observePhase("resolver-parity");
   const result = comparePrivateDependencyClosure({
     full, reduced, vettedFullPins: fullMount.independentPins,
     vettedReducedPins: reducedMount.independentPins,

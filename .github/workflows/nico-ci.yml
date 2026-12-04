@@ -825,6 +825,14 @@ jobs:
               82) phase=resolver-node-unrecognized-exit ;;
               83) phase=resolver-node-abort ;;
               84) phase=resolver-node-killed ;;
+              85) phase=resolver-v8-heap-limit ;;
+              86) phase=resolver-node-abort-after-entry ;;
+              87) phase=resolver-node-abort-after-imports ;;
+              88) phase=resolver-node-abort-after-census ;;
+              89) phase=resolver-node-abort-after-compiler-load ;;
+              90) phase=resolver-node-abort-in-full-host ;;
+              91) phase=resolver-node-abort-in-reduced-host ;;
+              92) phase=resolver-node-abort-in-parity ;;
             esac
             exit "$status"
           fi

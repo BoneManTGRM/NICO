@@ -41,10 +41,17 @@ function mount(root, pins, budget) {
 
 // A caught exception discloses only the fixed acquisition phase.
 let unavailable = 77;
+function mark(name) {
+  // Parent reads this ephemeral pipe and recognizes only fixed markers.
+  // Diagnostic failure cannot change the comparison result.
+  try { fs.writeSync(2, 'NICO_COMPARE_PHASE:' + name + '\n'); } catch {}
+}
 function compare() {
+  mark('entry');
   const {planPrivateParity} = require('./nico_typecheck_private_parity_worker_v1.cjs');
   check(typeof planPrivateParity === 'function');
   unavailable = 70;
+  mark('imports');
   const [revision, run] = process.argv.slice(2);
   check(process.getuid() !== 0 && /^[a-f0-9]{40}$/u.test(revision) && /^[1-9][0-9]{0,19}$/u.test(run));
   // The parent sends the projection only after checking its independent hash
@@ -85,6 +92,7 @@ function compare() {
   check(digest(full) === scope.fullDependencyMountSha256 && digest(reduced) === scope.reducedDependencyMountSha256 &&
     digest(presence) === scope.referencePresenceSha256 && digest(libs) === scope.compilerLibMountSha256);
   unavailable = 71;
+  mark('census');
   const inventory = read(stage, 'source-inventory.json', 512 << 10);
   check(hash(inventory) === '95d70649d89920d2076cc59d027ebe602d8b68b8e781915015a120350c85389f');
   const source = mount(web, new Map(Object.entries(JSON.parse(inventory).web_files)), 20 << 20);
@@ -99,8 +107,9 @@ function compare() {
   check(hash(read('/run', entry, 10 << 20)) === scope.compilerSha256);
   const compiler = require('/run/' + entry);
   unavailable = 76;
+  mark('compiler');
   const result = planPrivateParity({
-    approvedScope: scope,
+    approvedScope: scope, observePhase: mark,
     acquireCommon: scope => ({scope, compiler, compilerSha256: scope.compilerSha256, source, generated, compilerLibs}),
     acquireReference: scope => ({scope, dependencies: mount(deps, full, (128 << 20) - commonBytes),
       independentPins: full, referencePresence: presence}),

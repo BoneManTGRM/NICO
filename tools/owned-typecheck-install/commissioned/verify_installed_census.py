@@ -2,11 +2,13 @@
 import hashlib
 import json
 import os
+import resource
 import socket
 from pathlib import Path
 import stat
 import subprocess
 import sys
+import threading
 
 EXPECTED = "a51aa0cf9114c72926593177498ccb89d0df52d4478b70fc29151927f8f59e3f"
 DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -96,6 +98,45 @@ def verify(root):
     return raw
 
 
+V8_HEAP_FAILURE_LINES = (
+    b"FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory",
+    b"FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory",
+)
+COMPARE_ABORT_MARKERS = (
+    b"NICO_COMPARE_PHASE:entry",
+    b"NICO_COMPARE_PHASE:imports",
+    b"NICO_COMPARE_PHASE:census",
+    b"NICO_COMPARE_PHASE:compiler",
+    b"NICO_COMPARE_PHASE:full-host",
+    b"NICO_COMPARE_PHASE:reduced-host",
+    b"NICO_COMPARE_PHASE:resolver-parity",
+)
+
+
+def drain_abort_pipe(fd, observed):
+    # Examine at most 64 KiB, but keep draining so the pipe does not block Node.
+    # Neither the inspected bytes nor unmatched text are retained or emitted.
+    tail = b""
+    budget = 65_536
+    with os.fdopen(fd, "rb", buffering=0) as source:
+        while data := source.read(4096):
+            fragment = data[:budget]
+            budget -= len(fragment)
+            if not fragment:
+                continue
+            *lines, tail = (tail + fragment).split(b"\n")
+            for line in lines:
+                if line in V8_HEAP_FAILURE_LINES:
+                    observed[0] = 85
+                elif observed[0] != 85 and line in COMPARE_ABORT_MARKERS:
+                    marker = 86 + COMPARE_ABORT_MARKERS.index(line)
+                    if marker == observed[0] + 1 or (observed[0] == 83 and marker == 86):
+                        observed[0] = marker
+            # Oversize partial lines cannot match a permitted token.
+            if len(tail) > 256:
+                tail = b"\x00"
+
+
 def compare(revision, run):
     stage = Path("/home/runner/work/_temp/nico-typegen-stage")
     node = Path("/home/runner/work/_temp/nico-typegen-runtime/node")
@@ -112,17 +153,31 @@ def compare(revision, run):
     command = [str(node), "--permission", "--max-old-space-size=640", "--allow-fs-read=/run",
                f"--allow-fs-read={stage / 'source-inventory.json'}", f"--allow-fs-read={stage / 'web'}",
                "/run/compare_prepared_resolver.cjs", revision, run]
+    # With SIGABRT expected, do not let the child retain a core image.
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    read_fd, write_fd = os.pipe()
+    observed = [83]
+    reader = threading.Thread(target=drain_abort_pipe, args=(read_fd, observed), daemon=True)
+    try:
+        reader.start()
+    except RuntimeError:
+        os.close(read_fd)
+        os.close(write_fd)
+        return 78
     try:
         done = subprocess.run(command, input=projection, cwd="/", env={"LANG": "C.UTF-8"},
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=240)
+                              stdout=subprocess.DEVNULL, stderr=write_fd, timeout=240)
     except subprocess.TimeoutExpired:
         return 79
     except OSError:
         return 78
+    finally:
+        os.close(write_fd)
+        reader.join(timeout=1)
     # Record only fixed process categories; never relay stderr or a raw status.
     if done.returncode < 0:
         if done.returncode == -6:  # SIGABRT
-            return 83
+            return 83 if reader.is_alive() else observed[0]
         if done.returncode == -9:  # SIGKILL
             return 84
         return 80
