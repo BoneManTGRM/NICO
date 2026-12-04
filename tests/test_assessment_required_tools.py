@@ -141,3 +141,25 @@ def test_requester_wrapper_preserves_exact_suite_for_reservation(monkeypatch):
     assert captured["payload"]["tools"] == expected
     assert result["tools_requested"] == result["tool_policy"]["required_tools"] == expected
     assert original["tools"] == ["bandit", "nico-static"]
+
+
+def test_native_requester_wrapper_preserves_original_parent_on_resume(monkeypatch):
+    captured = {}
+
+    def start(payload, *, cpp_contract, expected_parent_scan_id):
+        captured.update(tools=payload["tools"], parent=expected_parent_scan_id, contract=cpp_contract)
+        return {"status": "queued", "tools_requested": payload["tools"]}
+
+    monkeypatch.setattr(policy, "_ORIGINAL_START_SNAPSHOT_SCAN", start)
+    contract = {}
+    result = policy.start_snapshot_scan_with_required_tools(
+        {"authorized": True, "run_id": "comprun_5251" + "a" * 28, "project_id": "github-repository-78"},
+        cpp_contract=contract,
+        expected_parent_scan_id="original-native-parent",
+    )
+
+    assert captured["parent"] == "original-native-parent"
+    assert captured["contract"] is contract
+    assert captured["tools"] == list(snapshot_worker.REQUESTER_PARENT_ANALYZERS)
+    assert result["tool_policy"]["required_tools"] == captured["tools"]
+    assert "cppcheck" not in captured["tools"]

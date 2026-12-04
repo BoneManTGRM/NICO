@@ -113,12 +113,22 @@ def test_owned_review_runs_both_native_checks_and_releases_only_receipts():
     boundary = jobs["boundary"]
     control = jobs["native-static-control"]
     assert "if" not in boundary and "if" not in control
+    release = jobs["publish-image"]["if"]
+    assert release == ("github.event_name == 'push' && github.repository == 'BoneManTGRM/NICO' "
+                       "&& github.ref == 'refs/heads/feat/cpp-full-project-capacity' "
+                       "&& github.run_attempt == 1 && contains(github.event.head_commit.message, '[publish-worker-image]')")
+    handoff = control["steps"][-3:]
+    assert "export_qualified_cpp_worker_image.py" in handoff[0]["run"]
+    assert handoff[1]["id"] == "handoff-anchor"
+    assert handoff[2]["with"]["path"] == "cppcheck-image-handoff/"
+    assert all(step["if"] == release for step in handoff)
     for job, expected in ((boundary, "cpp-worker-boundary-receipt.json"),
                           (control, "cppcheck-native-control-receipt.json")):
         uploads = [s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
-        assert [(s["if"], s["with"]["path"]) for s in uploads
-                if "github.event_name != 'pull_request'" not in s["if"]] == [("success()", expected)]
-    phases = [s.get("run", "") for s in boundary["steps"]]
+        assert [(s["if"], s["with"]["path"]) for s in uploads if s != handoff[2]] == [("success()", expected)]
+    assert boundary["steps"][1] == control["steps"][1]
+    assert "github.event_name == 'workflow_dispatch'" in boundary["steps"][1]["if"]
+    phases = [s["run"] for s in boundary["steps"] if "run" in s]
     assert phases[1].startswith("python3 scripts/qualify_cpp_worker_container.py --evidence ")
     assert '"$RUNNER_TEMP/cpp-worker-boundary-evidence.json"' in phases[1] and "2>&1" in phases[1]
     assert "--verify-receipt cpp-worker-boundary-receipt.json" in phases[2]

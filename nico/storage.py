@@ -182,6 +182,7 @@ class StorageAdapter(Protocol):
     def status(self) -> dict[str, Any]: ...
     def schema(self) -> str: ...
     def put(self, table: str, item_id: str, payload: dict[str, Any]) -> dict[str, Any]: ...
+    def retain_evidence_once(self, item_id: str, payload: dict[str, Any]) -> dict[str, Any]: ...
     def get(self, table: str, item_id: str) -> dict[str, Any] | None: ...
     def list(self, table: str, customer_id: str | None = None, project_id: str | None = None) -> list[dict[str, Any]]: ...
 
@@ -224,6 +225,10 @@ class MemoryAdapter:
             self._tables[table] = {}
         item = _with_default_metadata(item_id, payload)
         self._tables[table][item_id] = item
+        return _copy(item)
+
+    def retain_evidence_once(self, item_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        item = self._tables["evidence_items"].setdefault(item_id, _with_default_metadata(item_id, payload))
         return _copy(item)
 
     def get(self, table: str, item_id: str) -> dict[str, Any] | None:
@@ -292,6 +297,19 @@ class PostgresAdapter:
         else:
             raise ValueError(f"Unknown storage table: {table}")
         return _copy(item)
+
+    def retain_evidence_once(self, item_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        item = _with_default_metadata(item_id, payload)
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO evidence_items
+                   (evidence_id, customer_id, project_id, run_id, filename, content_type, size_bytes, metadata, created_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (evidence_id) DO NOTHING""",
+                (item_id, item["customer_id"], item["project_id"], item["run_id"], item["filename"],
+                 item["content_type"], int(item.get("size_bytes") or 0), self._jsonb(item), item["created_at"]),
+            )
+            cur.execute("SELECT * FROM evidence_items WHERE evidence_id=%s", (item_id,))
+            return self._normalize_jsonb("evidence_items", cur.fetchone())
 
     def get(self, table: str, item_id: str) -> dict[str, Any] | None:
         if table == "customers":
@@ -564,6 +582,9 @@ class Storage:
 
     def put(self, table: str, item_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         return self.adapter.put(table, item_id, payload)
+
+    def retain_evidence_once(self, item_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.adapter.retain_evidence_once(item_id, payload)
 
     def get(self, table: str, item_id: str) -> dict[str, Any] | None:
         return self.adapter.get(table, item_id)

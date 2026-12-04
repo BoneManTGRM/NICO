@@ -6,12 +6,16 @@ export type RequesterForm = {
   full_name: string;
   permission_attested: boolean;
 };
+const nativeDeliveryNotices = ["analyzer_evidence_unverified", "native_checks_unverified", "native_scope_unverified", "native_baseline_failed", "native_build_unverified", "native_profile_unsupported",
+  "native_replays_unverified", "native_asan_replay_unverified", "native_ubsan_replay_unverified"] as const;
+export type NativeDeliveryNotice = typeof nativeDeliveryNotices[number];
 export type RequesterProgress = {
   run_id: string;
   status: "queued" | "running" | "completed" | "blocked" | "failed";
   completed_stages: number;
   total_stages: number;
   available_locales: RequesterLocale[];
+  delivery_notice?: NativeDeliveryNotice;
 };
 export type RequesterPrefill = (RequesterForm & {recovered?: false; handoff_id?: string; request_run_id?: string; run_id?: string})
   | {recovered: true; run_id: string};
@@ -176,11 +180,14 @@ export function checkedProgress(data: RequesterProgress, expectedRun: string): R
       || data.completed_stages < 0 || data.completed_stages > data.total_stages
       || !Array.isArray(data.available_locales) || data.available_locales.length > 2
       || !data.available_locales.every((value) => value === "en" || value === "es-MX")
-      || new Set(data.available_locales).size !== data.available_locales.length) {
+      || new Set(data.available_locales).size !== data.available_locales.length
+      || (data.delivery_notice !== undefined && (!nativeDeliveryNotices.includes(data.delivery_notice) ||
+          data.status !== "completed" || data.available_locales.length !== 0))) {
     throw new Error("invalid_requester_progress");
   }
   return {run_id: data.run_id, status: data.status, completed_stages: data.completed_stages,
-    total_stages: data.total_stages, available_locales: data.available_locales};
+    total_stages: data.total_stages, available_locales: data.available_locales,
+    ...(data.delivery_notice ? {delivery_notice: data.delivery_notice} : {})};
 }
 
 async function readBound(request: typeof fetch, endpoint: string, body: {run_id: string; locale?: RequesterLocale},

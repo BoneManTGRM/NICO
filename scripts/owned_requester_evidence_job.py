@@ -91,7 +91,7 @@ def proof(sha: str, tree: str, *, owned_proof_compiler=None, verified_compiler_m
     intent = sha256(f"owned-nico-ci:{run_number}:{sha}:{tree}:{source.repository_id}:{source.commit}:{source.tree}".encode("ascii")).digest()
     run_id = new_requester_run_id(intent)
     if vetted_factory is not None:
-        admission = OwnedCompilerAdmission(assessment_id=run_id, vetted_factory=vetted_factory)
+        admission = OwnedCompilerAdmission(assessment_id=run_id, vetted_factory=vetted_factory, app=app)
     elif owned_proof_compiler.commission.assessment_id != run_id:
         raise ValueError("owned_proof_compiler_assessment_mismatch")
 
@@ -102,12 +102,16 @@ def proof(sha: str, tree: str, *, owned_proof_compiler=None, verified_compiler_m
     # This job owns its unserved application instance. Copy its provider map,
     # never change the base provider or a global dispatch function.
     original = getattr(app.state, PROVIDER_STATE_KEY)
-    if original.get("scanner_suite") is not scanner_suite_provider:
+    configured = original.get("scanner_suite")
+    exact_app_binding = (type(configured) is partial and configured.func is scanner_suite_provider
+                         and not configured.args and set(configured.keywords) == {"app"}
+                         and configured.keywords["app"] is app)
+    if configured is not scanner_suite_provider and not exact_app_binding:
         raise ValueError("owned_proof_scanner_provider_unexpected")
     setattr(app.state, PROVIDER_STATE_KEY, {
         **original,
         "scanner_suite": (admission.scanner_suite if admission is not None
-                          else partial(scanner_suite_provider, owned_proof_compiler=owned_proof_compiler)),
+                          else partial(scanner_suite_provider, app=app, owned_proof_compiler=owned_proof_compiler)),
     })
 
     intake = PendingIntake(source.repository, "NICO CI proof principal", True, "owned-ci-proof-v1")

@@ -182,10 +182,12 @@ PYTHON_INPUT_NAMES = frozenset({
     'pyproject.toml', 'poetry.lock', 'pipfile', 'pipfile.lock', 'uv.lock',
     'pdm.lock', 'setup.py', 'setup.cfg', 'environment.yml', 'environment.yaml',
 })
-SOURCE_REASONS = {**REASONS, 'eslint':
-    'The complete assessed checkout contains no JavaScript or TypeScript source inputs; ESLint is not applicable.', 'cppcheck':
-    'The complete assessed checkout contains no C/C++ source or header inputs; Cppcheck is not applicable.', 'pip-audit':
-    'The complete assessed checkout contains no Python source, dependency manifest, or lockfile; pip-audit is not applicable. Other applicable scanners remain in scope.'}
+SOURCE_REASONS = {
+    **REASONS,
+    "eslint": "The complete assessed checkout contains no JavaScript or TypeScript source files for ESLint.",
+    "cppcheck": "The complete assessed checkout contains no C/C++ source or header inputs; Cppcheck is not applicable.",
+    "pip-audit": "The complete assessed checkout contains no Python source, dependency manifest, or lockfile; pip-audit is not applicable. Other applicable scanners remain in scope.",
+}
 
 
 def inventory_digest(inventory: Mapping[str, Any]) -> str:
@@ -197,7 +199,7 @@ def inspect_node_inputs(repo: Path, commit_sha: str, *, max_entries: int = 100_0
     paths: list[str] = []
     dependencies: list[str] = []
     typescript: list[str] = []
-    eslint: list[str] = []
+    eslint_sources: list[str] = []
     qt_translations: list[dict[str, Any]] = []
     python: list[str] = []
     cpp: list[str] = []
@@ -225,8 +227,6 @@ def inspect_node_inputs(repo: Path, commit_sha: str, *, max_entries: int = 100_0
                 errors.append('checkout_symlink_not_inspected')
                 continue
             lower = name.casefold()
-            if path.suffix.casefold() in ESLINT_INPUT_SUFFIXES and path.is_file():
-                eslint.append(relative)
             from nico.full_assessment_complexity_evidence import CPP_SOURCE_SUFFIXES
             if lower.endswith(CPP_SOURCE_SUFFIXES) and path.is_file():
                 cpp.append(relative)
@@ -236,10 +236,18 @@ def inspect_node_inputs(repo: Path, commit_sha: str, *, max_entries: int = 100_0
                 python.append(relative)
             if lower in NODE_DEPENDENCY_NAMES:
                 dependencies.append(relative)
+            translation = _qt_translation(path, relative) if lower.endswith('.ts') else None
+            # Requester inventories retain the existing file-based rule. Native
+            # inventories exclude positively identified Qt translation documents.
+            if requester_scope:
+                eslint_input = path.suffix.casefold() in ESLINT_INPUT_SUFFIXES and path.is_file()
+            else:
+                eslint_input = path.suffix.lower() in ESLINT_INPUT_SUFFIXES and translation is None
+            if eslint_input:
+                eslint_sources.append(relative)
             if lower.endswith(('.ts', '.tsx', '.mts', '.cts')) or (
                 lower.startswith(('tsconfig', 'jsconfig')) and lower.endswith('.json')
             ):
-                translation = _qt_translation(path, relative) if lower.endswith('.ts') else None
                 if translation is not None:
                     qt_translations.append(translation)
                 else:
@@ -278,8 +286,11 @@ def inspect_node_inputs(repo: Path, commit_sha: str, *, max_entries: int = 100_0
         'inventory_complete': not errors, 'inspected_path_count': len(paths),
         'inspected_paths_sha256': hashlib.sha256(json.dumps(sorted(paths), ensure_ascii=False, separators=(',', ':')).encode()).hexdigest(),
         'node_dependency_paths': sorted(set(dependencies)),
+        # Retain the existing sealed inventory schema for non-requester,
+        # non-native checkouts. Only scoped applicability consumes this field.
+        **({'eslint_source_paths': sorted(set(eslint_sources))} if requester_scope or cpp else {}),
+        **({'requester_scope': True} if requester_scope else {}),
         'typescript_input_paths': sorted(set(typescript)),
-        **({'eslint_source_paths': sorted(set(eslint)), 'requester_scope': True} if requester_scope else {}),
         'qt_translation_files': sorted(qt_translations, key=lambda item: item['path']),
         'python_input_paths': sorted(set(python)),
         'cpp_input_paths': sorted(set(cpp)),
@@ -329,11 +340,12 @@ def valid_input_inventory(value: Any, expected_commit: str) -> bool:
 def justified_inapplicability(value: Any, scanner: str, expected_commit: str) -> bool:
     if scanner not in SOURCE_REASONS or not valid_input_inventory(value, expected_commit):
         return False
-    if scanner == 'eslint' and value.get('requester_scope') is not True:
+    if scanner == 'eslint' and value.get('requester_scope') is not True and not value.get('cpp_input_paths'):
+        # The native route adds this observation for its pinned C/C++ sources.
+        # Existing ordinary report applicability and scoring retain their contract.
         return False
-    field = {'npm-audit': 'node_dependency_paths', 'typescript': 'typescript_input_paths',
-             'pip-audit': 'python_input_paths', 'cppcheck': 'cpp_input_paths',
-             'eslint': 'eslint_source_paths'}[scanner]
+    field = {'npm-audit': 'node_dependency_paths', 'eslint': 'eslint_source_paths', 'typescript': 'typescript_input_paths',
+             'pip-audit': 'python_input_paths', 'cppcheck': 'cpp_input_paths'}[scanner]
     return value.get(field) == []
 
 

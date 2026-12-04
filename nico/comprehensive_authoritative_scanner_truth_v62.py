@@ -530,8 +530,9 @@ def authoritative_scanner_execution_coverage(
     view["assessment"] = assessment
 
     signals = applicability._repository_signals(view)
+    report_commit = _mapping(canonical.get("identity")).get("commit_sha")
     records = [
-        applicability._normalize_record(record, signals)
+        applicability._normalize_record(record, signals, report_commit)
         for record in applicability._record_list(view)
     ]
     required_tools = [

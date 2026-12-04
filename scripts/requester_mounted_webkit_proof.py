@@ -87,7 +87,7 @@ def _receipt_name(commissioned):
     return "__Host-nico_requester_session" if commissioned else "__Host-nico_requester_prefill"
 
 
-def _backend(directory, port):
+def _backend(directory, port, *, owned_native_scan=None):
     db = directory / "synthetic.sqlite"
     with closing(sqlite3.connect(db)) as cn:
         # The real dispatcher writes while the accepted requester reads its
@@ -119,10 +119,12 @@ def _backend(directory, port):
     from nico.self_serve_candidate.ordinary_intake import accept_ordinary_request
     from nico.self_serve_candidate.report_store import GRANT_SCHEMA, RequesterReportStore
 
-    github = SyntheticGitHub(callback=_BACKEND + _CALLBACK)
+    github = SyntheticGitHub(callback=_BACKEND + _CALLBACK, require_pkce_code=owned_native_scan is not None)
 
     def provider_client():
         github.commit = (directory / "simulated-github-head").read_text(encoding="ascii")
+        if owned_native_scan and (directory / "revoke-synthetic-owner").exists():
+            github.revoked.add(OWNER)
         github.commit_objects[github.commit] = {"__typename": "Commit", "oid": github.commit}
         return httpx.Client(transport=httpx.MockTransport(github))
 
@@ -151,9 +153,11 @@ def _backend(directory, port):
         )
         from nico.storage import MemoryAdapter
 
-        # Use the owned proof's isolated scanner population even if application storage is configured.
-        fixture_scans = MemoryAdapter()
-        analyzer_evidence._retained_scan = isolated_transport_lookup(fixture_scans)
+        # The native worker stores its owned evidence through the real PostgreSQL adapter.
+        if owned_native_scan is None:
+            fixture_scans = MemoryAdapter()
+            analyzer_evidence._retained_scan = isolated_transport_lookup(fixture_scans)
+
 
         assert all(name not in os.environ for name in (
             ADMIN_TOKEN_ENV, COMPREHENSIVE_OPERATOR_PASSWORD_ENV, SARA_OPERATOR_PASSWORD_ENV,
@@ -180,8 +184,8 @@ def _backend(directory, port):
 
         def inert_job(run_id, payload, *, browser_projection):
             assert browser_projection is True and payload == {}
-            # Persist only synthetic stage results in the ordinary run admitted by
-            # the real requester. No source checkout, scanner, or published report.
+            # The transport-only control supplies a local observation. Native qualification
+            # retains the actual ordinary scanner population and the linked C/C++ child.
             record = service.load_read_only(run_id)
             identity = record["identity"]
             reservation = service.load_public_intake(run_id)
@@ -191,23 +195,35 @@ def _backend(directory, port):
             assert identity["customer_id"] == f"github-user-{OWNER}"
             with closing(connect()) as connection, connection:
                 connection.execute("INSERT INTO fixture_jobs VALUES (?, ?, ?)", (run_id, OWNER, identity["report_language"]))
-            from nico import comprehensive_scanner_inventory_v1 as inventory
+            native = owned_native_scan(identity, reservation) if owned_native_scan else None
+            source = owned_source_stages(identity, **(
+                {"tree": native["tree"], "paths": native["paths"]} if native else {}))
+            if native and native.get("checkout_source"):
+                snapshot = source["immutable_repository_snapshot"]["snapshot"]
+                if native["checkout_source"] != snapshot["requester_source"]:
+                    raise ValueError("owned_native_checkout_source_mismatch")
+                snapshot["provider_access_observed"] = True
+            if native is None:
+                from nico import comprehensive_scanner_inventory_v1 as inventory
 
-            inventory.DEFAULT_RAW_ROOT = directory / "synthetic-scanner-capture"
-            scanner = retain_transport_observation(inventory.DEFAULT_RAW_ROOT, identity, fixture_scans)
-            source = owned_source_stages(identity)
+                inventory.DEFAULT_RAW_ROOT = directory / "synthetic-scanner-capture"
+                scanner = retain_transport_observation(inventory.DEFAULT_RAW_ROOT, identity, fixture_scans)
+                scanner_stage = {"scan_id": scanner["scan_id"], "scanner_execution_records": [scanner]}
+            else:
+                scanner = None
+                scanner_stage = native["scanner_stage"]
             for stage in COMPREHENSIVE_STAGES[len(record["completed_stages"]):]:
                 result = {"status": "complete", "summary": stage, **source.get(stage, {})}
                 if stage == "dependency_security_static_analysis":
-                    result.update(scan_id=scanner["scan_id"], scanner_execution_records=[scanner])
+                    result.update(scanner_stage)
                 if stage == FINAL_REPORT_STAGE_ID:
-                    package = eligible_requester_package(identity, "synthetic-" + run_id, scanner=scanner)
+                    package = eligible_requester_package(identity, "synthetic-" + run_id, scanner=scanner, native=native)
                     result.update(report_package=package, assessment=package["json"]["assessment"])
                 if stage == "client_acceptance_pending":
                     result["status"] = "review_required"
                 updated = apply_comprehensive_stage_result(record, stage_id=stage, result=result)
                 record = storage.save(updated, expected_revision=record["revision"])
-            if not ordinary_delivery_evidence_complete(service.load_read_only(run_id)):
+            if native is None and not ordinary_delivery_evidence_complete(service.load_read_only(run_id)):
                 (directory / f"incomplete-parent-{run_id}").touch()
 
         def no_acquisition(*args, **kwargs):
@@ -704,6 +720,8 @@ def _wait_for_approved(directory, run_id, expected_commit):
     with closing(sqlite3.connect(f"file:{directory / 'synthetic.sqlite'}?mode=ro", uri=True)) as db:
         while monotonic() < deadline:
             _require_fixture_worker(directory, run_id)
+            if (directory / "native-denied").exists():
+                raise AssertionError("the native issuer rejected the owned worker report")
             if (directory / f"incomplete-parent-{run_id}").is_file():
                 from tests.test_self_serve_report_issuance import INCOMPLETE_PARENT
                 raise AssertionError(INCOMPLETE_PARENT)

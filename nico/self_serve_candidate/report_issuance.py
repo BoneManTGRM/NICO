@@ -16,6 +16,7 @@ from nico.comprehensive_review_decision_v1 import (
 from nico.comprehensive_same_run_locale_report_v1 import _assemble_target, _validate_status_canonical_identity
 
 from .analyzer_evidence import analyzers_allow_issuance
+from nico.native_automated_issuance import native_evidence_allows_issuance
 from .bilingual_seal import RetainedEdition
 from .download_binding import DownloadUnavailable, Principal
 from .issuer_policy import IssuerPolicy, bound_native_policy, current_native_policy, native_issuer_origin
@@ -69,7 +70,17 @@ def _sealed_pair(record, payload, *, pilot=False):
     source_id = _validate_status_canonical_identity(
         {**record["identity"], "reports": package}, package["json"],
     )["report_id"]
-    localized = _assemble_target(package["json"], other)
+    if pilot:
+        from nico.comprehensive_same_run_locale_report_v1 import _assessment_truth_projection, _validate_localized_package
+        from .pilot_receipt import fixture_package, require_fixture_mode
+
+        # Both pilot editions describe the same unassessed fixture. The full
+        # assessment renderer can legitimately add score and review chapters.
+        require_fixture_mode(record, package["json"], pilot=True)
+        localized = fixture_package({**record["identity"], "report_language": other}, record["created_at"])
+        _validate_localized_package(_assessment_truth_projection(package["json"]), localized)
+    else:
+        localized = _assemble_target(package["json"], other)
     # The locale renderer returns a package built from canonical JSON. Carry
     # the validated source report ID when the outer envelope omits that field.
     localized.setdefault("report_id", source_id)
@@ -84,9 +95,9 @@ def _sealed_pair(record, payload, *, pilot=False):
             "client_delivery_allowed", "updated_at", "review_history",
         ) if key in record},
     })
-    if not pilot and not analyzers_allow_issuance(context, localized["json"]):
+    ordinary.require_automated_delivery_authorization(context, payload, pilot=pilot)
+    if not pilot and not analyzers_allow_issuance(context, localized["json"], native_verified=True):
         raise DownloadUnavailable()
-    ordinary.require_automated_delivery_authorization(context, payload)
     pair = []
     for language, edition, identity in (
         (source, record, expected), (other, context, review_artifact_identity(context)),
@@ -151,18 +162,27 @@ def requester_issuance_router(store, *, automatic=False, pilot=False, authorize_
         payload = form.model_dump()
         assert_expected_review_artifact_identity(record, form.expected_artifact_identity)
         canonical = report_package_from_record(record)["json"]
-
+        ordinary.require_automated_delivery_authorization(record, payload, pilot=pilot)
         def evidence_current():
-            return pilot or analyzers_allow_issuance(record, canonical)
+            return pilot or (native_evidence_allows_issuance(record, canonical)
+                             and analyzers_allow_issuance(record, canonical, native_verified=True))
 
         if not evidence_current():
             raise DownloadUnavailable()
-        ordinary.require_automated_delivery_authorization(record, payload)
         if operation.startswith("read-"):
             locale = operation.removeprefix("read-")
             if locale not in _LANGUAGES:
                 raise DownloadUnavailable()
             edition = store.read_prepared(record=record, recipient=recipient, policy=form.policy_scope, locale=locale)
+            latest, latest_actor = source(request, run_id)
+            if latest_actor != actor:
+                raise DownloadUnavailable()
+            assert_expected_review_artifact_identity(latest, form.expected_artifact_identity)
+            latest_canonical = report_package_from_record(latest)["json"]
+            ordinary.require_automated_delivery_authorization(latest, payload, pilot=pilot)
+            if not pilot and not (native_evidence_allows_issuance(latest, latest_canonical)
+                                  and analyzers_allow_issuance(latest, latest_canonical, native_verified=True)):
+                raise DownloadUnavailable()
             if not standing_current():
                 raise DownloadUnavailable()
             return Response(edition.content, media_type="application/pdf",

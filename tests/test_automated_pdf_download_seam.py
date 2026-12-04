@@ -144,11 +144,15 @@ def test_automated_certificate_rejects_inconsistent_retained_language(boundary, 
         )
 
 
-@pytest.mark.parametrize(("locale", "disclosure", "purpose"), [
-    ("en", "Human reviewed NO", "NICO authorizes delivery"),
-    ("es-MX", "Revisión humana NO", "NICO autoriza la entrega"),
+@pytest.mark.parametrize(("locale", "disclosure", "purpose", "limits"), [
+    ("en", "Human reviewed NO",
+     "NICO certifies the integrity of this edition and compliance with its delivery policy for the authorized requester.",
+     "Security conclusions are limited to the checks described in this report."),
+    ("es-MX", "Revisión humana NO",
+     "NICO certifica la integridad de esta edición y el cumplimiento de la política de entrega al solicitante autorizado.",
+     "Las conclusiones de seguridad se limitan a las comprobaciones descritas."),
 ])
-def test_native_requester_certificate_names_its_own_issuer(locale, disclosure, purpose):
+def test_native_requester_certificate_names_its_own_issuer(locale, disclosure, purpose, limits):
     record, _ = _fixture(locale)
     prepared = delivery._prepare_automated_delivery_pdf(
         record, expected_artifact_identity=review_artifact_identity(record),
@@ -157,7 +161,7 @@ def test_native_requester_certificate_names_its_own_issuer(locale, disclosure, p
     cover = " ".join(PdfReader(io.BytesIO(prepared.pdf_bytes)).pages[0].extract_text().split())
     assert prepared.authorization["authorizer_identity"] == "NICO"
     assert prepared.authorization["human_reviewed"] is False
-    assert disclosure in cover and purpose in cover and "SARA" not in cover
+    assert disclosure in cover and purpose in cover and limits in cover and "SARA" not in cover
 
 
 def test_untrusted_language_preference_does_not_translate_english_edition():

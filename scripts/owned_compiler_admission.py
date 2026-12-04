@@ -13,11 +13,12 @@ from nico.nico_owned_proof_compiler_v1 import OwnedProofCompiler
 class OwnedCompilerAdmission:
     """Bind a vetted compiler once to the original assessment and scan IDs."""
 
-    def __init__(self, *, assessment_id, vetted_factory):
+    def __init__(self, *, assessment_id, vetted_factory, app=None):
         if not isinstance(assessment_id, str) or not assessment_id or not callable(vetted_factory):
             raise ValueError("owned_compiler_admission_configuration_invalid")
         self._assessment_id = assessment_id
         self._factory = vetted_factory
+        self._app = app
         self._lock = Lock()
         self._compiler = None
         self._scan_id = None
@@ -68,4 +69,4 @@ class OwnedCompilerAdmission:
             compiler = self._compiler
         # Existing provider still verifies both accepted source observations,
         # refuses native applicability, and owns dispatch and recovery.
-        return scanner_suite_provider(context, owned_proof_compiler=compiler)
+        return scanner_suite_provider(context, app=self._app, owned_proof_compiler=compiler)

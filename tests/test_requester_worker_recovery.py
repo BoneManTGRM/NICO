@@ -38,7 +38,7 @@ from nico.self_serve_candidate.report_store import GRANT_SCHEMA, RequesterReport
 from nico.self_serve_candidate.requester_handoff import OrdinaryRequesterHandoff
 from nico.self_serve_candidate.requester_reports import RequesterReports
 from tests.test_self_serve_requester_handoff import (
-    CALLBACK, FORM, ORIGIN, PREFIX, SyntheticGitHub,
+    APP, CALLBACK, FORM, ORIGIN, OWNER, PREFIX, SyntheticGitHub,
 )
 
 

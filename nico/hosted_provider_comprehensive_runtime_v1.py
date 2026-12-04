@@ -38,7 +38,10 @@ from nico.provider_credentials import (
     SecretValue,
     build_reference,
 )
-from nico.provider_live_clients import AzureDevOpsClient, BitbucketCloudClient, GitLabClient, RetryPolicy
+from nico.provider_live_clients import (
+    AzureDevOpsClient, BaseProviderClient, BitbucketCloudClient, GitLabClient, ProviderClientError, ProviderCollection, RetryPolicy,
+    _bound_repository_metadata, _snapshot_manifest_sha256,
+)
 from nico.provider_neutral_contract import ProviderAccessMode
 from nico.provider_neutral_contract import ProviderKind as NeutralProviderKind
 from nico.provider_platform_contract_v1 import ProviderKind
@@ -52,7 +55,7 @@ from nico.storage import STORE, StorageAdapter
 VERSION = "nico.hosted-provider-comprehensive-runtime.v1"
 OPERATOR_INTAKE_ROUTE = "/providers/operator/comprehensive-intake"
 _PATCH_MARKER = "_nico_hosted_provider_checkout_v1"
-_SHA_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
+_SHA_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _VISUAL_STUDIO_HOST_RE = re.compile(r"^([a-z0-9-]+)\.visualstudio\.com$", re.I)
 
@@ -506,6 +509,72 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
+def requested_provider_revision(payload: Mapping[str, Any], provider: ProviderKind) -> str:
+    """Keep explicit immutable locators through public admission, recovery and collection."""
+    revisions = set()
+    for field in ("expected_commit_sha", "commit_sha", "snapshot_commit_sha"):
+        raw = payload.get(field)
+        if raw is None or raw == "":
+            continue
+        if not isinstance(raw, str) or not _SHA_RE.fullmatch(raw.strip()):
+            raise ValueError("invalid_explicit_commit_sha")
+        revision = raw.strip().lower()
+        if provider is ProviderKind.GITHUB and len(revision) != 40:
+            raise ValueError("invalid_explicit_commit_sha")
+        revisions.add(revision)
+    marker = expected_commit_sha({"authorized_by": payload.get("authorized_by")})
+    if marker:
+        revisions.add(marker)
+    if len(revisions) > 1:
+        raise ValueError("provider_snapshot_revision_mismatch")
+    return next(iter(revisions), "")
+
+
+def _require_snapshot_access(context: Mapping[str, Any], actual_mode: str, credential_used: bool) -> None:
+    requested = _access_mode(context.get("provider_access_mode"))
+    if "provider_credential_used" in context and credential_used is not context["provider_credential_used"]:
+        raise ValueError("provider_snapshot_access_binding_invalid")
+    if actual_mode == ProviderAccessMode.ANONYMOUS_PUBLIC.value and credential_used is False:
+        if requested is not ProviderAccessMode.AUTHENTICATED_READ_ONLY:
+            return
+    if actual_mode == ProviderAccessMode.AUTHENTICATED_READ_ONLY.value and credential_used is True:
+        if requested is ProviderAccessMode.AUTHENTICATED_READ_ONLY or (
+            requested is ProviderAccessMode.AUTO and context.get("provider_credential_fallback_authorized") is True
+        ):
+            return
+    raise ValueError("provider_snapshot_access_binding_invalid")
+
+
+def _require_provider_manifest(provider, repository_id, revision, fingerprint, payload, *,
+                               locator, project, access_mode, credential_used, pagination_complete):
+    """Recompute the provider inventory fingerprint for the pinned repository and commit."""
+    repository_field, id_field = {
+        ProviderKind.GITLAB: ("project", "id"),
+        ProviderKind.BITBUCKET_CLOUD: ("repository", "uuid"),
+        ProviderKind.AZURE_DEVOPS: ("repository", "id"),
+    }[provider]
+    record = payload.get(repository_field)
+    inventory = payload.get("source_tree")
+    if (not isinstance(record, Mapping) or not repository_id or _text(record.get(id_field)) != repository_id
+            or payload.get("revision") != revision or not isinstance(inventory, list) or not inventory
+            or any(not isinstance(entry, Mapping) for entry in inventory)):
+        raise ValueError("provider_collection_snapshot_mismatch")
+    kind = NeutralProviderKind.BITBUCKET if provider is ProviderKind.BITBUCKET_CLOUD else NeutralProviderKind(provider.value)
+    try:
+        BaseProviderClient._require_source_tree(inventory)
+        observed = _bound_repository_metadata(kind, locator, record, project=project)
+    except ProviderClientError as exc:
+        raise ValueError("provider_collection_snapshot_mismatch") from exc
+    if (observed != repository_id or payload.get("access_mode") != access_mode
+            or payload.get("credential_used") is not credential_used or not isinstance(credential_used, bool)
+            or access_mode != ("authenticated_read_only" if credential_used else "anonymous_public")
+            or not isinstance(pagination_complete, bool) or payload.get("pagination_complete") is not pagination_complete):
+        raise ValueError("provider_collection_snapshot_mismatch")
+    calculated = _snapshot_manifest_sha256(kind, repository_id, revision, inventory)
+    if fingerprint != calculated or payload.get("snapshot_manifest_sha256") != calculated:
+        raise ValueError("provider_snapshot_manifest_mismatch")
+
+
 def capture_hosted_provider_snapshot(
     context: Mapping[str, Any],
     provider: ProviderKind,
@@ -523,20 +592,55 @@ def capture_hosted_provider_snapshot(
     project = _text(context.get("provider_project"))
     repository = canonical_repository_label(provider, provider_repository, organization=organization, project=project)
     snapshot_id = repository_snapshot_id(run_id, repository)
+    expected = requested_provider_revision(context, provider)
+    collection_id = _collection_id(run_id, provider, repository)
     existing = active_store.get("evidence_items", snapshot_id)
     prior = existing.get("evidence") if isinstance(existing, dict) and isinstance(existing.get("evidence"), dict) else None
-    if prior and prior.get("status") == "attached":
-        reused = dict(prior)
-        reused["idempotent_reuse"] = True
-        return reused
+    if existing is not None:
+        if not prior or prior.get("status") != "attached":
+            raise ValueError("provider_collection_snapshot_mismatch")
+        binding = {
+            "snapshot_id": snapshot_id, "run_id": run_id, "provider": provider.value,
+            "repository": repository, "provider_repository": provider_repository,
+            "provider_organization": organization, "provider_project": project,
+            "customer_id": _text(context.get("customer_id")) or "default_customer",
+            "project_id": _text(context.get("project_id")) or "default_project",
+        }
+        if any(prior.get(key) != value for key, value in binding.items()):
+            raise ValueError("provider_collection_snapshot_mismatch")
+        revision = _text(prior.get("commit_sha")).lower()
+        if not _SHA_RE.fullmatch(revision) or prior.get("exact_commit_verified") is not True or (expected and expected != revision):
+            raise ValueError("provider_snapshot_revision_mismatch")
+        _require_snapshot_access(context, prior.get("access_mode"), prior.get("credential_used"))
+        _load_collection(prior, active_store)
+        return {**prior, "idempotent_reuse": True}
 
-    expected = _text(context.get("expected_commit_sha") or context.get("commit_sha")).casefold()
-    if expected and not _SHA_RE.fullmatch(expected):
-        raise ValueError("invalid_explicit_commit_sha")
-    owned = collector is None
-    client = collector or build_hosted_provider_client(provider, context, environ=environ)
+    # The collection is the first durable record and pins the revision even if
+    # the process stopped before publishing its snapshot index.
+    retained = active_store.get("evidence_items", collection_id)
+    owned = retained is None and collector is None
+    client = None
     try:
-        collection = client.collect(provider_repository, revision=expected)
+        if retained is None:
+            client = collector or build_hosted_provider_client(provider, context, environ=environ)
+            collection = client.collect(provider_repository, revision=expected)
+            binding_source = "explicit_request" if expected else "provider_default_branch_resolved_once"
+        else:
+            envelope_data = retained.get("evidence") or {}
+            raw = envelope_data.get("payload")
+            if not isinstance(raw, Mapping) or not _text(envelope_data.get("collected_at")):
+                raise ValueError("provider_collection_payload_missing")
+            # Records written before the capture-origin field existed still
+            # have an exact native revision, inventory and access mode.
+            binding_source = envelope_data.get("commit_binding_source") or "recovered_provider_capture"
+            kind = NeutralProviderKind.BITBUCKET if provider is ProviderKind.BITBUCKET_CLOUD else NeutralProviderKind(provider.value)
+            collection = ProviderCollection(
+                provider=kind, repository_id=_text(envelope_data.get("repository_id")), revision=_text(envelope_data.get("revision")),
+                payload=raw, collected_at=envelope_data["collected_at"], pages_fetched=0, requests_made=0,
+                pagination_complete=raw.get("pagination_complete"), rate_limit_state=raw.get("rate_limit_state"),
+                collection_limitations=tuple(raw.get("collection_limitations") or ()),
+                access_mode=envelope_data.get("access_mode"), credential_used=envelope_data.get("credential_used"),
+            )
         adapted = collection.adapt()
         if adapted.warnings:
             raise ValueError("provider_canonical_evidence_invalid:" + ",".join(adapted.warnings))
@@ -548,43 +652,44 @@ def capture_hosted_provider_snapshot(
             raise ValueError("provider_snapshot_revision_invalid")
         if expected and commit_sha != expected:
             raise ValueError("provider_snapshot_revision_mismatch")
-        collection_id = _collection_id(run_id, provider, repository)
+        _require_snapshot_access(context, collection.access_mode, collection.credential_used)
         safe_payload = _json_safe(collection.payload)
+        source_fingerprint = _text(envelope.snapshot.source_fingerprint)
+        _require_provider_manifest(provider, _text(envelope.identity.repository_id), commit_sha, source_fingerprint,
+                                   safe_payload, locator=provider_repository, project=project,
+                                   access_mode=collection.access_mode, credential_used=collection.credential_used,
+                                   pagination_complete=collection.pagination_complete)
         if owned and client.credential is not None:
             secret = client.credential.secret.reveal()
             if secret and secret in json.dumps(safe_payload, sort_keys=True, default=str):
                 raise ValueError("provider_credential_leaked_into_collection")
-        active_store.put(
-            "evidence_items",
-            collection_id,
-            {
-                "evidence_id": collection_id,
-                "customer_id": _text(context.get("customer_id")) or "default_customer",
-                "project_id": _text(context.get("project_id")) or "default_project",
-                "run_id": run_id,
-                "filename": f"{provider.value}-provider-collection.json",
-                "content_type": "application/json",
-                "source": f"{provider.value}_api_read_only",
+        collection_record = {
+            "evidence_id": collection_id,
+            "customer_id": _text(context.get("customer_id")) or "default_customer",
+            "project_id": _text(context.get("project_id")) or "default_project",
+            "run_id": run_id,
+            "filename": f"{provider.value}-provider-collection.json",
+            "content_type": "application/json",
+            "source": f"{provider.value}_api_read_only",
+            "repository": repository,
+            "evidence": {
+                "artifact_schema": VERSION,
+                "provider": provider.value,
                 "repository": repository,
-                "evidence": {
-                    "artifact_schema": VERSION,
-                    "provider": provider.value,
-                    "repository": repository,
-                    "provider_repository": provider_repository,
-                    "repository_id": envelope.identity.repository_id,
-                    "revision": commit_sha,
-                    "collected_at": collection.collected_at,
-                    "payload": safe_payload,
-                    "warnings": [],
-                    "read_only": True,
-                    "access_mode": collection.access_mode,
-                    "credential_used": collection.credential_used,
-                    "human_review_required": True,
-                    "client_delivery_allowed": False,
-                },
+                "provider_repository": provider_repository,
+                "repository_id": envelope.identity.repository_id,
+                "revision": commit_sha,
+                "commit_binding_source": binding_source,
+                "collected_at": collection.collected_at,
+                "payload": safe_payload,
+                "warnings": [],
+                "read_only": True,
+                "access_mode": collection.access_mode,
+                "credential_used": collection.credential_used,
+                "human_review_required": True,
+                "client_delivery_allowed": False,
             },
-        )
-        source_fingerprint = _text(envelope.snapshot.source_fingerprint)
+        }
         snapshot = {
             "artifact_schema": VERSION,
             "status": "attached",
@@ -611,7 +716,7 @@ def capture_hosted_provider_snapshot(
             "default_branch": _text(envelope.identity.default_branch),
             "requested_ref": expected or commit_sha,
             "expected_commit_sha": expected or commit_sha,
-            "commit_binding_source": "explicit_request" if expected else "provider_default_branch_resolved_once",
+            "commit_binding_source": binding_source,
             "exact_commit_verified": True,
             "commit_sha": commit_sha,
             "tree_sha": source_fingerprint,
@@ -627,8 +732,12 @@ def capture_hosted_provider_snapshot(
             "client_delivery_allowed": False,
             "guardrail": "All repository evidence and scanners for this run must remain bound to this exact provider, repository identity, and immutable revision.",
         }
-        active_store.put(
-            "evidence_items",
+        if retained is None:
+            winner = active_store.retain_evidence_once(collection_id, collection_record)
+            if winner.get("evidence") != collection_record["evidence"]:
+                return capture_hosted_provider_snapshot(context, provider, store=active_store)
+        _load_collection(snapshot, active_store)
+        persisted = active_store.retain_evidence_once(
             snapshot_id,
             {
                 "evidence_id": snapshot_id,
@@ -642,6 +751,8 @@ def capture_hosted_provider_snapshot(
                 "evidence": snapshot,
             },
         )
+        if persisted.get("evidence") != snapshot:
+            return capture_hosted_provider_snapshot(context, provider, store=active_store)
         active_store.audit(
             "assessment.provider_repository_snapshot_captured",
             {
@@ -656,9 +767,9 @@ def capture_hosted_provider_snapshot(
             customer_id=snapshot["customer_id"],
             project_id=snapshot["project_id"],
         )
-        return snapshot
+        return {**snapshot, "idempotent_reuse": retained is not None}
     finally:
-        if owned:
+        if owned and client is not None:
             client.close()
 
 
@@ -666,11 +777,34 @@ def _load_collection(snapshot: Mapping[str, Any], store: StorageAdapter) -> Mapp
     collection_id = _required(snapshot.get("provider_collection_id"), "provider_collection_id")
     record = store.get("evidence_items", collection_id)
     evidence = record.get("evidence") if isinstance(record, Mapping) and isinstance(record.get("evidence"), Mapping) else {}
-    if evidence.get("read_only") is not True or _text(evidence.get("revision")).casefold() != _text(snapshot.get("commit_sha")).casefold():
+    provider = ProviderKind(_required(snapshot.get("provider"), "provider"))
+    expected_id = _collection_id(_required(snapshot.get("run_id"), "run_id"), provider, _required(snapshot.get("repository"), "repository"))
+    if collection_id != expected_id or not isinstance(record, Mapping) or record.get("evidence_id") != expected_id:
+        raise ValueError("provider_collection_snapshot_mismatch")
+    if any(record.get(key) != snapshot.get(key) for key in ("run_id", "customer_id", "project_id", "repository")):
+        raise ValueError("provider_collection_snapshot_mismatch")
+    if (evidence.get("read_only") is not True or snapshot.get("required_source_evidence_complete") is not True
+            or snapshot.get("provider_access_mode") != snapshot.get("access_mode")
+            or snapshot.get("provider_credential_used") is not snapshot.get("credential_used")
+            or snapshot.get("repository_visibility") != ("authorized_provider_scope" if snapshot.get("credential_used") else "public")
+            or any(evidence.get(key) != snapshot.get(key) for key in ("provider", "repository", "provider_repository", "access_mode"))
+            or evidence.get("credential_used") is not snapshot.get("credential_used")
+            or _required(evidence.get("repository_id"), "provider_repository_id") != snapshot.get("provider_repository_id")
+            or _text(evidence.get("revision")).casefold() != _text(snapshot.get("commit_sha")).casefold()):
         raise ValueError("provider_collection_snapshot_mismatch")
     payload = evidence.get("payload")
     if not isinstance(payload, Mapping):
         raise ValueError("provider_collection_payload_missing")
+    if (not evidence.get("collected_at") or snapshot.get("captured_at") != evidence.get("collected_at")
+            or payload.get("collected_at") != evidence.get("collected_at")
+            or not snapshot.get("provider_instance") or payload.get("instance_url") != snapshot.get("provider_instance")):
+        raise ValueError("provider_collection_snapshot_mismatch")
+    if snapshot.get("tree_sha") != snapshot.get("provider_source_fingerprint"):
+        raise ValueError("provider_snapshot_manifest_mismatch")
+    _require_provider_manifest(provider, snapshot["provider_repository_id"], snapshot["commit_sha"], snapshot["tree_sha"],
+                               payload, locator=snapshot["provider_repository"], project=snapshot.get("provider_project"),
+                               access_mode=snapshot["access_mode"], credential_used=snapshot["credential_used"],
+                               pagination_complete=snapshot.get("pagination_complete"))
     return payload
 
 
@@ -1236,13 +1370,6 @@ def collect_hosted_provider_repository_evidence(
     snapshot_id = _required(snapshot.get("snapshot_id"), "snapshot_id")
     evidence_id = _evidence_id("snapshot_repo", run_id, repository, snapshot_id)
     complexity_id = _evidence_id("snapshot_complexity", run_id, repository, snapshot_id)
-    existing = active_store.get("evidence_items", evidence_id)
-    prior_complexity = active_store.get("evidence_items", complexity_id)
-    if isinstance(existing, Mapping) and isinstance(existing.get("evidence"), Mapping) and isinstance(prior_complexity, Mapping) and isinstance(prior_complexity.get("evidence"), Mapping):
-        bundle = dict(existing["evidence"])
-        complexity = dict(prior_complexity["evidence"])
-        bundle["idempotent_reuse"] = complexity["idempotent_reuse"] = True
-        return bundle, complexity
     if snapshot.get("status") != "attached" or _text(snapshot.get("repository")) != repository or _text(snapshot.get("run_id")) != run_id:
         unavailable = {
             "status": "unavailable",
@@ -1258,7 +1385,37 @@ def collect_hosted_provider_repository_evidence(
         return unavailable, {**unavailable, "evidence_id": complexity_id}
 
     provider = _required(snapshot.get("provider"), "provider")
+    if snapshot_id != repository_snapshot_id(run_id, repository):
+        raise ValueError("provider_collection_snapshot_mismatch")
+    for key in ("customer_id", "project_id", "commit_sha"):
+        if context.get(key) != snapshot.get(key) or not context.get(key):
+            raise ValueError("provider_collection_snapshot_mismatch")
+    if context.get("repository_provider") and context["repository_provider"] != provider:
+        raise ValueError("provider_collection_snapshot_mismatch")
+    _require_snapshot_access(context, snapshot.get("access_mode"), snapshot.get("credential_used"))
     collection_payload = _load_collection(snapshot, active_store)
+    existing = active_store.get("evidence_items", evidence_id)
+    prior_complexity = active_store.get("evidence_items", complexity_id)
+    if isinstance(existing, Mapping) and isinstance(existing.get("evidence"), Mapping) and isinstance(prior_complexity, Mapping) and isinstance(prior_complexity.get("evidence"), Mapping):
+        bundle = dict(existing["evidence"])
+        complexity = dict(prior_complexity["evidence"])
+        binding = {
+            "run_id": run_id, "repository": repository, "snapshot_id": snapshot_id,
+            "snapshot_commit_sha": snapshot.get("commit_sha"), "snapshot_tree_sha": snapshot.get("tree_sha"),
+            "customer_id": _text(context.get("customer_id")) or "default_customer",
+            "project_id": _text(context.get("project_id")) or "default_project",
+        }
+        if (any(record.get(key) != value for record in (bundle, complexity) for key, value in binding.items())
+                or bundle.get("repository_provider") != provider
+                or bundle.get("repository_provider_instance") != snapshot.get("provider_instance")
+                or bundle.get("provider_pagination_complete") is not snapshot.get("pagination_complete")
+                or bundle.get("provider_source_fingerprint") != snapshot.get("provider_source_fingerprint")
+                or bundle.get("provider_repository_id") != snapshot.get("provider_repository_id")
+                or bundle.get("provider_access_mode") != snapshot.get("access_mode")
+                or bundle.get("provider_credential_used") is not snapshot.get("credential_used")):
+            raise ValueError("provider_collection_snapshot_mismatch")
+        bundle["idempotent_reuse"] = complexity["idempotent_reuse"] = True
+        return bundle, complexity
     adapted = _adapt_payload(provider, collection_payload)
     if adapted.warnings:
         raise ValueError("provider_collection_canonical_warnings:" + ",".join(adapted.warnings))
@@ -1509,7 +1666,7 @@ def _operator_intake(request: Request, payload: Mapping[str, Any], token: str) -
     organization = _text(payload.get("provider_organization"))
     provider_project = _text(payload.get("provider_project"))
     repository = canonical_repository_label(provider, provider_repository, organization=organization, project=provider_project)
-    requested_sha = expected_commit_sha(dict(payload))
+    requested_sha = requested_provider_revision(payload, provider)
     from nico.ordinary_report_language_release_v1 import require_new_report_language
     require_new_report_language(report_language)
     run_id = f"comprun_{uuid4().hex}"
@@ -1578,6 +1735,11 @@ def _operator_intake(request: Request, payload: Mapping[str, Any], token: str) -
         {
             "repository": repository,
             "commit_sha": snapshot["commit_sha"],
+            **({
+                "repository_provider": provider.value,
+                "provider_access_mode": snapshot["access_mode"],
+                "provider_credential_used": snapshot["credential_used"],
+            } if provider is not ProviderKind.GITHUB else {}),
             "run_id": run_id,
             "evidence_ledger_id": ledger_id,
             "customer_id": customer_id,

@@ -116,6 +116,24 @@ def test_inventory_precedes_dependency_preparation(tmp_path, monkeypatch):
     assert artifact['tools']['typescript']['applicability_evidence']['typescript_input_paths'] == []
 
 
+def test_eslint_exclusion_requires_new_complete_source_observation(tmp_path):
+    from nico.node_scanner_applicability_v1 import inspect_node_inputs, inventory_digest, justified_inapplicability
+
+    (tmp_path / 'owned.py').write_text('value = 1')
+    assert not justified_inapplicability(inspect_node_inputs(tmp_path, SHA), 'eslint', SHA)
+    (tmp_path / 'main.c').write_text('int main(void) { return 0; }')
+    inventory = inspect_node_inputs(tmp_path, SHA)
+    assert justified_inapplicability(inventory, 'eslint', SHA)
+    legacy = {k: v for k, v in inventory.items() if k != 'eslint_source_paths'}
+    legacy['inventory_sha256'] = inventory_digest(legacy)
+    assert not justified_inapplicability(legacy, 'eslint', SHA)
+    for name in ('index.CJS', 'types.mts'):
+        path = tmp_path / name
+        path.write_text('export default 1;')
+        assert not justified_inapplicability(inspect_node_inputs(tmp_path, SHA), 'eslint', SHA)
+        path.unlink()
+
+
 def test_symlink_and_bounded_inventory_do_not_prove_absence(tmp_path):
     from nico.node_scanner_applicability_v1 import inspect_node_inputs, justified_inapplicability
 

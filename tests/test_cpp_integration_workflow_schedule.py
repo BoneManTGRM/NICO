@@ -58,14 +58,18 @@ def test_ordinary_full_project_review_is_closed_before_external_acquisition_and_
     assert decision["if"] == "env.ORDINARY_REQUESTER_REVIEW == 'true'" and "exit 1" in decision["run"]
     assert not decision.get("continue-on-error") and not jobs["owned-project-integration"].get("continue-on-error")
     assert jobs["project-baseline-qualification"]["needs"] == ["owned-project-integration"]
-    assert "if" not in jobs["project-baseline-qualification"]
+    assert jobs["project-baseline-qualification"]["if"] == (
+        "github.event_name != 'workflow_dispatch' || github.ref != "
+        "'refs/heads/qualification/owned-requester-evidence'"
+    )
     for job in jobs.values():
         for step in job["steps"]:
             if "git archive" in step.get("run", ""):
                 assert "env.ORDINARY_REQUESTER_REVIEW != 'true'" in step["if"]
             if step.get("uses", "").startswith("actions/upload-artifact@"):
                 if step["with"]["path"] == "llvm-inventory-verified.json":
-                    assert step["if"] == "success() && env.ORDINARY_REQUESTER_REVIEW == 'true'"
+                    assert job is jobs["llvm-toolchain-inventory"] and step["if"] == "success()"
+                    assert "--bounded-receipt llvm-inventory-verified.json" in job["steps"][-2]["run"]
                 else:
                     assert "env.ORDINARY_REQUESTER_REVIEW != 'true'" in step["if"]
 
@@ -148,3 +152,83 @@ def test_native_queue_remains_serial_and_preserves_existing_execution_boundaries
     assert 'test "$status" = completed' in guard["run"]
     assert "success) echo 'required=false'" in guard["run"]
     assert "failure) echo 'required=true'" in guard["run"]
+
+
+def test_owned_requester_dispatch_restricts_execution_to_existing_owned_jobs():
+    workflow = yaml.safe_load((ROOT / '.github/workflows/cpp-full-project-integration.yml').read_text())
+    jobs = workflow['jobs']
+    ref = "refs/heads/qualification/owned-requester-evidence"
+    normal = f"github.event_name != 'workflow_dispatch' || github.ref != '{ref}'"
+    owned = f"github.event_name == 'workflow_dispatch' && github.ref == '{ref}'"
+    assert set(workflow[True]) == {'pull_request', 'workflow_dispatch'}
+    for name in ('exact-source', 'project-baseline-qualification', 'llvm-toolchain-inventory'):
+        assert jobs[name]['if'] == normal
+    native = jobs['owned-project-integration']
+    assert native['env']['OWNED_REQUESTER_ONLY'] == '${{ ' + owned + ' }}'
+    fixture, issued = [step for step in native['steps'] if 'qualify_owned_requester_native' in step.get('run', '')]
+    assert issued['if'] == fixture['if'] and issued['env']['OWNED_FIXTURE'] == fixture['env']['OWNED_FIXTURE']
+    assert native['steps'].index(issued) == native['steps'].index(fixture) + 1
+    assert fixture['if'] == "env.OWNED_REQUESTER_ONLY == 'true'"
+    choices = workflow[True]['workflow_dispatch']['inputs']['owned_fixture']
+    assert choices['type'] == 'choice' and choices['default'] == 'cpp-only'
+    assert choices['options'] == ['cpp-only', 'c-only', 'mixed']
+    assert fixture['env'] == {'OWNED_FIXTURE': "${{ inputs.owned_fixture || 'cpp-only' }}",
+                              'OWNED_POSTGRES_ID': '${{ job.services.postgres.id }}'}
+    postgres = native['services']['postgres']
+    assert postgres['ports'] == ["${{ " + owned + " && '127.0.0.1:5432:5432' || '5432:5432' }}"]
+    assert "${{ " + owned + " && '--log-driver=none' || '' }}" in postgres['options']
+    assert fixture['run'].splitlines() == [
+        'set -eu',
+        'test "$(docker inspect --format \'{{.HostConfig.LogConfig.Type}}\' "$OWNED_POSTGRES_ID")" = none',
+        'test "$(docker port "$OWNED_POSTGRES_ID" 5432/tcp)" = 127.0.0.1:5432',
+        'case "$OWNED_FIXTURE" in cpp-only|c-only|mixed) ;; *) exit 2 ;; esac',
+        'python -m scripts.qualify_owned_requester_native --workflow-receipt missing "$OWNED_FIXTURE" 3>"$RUNNER_TEMP/nico-owned-missing.json" >/dev/null 2>&1']
+    assert issued['run'].splitlines() == ['set -eu',
+        'python -m scripts.qualify_owned_requester_native --workflow-receipt published "$OWNED_FIXTURE" 3>"$RUNNER_TEMP/nico-owned-published.json" >/dev/null 2>&1']
+    setup = native['steps'][:native['steps'].index(fixture)]
+    restricted = "env.OWNED_REQUESTER_ONLY != 'true' && env.OWNED_NATIVE_REVIEW != 'true'"
+    assert all(step.get('if') == restricted for step in setup
+               if 'docker build' in step.get('run', '') or step.get('with', {}).get('repository'))
+    assert all('upload-artifact' not in s.get('uses', '') and
+               s.get('with', {}).get('repository') in (None, 'cppcheck-opensource/cppcheck') for s in setup)
+    after_fixture = native['steps'][native['steps'].index(issued) + 1:]
+    producer, header, pdfs = after_fixture[:3]
+    assert producer['id'] == 'retained' and '--export-job-metadata' in producer['run']
+    assert header['name'] == 'Verified owned native receipt ${{ steps.retained.outputs.header }}'
+    assert pdfs['name'] == 'Verified private PDF hashes ${{ steps.retained.outputs.pdfs }}'
+    assert all(step["if"] == "env.OWNED_REQUESTER_ONLY == 'true'" for step in [producer, header, pdfs])
+    for step in after_fixture[3:]:
+        if step.get('uses', '').startswith('actions/upload-artifact@'):
+            assert step['if'] == "always() && " + restricted + " && env.ORDINARY_REQUESTER_REVIEW != 'true'"
+        else:
+            assert step['if'] == restricted
+    commands = [s for s in jobs['contract-regressions']['steps'] if 'run' in s]
+    assert {s['if'] for s in commands} == {normal, owned, "env.OWNED_NATIVE_REVIEW == 'true'"}
+
+
+@pytest.mark.parametrize("body,expected_success", [
+    ("pass", True),
+    ("import pytest; pytest.skip('private-test-payload')", False),
+    ("raise ValueError('private-test-payload')", False),
+    ("print('private-test-payload'); pass", True),
+])
+def test_owned_native_contract_gate_requires_execution_and_keeps_output_private(tmp_path, body, expected_success):
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_private_contract.py").write_text(f"def test_example():\n    {body}\n")
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/verify_owned_native_contracts.py"), "tests/test_private_contract.py"],
+        cwd=tmp_path, capture_output=True, timeout=30, check=False,
+    )
+    assert (result.returncode == 0) == expected_success
+    assert b"private-test-payload" not in result.stdout + result.stderr
+
+
+def test_owned_native_contract_gate_rejects_an_empty_selected_module(tmp_path):
+    (tmp_path / "test_executed.py").write_text("def test_present(): pass\n")
+    (tmp_path / "test_empty.py").write_text("")
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/verify_owned_native_contracts.py"), "test_executed.py", "test_empty.py"],
+        cwd=tmp_path, capture_output=True, timeout=30, check=False,
+    )
+    assert result.returncode and b"incomplete" in result.stderr

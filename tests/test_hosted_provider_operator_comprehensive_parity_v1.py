@@ -19,6 +19,8 @@ from nico.comprehensive_client_delivery_contract_v1 import canonical_sha256
 from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
 from nico.comprehensive_run_service import ComprehensiveRunService
 from nico.comprehensive_run_store import ComprehensiveRunStore
+from nico.provider_live_clients import _snapshot_manifest_sha256
+from nico.provider_neutral_contract import ProviderKind as NeutralProviderKind
 from nico.provider_platform_contract_v1 import ProviderKind
 from nico.provider_rollout_control_v1 import (
     HOSTED_PROVIDER_ORDER,
@@ -41,6 +43,9 @@ class MemoryEvidenceStore:
         self.data[(collection, item_id)] = value
         return value
 
+    def retain_evidence_once(self, item_id: str, value: dict):
+        return self.data.setdefault(("evidence_items", item_id), value)
+
     def audit(
         self,
         action: str,
@@ -53,7 +58,7 @@ class MemoryEvidenceStore:
 
 
 class FakeCollection:
-    def __init__(self, provider: ProviderKind, revision: str, instance_url: str) -> None:
+    def __init__(self, provider: ProviderKind, revision: str, instance_url: str, locator: str) -> None:
         self.provider = provider
         self.revision = revision
         self.collected_at = "2026-08-23T20:30:00+00:00"
@@ -63,12 +68,24 @@ class FakeCollection:
         self.rate_limit_state = {}
         self.collection_limitations = ()
         self.payload = {
+            "instance_url": instance_url, "collected_at": self.collected_at,
             "revision": revision,
-            "repository": {"id": f"{provider.value}-repo-id", "name": "repo"},
+            "access_mode": self.access_mode, "credential_used": self.credential_used, "pagination_complete": True,
             "source_tree": [
                 {"path": "src/app.py", "id": "f" * 40, "type": "blob"}
             ],
         }
+        identifier = f"{provider.value}-repo-id"
+        if provider is ProviderKind.GITLAB:
+            kind = NeutralProviderKind.GITLAB
+            self.payload["project"] = {"id": identifier, "path_with_namespace": locator}
+        elif provider is ProviderKind.BITBUCKET_CLOUD:
+            kind = NeutralProviderKind.BITBUCKET
+            self.payload["repository"] = {"uuid": identifier, "full_name": locator}
+        else:
+            kind = NeutralProviderKind.AZURE_DEVOPS
+            self.payload["repository"] = {"id": identifier, "name": locator, "project": {"name": "Project"}}
+        self.payload["snapshot_manifest_sha256"] = _snapshot_manifest_sha256(kind, identifier, revision, self.payload["source_tree"])
         self._instance_url = instance_url
 
     def adapt(self):
@@ -76,7 +93,7 @@ class FakeCollection:
             access=SimpleNamespace(read_only=True),
             snapshot=SimpleNamespace(
                 revision=self.revision,
-                source_fingerprint="sha256:" + "a" * 64,
+                source_fingerprint=self.payload["snapshot_manifest_sha256"],
             ),
             identity=SimpleNamespace(
                 repository_id=f"{self.provider.value}-repo-id",
@@ -100,7 +117,7 @@ class FakeCollector:
     def collect(self, repository_id: str, *, revision: str = ""):
         selected = revision or self.revision
         self.calls.append((repository_id, selected))
-        return FakeCollection(self.provider, selected, self.instance_url)
+        return FakeCollection(self.provider, selected, self.instance_url, repository_id)
 
     def close(self) -> None:
         return None

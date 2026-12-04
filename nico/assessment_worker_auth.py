@@ -28,6 +28,7 @@ class WorkerAuthority:
     release_revision: str
     worker_id: str
     nonce_sha256: str
+    actor_id: str | None = None
 
 
 @lru_cache(maxsize=1)
@@ -85,4 +86,5 @@ def verify_worker_token(token: str, job_id: str) -> WorkerAuthority:
     return WorkerAuthority(
         job_id, release, f"github:{repository_id}:{claims['run_id']}:{claims['run_attempt']}",
         hashlib.sha256(nonce.encode()).hexdigest(),
+        claims.get("actor_id") if isinstance(claims.get("actor_id"), str) else None,
     )

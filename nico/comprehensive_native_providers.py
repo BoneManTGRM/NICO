@@ -211,7 +211,7 @@ def verified_execution_limit(scan: dict[str, Any], commit_sha: str) -> bool:
     )
 
 
-def scanner_suite_provider(context: dict[str, Any], *, owned_proof_compiler=None) -> dict[str, Any]:
+def scanner_suite_provider(context: dict[str, Any], *, app: FastAPI | None = None, owned_proof_compiler=None) -> dict[str, Any]:
     snapshot = _snapshot(context)
     if snapshot.get("status") != "attached":
         return _result(context, "blocked", reason="attached_snapshot_required")
@@ -220,40 +220,84 @@ def scanner_suite_provider(context: dict[str, Any], *, owned_proof_compiler=None
 
     reservation = context.get("requester_scan_reservation")
     pending_requester = bool(reservation and scan_id == requester_scan_id(reservation))
+    known_scan = get_scan(scan_id) if scan_id and not pending_requester else None
+    pending_native = bool(reservation and known_scan and known_scan.get("cpp_worker_child")
+                          and known_scan.get("ordinary_scan_status") == "queued"
+                          and known_scan.get("requester_execution") == "pending")
+    if owned_proof_compiler is not None:
+        from nico.full_assessment_complexity_evidence import CPP_SOURCE_SUFFIXES
+        from nico.snapshot_execution_inputs import verified_inventory_paths
+
+        if not reservation:
+            return _result(context, "blocked", reason="owned_proof_reservation_required")
+        commit = context.get("commit_sha")
+        tree = snapshot.get("tree_sha")
+        paths = verified_inventory_paths(_repo(context).get("execution_input_manifest"), commit, tree)
+        if (snapshot.get("exact_commit_verified") is not True or snapshot.get("commit_sha") != commit
+                or paths is None or "CMakeLists.txt" in paths
+                or any(path.lower().endswith(CPP_SOURCE_SUFFIXES) for path in paths)
+                or pending_native or (known_scan and known_scan.get("cpp_worker_child"))):
+            return _result(context, "blocked", reason="owned_proof_requires_ordinary_scan")
     cpp_contract = None
-    if not scan_id:
-        from nico.assessment_cpp_production_selection import select_configure_first_contract
+    if not scan_id or pending_native:
+        from nico.assessment_cpp_production_selection import requester_native_context, select_configure_first_contract
+        from nico.self_serve_candidate.native_worker_authority import NativeSessionUnavailable
+        from nico.self_serve_candidate.run_identity import is_requester_run_id
 
         # Reuse release-owned selection with this run's retained source evidence.
         # Public fields cannot choose a worker, and existing scans are never re-enqueued.
-        cpp_contract = select_configure_first_contract({
-            "status": _prior(context, "repository_and_delivery_evidence").get("status"),
-            "repository_snapshot": snapshot,
-            "repository_evidence": _repo(context),
-        })
+        def authorize_requester(source):
+            if not is_requester_run_id(context.get("run_id")):
+                return False
+            checker = getattr(app.state, "requester_native_worker_authorized", None) if app is not None else None
+            if (checker is None or source.get("commit_sha") != context.get("commit_sha")
+                    or source.get("repository") != context.get("repository")
+                    or checker.require(context["run_id"], source["repository"], source["commit_sha"],
+                                       context["customer_id"], context["project_id"]) is not True):
+                raise PermissionError("requester_native_execution_denied")
+            return True
+
+        try:
+            cpp_contract = select_configure_first_contract({
+                "status": _prior(context, "repository_and_delivery_evidence").get("status"),
+                "repository_snapshot": snapshot,
+                "repository_evidence": _repo(context),
+            }, authorize_requester=authorize_requester, requester_run=requester_native_context(context))
+        except NativeSessionUnavailable:
+            return _result(context, "running", reason="requester_sign_in_required",
+                           summary="Resume this assessment with GitHub to authorize the queued native checks.")
+        except PermissionError:
+            return _result(context, "blocked", reason="requester_native_execution_denied")
     requester_source = None
     if reservation:
         from nico.self_serve_candidate.github_source_identity import source_receipt
 
-        if scan_id and scan_id != requester_scan_id(reservation):
+        if (scan_id and scan_id != requester_scan_id(reservation)
+                and not (known_scan and known_scan.get("cpp_worker_child")
+                         and known_scan.get("requester_source") == snapshot.get("requester_source")
+                         and all(known_scan.get(key) == context[key] for key in ("run_id", "customer_id", "project_id", "repository"))
+                         and known_scan.get("snapshot_commit_sha") == context["commit_sha"]
+                         and known_scan.get("snapshot_id") == snapshot.get("snapshot_id"))):
             return _result(context, "blocked", reason="requester_existing_scan_reconciliation_required")
         requester_source = source_receipt(context, snapshot.get("commit_sha"), snapshot.get("tree_sha"))
         if (snapshot.get("provider_access_observed") is not True or snapshot.get("access_mode") != "anonymous_public"
                 or snapshot.get("credential_used") is not False or snapshot.get("requester_source") != requester_source
                 or _repo(context).get("requester_source") != requester_source):
             return _result(context, "blocked", reason="requester_scanner_source_unverified")
-        if cpp_contract is not None:
-            return _result(context, "blocked", reason="requester_native_release_required")
+    if owned_proof_compiler is not None and cpp_contract is not None:
+        return _result(context, "blocked", reason="owned_proof_requires_ordinary_scan")
     launch_options = {}
     if cpp_contract is not None:
         launch_options["cpp_contract"] = cpp_contract
+    elif pending_native:
+        return _result(context, "blocked", reason="requester_native_scope_changed", scan_id=scan_id)
     elif reservation:
         launch_options["requester_reservation"] = reservation
         if owned_proof_compiler is not None:
             launch_options["owned_proof_compiler"] = owned_proof_compiler
-    if owned_proof_compiler is not None and not reservation:
-        return _result(context, "blocked", reason="owned_proof_reservation_required")
-    scan = get_scan(scan_id) if scan_id and not pending_requester else start_snapshot_scan(
+    if pending_native:
+        launch_options["expected_parent_scan_id"] = scan_id
+    scan = known_scan if known_scan is not None and not pending_native else start_snapshot_scan(
         {
             "repository": context["repository"],
             "authorized": True,

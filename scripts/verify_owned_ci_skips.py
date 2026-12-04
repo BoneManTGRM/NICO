@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -102,6 +104,8 @@ def verify(shard: int) -> None:
         raise ValueError("test manifest is empty, duplicated or untracked")
     directory = Path(f"pytest-file-results-{shard}")
     deferred = 0
+    failed_files = 0
+    first_failure = None
     for index, filename in enumerate(selected, 1):
         digest = hashlib.sha256(filename.encode()).hexdigest()[:12]
         path = directory / f"{index:04d}-{digest}.xml"
@@ -110,15 +114,72 @@ def verify(shard: int) -> None:
         except (ET.ParseError, OSError, LookupError, ValueError) as exc:
             # Only fixed messages and the reviewed file identity leave the runner.
             category = str(exc) if type(exc) is ValueError else "missing or unreadable JUnit"
-            raise ValueError(f"{filename}: {category}") from None
+            failed_files += 1
+            if first_failure is None:
+                first_failure = f"{filename}: {category}"
+            elif failed_files <= 15:
+                print(f"{filename}: {category}", flush=True)
+    if first_failure is not None:
+        if failed_files > 1:
+            print(f"Owned CI receipts failed for {failed_files} test files", flush=True)
+        raise ValueError(first_failure)
     if len(list(directory.glob("*.xml"))) != len(selected):
         raise ValueError("shard has unmatched JUnit receipts")
     print(f"Owned shard verified {len(selected)} test files; {deferred} cases require separate proof")
 
 
+QT_FOCUSED_TESTS = (
+    "tests/test_qt_translation_fail_closed.py",
+    "tests/test_qt_translation_scanner_applicability.py",
+    "tests/test_node_scanner_applicability_inventory.py",
+    "tests/test_scanner_applicability_v2.py",
+    "tests/test_scanner_completion_gate.py",
+    "tests/test_docker_scanner_install_auth.py",
+)
+
+
+def describe_owned_qt_failure() -> None:
+    """Report reviewed source locations only; never publish JUnit values or payloads."""
+    dirs: list[int] = []
+    try:
+        for name in ("audit-results", "qt-applicability"):
+            dirs.append(os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                dir_fd=dirs[-1] if dirs else None))
+        with os.fdopen(os.open("green.xml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                               dir_fd=dirs[-1]), "rb") as report:
+            if not stat.S_ISREG(os.fstat(report.fileno()).st_mode):
+                raise ValueError("not a regular report")
+            data = report.read(4_194_305)
+        if len(data) > 4_194_304:
+            raise ValueError("report exceeds limit")
+        root = ET.fromstring(data)
+        suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+        if len(suites) != 1 or root.tag not in {"testsuite", "testsuites"}:
+            raise ValueError("invalid suite")
+        cases = suites[0].findall("testcase")
+        if not cases:
+            raise ValueError("no cases")
+    except (OSError, ET.ParseError, ValueError):
+        print("Owned Qt failure: no usable focused receipt")
+        return
+    finally:
+        for fd in reversed(dirs):
+            os.close(fd)
+
+    for file in QT_FOCUSED_TESTS:
+        lines = failed_source_lines(cases, file)
+        if lines:
+            print(f"Owned Qt failure: {file}{lines}")
+
+    for tag in ("failure", "error", "skipped"):
+        print(f"Owned Qt {tag} cases: {sum(case.find(tag) is not None for case in cases)}")
+
+
 if __name__ == "__main__":
     try:
-        if sys.argv[1] == "--require-all":
+        if sys.argv[1] == "--describe-owned-qt-failure":
+            describe_owned_qt_failure()
+        elif sys.argv[1] == "--require-all":
             verify_report(Path(sys.argv[2]))
         else:
             verify(int(sys.argv[1]))

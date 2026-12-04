@@ -25,7 +25,7 @@ from nico.comprehensive_approved_delivery_v1 import validate_approved_delivery_p
 from nico.comprehensive_automated_delivery_v1 import build_automated_delivery_package
 from nico.comprehensive_run_store import ComprehensiveRunConflict, ComprehensiveRunNotFound
 from nico.comprehensive_review_decision_v1 import review_artifact_identity
-from nico.exact_commit_binding import expected_commit_sha
+from nico.exact_commit_binding import expected_commit_sha as expected_commit_sha
 from nico.hosted_assessment import normalize_repository
 from nico.repository_snapshot import capture_repository_snapshot
 from nico.provider_live_clients import ProviderClientError
@@ -362,6 +362,7 @@ def _prepare_public_intake_reservation_payload(payload: Mapping[str, Any]) -> di
         assert_no_raw_provider_credentials,
         canonical_repository_label,
         normalize_submitted_provider_repository,
+        requested_provider_revision,
     )
     from nico.provider_neutral_contract import ProviderAccessMode
     from nico.provider_platform_contract_v1 import ProviderKind
@@ -451,7 +452,7 @@ def _prepare_public_intake_reservation_payload(payload: Mapping[str, Any]) -> di
             "authorization_scope",
             4000,
         ),
-        "expected_commit_sha": expected_commit_sha(payload),
+        "expected_commit_sha": requested_provider_revision(payload, provider),
         "requested_access_mode": requested_access_mode.value,
         "authorized": True,
         "authorization_confirmed": True,
@@ -987,7 +988,8 @@ def _approved_delivery_response(record: dict[str, Any]) -> Response:
     )
 
 
-def require_automated_delivery_authorization(record: dict[str, Any], payload: Mapping[str, Any]) -> None:
+def require_automated_delivery_authorization(record: dict[str, Any], payload: Mapping[str, Any], *, pilot=False) -> None:
+    from nico.native_automated_issuance import native_evidence_allows_issuance
     from nico.review_workload_truth_v1 import verified_zero_review_work
 
     _, canonical = _canonical_review_queue_register(record)
@@ -1001,6 +1003,15 @@ def require_automated_delivery_authorization(record: dict[str, Any], payload: Ma
                 "human_review_required": True,
                 "client_delivery_allowed": False,
             },
+        )
+    if pilot:
+        # The separately mounted private pilot prints synthetic test receipts.
+        from nico.self_serve_candidate.pilot_receipt import require_fixture_mode
+        require_fixture_mode(record, canonical, pilot=True)
+    elif not native_evidence_allows_issuance(record, canonical):
+        raise _review_queue_error(
+            "automated_delivery_cpp_native_evidence_incomplete",
+            "Automated C/C++ delivery requires same-run compiler, CTest, ASan, and UBSan evidence.",
         )
     if (
         payload.get("automated_authorization_confirmed") is not True

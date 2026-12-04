@@ -244,6 +244,8 @@ _CANONICAL_PARITY_EXACT.update({
 # Whole-field renderer contracts for Node applicability. Preserve the distinction
 # between inapplicable tools and applicable tools lacking execution evidence.
 _NODE_APPLICABILITY_ES = {
+    "The complete assessed checkout contains no JavaScript or TypeScript source files for ESLint.":
+        "La copia evaluada e inspeccionada por completo no contiene archivos de código fuente JavaScript o TypeScript que ESLint pueda analizar.",
     "Assessed source changed or became unverifiable during dependency preparation or scanner execution; exact-source coverage is unverified.":
         "El código fuente evaluado cambió o dejó de ser verificable durante la preparación de dependencias o la ejecución del analizador; la cobertura del código fuente exacto no está verificada.",
     "The complete assessed checkout contains no Python source, dependency manifest, or lockfile; pip-audit is not applicable. Other applicable scanners remain in scope.":

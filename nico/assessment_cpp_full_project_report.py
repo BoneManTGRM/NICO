@@ -18,6 +18,7 @@ from nico.comprehensive_coverage_reconciliation_v1 import COPY_ES
 
 
 def enrich_scanner_stage(canonical, stage):
+    from nico.native_build_report_status import _bound_build
     from nico.v2_premium_report_renderer import _is_spanish
     records = [r for r in canonical.get('scanner_execution_records') or []
                if isinstance(r, Mapping) and isinstance(r.get('cpp_build_evidence'), Mapping)
@@ -49,7 +50,8 @@ def enrich_scanner_stage(canonical, stage):
         verified = (isinstance(provenance, Mapping) and isinstance(binding, Mapping)
             and record.get('raw_artifact_retention_complete') is True
             and record.get('current_run') is True and record.get('exact_commit_match') is True
-            and record.get('execution_observed_for_this_report') is True
+            and (record.get('execution_observed_for_this_report') is True
+                 or _bound_build(canonical, record, allow_baseline_only=True))
             and profile in SUPPORTED_PROFILES and provenance.get('profile') == profile and isinstance(digest, str)
             and re.fullmatch(r'[0-9a-f]{64}', digest) is not None
             and provenance.get('receipt_sha256') == digest
@@ -141,7 +143,10 @@ def enrich_scanner_stage(canonical, stage):
             if isinstance(digest, str):
                 evidence.append(('SHA-256 de la captura de encabezados generados: ' if es else 'Generated-header capture SHA-256: ') + digest)
         runtime = build.get('runtime_scope')
-        if isinstance(runtime, Mapping):
+        if isinstance(runtime, Mapping) and runtime.get('schema') == 'nico.cpp-ctest-sanitizer-summary.v1':
+            gaps.append('Los resultados se limitan a esta configuración y a las pruebas seleccionadas de CTest.'
+                        if es else 'Results cover this configuration and its selected CTest cases.')
+        elif isinstance(runtime, Mapping):
             if runtime.get('complete') is False:
                 gaps.append('El alcance de ejecución declarado está incompleto.' if es
                             else 'Declared runtime scope is incomplete.')

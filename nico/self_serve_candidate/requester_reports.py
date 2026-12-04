@@ -22,14 +22,64 @@ from .provider_download import VerifiedSession
 from .report_store import RequesterReportStore
 
 
-def _current_analyzers_verified(service, run):
-    from nico.comprehensive_review_decision_v1 import report_package_from_record
+def _native_gap(canonical, identity):
+    from nico.assessment_cpp_configure_first_contract import PROFILE
+    from nico.configure_first_report import configure_first_report_evidence
+    from nico.native_build_report_status import _bound_build, _observed_build, _replay_outcomes_valid, retained_baseline_is_bound
 
-    record = service.load_read_only(run.run_id)
-    return (record.get("revision") == run.revision and record.get("integrity_sha256") == run.integrity
-            and record.get("identity", {}).get("repository") == run.repository
-            and record["identity"].get("run_id") == run.run_id and record["identity"].get("commit_sha") == run.commit
-            and analyzers_allow_issuance(record, report_package_from_record(record).get("json")))
+    bound_identity = canonical.get("identity")
+    if not isinstance(bound_identity, dict) or any(
+            bound_identity.get(key) != identity.get(key) for key in ("run_id", "repository", "commit_sha")):
+        return "native_checks_unverified"
+    rows = [row for row in canonical.get("scanner_execution_records") or []
+            if isinstance(row, dict) and isinstance(row.get("cpp_build_evidence"), dict)
+            and row["cpp_build_evidence"].get("profile") and _bound_build(canonical, row, allow_baseline_only=True)]
+    if len(rows) != 1 or not _observed_build(rows[0]):
+        return "native_build_unverified"
+    if rows[0]["cpp_build_evidence"].get("profile") != PROFILE:
+        return "native_profile_unsupported"
+    baseline = rows[0]["cpp_build_evidence"].get("baseline_native_evidence") or {}
+    if (retained_baseline_is_bound(rows[0]) and baseline.get("native_exit_code") == 8
+            and baseline.get("tests_passed") is False and isinstance(baseline.get("failed"), list) and baseline["failed"]):
+        return "native_baseline_failed"
+    _, _, verified = configure_first_report_evidence(rows[0], False, _replay_outcomes_valid)
+    if not verified:
+        return "native_replays_unverified"
+    if "address" not in verified:
+        return "native_asan_replay_unverified"
+    if "undefined" not in verified:
+        return "native_ubsan_replay_unverified"
+    return "native_checks_unverified"
+
+
+def _native_delivery_notice(service, run, source):
+    """Check the current evidence behind the exact revision visible to the requester."""
+    from nico.native_automated_issuance import _native_inputs, native_evidence_allows_issuance
+
+    # Browser progress projections omit the retained stages needed for delivery.
+    if "stage_results" not in source:
+        source = service.load_read_only(run.run_id)
+    retained_identity = source.get("identity")
+    if (source.get("revision") != run.revision or source.get("integrity_sha256") != run.integrity
+            or not isinstance(retained_identity, dict)
+            or retained_identity.get("repository") != run.repository
+            or retained_identity.get("run_id") != run.run_id
+            or retained_identity.get("commit_sha") != run.commit):
+        raise DownloadUnavailable()
+    stage = source["stage_results"].get("final_comprehensive_report_generation", {})
+    package = stage.get("report_package") or stage.get("reports") or {}
+    canonical = package.get("json") if isinstance(package, dict) else None
+    identity = canonical.get("identity") if isinstance(canonical, dict) else None
+    if (not isinstance(identity, dict) or identity.get("run_id") != run.run_id
+            or identity.get("commit_sha") != run.commit or identity.get("repository") != run.repository):
+        return {"delivery_notice": "native_scope_unverified"}
+    if not native_evidence_allows_issuance(source, canonical):
+        if not _native_inputs(source["stage_results"], canonical, source["identity"]["commit_sha"]):
+            return {"delivery_notice": "native_scope_unverified"}
+        return {"delivery_notice": _native_gap(canonical, source["identity"])}
+    if not analyzers_allow_issuance(source, canonical, native_verified=True):
+        return {"delivery_notice": "analyzer_evidence_unverified"}
+    return {}
 
 
 class _RunForm(BaseModel):
@@ -109,11 +159,14 @@ class RequesterReports:
         else:
             status = "blocked"
         locales = self.store.available_locales(run) if self.delivery_ready else []
-        if locales and not self.store.pilot and not _current_analyzers_verified(service, run):
-            locales = []
+        notice = {}
+        if status == "completed" and self.delivery_ready and not self.store.pilot:
+            notice = _native_delivery_notice(service, run, source)
+            if notice:
+                locales = []
         return JSONResponse({"run_id": run.run_id, "status": status,
                              "completed_stages": len(completed), "total_stages": len(COMPREHENSIVE_STAGES),
-                             "available_locales": locales},
+                             "available_locales": locales, **notice},
                             headers=_PRIVATE)
 
     def read(self, request, *, run_id, locale, action, session, current_session=None):
@@ -127,7 +180,7 @@ class RequesterReports:
                                      store=self.store.for_authorized_run(run))
             if not self.store.pilot:
                 service = ordinary_routes._service(ordinary_routes._controller(request))
-                if not _current_analyzers_verified(service, run):
+                if _native_delivery_notice(service, run, {}):
                     raise DownloadUnavailable()
             # The PDF is only buffered. Withhold it if standing or the grant
             # changed while loading bytes and rechecking the retained evidence.

@@ -47,7 +47,10 @@ def complete_assessment_tools(requested: Any) -> list[str]:
 
 
 def start_snapshot_scan_with_required_tools(payload: dict[str, Any], *, worker_contract: dict | None = None,
-                                            cpp_contract: dict | None = None, requester_reservation: str | None = None, owned_proof_compiler=None) -> dict[str, Any]:
+                                            cpp_contract: dict | None = None, requester_reservation: str | None = None,
+                                            expected_parent_scan_id: str | None = None, owned_proof_compiler=None) -> dict[str, Any]:
+    if expected_parent_scan_id is not None and cpp_contract is None:
+        raise ValueError("requester_native_parent_requires_contract")
     if owned_proof_compiler is not None and requester_reservation is None:
         raise ValueError("owned_proof_reservation_required")
     if requester_reservation is not None and (worker_contract is not None or cpp_contract is not None):
@@ -57,7 +60,9 @@ def start_snapshot_scan_with_required_tools(payload: dict[str, Any], *, worker_c
     request = deepcopy(payload)
     original = request.get("tools") if isinstance(request.get("tools"), list) else []
     required = REQUIRED_EXACT_SNAPSHOT_TOOLS
-    if requester_reservation is not None:
+    from nico.assessment_cpp_production_selection import requester_native_context
+
+    if requester_reservation is not None or (cpp_contract is not None and requester_native_context(request)):
         required = snapshot_worker.REQUESTER_PARENT_ANALYZERS
         request["tools"] = list(required)
     else:
@@ -69,7 +74,8 @@ def start_snapshot_scan_with_required_tools(payload: dict[str, Any], *, worker_c
         # assessment's required scanner set. Missing tools must remain visible.
         result = _ORIGINAL_START_SNAPSHOT_SCAN(request, worker_contract=worker_contract)
     elif cpp_contract is not None:
-        result = _ORIGINAL_START_SNAPSHOT_SCAN(request, cpp_contract=cpp_contract)
+        parent = {"expected_parent_scan_id": expected_parent_scan_id} if expected_parent_scan_id is not None else {}
+        result = _ORIGINAL_START_SNAPSHOT_SCAN(request, cpp_contract=cpp_contract, **parent)
     elif requester_reservation is not None:
         options = {} if owned_proof_compiler is None else {"owned_proof_compiler": owned_proof_compiler}
         result = _ORIGINAL_START_SNAPSHOT_SCAN(request, requester_reservation=requester_reservation, **options)

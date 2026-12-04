@@ -23,10 +23,37 @@ TERMINAL = frozenset({"completed", "failed", "cancelled", "budget_exhausted"})
 CPP_ARTIFACT_KEYS = frozenset({"project-compilation-database", "project-generated-context", "project-compiler-evidence", "project-static-environment", "project-static-evidence", "project-baseline-evidence", "project-static-clang-fallback", "project-runtime-evidence"})
 MAX_CPP_ARTIFACT_RAW_BYTES = 64 * 1024 * 1024
 MAX_CPP_ARTIFACT_GZIP_BYTES = 8 * 1024 * 1024
+MAX_JOB_WALL_SECONDS = 21600
 
 
 class JobConflict(RuntimeError):
     """A job identity, lease or immutable result no longer matches."""
+
+
+class DispatchAcknowledgementPending(JobConflict):
+    """A reserved dispatch has not recorded its provider response yet."""
+
+
+def original_dispatch_matches(job, worker_id):
+    dispatch = job.get("dispatch") or {}
+    repository_id = dispatch.get("repository_id")
+    run_id = dispatch.get("run_id")
+    if "provider_observation" in dispatch or "confirmed_by" in dispatch:
+        if dispatch.get("confirmed_by") != "github_run_and_oidc":
+            return False
+        receipt = dispatch.get("provider_observation") or {}
+        anchor = dispatch.get("recovery") or {}
+        number, after, through = receipt.get("number"), anchor.get("after_number"), receipt.get("observed_through")
+        if (type(number) is not int or type(after) is not int or type(through) is not int
+                or not after < number <= through <= after + 100
+                or receipt != {"run_id": run_id, "attempt": 1, "number": number, "workflow_id": anchor.get("workflow_id"),
+                               "actor_id": anchor.get("actor_id"), "repository_id": repository_id,
+                               "release_revision": job["identity"]["release_revision"], "observed_through": through}):
+            return False
+    return (dispatch.get("state") == "accepted" and isinstance(repository_id, str)
+            and re.fullmatch(r"[1-9][0-9]{0,19}", repository_id) is not None
+            and type(run_id) is int and 1 <= run_id < 10**20
+            and worker_id == f"github:{repository_id}:{run_id}:1")
 
 
 def _digest(value: dict) -> str:
@@ -69,7 +96,7 @@ class JobLimits:
         # API ceilings, not a grant of mission spending or execution resources.
         if any(type(value) is not int for value in asdict(self).values()):
             raise ValueError("worker_job_limits_invalid")
-        bounds = ((self.max_attempts, 1, 10), (self.wall_seconds, 1, 21600),
+        bounds = ((self.max_attempts, 1, 10), (self.wall_seconds, 1, MAX_JOB_WALL_SECONDS),
                   (self.lease_seconds, 1, min(300, self.wall_seconds)))
         if any(type(value) is not int or not lower <= value <= upper for value, lower, upper in bounds):
             raise ValueError("worker_job_limits_invalid")
@@ -136,6 +163,22 @@ class WorkerJobs:
             _identity(parent_scan, scan, {'job_id': identity.job_id,
                       'identity': asdict(identity), 'contract': contract})
         with self.adapter._connect() as connection:
+            if scan is not None:
+                from nico.assessment_cpp_production_selection import requester_native_context
+                from nico.self_serve_candidate.scanner_lineage import lock_requester_scan_lineage
+
+                if requester_native_context(scan):
+                    lock_requester_scan_lineage(connection, scan)
+                    # The release and contract both contribute to native scan IDs.
+                    # A lost stage acknowledgement cannot commission a new pair.
+                    parent_id = parent_scan["scan_id"] if parent_scan is not None else identity.scan_id
+                    other = connection.execute(
+                        "SELECT 1 FROM scanner_runs WHERE customer_id=%s AND project_id=%s "
+                        "AND payload->>'run_id'=%s AND scan_id NOT IN (%s,%s) LIMIT 1",
+                        (identity.customer_id, identity.project_id, identity.run_id, identity.scan_id, parent_id),
+                    ).fetchone()
+                    if other is not None:
+                        raise JobConflict("requester_existing_scan_reconciliation_required")
             now = self._now(connection)
             payload = {
                 "job_id": identity.job_id, "workflow": WORKFLOW,
@@ -216,13 +259,15 @@ class WorkerJobs:
                                        "WHERE scan_id=%s", (scan["status"], self.adapter._jsonb(scan), identity.scan_id))
             return result
 
-    def reserve_dispatch(self, identity: JobIdentity, repository: str, *, authentication_mode=None) -> str | None:
+    def reserve_dispatch(self, identity: JobIdentity, repository: str, *, repository_id=None, authentication_mode=None, recovery=None) -> str | None:
         """Commit one launch reservation before any external submission.
 
         A crashed pending reservation is ambiguous, never permission to resend.
         Explicit operator recovery must reconcile the provider run first.
         """
         if (not isinstance(repository, str) or not re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+', repository)
+                or (repository_id is not None and (not isinstance(repository_id, str)
+                    or re.fullmatch(r'[1-9][0-9]{0,19}', repository_id) is None))
                 or authentication_mode not in {None, 'github_app_installation', 'server_token', 'unavailable'}):
             raise ValueError('worker_dispatch_repository_invalid')
 
@@ -232,8 +277,10 @@ class WorkerJobs:
                 return None, False
             nonce = uuid4().hex
             payload['dispatch'] = {'nonce': nonce, 'repository': repository,
-                'state': 'pending', 'reserved_epoch': now, 'run_id': None,
+                'repository_id': repository_id, 'state': 'pending', 'reserved_epoch': now, 'run_id': None,
                 'authentication_mode': authentication_mode}
+            if recovery is not None:
+                payload['dispatch']['recovery'] = recovery
             return nonce, True
         return self._change(identity, operation)
 
@@ -248,6 +295,12 @@ class WorkerJobs:
             dispatch = payload.get('dispatch') or {}
             if dispatch.get('nonce') != nonce:
                 raise JobConflict('worker_dispatch_reservation_conflict')
+            if dispatch.get('state') == 'accepted' and dispatch.get('confirmed_by') == 'github_run_and_oidc':
+                if state == 'unknown' or (state == 'accepted' and run_id == dispatch.get('run_id')):
+                    return payload, False
+                # An authoritative contradiction must also withhold completed evidence.
+                payload['dispatch'] = {**dispatch, 'state': 'conflict', 'run_id': None}
+                return payload, True
             if dispatch.get('state') != 'pending':
                 if dispatch.get('state') == state and dispatch.get('run_id') == run_id:
                     return payload, False
@@ -259,16 +312,71 @@ class WorkerJobs:
             return payload, True
         return self._change(identity, operation)
 
-    def claim(self, identity: JobIdentity, worker_id: str, *, claim_nonce: str | None = None) -> dict | None:
+    def confirm_observed_dispatch(self, identity, observed, receipt, worker_id):
+        """Commit independent provider corroboration only to the observed reservation."""
+        run_id = receipt["run_id"]
+
+        def operation(payload, now, _connection):
+            dispatch = payload.get("dispatch") or {}
+            if (dispatch.get("nonce") != observed.get("nonce") or not dispatch.get("recovery")
+                    or dispatch.get("recovery") != observed.get("recovery")
+                    or dispatch.get("repository_id") != observed.get("repository_id")
+                    or dispatch.get("repository") != observed.get("repository")
+                    or dispatch.get("authentication_mode") != observed.get("authentication_mode")):
+                raise JobConflict("worker_dispatch_reservation_conflict")
+            if dispatch.get("state") == "accepted":
+                if dispatch.get("run_id") == run_id:
+                    return payload, False
+                if dispatch.get("run_id") is not None:
+                    payload["dispatch"] = {**dispatch, "state": "conflict", "run_id": None}
+                    return payload, True
+            if (dispatch.get("state") not in ("pending", "unknown") or dispatch.get("run_id") is not None
+                    or payload["status"] != "queued" or payload["attempts"] != 0 or now >= payload["deadline_epoch"]
+                    or type(run_id) is not int or not 1 <= run_id < 10**20):
+                raise JobConflict("worker_dispatch_identity_unverified")
+            confirmed = {**dispatch, "state": "accepted", "run_id": run_id, "confirmed_by": "github_run_and_oidc",
+                         "provider_observation": receipt, "finished_epoch": now}
+            if not original_dispatch_matches({**payload, "dispatch": confirmed}, worker_id):
+                raise JobConflict("worker_dispatch_identity_unverified")
+            payload["dispatch"] = confirmed
+            return payload, True
+        return self._change(identity, operation)
+
+    def claim(self, identity: JobIdentity, worker_id: str, *, claim_nonce: str | None = None,
+              requester_authorized=None) -> dict | None:
+        from nico.assessment_cpp_production_selection import requester_native_context
+        from nico.self_serve_candidate.run_identity import is_requester_run_id
+        from nico.self_serve_candidate.native_worker_authority import NativeSessionUnavailable, require_requester_claim
         if not isinstance(worker_id, str) or not worker_id.strip() or len(worker_id) > 256:
             raise ValueError("worker_id_invalid")
 
         if claim_nonce is not None and not re.fullmatch(r"[0-9a-f]{64}", claim_nonce):
             raise ValueError("worker_nonce_invalid")
 
-        def operation(payload, now, _connection):
+        def operation(payload, now, connection):
             if payload["status"] in TERMINAL:
                 return None, False
+            if is_requester_run_id(identity.run_id) and now < payload["deadline_epoch"]:
+                if requester_native_context(asdict(identity)) and not original_dispatch_matches(payload, worker_id):
+                    dispatch = payload.get("dispatch") or {}
+                    # A hosted worker may reach claim before the backend commits
+                    # GitHub's response. Only wait while the first submission is in flight.
+                    remaining = int(payload["deadline_epoch"] - now)
+                    if (dispatch.get("state") == "pending" and payload["status"] == "queued"
+                            and payload["attempts"] == 0 and remaining > 0
+                            and 0 <= now - dispatch["reserved_epoch"] < 60):
+                        raise DispatchAcknowledgementPending(remaining)
+                    raise JobConflict("worker_dispatch_identity_unverified")
+                try:
+                    require_requester_claim(identity, payload.get("contract"), connection, requester_authorized)
+                except NativeSessionUnavailable as exc:
+                    # Only an unclaimed, untouched job can advertise a safe wait for
+                    # reauthentication. A lost-ack claim may already own a lease.
+                    remaining = int(min(payload["limits"]["wall_seconds"], payload["deadline_epoch"] - self._now(connection)))
+                    if payload["status"] == "queued" and payload["attempts"] == 0 and remaining > 0:
+                        raise NativeSessionUnavailable(remaining) from None
+                    raise JobConflict("worker_requester_authority_required") from exc
+                now = self._now(connection)
             if now >= payload["deadline_epoch"]:
                 payload["status"] = "budget_exhausted"
                 return None, True

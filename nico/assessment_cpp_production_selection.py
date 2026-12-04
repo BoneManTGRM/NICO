@@ -9,7 +9,14 @@ from __future__ import annotations
 import os
 import re
 
-from nico.assessment_cpp_configure_first_contract import PROFILE
+from nico.assessment_cpp_cmake_policy import POLICY
+from nico.assessment_cpp_configure_first_contract import (
+    PROFILE, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, ctest_sanitizer_scope, maximum_wall_seconds,
+)
+
+# Mutually exclusive with the existing generic qualification mode.
+REQUESTER_CTEST_MODE = "requester-ctest-v1"
+_ENABLED_MODES = ("1", REQUESTER_CTEST_MODE)
 
 _SOURCE_SUFFIXES=('.c','.cc','.cpp','.cxx')
 _RUNTIME_PATHS=frozenset({
@@ -19,7 +26,7 @@ _RUNTIME_PATHS=frozenset({
 
 
 def _settings(environ, release_revision):
-    enabled=environ.get('NICO_CPP_CONFIGURE_FIRST_ENABLED')=='1'
+    enabled=environ.get('NICO_CPP_CONFIGURE_FIRST_ENABLED') in _ENABLED_MODES
     dispatch=environ.get('NICO_ASSESSMENT_WORKER_DISPATCH_ENABLED')=='1'
     image=environ.get('NICO_CPP_CONFIGURE_FIRST_IMAGE_CONFIG_ID','')
     qualified=environ.get('NICO_CPP_CONFIGURE_FIRST_QUALIFIED_RELEASE','')
@@ -47,7 +54,7 @@ def configure_first_readiness(*, environ=None, release_revision=None):
         except Exception:
             release_revision = ''
     checks = {
-        'enabled': environ.get('NICO_CPP_CONFIGURE_FIRST_ENABLED') == '1',
+        'enabled': environ.get('NICO_CPP_CONFIGURE_FIRST_ENABLED') in _ENABLED_MODES,
         'dispatch_enabled': environ.get('NICO_ASSESSMENT_WORKER_DISPATCH_ENABLED') == '1',
         'image_configured': re.fullmatch(r'sha256:[0-9a-f]{64}', environ.get('NICO_CPP_CONFIGURE_FIRST_IMAGE_CONFIG_ID', '')) is not None,
         'release_bound': (re.fullmatch(r'[0-9a-f]{40}', str(release_revision or '')) is not None
@@ -62,7 +69,25 @@ def configure_first_readiness(*, environ=None, release_revision=None):
         'evidence_scope': 'configuration_only', 'native_run_success_inferred': False}
 
 
-def select_configure_first_contract(repo_step, *, environ=None, release_revision=None):
+def requester_native_context(context):
+    from nico.self_serve_candidate.run_identity import is_requester_run_id
+
+    return (is_requester_run_id(context.get("run_id"))
+            and (str(context.get("customer_id", "")).startswith("github-user-")
+                 or str(context.get("project_id", "")).startswith("github-repository-")))
+
+
+def requester_source_repository_id(context):
+    if not requester_native_context(context):
+        return None
+    match = re.fullmatch(r"github-repository-([1-9][0-9]{0,18})", str(context.get("project_id", "")))
+    if not match or int(match[1]) >= 2**63:
+        raise ValueError("worker_requester_repository_invalid")
+    return int(match[1])
+
+
+def select_configure_first_contract(repo_step, *, environ=None, release_revision=None,
+                                    authorize_requester=None, requester_run=False):
     if not isinstance(repo_step,dict) or repo_step.get('status')!='complete':
         return None
     snapshot=repo_step.get('repository_snapshot')
@@ -86,9 +111,9 @@ def select_configure_first_contract(repo_step, *, environ=None, release_revision
     paths=manifest.get('inventory_paths')
     if (not isinstance(paths,list) or not 1 <= len(paths) <= 20000
             or 'CMakeLists.txt' not in paths
-            or not any(isinstance(path,str) and path.lower().endswith(_SOURCE_SUFFIXES) for path in paths)):
+            or not all(isinstance(path, str) and path for path in paths)
+            or not any(path.lower().endswith(_SOURCE_SUFFIXES) for path in paths)):
         return None
-    runtime_capable=_RUNTIME_PATHS <= set(paths)
     if environ is None:
         environ=os.environ
     if release_revision is None:
@@ -100,23 +125,55 @@ def select_configure_first_contract(repo_step, *, environ=None, release_revision
     qualification=_settings(environ,release_revision)
     if qualification is None:
         return None
-    configuration={'schema':('nico.cpp-configure-first-contract.v3' if runtime_capable else 'nico.cpp-configure-first-contract.v2'),
-        'platform':'linux/amd64','expected_tree_sha':snapshot['tree_sha'],
-        'project_option_policy':'conservative-cmake-v1','source_byte_limit':64*1024*1024,
-        'baseline_execution':{'schema':'nico.cpp-baseline-execution.v2',
-            'profile':'cpp-baseline-qualification-v1',
-            'freeze_compilation_database':'after_configuration_before_build',
-            'build_seconds':1200,'test_seconds':720,'test_case_seconds':180,'parallel':4},
-        'capabilities':{'capture_generated_context':True,'project_compiler_evidence':True,
-            'project_static_analysis':True,'extended_compiler_budget':True,'compiler_environment':True}}
-    if runtime_capable:
-        configuration['runtime_scope']={'schema':'nico.cpp-runtime-scope.v1','total_seconds':6000,
-            'functional_policy':'source-declared-functional-v1','functional_seconds':900,
-            'sanitizers':['address','undefined'],'sanitizer_build_seconds':1200,
-            'sanitizer_test_seconds':900,'sanitizer_test_case_seconds':300,
-            'fuzz_policy':'source-declared-libfuzzer-v1','fuzz_replay_runs':1,
-            'fuzz_campaign_runs':256,'fuzz_campaign_seconds':300,'parallel':4}
-    return {'profile':PROFILE,'tool_version':'2.17.1','image_digest':qualification['image_config_id'],
-        'configuration':configuration,'targets':{},
-        'limits':{'max_attempts':1,'wall_seconds':(9000 if runtime_capable else 2420),'lease_seconds':300},
-        'max_receipt_bytes':8*1024*1024}
+    if environ.get('NICO_CPP_CONFIGURE_FIRST_ENABLED') == REQUESTER_CTEST_MODE:
+        # A complete inventory nominates a candidate for configuration. Only the
+        # worker's actual compiler database establishes native target membership.
+        from nico.snapshot_execution_inputs import verified_inventory_paths
+
+        if verified_inventory_paths(manifest, snapshot["commit_sha"], snapshot["tree_sha"]) is None:
+            return None
+        if authorize_requester is None or authorize_requester(snapshot) is not True:
+            return None
+        schema = SCHEMA_V4
+    elif requester_run:
+        # Generic qualification never grants a private request native execution.
+        return None
+    else:
+        schema = SCHEMA_V3 if _RUNTIME_PATHS <= set(paths) else SCHEMA_V2
+    return configure_first_contract(schema, snapshot['tree_sha'], qualification['image_config_id'])
+
+
+def configure_first_contract(schema, tree_sha, image_config_id):
+    """Build the same fixed worker input for the installed product and its owned control."""
+    if schema not in (SCHEMA_V2, SCHEMA_V3, SCHEMA_V4):
+        raise ValueError("unsupported_configure_first_schema")
+    configuration = {
+        "schema": schema, "platform": "linux/amd64", "expected_tree_sha": tree_sha,
+        "project_option_policy": POLICY, "source_byte_limit": 64 * 1024 * 1024,
+        "baseline_execution": {
+            "schema": "nico.cpp-baseline-execution.v2", "profile": "cpp-baseline-qualification-v1",
+            "freeze_compilation_database": "after_configuration_before_build",
+            "build_seconds": 1200, "test_seconds": 720, "test_case_seconds": 180, "parallel": 4,
+        },
+        "capabilities": {
+            "capture_generated_context": True, "project_compiler_evidence": True,
+            "project_static_analysis": True, "extended_compiler_budget": True, "compiler_environment": True,
+        },
+    }
+    if schema == SCHEMA_V4:
+        configuration["runtime_scope"] = ctest_sanitizer_scope()
+    elif schema == SCHEMA_V3:
+        configuration["runtime_scope"] = {
+            "schema": "nico.cpp-runtime-scope.v1", "total_seconds": 6000,
+            "functional_policy": "source-declared-functional-v1", "functional_seconds": 900,
+            "sanitizers": ["address", "undefined"], "sanitizer_build_seconds": 1200,
+            "sanitizer_test_seconds": 900, "sanitizer_test_case_seconds": 300,
+            "fuzz_policy": "source-declared-libfuzzer-v1", "fuzz_replay_runs": 1,
+            "fuzz_campaign_runs": 256, "fuzz_campaign_seconds": 300, "parallel": 4,
+        }
+    return {
+        "profile": PROFILE, "tool_version": "2.17.1", "image_digest": image_config_id,
+        "configuration": configuration, "targets": {},
+        "limits": {"max_attempts": 1, "wall_seconds": maximum_wall_seconds(schema), "lease_seconds": 300},
+        "max_receipt_bytes": 8 * 1024 * 1024,
+    }

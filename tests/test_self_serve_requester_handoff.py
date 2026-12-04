@@ -61,8 +61,9 @@ class SyntheticGitHub:
     """Two valid repository admins can sign in independently. Only one owns the run."""
 
     def __init__(self, *, callback=CALLBACK, owner=OWNER, app=APP, installation=INSTALLATION,
-                 repository_id=REPOSITORY, repository=FORM["repository"], commit=COMMIT):
+                 repository_id=REPOSITORY, repository=FORM["repository"], commit=COMMIT, require_pkce_code=False):
         self.callback = callback
+        self.require_pkce_code = require_pkce_code
         self.owner = owner
         self.app = app
         self.repository = repository
@@ -83,7 +84,15 @@ class SyntheticGitHub:
             params = parse_qs(request.content.decode())
             assert params["redirect_uri"] == [self.callback]
             assert len(params["code_verifier"][0]) == 43
-            actor = {"owner": self.owner, "colleague": COLLEAGUE}[params["code"][0]]
+            code, = params["code"]
+            if self.require_pkce_code:
+                from base64 import urlsafe_b64encode
+                from hashlib import sha256
+
+                code, challenge = code.split(".", 1)
+                verifier, = params["code_verifier"]
+                assert urlsafe_b64encode(sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode() == challenge
+            actor = {"owner": self.owner, "colleague": COLLEAGUE}[code]
             self.exchanges += 1
             return httpx.Response(200, json={
                 "access_token": self.tokens[actor], "token_type": "bearer", "scope": "", "expires_in": 28800,

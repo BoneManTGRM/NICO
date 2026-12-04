@@ -89,6 +89,7 @@ jobs:
         python scripts/verify_qt_applicability_regression_red.py
 
     - name: Run focused fail-closed regressions on the corrected source
+      id: focused_qt
       shell: bash scripts/run_owned_ci_offline.sh {0}
       run: |
         python -m pytest -q \
@@ -102,6 +103,10 @@ jobs:
         if [[ "$NICO_OWNED_QUALIFICATION" = true ]]; then
           python scripts/verify_owned_ci_skips.py --require-all audit-results/qt-applicability/green.xml
         fi
+
+    - name: Identify failed owned Qt cases without publishing their output
+      if: failure() && steps.focused_qt.outcome == 'failure' && env.NICO_OWNED_QUALIFICATION == 'true'
+      run: python -I scripts/verify_owned_ci_skips.py --describe-owned-qt-failure
 
     - name: Acquire the frozen Bitcoin corpus without executing assessed source
       if: env.NICO_OWNED_QUALIFICATION == 'false'

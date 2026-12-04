@@ -6,7 +6,8 @@ import json
 from secrets import token_urlsafe
 import sqlite3
 
-from fastapi import FastAPI
+import pytest
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from pypdf import PdfReader
 
@@ -21,6 +22,7 @@ from nico.comprehensive_run_service import ComprehensiveRunService
 from nico.comprehensive_run_store import ComprehensiveRunStore
 from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
 from nico.self_serve_candidate import report_issuance
+from nico.self_serve_candidate.issuer_policy import IssuerPolicy
 from nico.self_serve_candidate.issuer_worker import native_issuer_client
 from nico.self_serve_candidate.bilingual_seal import SQLITE_SCHEMA
 from nico.self_serve_candidate.download_binding import Edition, Principal, private_download
@@ -72,16 +74,22 @@ def retain_transport_observation(root, identity, store):
     return {key: value for key, value in row.items() if key != "raw_artifact"}
 
 
-def eligible_requester_package(identity, report_id, *, scanner):
+def eligible_requester_package(identity, report_id, *, scanner, native=None):
     """Build the ordinary report and its work counts from a clean synthetic scan."""
     language = identity["report_language"]
     document = _package(language)["json"]
     document["report_id"] = report_id
     document["identity"].update(identity)
     document["canonical_findings"] = []
-    document["scanner_execution_records"] = [scanner]
+    if native:
+        document["repository_evidence"] = {"inventory_paths": native["paths"]}
+        document["scanner_execution_records"] = native["scanner_stage"].get("scanner_execution_records", [])
+    else:
+        if scanner is not None:
+            document["identity"]["scan_id"] = scanner["scan_id"]
+        document["scanner_execution_records"] = [scanner] if scanner is not None else []
     register = providers.build_canonical_scanner_finding_register(
-        {"scanner_results": [scanner], "snapshot_commit_sha": identity["commit_sha"]}, identity["commit_sha"],
+        {"scanner_results": document["scanner_execution_records"], "snapshot_commit_sha": identity["commit_sha"]}, identity["commit_sha"],
     )
     document["assessment"]["canonical_scanner_finding_register"] = refine_candidate_review_workload(register)
     return rebuild_client_artifacts({"json": document, "report_id": report_id})
@@ -90,37 +98,43 @@ def eligible_requester_package(identity, report_id, *, scanner):
 def owned_source_stages(identity, *, tree="b" * 40, paths=("owned.py",)):
     from nico.snapshot_execution_inputs import execution_input_manifest
 
-    commit = identity["commit_sha"]
-    receipt = {"provider": "github", "instance": "github.com", "visibility": "public",
-               "run_id": identity["run_id"], "repository": identity["repository"], "commit_sha": commit,
-               "tree_sha": tree, "repository_id": int(identity["project_id"].removeprefix("github-repository-"))}
-    scope = {key: identity[key] for key in ("run_id", "repository", "customer_id", "project_id")}
-    snapshot = {**scope, "status": "attached", "exact_commit_verified": True, "commit_sha": commit, "tree_sha": tree,
-                "provider": "github", "provider_instance": "github.com", "requester_source": dict(receipt),
-                "access_mode": "anonymous_public", "credential_used": False, "snapshot_id": "fixture-snapshot"}
+    # Compilation-contract and Comprehensive unit checks supply just their
+    # owned commit. Only the requester transport fixture has a provider principal.
+    requester = isinstance(identity, dict)
+    commit = identity["commit_sha"] if requester else identity
+    snapshot = {"status": "attached", "exact_commit_verified": True, "commit_sha": commit, "tree_sha": tree}
+    bundle = {}
+    if requester:
+        scope = {key: identity[key] for key in ("run_id", "repository", "customer_id", "project_id")}
+        receipt = {"provider": "github", "instance": "github.com", "visibility": "public",
+                   "run_id": identity["run_id"], "repository": identity["repository"], "commit_sha": commit,
+                   "tree_sha": tree, "repository_id": int(identity["project_id"].removeprefix("github-repository-"))}
+        snapshot.update(scope, provider="github", provider_instance="github.com", requester_source=dict(receipt),
+                        access_mode="anonymous_public", credential_used=False, snapshot_id="fixture-snapshot")
+        bundle.update(scope, status="attached", repository_provider="github", repository_provider_instance="github.com",
+                      provider_access_mode="anonymous_public", provider_credential_used=False,
+                      snapshot_id=snapshot["snapshot_id"], snapshot_commit_sha=commit, snapshot_tree_sha=tree,
+                      requester_source=dict(receipt))
     profile = {"tree_sha": tree, "tree_collection_succeeded": True, "tree_paths": list(paths)}
+    bundle["execution_input_manifest"] = execution_input_manifest(profile, snapshot)
     return {
         "immutable_repository_snapshot": {"snapshot": snapshot},
-        "repository_and_delivery_evidence": {"repository_evidence": {
-            **scope, "status": "attached", "repository_provider": "github", "repository_provider_instance": "github.com",
-            "provider_access_mode": "anonymous_public", "provider_credential_used": False,
-            "snapshot_id": snapshot["snapshot_id"], "snapshot_commit_sha": commit, "snapshot_tree_sha": tree,
-            "requester_source": dict(receipt), "execution_input_manifest": execution_input_manifest(profile, snapshot),
-        }},
+        "repository_and_delivery_evidence": {"repository_evidence": bundle},
     }
 
 
-def eligible_requester_record(identity, report_id, *, scanner):
+def eligible_requester_record(identity, report_id, *, scanner, native=None):
     record = create_comprehensive_run_record(authorized=True, **{k: identity[k] for k in (
         "run_id", "repository", "commit_sha", "evidence_ledger_id", "customer_id", "project_id",
         "assessment_depth", "report_language",
     )})
-    package = eligible_requester_package(record["identity"], report_id, scanner=scanner)
-    source = owned_source_stages(identity)
+    package = eligible_requester_package(record["identity"], report_id, scanner=scanner, native=native)
+    source = owned_source_stages(identity, tree=native["tree"], paths=native["paths"]) if native else owned_source_stages(identity)
     for stage in COMPREHENSIVE_STAGES:
         result = {"status": "complete", **source.get(stage, {})}
         if stage == "dependency_security_static_analysis":
-            result.update(scan_id=scanner["scan_id"], scanner_execution_records=[scanner])
+            scanner_stage = native["scanner_stage"] if native else {"scan_id": scanner["scan_id"], "scanner_execution_records": [scanner]}
+            result.update(scanner_stage)
         if stage == FINAL_REPORT_STAGE_ID:
             result.update(report_package=package, assessment=package["json"]["assessment"])
         record = apply_comprehensive_stage_result(record, stage_id=stage, result=result)
@@ -137,11 +151,15 @@ def ordinary_delivery_evidence_complete(record):
 INCOMPLETE_PARENT = "Positive delivery requires the accepted checkout and all nine retained parent observations for this run."
 
 
-def _bandit_issuer_record(tmp_path, monkeypatch):
+def _bandit_issuer_record(tmp_path, monkeypatch, *, commit=None, language=None):
     run_id = "comprun_5251" + "e" * 28
     record = _review_ready_record()
     identity = record["identity"]
     identity.update(run_id=run_id, customer_id="github-user-12", project_id="github-repository-78")
+    if commit is not None:
+        identity["commit_sha"] = commit
+    if language is not None:
+        identity["report_language"] = language
     from nico import comprehensive_scanner_inventory_v1 as inventory
     from nico.self_serve_candidate import analyzer_evidence
     from nico.storage import MemoryAdapter
@@ -161,10 +179,11 @@ def _bandit_issuer_record(tmp_path, monkeypatch):
     return record, reservation
 
 
-def issuer_fixture(tmp_path, monkeypatch, *, automatic=False, owned=None):
+def issuer_fixture(tmp_path, monkeypatch, *, automatic=False, owned=None, commit=None, language=None):
     if owned is None:
-        record, reservation = _bandit_issuer_record(tmp_path, monkeypatch)
+        record, reservation = _bandit_issuer_record(tmp_path, monkeypatch, commit=commit, language=language)
     else:
+        assert commit is None and language is None, "Do not override a retained assessment"
         record, reservation = owned.record, owned.reservation["payload"]
     identity = record["identity"]
     run_id = identity["run_id"]
@@ -241,20 +260,67 @@ def test_bandit_only_prepare_denies_both_editions(tmp_path, monkeypatch):
     _check_private_issuance(tmp_path, monkeypatch, owned=None)
 
 
+
+def _enable_issuer(tmp_path, monkeypatch, record, *, bound=None):
+    policy = {"policy": "ordinary-zero-review-en-es-MX-v1", "recipient_actor_id": 12,
+              "app_id": 56, "installation_id": 34, "repository_id": 78, "commit_sha": record["identity"]["commit_sha"]}
+    if bound is not None:
+        policy.update(recipient_actor_id=bound.actor_id, app_id=bound.scope.app_id,
+                      installation_id=bound.scope.installation_id, repository_id=bound.scope.repository_id,
+                      commit_sha=bound.commit)
+    policy_file = tmp_path / "delegation.json"
+    policy_file.write_text(json.dumps(policy))
+    monkeypatch.setenv("NICO_REQUESTER_ISSUER_POLICY_FILE", str(policy_file))
+    monkeypatch.setenv("NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED", "1")
+    return policy
+
+
+def test_missing_cpp_native_evidence_blocks_requester_prepare(tmp_path, monkeypatch):
+    from scripts.qualify_cpp_full_project_control import FIXTURE
+
+    ordinary_package = _package
+
+    def owned_source_package(language):
+        package = ordinary_package(language)
+        package["json"]["repository_evidence"] = {"inventory_paths": sorted(FIXTURE)}
+        return package
+
+    monkeypatch.setattr(__name__ + "._package", owned_source_package)
+    app, reports, record, url, _, _, principal = issuer_fixture(tmp_path, monkeypatch, automatic=True)
+    policy = _enable_issuer(tmp_path, monkeypatch, record)
+
+    async def scenario():
+        async with native_issuer_client(app) as client:
+            selected = await client.get(url + "inspect")
+            assert selected.status_code == 200
+            intent = {key: selected.json()[key] for key in ("recipient_actor_id", "expected_artifact_identity")}
+            intent.update(policy_scope=policy, automated_authorization_confirmed=True,
+                          exact_artifact_confirmed=True, automated_disclosure_confirmed=True)
+            reply = await client.post(url + "prepare", json=intent)
+            assert reply.status_code == 409
+            assert reply.json() == {"reason": "issuance_unavailable"}
+            with pytest.raises(HTTPException) as denied:
+                ordinary.require_automated_delivery_authorization(record, intent)
+            assert denied.value.detail["code"] == "automated_delivery_cpp_native_evidence_incomplete"
+
+    asyncio.run(scenario())
+    assert not reports.prepared_pair(record=record, recipient=principal, policy=IssuerPolicy.model_validate(policy))
+    assert not reports.available_locales(reports.bound_run(record["identity"]["run_id"], principal))
+
+
+def test_bandit_only_requester_cannot_prepare_or_activate(tmp_path, monkeypatch):
+    _check_private_issuance(tmp_path, monkeypatch, owned=None)
+
+
 def _check_private_issuance(tmp_path, monkeypatch, *, owned):
+    """Positive mode requires a separately commissioned, complete retained assessment."""
     app, reports, record, url, _, _, principal = issuer_fixture(tmp_path, monkeypatch, automatic=True, owned=owned)
     for name in ("NICO_SARA_OPERATOR_PASSWORD", "NICO_COMPREHENSIVE_OPERATOR_PASSWORD", "NICO_ADMIN_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     run_id = record["identity"]["run_id"]
     bound = reports.bound_run(run_id, principal)
     actor = bound.actor_id
-    policy = {"policy": "ordinary-zero-review-en-es-MX-v1", "recipient_actor_id": actor,
-              "app_id": bound.scope.app_id, "installation_id": bound.scope.installation_id,
-              "repository_id": bound.scope.repository_id, "commit_sha": bound.commit}
-    policy_file = tmp_path / "delegation.json"
-    policy_file.write_text(json.dumps(policy))
-    monkeypatch.setenv("NICO_REQUESTER_ISSUER_POLICY_FILE", str(policy_file))
-    monkeypatch.setenv("NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED", "1")
+    policy = _enable_issuer(tmp_path, monkeypatch, record, bound=bound)
 
     async def scenario():
         async with native_issuer_client(app) as client:

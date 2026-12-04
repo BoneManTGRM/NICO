@@ -13,9 +13,10 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
 from nico.assessment_worker_container import run_isolated_cppcheck
@@ -189,7 +190,8 @@ def owned_tls_api(client, calls):
             session.close(); server.shutdown(); server.server_close(); thread.join(timeout=2)
 
 
-def consume_control(plan, git_dir, tree, revision, source_sha, evidence):
+def consume_control(plan, git_dir, tree, revision, source_sha, evidence, *, requester_scope=None, acquire=None,
+                    requester_claim_check=None, start_requester_parent=None):
     """Real consumer, authenticated local HTTP and PostgreSQL; synthetic issuer.
 
     Only the existing disposable CI database and owned source are used. The
@@ -202,7 +204,7 @@ def consume_control(plan, git_dir, tree, revision, source_sha, evidence):
     from nico import assessment_worker_auth as auth
     from nico.assessment_worker_api import install_assessment_worker_api
     from nico.assessment_worker_consumer import WorkerTransport, consume_one_job, local_git_inputs
-    from nico.assessment_worker_jobs import WorkerJobs
+    from nico.assessment_worker_jobs import JobIdentity, WorkerJobs
     from nico.scanner_raw_artifact_storage_v1 import read_scanner_artifact
     from nico.scanner_worker import get_scan
     from nico.snapshot_scanner_worker import start_snapshot_scan
@@ -214,25 +216,55 @@ def consume_control(plan, git_dir, tree, revision, source_sha, evidence):
     signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     auth._jwk_client = lambda: SimpleNamespace(get_signing_key_from_jwt=lambda _: SimpleNamespace(key=signing_key.public_key()))
     app = FastAPI(); install_assessment_worker_api(app)
-    scan = start_snapshot_scan({'authorized': True, 'authorized_by': 'owned_native_control',
-        'authorization_scope': 'owned C/C++ native control with frozen source and configuration',
-        'repository': 'owned/in-memory-control', 'customer_id': 'owned-ci-control',
-        'project_id': 'cppcheck-smoke', 'run_id': 'owned-control-' + uuid4().hex,
-        'snapshot_id': 'owned-snapshot', 'snapshot_commit_sha': revision,
-        'provider_access_mode': 'anonymous_public', 'provider_credential_used': False}, worker_contract=plan)
+    # The loopback qualification API uses the owning test's fixed synthetic grant.
+    # The deployed API obtains its checker only from the ordinary requester mount.
+    claim_settings = nullcontext()
+    if requester_claim_check is not None:
+        from nico.self_serve_candidate import native_worker_authority
+        from scripts.owned_requester_cpp_source import owned_qualification_settings
+        app.state.requester_native_worker_authorized = SimpleNamespace(require=requester_claim_check)
+        # Exercise the real claim contract validator with a synthetic qualification.
+        # Replace only this test application's claim settings, never process dispatch.
+        claim_settings = patch.object(native_worker_authority, "environ", owned_qualification_settings(source_sha, plan))
+    scope = requester_scope or {'repository': 'owned/in-memory-control', 'customer_id': 'owned-ci-control',
+        'project_id': 'cppcheck-smoke', 'run_id': 'owned-control-' + uuid4().hex}
+    if requester_scope is None:
+        scan = start_snapshot_scan({**scope, 'authorized': True, 'authorized_by': 'owned_native_control',
+            'authorization_scope': 'owned C/C++ native control with frozen source and configuration',
+            'snapshot_id': 'owned-snapshot', 'snapshot_commit_sha': revision,
+            'provider_access_mode': 'anonymous_public', 'provider_credential_used': False}, worker_contract=plan)
+    else:
+        if start_requester_parent is None:
+            raise ValueError('requester_parent_scan_required')
+        parent = start_requester_parent()
+        binding = parent['cpp_worker_child']
+        scan = STORE.get('scanner_runs', binding['identity']['scan_id'])
+        if (scan['parent_scan_id'] != parent['scan_id'] or scan['worker_job_id'] != binding['worker_job_id']
+                or scan['tools_requested'] != ['cppcheck'] or not parent['tools_requested']):
+            raise ValueError('requester_parent_child_binding_invalid')
+        # Only the existing isolated control database and synthetic signing
+        # key participate. Record the local issuer's run as its dispatch reply.
+        # Production dispatch remains explicitly outside this hosted proof.
+        identity = JobIdentity(**binding['identity'])
+        jobs = WorkerJobs(STORE.adapter)
+        nonce = jobs.reserve_dispatch(identity, 'BoneManTGRM/NICO', repository_id='123456')
+        if nonce is None:
+            raise ValueError('owned_dispatch_already_reserved')
+        jobs.finish_dispatch(identity, nonce, 'accepted', run_id=12345678)
+        evidence['parent_scan_id'] = parent['scan_id']
     job_id = scan['worker_job_id']
     calls = []
 
     token = ControlToken(job_id, source_sha, signing_key.private_bytes(serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-    with TestClient(app) as client, owned_tls_api(client, calls) as (backend, session):
+    with claim_settings, TestClient(app) as client, owned_tls_api(client, calls) as (backend, session):
         def execute(*args, **kwargs):
             kwargs['timeout_seconds'] = min(30, kwargs['timeout_seconds'])
             result = run_isolated_cppcheck(*args, **kwargs)
             evidence['controller'] = result
             return result
 
-        result = consume_one_job(WorkerTransport(backend, job_id, source_sha, token, session=session), acquire=local_git_inputs(git_dir, tree), execute=execute)
+        result = consume_one_job(WorkerTransport(backend, job_id, source_sha, token, session=session), acquire=acquire or local_git_inputs(git_dir, tree), execute=execute)
     retained = get_scan(scan['scan_id'])
     record = retained['scanner_results'][0]
     binding = {key: record[key] for key in ('run_id', 'scan_id', 'customer_id', 'project_id', 'repository', 'commit_sha', 'scanner_name')}
@@ -247,6 +279,8 @@ def consume_control(plan, git_dir, tree, revision, source_sha, evidence):
     assert job['attempts'] == 1 and job['status'] == 'completed'
     assert set(retained['tools_requested']) == {row['tool'] for row in retained['scanner_results']}
     assert all(row['completed'] is False for row in retained['scanner_results'] if row['tool'] != 'cppcheck')
+    if requester_scope is not None:
+        evidence['published_scanner_record'] = record
     evidence['consumer_proof'] = {'authenticated_loopback_tls': True, 'spawned_bounded_transport': True, 'synthetic_issuer': True,
         'real_postgres': True, 'lost_receipt_response_idempotent': True,
         'same_bytes_retrieved_twice': True, 'claim_attempts': 1, 'job_id': job_id,
