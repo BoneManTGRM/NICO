@@ -114,7 +114,7 @@ function compareCheckedClosure({ full, reduced, vettedFullPins, vettedReducedPin
     const result = compareResolver(full, reduced);
     return result.outcome === 'mismatch' ? mismatch('resolution') : result;
   } catch {
-    return { outcome: 'unavailable' };
+    return classifyMismatch ? { outcome: 'unavailable', kind: 'closure-validation' } : { outcome: 'unavailable' };
   }
 }
 function comparePrivateDependencyClosure(input) {

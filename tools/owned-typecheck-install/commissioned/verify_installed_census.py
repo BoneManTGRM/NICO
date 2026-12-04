@@ -183,7 +183,7 @@ def compare(revision, run):
         return 80
     if done.returncode == 1:
         return 81
-    return done.returncode if done.returncode in (0, 68, 70, 71, 72, 73, 74, 75, 76, 77, 93, 94, 95, 96, 97, 98) else 82
+    return done.returncode if done.returncode in (0, 68, 70, 71, 72, 73, 74, 75, 76, 77, 93, 94, 95, 96, 97, 98, 99, 100, 101) else 82
 
 
 if __name__ == "__main__":

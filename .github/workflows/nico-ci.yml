@@ -839,6 +839,9 @@ jobs:
               96) phase=resolver-mismatch-diagnostics ;;
               97) phase=resolver-mismatch-read-digests ;;
               98) phase=resolver-mismatch-resolution ;;
+              99) phase=resolver-target-digest-missing ;;
+              100) phase=resolver-capture-unavailable ;;
+              101) phase=resolver-closure-validation-unavailable ;;
             esac
             exit "$status"
           fi

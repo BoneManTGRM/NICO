@@ -139,6 +139,13 @@ function compare() {
         default: return 68;
       }
     }
+    if (result.outcome === 'unavailable') {
+      switch (result.kind) {
+        case 'resolution-target-digest': return 99;
+        case 'resolution-capture': return 100;
+        case 'closure-validation': return 101;
+      }
+    }
     return 76;
   }
   if (result.outcome === 'unavailable') {

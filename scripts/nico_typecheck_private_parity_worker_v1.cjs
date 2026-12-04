@@ -180,6 +180,10 @@ function planPrivateParity({ approvedScope, acquireCommon, acquireReference, acq
     vettedReducedPins: reducedPins,
   });
   const { outcome, kind } = result;
+  if (outcome === 'unavailable' &&
+      ['resolution-target-digest', 'resolution-capture', 'closure-validation'].includes(kind)) {
+    return { outcome, phase: 'comparison', kind };
+  }
   return outcome === 'mismatch' &&
     ['probes', 'roots', 'program-inputs', 'diagnostics', 'read-digests', 'resolution'].includes(kind)
     ? { outcome, phase: 'comparison', kind }

@@ -8,6 +8,7 @@ const MAX_BYTES = 16 * 1024 * 1024;
 const SHA = /^[a-f0-9]{64}$/;
 const ROOT = '/project/apps/web/';
 const LIB = '/compiler/lib/';
+const missingTargetDigest = Symbol();
 
 function need(value) {
   if (!value) throw new Error('unverified_typescript_resolver_parity_shape');
@@ -72,7 +73,7 @@ function collect(program, readInputs) {
     const rawDigest = readInputs.get(path);
     // Require the target's byte identity, even for a resolver result skipped
     // from program reads: lack of a digest makes comparison unavailable.
-    need(typeof rawDigest === 'string' && SHA.test(rawDigest));
+    if (typeof rawDigest !== 'string' || !SHA.test(rawDigest)) throw missingTargetDigest;
     need(target.isExternalLibraryImport === undefined || typeof target.isExternalLibraryImport === 'boolean');
     need(target.primary === undefined || typeof target.primary === 'boolean');
     rows.append([...key, [path, rawDigest, optionalVirtual(target.originalPath),
@@ -110,15 +111,16 @@ function captureResolverObservation(program, readInputs) {
   const token = Object.freeze(Object.create(null));
   try {
     compactRows.set(token, collect(program, readInputs));
-  } catch {
-    compactRows.set(token, null);
+  } catch (error) {
+    compactRows.set(token, error === missingTargetDigest ? missingTargetDigest : null);
   }
   return token;
 }
 function compareCapturedResolverOutcomes(full, reduced) {
   const a = compactRows.get(full.resolverObservation);
   const b = compactRows.get(reduced.resolverObservation);
-  if (!Array.isArray(a) || !Array.isArray(b)) return { outcome: 'unavailable' };
+  if (a === missingTargetDigest || b === missingTargetDigest) return { outcome: 'unavailable', kind: 'resolution-target-digest' };
+  if (!Array.isArray(a) || !Array.isArray(b)) return { outcome: 'unavailable', kind: 'resolution-capture' };
   return { outcome: same(a, b) ? 'match' : 'mismatch' };
 }
 module.exports = { compareResolverOutcomes, captureResolverObservation, compareCapturedResolverOutcomes };

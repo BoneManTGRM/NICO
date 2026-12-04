@@ -6,7 +6,7 @@ set -euo pipefail
 # Fixed diagnostic exits only. No command, path, environment or raw output.
 phase=40
 trap 'status=$?; if (( status != 0 )); then
-  if (( phase == 41 && ((status >= 42 && status <= 47) || (status >= 50 && status <= 55) || (status >= 60 && status <= 66) || status == 49 || (status >= 68 && status <= 98)) )); then exit "$status"; fi
+  if (( phase == 41 && ((status >= 42 && status <= 47) || (status >= 50 && status <= 55) || (status >= 60 && status <= 66) || status == 49 || (status >= 68 && status <= 101)) )); then exit "$status"; fi
   exit "$phase"
 fi' EXIT
 mode=${6:-typegen}
@@ -62,7 +62,7 @@ sudo -n -- /usr/bin/unshare --mount --net --ipc --pid --fork --kill-child --moun
   /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /usr/bin/bash -ceu '
     phase=42
     trap "status=\$?; if (( status != 0 )); then
-      if (( (phase == 45 && status >= 50 && status <= 55) || (phase == 47 && status >= 60 && status <= 66) || (phase == 49 && status >= 68 && status <= 98) )); then exit \$status; fi
+      if (( (phase == 45 && status >= 50 && status <= 55) || (phase == 47 && status >= 60 && status <= 66) || (phase == 49 && status >= 68 && status <= 101) )); then exit \$status; fi
       exit \$phase
     fi" EXIT
     # Mirror the already exercised NICO owned runner boundary.
@@ -94,7 +94,7 @@ sudo -n -- /usr/bin/unshare --mount --net --ipc --pid --fork --kill-child --moun
       # Read the checkout as the runner, then seal the exact verified copy.
       mount -t tmpfs -o nosuid,nodev,noexec,size=64k,mode=0755 tmpfs /run
       "${drop[@]}" /usr/bin/head -c 16385 "$reviewed/verify_installed_census.py" > /run/nico-census.py
-      echo "c6e2edcf791ab4e50a1e2e1ad6a66ec65855661bc52d2268c5b48803a269dd20  /run/nico-census.py" | sha256sum --check --status
+      echo "a173c07333d4c5705d9903ea714f97ef74a0b15394968147648a323b498b76db  /run/nico-census.py" | sha256sum --check --status
       chmod 0444 /run/nico-census.py
       mount -o remount,ro,nosuid,nodev,noexec /run
     fi
@@ -127,12 +127,12 @@ sudo -n -- /usr/bin/unshare --mount --net --ipc --pid --fork --kill-child --moun
         echo "$3  /run/$2" | sha256sum --check --status
         chmod 0444 "/run/$2"
       }
-      seal "$reviewed/verify_installed_census.py" nico-census.py c6e2edcf791ab4e50a1e2e1ad6a66ec65855661bc52d2268c5b48803a269dd20 16385
-      seal "$reviewed/compare_prepared_resolver.cjs" compare_prepared_resolver.cjs 08d3dbf57392597adc45bfa817f142acf5f6debb88fe3eabe8e2bb914fad7192 16385
-      seal "${12}/scripts/nico_typecheck_private_parity_worker_v1.cjs" nico_typecheck_private_parity_worker_v1.cjs 0a17d170726c5abdbbef329786f72efb5e3f8189084f38933f1bef63fef438d1 32769
-      seal "${12}/scripts/nico_typecheck_closure_parity_v1.cjs" nico_typecheck_closure_parity_v1.cjs 568e8d31d5724376d15fc262dd5224869b88da92609c3c41d92323f268310fe1 32769
+      seal "$reviewed/verify_installed_census.py" nico-census.py a173c07333d4c5705d9903ea714f97ef74a0b15394968147648a323b498b76db 16385
+      seal "$reviewed/compare_prepared_resolver.cjs" compare_prepared_resolver.cjs 8637bcf7a25c75cd796d527126412462c12c3a8e43ff94f29920a9c651b315dd 16385
+      seal "${12}/scripts/nico_typecheck_private_parity_worker_v1.cjs" nico_typecheck_private_parity_worker_v1.cjs d1e834009bdeb741181835b792eaa4f84c25e5ed0c89bee74e42c70641ad12d1 32769
+      seal "${12}/scripts/nico_typecheck_closure_parity_v1.cjs" nico_typecheck_closure_parity_v1.cjs 7178c9b6f0433af5114ba50399c7214e5b27f8e7bb6f469c8bcf218a69ac9c2c 32769
       seal "${12}/scripts/nico_typecheck_private_trace_host_v1.cjs" nico_typecheck_private_trace_host_v1.cjs dd5625db526e800356e13ce20e8916ad80d5b7214d75a91c07bcdae21b177df0 32769
-      seal "${12}/scripts/nico_typecheck_resolver_parity_v1.cjs" nico_typecheck_resolver_parity_v1.cjs f8bb608da3779ee21f6802b32b5a70af19da26580a054bfff9fff24ff453a1d5 32769
+      seal "${12}/scripts/nico_typecheck_resolver_parity_v1.cjs" nico_typecheck_resolver_parity_v1.cjs 3e4094e74b39a1beec422bfc3d1b919d4c8e4e2f03fafb741ef9a0a8e304d914 32769
       mkdir -p /run/typescript/lib
       seal "$modules/typescript/lib/typescript.js" typescript/lib/typescript.js 569177652966bd528c319171c7dd22860dbf72bde116cbc4f644f1d02bb12e39 9144217
       seal "$modules/typescript/package.json" typescript/package.json 9332e97c30d3e53ed54910b89207ed657fb444066484df6e5b6965bf130865e9 65537
