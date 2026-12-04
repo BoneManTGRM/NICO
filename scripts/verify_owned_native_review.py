@@ -17,6 +17,7 @@ from scripts.qualify_owned_requester_native import _fixed_target_membership
 
 REPO = "BoneManTGRM/NICO"
 BRANCH = "qualification/owned-requester-evidence"
+BOUNDARY_BRANCH = "qualification/owned-worker-boundary"
 WORKFLOW = "cpp-full-project-integration.yml"
 EVIDENCE = {"worker_receipt_sha256", "compiler_sha256", "baseline_sha256", "runtime_sha256",
             "compilation_database_sha256", "target_membership_sha256"}
@@ -142,17 +143,18 @@ def export_metadata(sha, tree):
         print(f"pdfs={pdfs}", file=outputs)
 
 
-def verify(sha, tree, get=api):
+def verify(sha, tree, get=api, *, branch=BRANCH):
+    require(branch in {BRANCH, BOUNDARY_BRANCH}, "invalid_owned_review_branch")
     require(all(re.fullmatch(r"[a-f0-9]{40}", v) for v in (sha, tree)), "invalid_pr_head")
     def require_current_ref():
-        ref = get(f"git/ref/heads/{BRANCH}")
+        ref = get(f"git/ref/heads/{branch}")
         target = ref.get("object") if isinstance(ref, dict) else None
-        require(isinstance(target, dict) and ref.get("ref") == f"refs/heads/{BRANCH}"
+        require(isinstance(target, dict) and ref.get("ref") == f"refs/heads/{branch}"
                 and target.get("type") == "commit" and target.get("sha") == sha,
                 "owned_branch_head_changed")
 
     require_current_ref()
-    runs = get(f"actions/workflows/{WORKFLOW}/runs?branch={BRANCH}&event=workflow_dispatch&head_sha={sha}&per_page=100")
+    runs = get(f"actions/workflows/{WORKFLOW}/runs?branch={branch}&event=workflow_dispatch&head_sha={sha}&per_page=100")
     require(runs["total_count"] == len(FIXTURES) and len(runs["workflow_runs"]) == runs["total_count"],
             "complete_owned_runs_unavailable")
     observed = {}
@@ -161,7 +163,7 @@ def verify(sha, tree, get=api):
         run_id, attempt = run["id"], run["run_attempt"]
         require(type(run_id) is int and run_id > 0 and run_id not in run_ids
                 and type(attempt) is int and attempt == 1
-                and run["head_repository"]["full_name"] == REPO and run["head_branch"] == BRANCH
+                and run["head_repository"]["full_name"] == REPO and run["head_branch"] == branch
                 and run["head_sha"] == sha and run["event"] == "workflow_dispatch"
                 and run["path"] == f".github/workflows/{WORKFLOW}"
                 and run["status"] == "completed" and run["conclusion"] == "success",
@@ -204,8 +206,9 @@ if __name__ == "__main__":
             require(actual_sha == os.environ["GITHUB_SHA"], "checked_out_source_mismatch")
             export_metadata(actual_sha, tree)
             sys.exit(0)
-        require(not sys.argv[1:], "invalid_review_mode")
-        result = verify(os.environ["REVIEW_SHA"], tree)
+        mode = sys.argv[1:]
+        require(mode in ([], ["--verify-boundary-branch"]), "invalid_review_mode")
+        result = verify(os.environ["REVIEW_SHA"], tree, branch=BOUNDARY_BRANCH if mode else BRANCH)
     except (ValueError, TypeError, KeyError, requests.RequestException):
         raise SystemExit("The three matching hosted qualification receipts could not be verified.") from None
     print(json.dumps(result, sort_keys=True))

@@ -131,7 +131,10 @@ def _receipt_identity(run, release, worker, pdfs, *, positive, environ, variant=
         attempt = environ.get("GITHUB_RUN_ATTEMPT", "")
         if (environ.get("GITHUB_REPOSITORY") != "BoneManTGRM/NICO" or environ.get("GITHUB_SHA") != release
                 or environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
-                or environ.get("GITHUB_REF") != "refs/heads/qualification/owned-requester-evidence"
+                or environ.get("GITHUB_REF") not in {
+                    "refs/heads/qualification/owned-requester-evidence",
+                    "refs/heads/qualification/owned-worker-boundary",
+                }
                 or not all(re.fullmatch(r"[1-9][0-9]{0,19}", value) for value in (run_id, attempt))):
             raise ValueError("owned_requester_actions_identity_invalid")
         actions = {"run_id": run_id, "attempt": attempt}

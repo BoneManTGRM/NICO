@@ -59,8 +59,9 @@ def test_ordinary_full_project_review_is_closed_before_external_acquisition_and_
     assert not decision.get("continue-on-error") and not jobs["owned-project-integration"].get("continue-on-error")
     assert jobs["project-baseline-qualification"]["needs"] == ["owned-project-integration"]
     assert jobs["project-baseline-qualification"]["if"] == (
-        "github.event_name != 'workflow_dispatch' || github.ref != "
-        "'refs/heads/qualification/owned-requester-evidence'"
+        "${{ !(github.event_name == 'workflow_dispatch' && "
+        "(github.ref == 'refs/heads/qualification/owned-requester-evidence' || "
+        "github.ref == 'refs/heads/qualification/owned-worker-boundary')) }}"
     )
     for job in jobs.values():
         for step in job["steps"]:
@@ -158,8 +159,9 @@ def test_owned_requester_dispatch_restricts_execution_to_existing_owned_jobs():
     workflow = yaml.safe_load((ROOT / '.github/workflows/cpp-full-project-integration.yml').read_text())
     jobs = workflow['jobs']
     ref = "refs/heads/qualification/owned-requester-evidence"
-    normal = f"github.event_name != 'workflow_dispatch' || github.ref != '{ref}'"
-    owned = f"github.event_name == 'workflow_dispatch' && github.ref == '{ref}'"
+    boundary = "refs/heads/qualification/owned-worker-boundary"
+    owned = f"github.event_name == 'workflow_dispatch' && (github.ref == '{ref}' || github.ref == '{boundary}')"
+    normal = "${{ !(" + owned + ") }}"
     assert set(workflow[True]) == {'pull_request', 'workflow_dispatch'}
     for name in ('exact-source', 'project-baseline-qualification', 'llvm-toolchain-inventory'):
         assert jobs[name]['if'] == normal
@@ -204,6 +206,13 @@ def test_owned_requester_dispatch_restricts_execution_to_existing_owned_jobs():
             assert step['if'] == restricted
     commands = [s for s in jobs['contract-regressions']['steps'] if 'run' in s]
     assert {s['if'] for s in commands} == {normal, owned, "env.OWNED_NATIVE_REVIEW == 'true'"}
+    preflight = next(s for s in commands if s.get("name") == "Bind owned qualification to NICO before tool setup")
+    assert preflight["if"] == owned
+    assert 'test "$GITHUB_REPOSITORY" = BoneManTGRM/NICO' in preflight["run"]
+    assert 'test "$GITHUB_RUN_ATTEMPT" = 1' in preflight["run"]
+    assert 'test "$EXPECTED_SHA" = "$GITHUB_SHA"' in preflight["run"]
+    assert 'test "$EXPECTED_TREE" = "$(git rev-parse' in preflight["run"]
+
 
 
 @pytest.mark.parametrize("body,expected_success", [
