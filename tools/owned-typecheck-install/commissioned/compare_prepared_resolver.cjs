@@ -119,7 +119,7 @@ function compare() {
   unavailable = 76;
   mark('compiler');
   const result = planPrivateParity({
-    approvedScope: scope, observePhase: mark,
+    approvedScope: scope, observePhase: mark, projectFullReads: true,
     acquireCommon: scope => ({scope, compiler, compilerSha256: scope.compilerSha256, source, generated, compilerLibs}),
     acquireReference: scope => ({scope, dependencies: mount(deps, full, (128 << 20) - commonBytes),
       independentPins: full, referencePresence: presence}),

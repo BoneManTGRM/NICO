@@ -1,6 +1,7 @@
 'use strict';
 // Private, not wired. This comparison never supplies a compiler receipt or
 // admits bytes. Protected orchestration owns verification of actual resources.
+const { createHash } = require('node:crypto');
 const { compareCompactDependencyClosure } = require('./nico_typecheck_closure_parity_v1.cjs');
 
 const { observeCompactCompilerPhase } = require('./nico_typecheck_private_trace_host_v1.cjs');
@@ -31,12 +32,70 @@ function fixedScope(scope) {
     scope.producerAttempt === '1';
 }
 
+const DEP_PREFIX = '/project/apps/web/node_modules/';
+const pinDigest = pins => createHash('sha256').update(
+  JSON.stringify([...pins].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+).digest('hex');
+
+function projectVerifiedReads(full, fullMount, reducedMount, common, scope) {
+  const pins = new Map(reducedMount.independentPins);
+  const bytes = new Map(reducedMount.dependencies);
+  const presence = new Map(reducedMount.referencePresence);
+  const withheld = name => fullMount.independentPins.get(name);
+  if (!(full.readInputs instanceof Map) || full.readInputs.size === 0 || full.readInputs.size > 12000) return null;
+  if (pinDigest(pins) !== scope.reducedDependencyMountSha256 ||
+      pinDigest(presence) !== scope.reducedReferencePresenceSha256) return null;
+  // Trust the strictly observed full host, not an external read journal.
+  // Every copied byte stays inside the already admitted independent full pins.
+  const commonRoots = [
+    ['/project/apps/web/.next/types/', common.generated],
+    ['/project/apps/web/', common.source],
+    ['/compiler/lib/', common.compilerLibs],
+  ];
+  for (const [absolute, observed] of full.readInputs) {
+    if (typeof absolute !== 'string' || !HASH.test(observed || '')) return null;
+    if (!absolute.startsWith(DEP_PREFIX)) {
+      const match = commonRoots.find(([root]) => absolute.startsWith(root));
+      if (!match) return null;
+      const input = match[1].get(absolute.slice(match[0].length));
+      if (!Buffer.isBuffer(input) || createHash('sha256').update(input).digest('hex') !== observed) return null;
+      continue;
+    }
+    const name = absolute.slice(DEP_PREFIX.length), expected = withheld(name);
+    if (!HASH.test(expected || '') || observed !== expected) return null;
+    if (pins.has(name)) {
+      if (pins.get(name) !== expected || presence.has(name)) return null;
+      continue;
+    }
+    const raw = fullMount.dependencies.get(name);
+    if (presence.get(name) !== expected || !Buffer.isBuffer(raw) ||
+        createHash('sha256').update(raw).digest('hex') !== expected) return null;
+    pins.set(name, expected);
+    bytes.set(name, raw);
+    presence.delete(name);
+  }
+  if (pins.size + presence.size !== fullMount.independentPins.size + fullMount.referencePresence.size ||
+      pins.size + common.compilerLibs.size > 4096) return null;
+  let total = 0;
+  for (const mount of [common.source, common.generated, common.compilerLibs, bytes]) {
+    for (const raw of mount.values()) {
+      if (!Buffer.isBuffer(raw) || raw.byteLength > (8 << 20)) return null;
+      total += raw.byteLength;
+      if (total > (32 << 20)) return null;
+    }
+  }
+  return { pins, bytes, presence, bytesDigest: pinDigest(pins), presenceDigest: pinDigest(presence) };
+}
+
 // The protected producer must authenticate the loaded compiler and the complete
 // reference namespace before lending these in-process resources. Only the fixed
 // host below creates observations. Acquisition callbacks cannot supply a trace.
-function planPrivateParity({ approvedScope, acquireCommon, acquireReference, acquireReduced, observePhase = () => {} }) {
+function planPrivateParity({ approvedScope, acquireCommon, acquireReference, acquireReduced,
+  observePhase = () => {}, projectFullReads = false }) {
   if (!fixedScope(approvedScope) || typeof acquireCommon !== 'function' ||
-      typeof acquireReference !== 'function' || typeof acquireReduced !== 'function') {
+      typeof acquireReference !== 'function' || typeof acquireReduced !== 'function' ||
+      typeof projectFullReads !== 'boolean' ||
+      (projectFullReads && approvedScope.reducedReferencePresenceSha256 === undefined)) {
     return { outcome: 'unavailable', phase: 'scope' };
   }
   const scope = Object.freeze({ ...approvedScope });
@@ -100,17 +159,25 @@ function planPrivateParity({ approvedScope, acquireCommon, acquireReference, acq
   } catch {
     return { outcome: 'unavailable', phase: 'full-host' };
   }
+  let reducedPins = reducedMount.independentPins;
   try {
     observePhase("reduced-host");
-    reduced = observe(reducedMount.dependencies, scope.reducedDependencyMountSha256,
-      reducedMount.referencePresence, reducedPresenceDigest);
+    if (projectFullReads) {
+      const projected = projectVerifiedReads(full, fullMount, reducedMount, common, scope);
+      if (!projected) return { outcome: 'unavailable', phase: 'reduced-host' };
+      reducedPins = projected.pins;
+      reduced = observe(projected.bytes, projected.bytesDigest, projected.presence, projected.presenceDigest);
+    } else {
+      reduced = observe(reducedMount.dependencies, scope.reducedDependencyMountSha256,
+        reducedMount.referencePresence, reducedPresenceDigest);
+    }
   } catch {
     return { outcome: 'unavailable', phase: 'reduced-host' };
   }
   observePhase("resolver-parity");
   const result = compareCompactDependencyClosure({
     full, reduced, vettedFullPins: fullMount.independentPins,
-    vettedReducedPins: reducedMount.independentPins,
+    vettedReducedPins: reducedPins,
   });
   const { outcome, kind } = result;
   return outcome === 'mismatch' &&
