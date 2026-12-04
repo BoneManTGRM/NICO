@@ -1,25 +1,27 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {acceptRequesterAssessment, callbackProgressKey, checkedProgress, consumeCallbackProgress, readRequesterPrefill, readRequesterProgress, readRequesterPdf,
-  RequesterAuthenticationRequired, requesterAuthorizationURL, requesterRecoveryURL} from "./requesterSignInTransport.ts";
+  RequesterAuthenticationRequired, requesterAuthorizationLaunch, requesterRecoveryLaunch} from "./requesterSignInTransport.ts";
 
+const launch = "a".repeat(43);
+const action = "https://nico.back.test/requester/self-serve/railway-start";
+const prepared = {protocol: "direct-return-v1", action, launch};
 const form = {repository: "Owner/Project", full_name: "María Núñez", permission_attested: true};
 
 test("posts the three inputs and presentation metadata only to the same-origin endpoint", async () => {
-  const url = "https://github.com/login/oauth/authorize?state=fixture";
-  const target = await requesterAuthorizationURL(async (path, init) => {
+  const target = await requesterAuthorizationLaunch(async (path, init) => {
     assert.equal(path, "/requester/self-serve/sign-in");
     assert.equal(init.credentials, "same-origin");
     assert.equal(init.redirect, "error");
     assert.deepEqual(JSON.parse(init.body), {...form, locale: "es-MX", terms_shown: "v1"});
-    return globalThis.Response.json({authorization_url: url});
+    return globalThis.Response.json(prepared);
   }, form, "es-MX", "v1");
-  assert.equal(target, url);
+  assert.deepEqual(target, {action, launch});
 });
 
-test("does not navigate to non-GitHub continuations", async () => {
+test("rejects legacy OAuth redirects, unexpected paths and query-bearing launch actions", async () => {
   for (const url of ["https://example.com", "https://github.com/other", "https://github.com/login/oauth/authorize#other"]) {
-    await assert.rejects(requesterAuthorizationURL(async () => globalThis.Response.json({authorization_url: url}),
+    await assert.rejects(requesterAuthorizationLaunch(async () => globalThis.Response.json({...prepared, action: url}),
       form, "en", "v1"), /requester_sign_in_unavailable/);
   }
 });
@@ -96,8 +98,7 @@ test("private reads and recovery send exact selectors in the body, and no reusab
   };
   assert.deepEqual(await readRequesterProgress(request("progress", {run_id:run}, globalThis.Response.json(report)), run), report);
   const recovery = {action:"progress", locale:"es-MX", run_id:run};
-  const url = "https://github.com/login/oauth/authorize?state=fixture";
-  assert.equal(await requesterRecoveryURL(request("recover", recovery, globalThis.Response.json({authorization_url:url})), recovery), url);
+  assert.deepEqual(await requesterRecoveryLaunch(request("recover", recovery, globalThis.Response.json(prepared)), recovery), {action, launch});
   await assert.rejects(readRequesterProgress(async () => new globalThis.Response(null, {status:401}), run), RequesterAuthenticationRequired);
   await assert.rejects(acceptRequesterAssessment(async () => new globalThis.Response(null,{status:401}), "h".repeat(43), "en", "v1"), RequesterAuthenticationRequired);
 });

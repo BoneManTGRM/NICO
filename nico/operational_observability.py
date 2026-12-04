@@ -499,10 +499,14 @@ async def operational_observability_middleware(
     request: Request,
     call_next: Callable[[Request], Any],
 ) -> Response:
-    correlation_id = normalize_correlation_id(request.headers.get(CORRELATION_HEADER))
+    path = request.scope["path"]
+    requester = path.startswith(("/requester/self-serve/", "/internal/requester-pilot/", "/internal/requester-reports/"))
+    # Keep health and latency signals without retaining client-supplied identifiers
+    # for these private routes, even if a malformed request never matches a route.
+    correlation_id = normalize_correlation_id(None if requester else request.headers.get(CORRELATION_HEADER))
     request.state.nico_correlation_id = correlation_id
     started = time.perf_counter()
-    identifiers = extract_operational_identifiers(request.url.path)
+    identifiers = [] if requester else extract_operational_identifiers(path)
     try:
         response = await call_next(request)
     except Exception as exc:

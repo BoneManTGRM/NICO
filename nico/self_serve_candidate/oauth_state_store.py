@@ -4,6 +4,8 @@ The caller supplies a fresh non-autocommit connection to trusted storage.
 No credentials, session cookies, routes or migration execution live here.
 """
 from contextlib import closing, contextmanager
+import json
+import re
 from math import isfinite
 
 from .oauth_state import Pending, TOKEN
@@ -61,6 +63,10 @@ class SqlOAuthStateStore:
         ):
             raise ValueError("invalid pending OAuth state")
         intake_json = encode_pending(pending.intake)
+        if pending.return_key is not None:
+            if not re.fullmatch(r"[a-f0-9]{64}", pending.return_key):
+                raise ValueError("invalid completion binding")
+            intake_json = json.dumps({"direct_v1": pending.return_key, "draft": intake_json})
         holders = ", ".join((self._p,) * 6)
         with self._transaction() as cursor:
             cursor.execute(
@@ -88,10 +94,17 @@ class SqlOAuthStateStore:
                     TOKEN.fullmatch(verifier) is None):
                 return None
             try:
+                return_key = None
+                envelope = json.loads(intake_json) if intake_json else None
+                if isinstance(envelope, dict) and "direct_v1" in envelope:
+                    return_key = envelope["direct_v1"]
+                    if set(envelope) != {"direct_v1", "draft"} or not isinstance(return_key, str) or not re.fullmatch(r"[a-f0-9]{64}", return_key):
+                        return None
+                    intake_json = envelope["draft"]
                 intake = decode_pending(intake_json)
             except ValueError:
                 return None
-            return Pending(browser_hash, redirect_uri, expires_at, verifier, intake)
+            return Pending(browser_hash, redirect_uri, expires_at, verifier, intake, return_key)
 
     def prune_expired(self, now):
         """Called by the app's retention job once this draft is mounted."""

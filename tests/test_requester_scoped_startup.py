@@ -18,9 +18,9 @@ class RequesterScopedStartupTests(unittest.TestCase):
                     installation_id=2, repository_id=3, commit_sha="a" * 40)
     configured = {APP_ID: "123", PINNED: "1", **dict.fromkeys(CLOSED_FLAGS, "1")}
 
-    def test_default_keeps_exact_command_and_existing_file(self):
+    def test_default_suppresses_access_logs_and_keeps_existing_policy_file(self):
         config = {POLICY: "/retained/operator-file", "NICO_REQUESTER_PREFILL_ENABLED": "0"}
-        self.assertEqual(prepare(self.argv, config), (self.argv, config))
+        self.assertEqual(prepare(self.argv, config), ([*self.argv, "--no-access-log"], config))
 
     def test_two_boots_and_authority_withdrawal(self):
         with tempfile.TemporaryDirectory() as root:
@@ -57,7 +57,7 @@ class RequesterScopedStartupTests(unittest.TestCase):
             for settings in values:
                 with self.subTest(settings=settings):
                     args, env = prepare(self.argv, self.configured | settings, root)
-                    self.assertEqual(args, self.argv)
+                    self.assertEqual(args, [*self.argv, "--no-access-log"])
                     self.assertNotIn(RAW, env)
                     self.assertNotIn(POLICY, env)
                     self.assertEqual([env[name] for name in CLOSED_FLAGS], ["0"] * len(CLOSED_FLAGS))
@@ -85,7 +85,7 @@ class RequesterScopedStartupTests(unittest.TestCase):
 
     def test_inaccessible_root_fails_closed(self):
         args, env = prepare(self.argv, self.configured | {RAW: json.dumps(self.document)}, "/dev/null")
-        self.assertEqual(args, self.argv)
+        self.assertEqual(args, [*self.argv, "--no-access-log"])
         self.assertNotIn(POLICY, env)
         self.assertEqual([env[name] for name in CLOSED_FLAGS], ["0"] * len(CLOSED_FLAGS))
 
