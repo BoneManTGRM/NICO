@@ -833,6 +833,12 @@ jobs:
               90) phase=resolver-node-abort-in-full-host ;;
               91) phase=resolver-node-abort-in-reduced-host ;;
               92) phase=resolver-node-abort-in-parity ;;
+              93) phase=resolver-mismatch-probes ;;
+              94) phase=resolver-mismatch-roots ;;
+              95) phase=resolver-mismatch-program-inputs ;;
+              96) phase=resolver-mismatch-diagnostics ;;
+              97) phase=resolver-mismatch-read-digests ;;
+              98) phase=resolver-mismatch-resolution ;;
             esac
             exit "$status"
           fi

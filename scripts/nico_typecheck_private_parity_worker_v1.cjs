@@ -95,6 +95,10 @@ function planPrivateParity({ approvedScope, acquireCommon, acquireReference, acq
     full, reduced, vettedFullPins: fullMount.independentPins,
     vettedReducedPins: reducedMount.independentPins,
   });
-  return { outcome: result.outcome, phase: 'comparison' };
+  const { outcome, kind } = result;
+  return outcome === 'mismatch' &&
+    ['probes', 'roots', 'program-inputs', 'diagnostics', 'read-digests', 'resolution'].includes(kind)
+    ? { outcome, phase: 'comparison', kind }
+    : { outcome, phase: 'comparison' };
 }
 module.exports = { planPrivateParity };

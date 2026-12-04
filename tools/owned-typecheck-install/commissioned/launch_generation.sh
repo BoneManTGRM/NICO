@@ -6,7 +6,7 @@ set -euo pipefail
 # Fixed diagnostic exits only. No command, path, environment or raw output.
 phase=40
 trap 'status=$?; if (( status != 0 )); then
-  if (( phase == 41 && ((status >= 42 && status <= 47) || (status >= 50 && status <= 55) || (status >= 60 && status <= 66) || status == 49 || (status >= 68 && status <= 92)) )); then exit "$status"; fi
+  if (( phase == 41 && ((status >= 42 && status <= 47) || (status >= 50 && status <= 55) || (status >= 60 && status <= 66) || status == 49 || (status >= 68 && status <= 98)) )); then exit "$status"; fi
   exit "$phase"
 fi' EXIT
 mode=${6:-typegen}
@@ -62,7 +62,7 @@ sudo -n -- /usr/bin/unshare --mount --net --ipc --pid --fork --kill-child --moun
   /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /usr/bin/bash -ceu '
     phase=42
     trap "status=\$?; if (( status != 0 )); then
-      if (( (phase == 45 && status >= 50 && status <= 55) || (phase == 47 && status >= 60 && status <= 66) || (phase == 49 && status >= 68 && status <= 92) )); then exit \$status; fi
+      if (( (phase == 45 && status >= 50 && status <= 55) || (phase == 47 && status >= 60 && status <= 66) || (phase == 49 && status >= 68 && status <= 98) )); then exit \$status; fi
       exit \$phase
     fi" EXIT
     # Mirror the already exercised NICO owned runner boundary.
@@ -94,7 +94,7 @@ sudo -n -- /usr/bin/unshare --mount --net --ipc --pid --fork --kill-child --moun
       # Read the checkout as the runner, then seal the exact verified copy.
       mount -t tmpfs -o nosuid,nodev,noexec,size=64k,mode=0755 tmpfs /run
       "${drop[@]}" /usr/bin/head -c 16385 "$reviewed/verify_installed_census.py" > /run/nico-census.py
-      echo "7f346ae44abde92786c67a111ccd12b33fc9af426b5f51b3407f92dfdd5b067e  /run/nico-census.py" | sha256sum --check --status
+      echo "c6e2edcf791ab4e50a1e2e1ad6a66ec65855661bc52d2268c5b48803a269dd20  /run/nico-census.py" | sha256sum --check --status
       chmod 0444 /run/nico-census.py
       mount -o remount,ro,nosuid,nodev,noexec /run
     fi
@@ -127,10 +127,10 @@ sudo -n -- /usr/bin/unshare --mount --net --ipc --pid --fork --kill-child --moun
         echo "$3  /run/$2" | sha256sum --check --status
         chmod 0444 "/run/$2"
       }
-      seal "$reviewed/verify_installed_census.py" nico-census.py 7f346ae44abde92786c67a111ccd12b33fc9af426b5f51b3407f92dfdd5b067e 16385
-      seal "$reviewed/compare_prepared_resolver.cjs" compare_prepared_resolver.cjs d569234609e0c9e3032317c79e0af843927f2bc2f41aa1ac996add91bf759835 16385
-      seal "${12}/scripts/nico_typecheck_private_parity_worker_v1.cjs" nico_typecheck_private_parity_worker_v1.cjs e8fb1927ed1ba6b5ab8a8cae739401e3e1159626037060bf8cd8a26a493af7f5 32769
-      seal "${12}/scripts/nico_typecheck_closure_parity_v1.cjs" nico_typecheck_closure_parity_v1.cjs 3e54cded4198eff49d769c8dd7ef8e8c15b2f19a3a85fc5850c386fa147be7d4 32769
+      seal "$reviewed/verify_installed_census.py" nico-census.py c6e2edcf791ab4e50a1e2e1ad6a66ec65855661bc52d2268c5b48803a269dd20 16385
+      seal "$reviewed/compare_prepared_resolver.cjs" compare_prepared_resolver.cjs c50a886163f4aabbd2801ee6158b48b4a4b3cdfb323d8166cc097af22eaea424 16385
+      seal "${12}/scripts/nico_typecheck_private_parity_worker_v1.cjs" nico_typecheck_private_parity_worker_v1.cjs c24113f09c2af9d015ef01a79ebfee89a461d7ef3fb248ad37162b4c6db28f65 32769
+      seal "${12}/scripts/nico_typecheck_closure_parity_v1.cjs" nico_typecheck_closure_parity_v1.cjs 568e8d31d5724376d15fc262dd5224869b88da92609c3c41d92323f268310fe1 32769
       seal "${12}/scripts/nico_typecheck_private_trace_host_v1.cjs" nico_typecheck_private_trace_host_v1.cjs 71943f2ea11615874d359fd381f0c9ec9c583eb2110abc1ebc512cda3f9f2524 32769
       seal "${12}/scripts/nico_typecheck_resolver_parity_v1.cjs" nico_typecheck_resolver_parity_v1.cjs f8bb608da3779ee21f6802b32b5a70af19da26580a054bfff9fff24ff453a1d5 32769
       mkdir -p /run/typescript/lib

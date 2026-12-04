@@ -86,7 +86,7 @@ function same(a, b) {
   return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
     a.every((x, i) => x === b[i]);
 }
-function compareCheckedClosure({ full, reduced, vettedFullPins, vettedReducedPins }, compareResolver) {
+function compareCheckedClosure({ full, reduced, vettedFullPins, vettedReducedPins }, compareResolver, classifyMismatch = false) {
   try {
     compareLockedMountEntries(full.dependencies, vettedFullPins);
     compareLockedMountEntries(reduced.dependencies, vettedReducedPins);
@@ -98,20 +98,21 @@ function compareCheckedClosure({ full, reduced, vettedFullPins, vettedReducedPin
     // Inputs are canonical arrays from the matching trusted host, not report
     // payloads. Maintain lookup order and include negatives. Purposely strict:
     // an extra directory candidate/probe of uncertain effect is a mismatch.
-    if (!same(full.probes, reduced.probes) ||
-        !same(full.roots, reduced.roots) ||
-        !same(full.programInputs, reduced.programInputs) ||
-        !same(full.diagnosticRows, reduced.diagnosticRows) ||
-        !same(sortedReads(full.readInputs), sortedReads(reduced.readInputs))) {
-      return { outcome: 'mismatch' };
-    }
+    const mismatch = kind => classifyMismatch
+      ? { outcome: 'mismatch', kind } : { outcome: 'mismatch' };
+    if (!same(full.probes, reduced.probes)) return mismatch('probes');
+    if (!same(full.roots, reduced.roots)) return mismatch('roots');
+    if (!same(full.programInputs, reduced.programInputs)) return mismatch('program-inputs');
+    if (!same(full.diagnosticRows, reduced.diagnosticRows)) return mismatch('diagnostics');
+    if (!same(sortedReads(full.readInputs), sortedReads(reduced.readInputs))) return mismatch('read-digests');
     for (const phase of [full, reduced]) {
       if (!Array.isArray(phase.probes) || phase.probes.length === 0 ||
           !Array.isArray(phase.roots) || phase.roots.length === 0 ||
           !Array.isArray(phase.programInputs) || phase.programInputs.length === 0 ||
           !Array.isArray(phase.diagnosticRows)) fail();
     }
-    return compareResolver(full, reduced);
+    const result = compareResolver(full, reduced);
+    return result.outcome === 'mismatch' ? mismatch('resolution') : result;
   } catch {
     return { outcome: 'unavailable' };
   }
@@ -120,6 +121,6 @@ function comparePrivateDependencyClosure(input) {
   return compareCheckedClosure(input, compareResolverOutcomes);
 }
 function compareCompactDependencyClosure(input) {
-  return compareCheckedClosure(input, compareCapturedResolverOutcomes);
+  return compareCheckedClosure(input, compareCapturedResolverOutcomes, true);
 }
 module.exports = { instrumentCompilerHost, comparePrivateDependencyClosure, compareCompactDependencyClosure };

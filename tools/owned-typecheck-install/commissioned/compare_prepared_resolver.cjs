@@ -118,7 +118,17 @@ function compare() {
   });
   if (result.phase === 'comparison') {
     if (result.outcome === 'match') return 0;
-    if (result.outcome === 'mismatch') return 68;
+    if (result.outcome === 'mismatch') {
+      switch (result.kind) {
+        case 'probes': return 93;
+        case 'roots': return 94;
+        case 'program-inputs': return 95;
+        case 'diagnostics': return 96;
+        case 'read-digests': return 97;
+        case 'resolution': return 98;
+        default: return 68;
+      }
+    }
     return 76;
   }
   if (result.outcome === 'unavailable') {
