@@ -15,6 +15,8 @@ from xml.etree import ElementTree as ET
 # These cases are collected by the general shards but explicitly commissioned
 # in different workflows. A skip here cannot satisfy those separate checks.
 SEPARATE_PROOFS = {
+    ("test_requester_worker_recovery", "test_scanner_queue_ack_loss_claims_one_execution_for_the_same_scope"):
+        "requires the existing disposable PostgreSQL proof",
     ("test_requester_pilot_postgres", "test_private_pilot_two_workers_with_real_postgres"):
         "requires the opt-in disposable PostgreSQL fixture",
     ("test_scanner_live_contracts", "test_real_binaries_use_final_bootstrap_on_synthetic_dependency"):
