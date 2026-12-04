@@ -611,6 +611,11 @@ def qualify(image, variant="cpp-only"):
         front_env = env.copy()
         front_env.pop("NICO_REQUESTER_GITHUB_CLIENT_SECRET")
         front_env.update(NEXT_TELEMETRY_DISABLED="1", NODE_ENV="production", NODE_EXTRA_CA_CERTS=str(root / "cert"))
+        # Do not inherit the runner's home or let an empty HOME direct Semgrep
+        # startup logging to /.semgrep. Keep analyzer state outside the checkout.
+        scanner_home = root / "scanner-home"
+        scanner_home.mkdir(mode=0o700)
+        env["HOME"] = str(scanner_home)
         env.update(NICO_ENABLE_FULL_HISTORY_SECRET_SCAN="true", NICO_SCANNER_RAW_ARTIFACT_ROOT=str(root / "private-scanner-artifacts"),
                    NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED="1",
                    NICO_REQUESTER_ISSUER_POLICY_FILE=str(root / "issuer-policy.json"))
