@@ -30,8 +30,10 @@ def test_required_snapshot_stage_still_verifies_exact_commit_before_evidence() -
 
 
 def test_default_branch_intake_keeps_existing_snapshot_first_behavior() -> None:
-    assert '"expected_commit_sha": expected_commit_sha(payload)' in ROUTES
+    assert '"expected_commit_sha": requested_provider_revision(payload, provider)' in ROUTES
     assert "capture_repository_snapshot(context)" in ROUTES
+    assert "if provider is ProviderKind.GITHUB" in ROUTES
+    assert "else capture_hosted_provider_snapshot(context, provider)" in ROUTES
     assert '"default_branch_intake_behavior_preserved": True' in SOURCE
     assert '"immutable_snapshot_stage_still_required": True' in SOURCE
     assert '"client_delivery_allowed": False' in SOURCE

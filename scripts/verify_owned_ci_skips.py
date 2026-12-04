@@ -104,6 +104,8 @@ def verify(shard: int) -> None:
         raise ValueError("test manifest is empty, duplicated or untracked")
     directory = Path(f"pytest-file-results-{shard}")
     deferred = 0
+    failed_files = 0
+    first_failure = None
     for index, filename in enumerate(selected, 1):
         digest = hashlib.sha256(filename.encode()).hexdigest()[:12]
         path = directory / f"{index:04d}-{digest}.xml"
@@ -112,7 +114,15 @@ def verify(shard: int) -> None:
         except (ET.ParseError, OSError, LookupError, ValueError) as exc:
             # Only fixed messages and the reviewed file identity leave the runner.
             category = str(exc) if type(exc) is ValueError else "missing or unreadable JUnit"
-            raise ValueError(f"{filename}: {category}") from None
+            failed_files += 1
+            if first_failure is None:
+                first_failure = f"{filename}: {category}"
+            elif failed_files <= 15:
+                print(f"{filename}: {category}", flush=True)
+    if first_failure is not None:
+        if failed_files > 1:
+            print(f"Owned CI receipts failed for {failed_files} test files", flush=True)
+        raise ValueError(first_failure)
     if len(list(directory.glob("*.xml"))) != len(selected):
         raise ValueError("shard has unmatched JUnit receipts")
     print(f"Owned shard verified {len(selected)} test files; {deferred} cases require separate proof")

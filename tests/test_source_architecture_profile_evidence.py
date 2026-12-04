@@ -139,7 +139,11 @@ def test_actual_collectors_and_providers_use_source_bound_observations(kind, mon
     context, repository, complexity, store = collect(kind, monkeypatch, tmp_path)
     observation = repository["architecture_evidence"]["source_observation"]
     assert observation["run_id"] == context["run_id"]
-    assert observation["snapshot_id"] == "snapshot_test"
+    expected_snapshot_id = (
+        hosted_collector.repository_snapshot_id(context["run_id"], context["repository"])
+        if kind == "hosted" else "snapshot_test"
+    )
+    assert observation["snapshot_id"] == expected_snapshot_id
     assert observation["commit_sha"] == SHA
     assert observation["repository"] == context["repository"]
     assert observation["runtime_topology_verified"] is False
@@ -171,7 +175,11 @@ def test_nested_source_keeps_exact_observation_identity(kind, monkeypatch, tmp_p
         kind, monkeypatch, tmp_path, files={path: source, "README.md": "# fixture"})
     observation = repository["architecture_evidence"]["source_observation"]
     assert observation["run_id"] == context["run_id"]
-    assert observation["snapshot_id"] == "snapshot_test"
+    expected_snapshot_id = (
+        hosted_collector.repository_snapshot_id(context["run_id"], context["repository"])
+        if kind == "hosted" else "snapshot_test"
+    )
+    assert observation["snapshot_id"] == expected_snapshot_id
     assert observation["commit_sha"] == SHA
     assert observation["repository"] == context["repository"]
     assert any(row["observed_text_sha256"] == hashlib.sha256(source.encode()).hexdigest()

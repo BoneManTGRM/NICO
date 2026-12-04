@@ -42,7 +42,7 @@ def test_terminal_progress_explains_only_the_owned_native_pair_without_grants(tm
     github.revoked.add(OWNER)
     with pytest.raises(DownloadUnavailable):
         reports.read(request, run_id=run.run_id, locale=None, action="progress", session=session)
-    with pytest.raises(ValueError, match="requester_progress_changed"):
+    with pytest.raises(DownloadUnavailable):
         _native_delivery_notice(app.state.comprehensive_api_controller._service, replace(run, revision=0), {})
 
 

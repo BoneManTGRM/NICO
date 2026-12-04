@@ -321,6 +321,7 @@ def test_worker_corroboration_does_not_replace_the_parent_scan(language, variant
         row, = compact_scanner_records(dict(scan_id=raw["scan_id"], scanner_results=[raw]),
                                        commit_sha=identity["commit_sha"])
         native = {
+            "tree": "b" * 40,
             "paths": ["CMakeLists.txt", "source.c"],
             "scanner_stage": {"scan_id": scanner["scan_id"], "scanner_execution_records": [scanner, row]},
         }

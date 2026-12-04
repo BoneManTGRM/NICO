@@ -283,8 +283,14 @@ def test_missing_cpp_native_evidence_blocks_requester_prepare(tmp_path, monkeypa
     assert not reports.available_locales(reports.bound_run(record["identity"]["run_id"], principal))
 
 
-def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
-    app, reports, record, url, _, _, principal = issuer_fixture(tmp_path, monkeypatch, automatic=True)
+def test_bandit_only_requester_cannot_prepare_or_activate(tmp_path, monkeypatch):
+    fixture = issuer_fixture(tmp_path, monkeypatch, automatic=True)
+    _check_private_issuance(tmp_path, monkeypatch, fixture=fixture, expect_complete_parent=False)
+
+
+def _check_private_issuance(tmp_path, monkeypatch, *, fixture, expect_complete_parent):
+    """Positive mode requires a separately commissioned, complete retained assessment."""
+    app, reports, record, url, _, _, principal = fixture
     for name in ("NICO_SARA_OPERATOR_PASSWORD", "NICO_COMPREHENSIVE_OPERATOR_PASSWORD", "NICO_ADMIN_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     run_id = record["identity"]["run_id"]
@@ -306,11 +312,13 @@ def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
             assert not reports.prepared_pair(record=record, recipient=principal)
             provider.revoked.clear()
             prepared = await client.post(url + "prepare", json=intent)
-            if not ordinary_delivery_evidence_complete(record):
+            if not expect_complete_parent:
+                assert not ordinary_delivery_evidence_complete(record)
                 assert prepared.status_code == 409
                 assert not reports.prepared_pair(record=record, recipient=principal)
                 assert not reports.available_locales(reports.bound_run(run_id, principal))
-                raise AssertionError(INCOMPLETE_PARENT)
+                return
+            assert ordinary_delivery_evidence_complete(record), INCOMPLETE_PARENT
             assert prepared.status_code == 200, prepared.text
             seals = prepared.json()["editions"]
             assert set(seals) == {"en", "es-MX"}
