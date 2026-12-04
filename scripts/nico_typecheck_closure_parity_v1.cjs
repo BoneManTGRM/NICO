@@ -3,7 +3,7 @@
 // wiring, snapshot access, file I/O or public output. Include both compilation
 // roots and reference resolution output before treating these checks as parity.
 const crypto = require('node:crypto');
-const { compareResolverOutcomes } = require('./nico_typecheck_resolver_parity_v1.cjs');
+const { compareResolverOutcomes, compareCapturedResolverOutcomes } = require('./nico_typecheck_resolver_parity_v1.cjs');
 const REQUIRED = ['readFile', 'fileExists', 'directoryExists', 'readDirectory', 'getDirectories', 'realpath', 'getSourceFile'];
 const MAX_PROBES = 120000;
 const MAX_BYTES = 32 * 1024 * 1024;
@@ -86,7 +86,7 @@ function same(a, b) {
   return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
     a.every((x, i) => x === b[i]);
 }
-function comparePrivateDependencyClosure({ full, reduced, vettedFullPins, vettedReducedPins }) {
+function compareCheckedClosure({ full, reduced, vettedFullPins, vettedReducedPins }, compareResolver) {
   try {
     compareLockedMountEntries(full.dependencies, vettedFullPins);
     compareLockedMountEntries(reduced.dependencies, vettedReducedPins);
@@ -111,9 +111,15 @@ function comparePrivateDependencyClosure({ full, reduced, vettedFullPins, vetted
           !Array.isArray(phase.programInputs) || phase.programInputs.length === 0 ||
           !Array.isArray(phase.diagnosticRows)) fail();
     }
-    return compareResolverOutcomes(full, reduced);
+    return compareResolver(full, reduced);
   } catch {
     return { outcome: 'unavailable' };
   }
 }
-module.exports = { instrumentCompilerHost, comparePrivateDependencyClosure };
+function comparePrivateDependencyClosure(input) {
+  return compareCheckedClosure(input, compareResolverOutcomes);
+}
+function compareCompactDependencyClosure(input) {
+  return compareCheckedClosure(input, compareCapturedResolverOutcomes);
+}
+module.exports = { instrumentCompilerHost, comparePrivateDependencyClosure, compareCompactDependencyClosure };

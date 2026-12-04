@@ -103,4 +103,22 @@ function compareResolverOutcomes(full, reduced) {
     return { outcome: 'unavailable' };
   }
 }
-module.exports = { compareResolverOutcomes };
+// The compact token is valid only for this module instance. It holds the
+// exact bounded rows (or an invalid sentinel), never the live Program.
+const compactRows = new WeakMap();
+function captureResolverObservation(program, readInputs) {
+  const token = Object.freeze(Object.create(null));
+  try {
+    compactRows.set(token, collect(program, readInputs));
+  } catch {
+    compactRows.set(token, null);
+  }
+  return token;
+}
+function compareCapturedResolverOutcomes(full, reduced) {
+  const a = compactRows.get(full.resolverObservation);
+  const b = compactRows.get(reduced.resolverObservation);
+  if (!Array.isArray(a) || !Array.isArray(b)) return { outcome: 'unavailable' };
+  return { outcome: same(a, b) ? 'match' : 'mismatch' };
+}
+module.exports = { compareResolverOutcomes, captureResolverObservation, compareCapturedResolverOutcomes };

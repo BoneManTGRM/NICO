@@ -129,10 +129,10 @@ sudo -n -- /usr/bin/unshare --mount --net --ipc --pid --fork --kill-child --moun
       }
       seal "$reviewed/verify_installed_census.py" nico-census.py 7f346ae44abde92786c67a111ccd12b33fc9af426b5f51b3407f92dfdd5b067e 16385
       seal "$reviewed/compare_prepared_resolver.cjs" compare_prepared_resolver.cjs d569234609e0c9e3032317c79e0af843927f2bc2f41aa1ac996add91bf759835 16385
-      seal "${12}/scripts/nico_typecheck_private_parity_worker_v1.cjs" nico_typecheck_private_parity_worker_v1.cjs a25c70357c6a04fd64da62653c103afc2aee13608c97dc91ccd3aa7759611b88 32769
-      seal "${12}/scripts/nico_typecheck_closure_parity_v1.cjs" nico_typecheck_closure_parity_v1.cjs c25f8e0528148a9bf1d72bac9c2f2215064f6d34198d44b88f199d584d1caeb3 32769
-      seal "${12}/scripts/nico_typecheck_private_trace_host_v1.cjs" nico_typecheck_private_trace_host_v1.cjs e7386a3e1d13af5baf08a4f46e7388e7d31c66016d80c7ddef5c3f8e3af997aa 32769
-      seal "${12}/scripts/nico_typecheck_resolver_parity_v1.cjs" nico_typecheck_resolver_parity_v1.cjs 5b70c7049a4af8e693945a7d78697da9b565ea21616d0b11d6881832278a4300 32769
+      seal "${12}/scripts/nico_typecheck_private_parity_worker_v1.cjs" nico_typecheck_private_parity_worker_v1.cjs e8fb1927ed1ba6b5ab8a8cae739401e3e1159626037060bf8cd8a26a493af7f5 32769
+      seal "${12}/scripts/nico_typecheck_closure_parity_v1.cjs" nico_typecheck_closure_parity_v1.cjs 3e54cded4198eff49d769c8dd7ef8e8c15b2f19a3a85fc5850c386fa147be7d4 32769
+      seal "${12}/scripts/nico_typecheck_private_trace_host_v1.cjs" nico_typecheck_private_trace_host_v1.cjs 71943f2ea11615874d359fd381f0c9ec9c583eb2110abc1ebc512cda3f9f2524 32769
+      seal "${12}/scripts/nico_typecheck_resolver_parity_v1.cjs" nico_typecheck_resolver_parity_v1.cjs f8bb608da3779ee21f6802b32b5a70af19da26580a054bfff9fff24ff453a1d5 32769
       mkdir -p /run/typescript/lib
       seal "$modules/typescript/lib/typescript.js" typescript/lib/typescript.js 569177652966bd528c319171c7dd22860dbf72bde116cbc4f644f1d02bb12e39 9144217
       seal "$modules/typescript/package.json" typescript/package.json 9332e97c30d3e53ed54910b89207ed657fb444066484df6e5b6965bf130865e9 65537

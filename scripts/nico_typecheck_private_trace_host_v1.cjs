@@ -249,4 +249,16 @@ function observePrivateCompilerPhase({scope, compiler, pin, mounts, assessed, re
   return {...observation, scope, dependencies:mounts.dependencies};
 }
 
-module.exports = {observePrivateCompilerPhase};
+function observeCompactCompilerPhase({scope, compiler, pin, mounts, assessed, referencePresence}) {
+  const {captureResolverObservation} = require('./nico_typecheck_resolver_parity_v1.cjs');
+  let observation;
+  typecheckWithTrustedCompiler(compiler, pin, mounts, assessed, value => {
+    requireThat(observation === undefined, 'typecheck_private_duplicate_observation');
+    const {program, ...retained} = value;
+    observation = {...retained, resolverObservation: captureResolverObservation(program, retained.readInputs)};
+  }, referencePresence);
+  requireThat(observation !== undefined, 'typecheck_private_observation_unavailable');
+  return {...observation, scope, dependencies:mounts.dependencies};
+}
+
+module.exports = {observePrivateCompilerPhase, observeCompactCompilerPhase};

@@ -1,9 +1,9 @@
 'use strict';
 // Private, not wired. This comparison never supplies a compiler receipt or
 // admits bytes. Protected orchestration owns verification of actual resources.
-const { comparePrivateDependencyClosure } = require('./nico_typecheck_closure_parity_v1.cjs');
+const { compareCompactDependencyClosure } = require('./nico_typecheck_closure_parity_v1.cjs');
 
-const { observePrivateCompilerPhase } = require('./nico_typecheck_private_trace_host_v1.cjs');
+const { observeCompactCompilerPhase } = require('./nico_typecheck_private_trace_host_v1.cjs');
 
 const REPO_ID = 1282576027;
 const SOURCE = 'faaa10b037eb58e4175561b96dadf0d929764df4';
@@ -74,7 +74,7 @@ function planPrivateParity({ approvedScope, acquireCommon, acquireReference, acq
         compilerLibs: scope.compilerLibMountSha256, dependencies: dependencyDigest },
       referencePresenceSha256: scope.referencePresenceSha256,
     };
-    return observePrivateCompilerPhase({ scope, compiler, pin, assessed, referencePresence,
+    return observeCompactCompilerPhase({ scope, compiler, pin, assessed, referencePresence,
       mounts: { source, generated, compilerLibs, dependencies } });
   }
   let full, reduced;
@@ -91,7 +91,7 @@ function planPrivateParity({ approvedScope, acquireCommon, acquireReference, acq
     return { outcome: 'unavailable', phase: 'reduced-host' };
   }
   observePhase("resolver-parity");
-  const result = comparePrivateDependencyClosure({
+  const result = compareCompactDependencyClosure({
     full, reduced, vettedFullPins: fullMount.independentPins,
     vettedReducedPins: reducedMount.independentPins,
   });
