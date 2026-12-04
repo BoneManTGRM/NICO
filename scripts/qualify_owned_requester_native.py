@@ -32,11 +32,28 @@ ROUTE = "/requester/self-serve/"
 _EVIDENCE_DIGESTS = ("worker_receipt_sha256", "compiler_sha256", "baseline_sha256", "runtime_sha256",
                      "compilation_database_sha256", "target_membership_sha256")
 
+# Public output is a fixed condition code plus, when available, one fixed tool name.
+# Never include a finding, result text, file, path, or run identity in these codes.
+_PARENT_MARKER_TOOLS = ("pip-audit", "npm-audit", "osv-scanner", "bandit", "semgrep",
+                         "eslint", "typescript", "gitleaks", "trufflehog", "cppcheck")
+_PARENT_MARKER_REASONS = ("owned_parent_unavailable", "owned_parent_failed",
+                           "owned_parent_timed_out", "owned_parent_findings", "owned_parent_unverified")
+
+
+def _parent_marker(reason, tool):
+    if tool not in _PARENT_MARKER_TOOLS:
+        return reason
+    return reason + "__" + tool.replace("-", "_")
+
+
 _FAILURE_CODES = frozenset({
     "AssertionError", "KeyError", "TypeError", "ValueError", "WorkerError",
     "worker_http_rejected", "worker_transport_unavailable", "worker_local_deadline",
     "worker_response_deadline", "worker_local_lease_expired", "worker_terminal_binding_invalid",
     "worker_artifact_reference_invalid", "worker_native_failure_evidence_missing",
+    "owned_parent_requested_population", "owned_parent_retained_population",
+    *_PARENT_MARKER_REASONS,
+    *(_parent_marker(reason, tool) for reason in _PARENT_MARKER_REASONS for tool in _PARENT_MARKER_TOOLS),
 })
 
 
@@ -276,14 +293,23 @@ def _owned_scanner_stage(scan, fixture):
             or scan["actual_commit_sha"] != fixture.commit or scan["snapshot_match"] is not True):
         raise ValueError("owned_parent_scan_unverified")
     records = compact_scanner_records(scan, commit_sha=fixture.commit)
-    if (set(scan["tools_requested"]) != {item["scanner_name"] for item in records}
-            or set(scan["tools_requested"]) != {*REQUIRED_EVIDENCE_TOOLS, "cppcheck"}
-            or len(records) != len(scan["tools_requested"])
-            or any(scan.get(key) for key in ("unavailable_tools", "failed_tools", "timed_out_tools"))
-            or any(item["finding_count"] != 0 or (
-                item["verified_complete"] is not True and item["status"] != "not_applicable")
-                for item in records)):
-        raise ValueError("owned_clean_parent_scope_unverified")
+    requested = scan["tools_requested"]
+    if set(requested) != {*REQUIRED_EVIDENCE_TOOLS, "cppcheck"}:
+        raise ValueError("owned_parent_requested_population")
+    if set(requested) != {item["scanner_name"] for item in records} or len(records) != len(requested):
+        raise ValueError("owned_parent_retained_population")
+    for key, code in (("unavailable_tools", "owned_parent_unavailable"),
+                      ("failed_tools", "owned_parent_failed"),
+                      ("timed_out_tools", "owned_parent_timed_out")):
+        tools = scan.get(key)
+        if tools:
+            tool = next((name for name in _PARENT_MARKER_TOOLS if name in tools), None)
+            raise ValueError(_parent_marker(code, tool))
+    for item in records:
+        if item["finding_count"] != 0:
+            raise ValueError(_parent_marker("owned_parent_findings", item["scanner_name"]))
+        if item["verified_complete"] is not True and item["status"] != "not_applicable":
+            raise ValueError(_parent_marker("owned_parent_unverified", item["scanner_name"]))
     fields = ("scan_id", "status", "tools_requested", "tools_run", "failed_tools", "timed_out_tools", "unavailable_tools")
     return {"scan_id": scan["scan_id"], "scanner_execution_records": records,
             "scanner": {key: scan[key] for key in fields}}
