@@ -108,7 +108,7 @@ function admitMounts(pin, mounts, referencePresence) {
           'typecheck_reference_presence_invalid');
       const absolute = ROOT + '/node_modules/' + relative;
       requireThat(!files.has(absolute), 'typecheck_duplicate_input');
-      files.set(absolute, {withheld:true});
+      files.set(absolute, {withheld:true, digest:metadataDigest});
       enterDirectory(path.dirname(absolute)).files.add(path.basename(absolute));
       manifest.push([relative, metadataDigest]);
     }
@@ -231,7 +231,7 @@ function typecheckWithTrustedCompiler(ts, pin, mounts, assessed, privateProbeSin
     program, probes:tracing.privateTrace(), roots:parsed.fileNames.slice(),
     programInputs:programInputs.slice(), readInputs:new Map(reads),
     diagnosticRows:diagnostics.map(row => JSON.stringify(row)),
-  });
+  }, canonicalPath => files.get(canonicalPath)?.digest);
   return {compiler_version:ts.version, diagnostics, roots:parsed.fileNames,
     program_inputs:programInputs, read_inputs:Object.fromEntries(reads)};
 }
@@ -249,13 +249,15 @@ function observePrivateCompilerPhase({scope, compiler, pin, mounts, assessed, re
   return {...observation, scope, dependencies:mounts.dependencies};
 }
 
-function observeCompactCompilerPhase({scope, compiler, pin, mounts, assessed, referencePresence}) {
+function observeCompactCompilerPhase({scope, compiler, pin, mounts, assessed, referencePresence,
+  authenticateUnreadResolution = false}) {
   const {captureResolverObservation} = require('./nico_typecheck_resolver_parity_v1.cjs');
   let observation;
-  typecheckWithTrustedCompiler(compiler, pin, mounts, assessed, value => {
+  typecheckWithTrustedCompiler(compiler, pin, mounts, assessed, (value, resolveDigest) => {
     requireThat(observation === undefined, 'typecheck_private_duplicate_observation');
     const {program, ...retained} = value;
-    observation = {...retained, resolverObservation: captureResolverObservation(program, retained.readInputs)};
+    observation = {...retained, resolverObservation: captureResolverObservation(
+      program, retained.readInputs, authenticateUnreadResolution ? resolveDigest : undefined)};
   }, referencePresence);
   requireThat(observation !== undefined, 'typecheck_private_observation_unavailable');
   return {...observation, scope, dependencies:mounts.dependencies};

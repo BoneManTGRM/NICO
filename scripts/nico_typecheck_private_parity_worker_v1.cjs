@@ -149,6 +149,7 @@ function planPrivateParity({ approvedScope, acquireCommon, acquireReference, acq
       referencePresenceSha256: presenceDigest,
     };
     return observeCompactCompilerPhase({ scope, compiler, pin, assessed, referencePresence,
+      authenticateUnreadResolution: projectFullReads,
       mounts: { source, generated, compilerLibs, dependencies } });
   }
   let full, reduced;

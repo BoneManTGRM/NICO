@@ -55,7 +55,7 @@ function boundedRows() {
     canonical() { return rows.sort(); }
   };
 }
-function collect(program, readInputs) {
+function collect(program, readInputs, resolveDigest) {
   need(program && readInputs instanceof Map);
   need(typeof program.forEachResolvedModule === 'function' &&
        typeof program.forEachResolvedTypeReferenceDirective === 'function' &&
@@ -70,13 +70,23 @@ function collect(program, readInputs) {
     if (target === undefined) { rows.append([...key, null]); return; }
     need(target && typeof target === 'object' && !Array.isArray(target));
     const path = virtual(target.resolvedFileName);
-    const rawDigest = readInputs.get(path);
-    // Require the target's byte identity, even for a resolver result skipped
-    // from program reads: lack of a digest makes comparison unavailable.
-    if (typeof rawDigest !== 'string' || !SHA.test(rawDigest)) throw missingTargetDigest;
+    const wasRead = readInputs.has(path);
+    const observed = readInputs.get(path);
+    // Resolve-only entries authenticate identity, not compiler byte access.
+    // The confined getter uses an exact canonical key in the admitted mount.
+    const known = resolveDigest === undefined ? undefined : resolveDigest(path);
+    if (resolveDigest !== undefined &&
+        (typeof known !== 'string' || !SHA.test(known))) throw missingTargetDigest;
+    if (wasRead || resolveDigest === undefined) {
+      if (typeof observed !== 'string' || !SHA.test(observed)) throw missingTargetDigest;
+      need(resolveDigest === undefined || observed === known);
+    }
+    const rawDigest = wasRead ? observed : known;
+    const identity = resolveDigest === undefined ? rawDigest :
+      [wasRead ? 'compiler-read' : 'resolved-but-not-read', rawDigest];
     need(target.isExternalLibraryImport === undefined || typeof target.isExternalLibraryImport === 'boolean');
     need(target.primary === undefined || typeof target.primary === 'boolean');
-    rows.append([...key, [path, rawDigest, optionalVirtual(target.originalPath),
+    rows.append([...key, [path, identity, optionalVirtual(target.originalPath),
       optionalString(target.extension), target.isExternalLibraryImport ?? null,
       target.primary ?? null, packageIdentity(target.packageId)]]);
   };
@@ -107,10 +117,10 @@ function compareResolverOutcomes(full, reduced) {
 // The compact token is valid only for this module instance. It holds the
 // exact bounded rows (or an invalid sentinel), never the live Program.
 const compactRows = new WeakMap();
-function captureResolverObservation(program, readInputs) {
+function captureResolverObservation(program, readInputs, resolveDigest) {
   const token = Object.freeze(Object.create(null));
   try {
-    compactRows.set(token, collect(program, readInputs));
+    compactRows.set(token, collect(program, readInputs, resolveDigest));
   } catch (error) {
     compactRows.set(token, error === missingTargetDigest ? missingTargetDigest : null);
   }

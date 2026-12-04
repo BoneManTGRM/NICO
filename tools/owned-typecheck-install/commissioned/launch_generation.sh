@@ -129,10 +129,10 @@ sudo -n -- /usr/bin/unshare --mount --net --ipc --pid --fork --kill-child --moun
       }
       seal "$reviewed/verify_installed_census.py" nico-census.py a173c07333d4c5705d9903ea714f97ef74a0b15394968147648a323b498b76db 16385
       seal "$reviewed/compare_prepared_resolver.cjs" compare_prepared_resolver.cjs 8637bcf7a25c75cd796d527126412462c12c3a8e43ff94f29920a9c651b315dd 16385
-      seal "${12}/scripts/nico_typecheck_private_parity_worker_v1.cjs" nico_typecheck_private_parity_worker_v1.cjs d1e834009bdeb741181835b792eaa4f84c25e5ed0c89bee74e42c70641ad12d1 32769
+      seal "${12}/scripts/nico_typecheck_private_parity_worker_v1.cjs" nico_typecheck_private_parity_worker_v1.cjs 29614d918f5298d214b9f7e53d1adff2026be320271d07de61a5cb49114dfd41 32769
       seal "${12}/scripts/nico_typecheck_closure_parity_v1.cjs" nico_typecheck_closure_parity_v1.cjs 7178c9b6f0433af5114ba50399c7214e5b27f8e7bb6f469c8bcf218a69ac9c2c 32769
-      seal "${12}/scripts/nico_typecheck_private_trace_host_v1.cjs" nico_typecheck_private_trace_host_v1.cjs dd5625db526e800356e13ce20e8916ad80d5b7214d75a91c07bcdae21b177df0 32769
-      seal "${12}/scripts/nico_typecheck_resolver_parity_v1.cjs" nico_typecheck_resolver_parity_v1.cjs 3e4094e74b39a1beec422bfc3d1b919d4c8e4e2f03fafb741ef9a0a8e304d914 32769
+      seal "${12}/scripts/nico_typecheck_private_trace_host_v1.cjs" nico_typecheck_private_trace_host_v1.cjs 1f511822dd0f036a78e71f851c218e4fc68c4ecb6ce38eeec2f0f3d048e1d440 32769
+      seal "${12}/scripts/nico_typecheck_resolver_parity_v1.cjs" nico_typecheck_resolver_parity_v1.cjs 29337f5c43aadecbfdba4e046bad9be63b35ddb5bddc6fc940b934d593195695 32769
       mkdir -p /run/typescript/lib
       seal "$modules/typescript/lib/typescript.js" typescript/lib/typescript.js 569177652966bd528c319171c7dd22860dbf72bde116cbc4f644f1d02bb12e39 9144217
       seal "$modules/typescript/package.json" typescript/package.json 9332e97c30d3e53ed54910b89207ed657fb444066484df6e5b6965bf130865e9 65537
