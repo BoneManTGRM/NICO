@@ -96,8 +96,8 @@ function admitMounts(pin, mounts, referencePresence) {
     }
     requireThat(pin.mountDigests[key] === digestEntries(manifest),'typecheck_mount_digest');
   }
-  // Only the protected full-reference phase may supply separately verified
-  // pathname metadata for files whose contents cannot be represented as text.
+  // A protected phase may supply separately verified pathname metadata
+  // for files it cannot read. These entries never hold file contents.
   if (referencePresence !== undefined) {
     requireThat(referencePresence instanceof Map && typeof pin.referencePresenceSha256 === 'string'
         && referencePresence.size <= MAX_FILES - files.size, 'typecheck_reference_presence_invalid');

@@ -91,6 +91,16 @@ function compare() {
   };
   check(digest(full) === scope.fullDependencyMountSha256 && digest(reduced) === scope.reducedDependencyMountSha256 &&
     digest(presence) === scope.referencePresenceSha256 && digest(libs) === scope.compilerLibMountSha256);
+  // Preserve the authenticated installed namespace in both phases. Omitted
+  // reduced files are visible to probes but still have no readable bytes.
+  const reducedPresence = new Map(presence);
+  for (const [name, pin] of reduced) check(full.get(name) === pin);
+  for (const [name, pin] of full) {
+    check(!presence.has(name));
+    if (!reduced.has(name)) reducedPresence.set(name, pin);
+  }
+  check(reduced.size + reducedPresence.size === full.size + presence.size);
+  scope.reducedReferencePresenceSha256 = digest(reducedPresence);
   unavailable = 71;
   mark('census');
   const inventory = read(stage, 'source-inventory.json', 512 << 10);
@@ -114,7 +124,7 @@ function compare() {
     acquireReference: scope => ({scope, dependencies: mount(deps, full, (128 << 20) - commonBytes),
       independentPins: full, referencePresence: presence}),
     acquireReduced: scope => ({scope, dependencies: mount(deps, reduced, (32 << 20) - commonBytes),
-      independentPins: reduced}),
+      independentPins: reduced, referencePresence: reducedPresence}),
   });
   if (result.phase === 'comparison') {
     if (result.outcome === 'match') return 0;

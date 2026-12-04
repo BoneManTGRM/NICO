@@ -24,6 +24,8 @@ function fixedScope(scope) {
     typeof scope.compilerLibMountSha256 === 'string' && HASH.test(scope.compilerLibMountSha256) &&
     [scope.fullDependencyMountSha256, scope.reducedDependencyMountSha256,
       scope.referencePresenceSha256].every(hash => typeof hash === 'string' && HASH.test(hash)) &&
+    (scope.reducedReferencePresenceSha256 === undefined ||
+      (typeof scope.reducedReferencePresenceSha256 === 'string' && HASH.test(scope.reducedReferencePresenceSha256))) &&
     typeof scope.producerSha === 'string' && SHA.test(scope.producerSha) &&
     typeof scope.producerRun === 'string' && RUN.test(scope.producerRun) &&
     scope.producerAttempt === '1';
@@ -62,17 +64,30 @@ function planPrivateParity({ approvedScope, acquireCommon, acquireReference, acq
   if (!fullMount) return { outcome: 'unavailable', phase: 'full-reference' };
   const reducedMount = acquire(acquireReduced);
   if (!reducedMount) return { outcome: 'unavailable', phase: 'reduced-reference' };
-  if (!(fullMount.referencePresence instanceof Map) || reducedMount.referencePresence !== undefined) {
+  const reducedPresenceDigest = scope.reducedReferencePresenceSha256;
+  if (!(fullMount.referencePresence instanceof Map) ||
+      (reducedPresenceDigest === undefined ? reducedMount.referencePresence !== undefined :
+        !(reducedMount.referencePresence instanceof Map))) {
     return { outcome: 'unavailable', phase: 'reference-presence' };
+  }
+  if (reducedPresenceDigest !== undefined) {
+    const reducedPresence = reducedMount.referencePresence;
+    if (reducedPresence.size + reducedMount.independentPins.size !==
+        fullMount.referencePresence.size + fullMount.independentPins.size ||
+        [...fullMount.referencePresence].some(([name, pin]) => reducedPresence.get(name) !== pin) ||
+        [...fullMount.independentPins].some(([name, pin]) =>
+          (reducedMount.independentPins.has(name) ? reducedMount.independentPins : reducedPresence).get(name) !== pin)) {
+      return { outcome: 'unavailable', phase: 'reference-presence' };
+    }
   }
   const { compiler, source, generated, compilerLibs } = common;
   const assessed = { repository: 'BoneManTGRM/NICO', commit: scope.commit, tree: scope.tree };
-  function observe(dependencies, dependencyDigest, referencePresence) {
+  function observe(dependencies, dependencyDigest, referencePresence, presenceDigest) {
     const pin = {
       ...assessed, compilerVersion: scope.compilerVersion,
       mountDigests: { source: scope.sourceMountSha256, generated: scope.generatedMountSha256,
         compilerLibs: scope.compilerLibMountSha256, dependencies: dependencyDigest },
-      referencePresenceSha256: scope.referencePresenceSha256,
+      referencePresenceSha256: presenceDigest,
     };
     return observeCompactCompilerPhase({ scope, compiler, pin, assessed, referencePresence,
       mounts: { source, generated, compilerLibs, dependencies } });
@@ -80,13 +95,15 @@ function planPrivateParity({ approvedScope, acquireCommon, acquireReference, acq
   let full, reduced;
   try {
     observePhase("full-host");
-    full = observe(fullMount.dependencies, scope.fullDependencyMountSha256, fullMount.referencePresence);
+    full = observe(fullMount.dependencies, scope.fullDependencyMountSha256,
+      fullMount.referencePresence, scope.referencePresenceSha256);
   } catch {
     return { outcome: 'unavailable', phase: 'full-host' };
   }
   try {
     observePhase("reduced-host");
-    reduced = observe(reducedMount.dependencies, scope.reducedDependencyMountSha256);
+    reduced = observe(reducedMount.dependencies, scope.reducedDependencyMountSha256,
+      reducedMount.referencePresence, reducedPresenceDigest);
   } catch {
     return { outcome: 'unavailable', phase: 'reduced-host' };
   }
