@@ -273,7 +273,14 @@ jobs:
           OWNED_FIXTURE: ${{ inputs.owned_fixture || 'cpp-only' }}
         run: |
           set -eu
-          python -m scripts.qualify_owned_requester_native --workflow-receipt published "$OWNED_FIXTURE" 3>"$RUNNER_TEMP/nico-owned-published.json" >/dev/null 2>&1
+          if ! python -m scripts.qualify_owned_requester_native --workflow-receipt published "$OWNED_FIXTURE" 3>"$RUNNER_TEMP/nico-owned-published.json" >/dev/null 2>&1; then
+            marker=""
+            if ! marker="$(python -m scripts.qualify_owned_requester_native --workflow-failure-marker "$RUNNER_TEMP/nico-owned-published.json" 3>&1 >/dev/null 2>&1)"; then
+              marker=""
+            fi
+            printf '%s\n' "${marker:-Owned native qualification failed: details unavailable}"
+            exit 1
+          fi
       - name: Validate both owned native receipts
         if: env.OWNED_REQUESTER_ONLY == 'true'
         id: retained

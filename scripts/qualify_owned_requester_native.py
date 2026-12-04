@@ -726,8 +726,41 @@ def main(args, receipt_output):
     print(json.dumps(receipt, sort_keys=True), file=receipt_output)
 
 
+def _workflow_failure_marker(path):
+    """Only known categories and public source locations cross the log boundary."""
+    fallback = "Owned native qualification failed: details unavailable"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return fallback
+        with path.open("rb") as stream:
+            raw = stream.read(513)
+        if not 0 < len(raw) <= 512:
+            return fallback
+        match = re.fullmatch(
+            r"Owned native (?:proof failed: |worker failed: comprun_5251[0-9a-f]{28} )"
+            r"([A-Za-z_]+)((?: [a-z][a-z0-9_]{0,110}\.py:[1-9][0-9]{0,5}){0,4})\n",
+            raw.decode("ascii"),
+        )
+        if not match or match[1] not in _FAILURE_CODES:
+            return fallback
+        root = Path(__file__).resolve().parents[1]
+        for location in match[2].split():
+            name, line = location.split(":")
+            paths = [root / area / name for area in ("nico", "scripts")]
+            if not any(file.is_file() and not file.is_symlink()
+                       and int(line) <= len(file.read_bytes().splitlines()) for file in paths):
+                return fallback
+        return "Owned native qualification failed: " + match[1] + match[2]
+    except (OSError, ValueError):
+        return fallback
+
+
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--workflow-receipt"]:
+    if len(sys.argv) == 3 and sys.argv[1] == "--workflow-failure-marker":
+        # FD 3 is the only output exposed by the workflow. Startup stdout/stderr stay hidden.
+        with os.fdopen(3, "w", encoding="ascii") as marker_output:
+            print(_workflow_failure_marker(Path(sys.argv[2])), file=marker_output)
+    elif sys.argv[1:2] == ["--workflow-receipt"]:
         # The workflow discards process stdout and stderr, including import warnings.
         with os.fdopen(3, "w") as receipt_output:
             main(sys.argv[2:], receipt_output)

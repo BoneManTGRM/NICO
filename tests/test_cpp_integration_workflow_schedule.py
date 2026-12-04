@@ -186,7 +186,13 @@ def test_owned_requester_dispatch_restricts_execution_to_existing_owned_jobs():
         'case "$OWNED_FIXTURE" in cpp-only|c-only|mixed) ;; *) exit 2 ;; esac',
         'python -m scripts.qualify_owned_requester_native --workflow-receipt missing "$OWNED_FIXTURE" 3>"$RUNNER_TEMP/nico-owned-missing.json" >/dev/null 2>&1']
     assert issued['run'].splitlines() == ['set -eu',
-        'python -m scripts.qualify_owned_requester_native --workflow-receipt published "$OWNED_FIXTURE" 3>"$RUNNER_TEMP/nico-owned-published.json" >/dev/null 2>&1']
+        'if ! python -m scripts.qualify_owned_requester_native --workflow-receipt published "$OWNED_FIXTURE" 3>"$RUNNER_TEMP/nico-owned-published.json" >/dev/null 2>&1; then',
+        '  marker=""',
+        '  if ! marker="$(python -m scripts.qualify_owned_requester_native --workflow-failure-marker "$RUNNER_TEMP/nico-owned-published.json" 3>&1 >/dev/null 2>&1)"; then',
+        '    marker=""',
+        '  fi',
+        '  printf \'%s\\n\' "${marker:-Owned native qualification failed: details unavailable}"',
+        '  exit 1', 'fi']
     setup = native['steps'][:native['steps'].index(fixture)]
     restricted = "env.OWNED_REQUESTER_ONLY != 'true' && env.OWNED_NATIVE_REVIEW != 'true'"
     assert all(step.get('if') == restricted for step in setup
