@@ -51,7 +51,7 @@ _ACCEPT = "/requester/self-serve/accept"
 # The Next relay has a 15 s upstream deadline. The synthetic CONNECT tunnel
 # and observer must let that bounded HTTP result reach the test first.
 _FIXTURE_TUNNEL_IDLE_SECONDS = 20
-_ACCEPT_RESPONSE_TIMEOUT_MS = 20_000
+_RELAY_RESPONSE_TIMEOUT_MS = 20_000
 
 
 _FRONT = r"""
@@ -430,8 +430,10 @@ def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_co
     # Ignore only the ephemeral test certificate. The proxy has no route to the internet.
     with browser.new_context(proxy={"server": proxy}, ignore_https_errors=True, service_workers="block") as context:
         account = "owner"
+        launch_stage = "before-backend-start"
 
         def respond(route):
+            nonlocal launch_stage
             url = urlsplit(route.request.url)
             if route.request.url.startswith(_PROVIDER):
                 args = parse_qs(url.query)
@@ -441,6 +443,7 @@ def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_co
                 )
                 route.fulfill(status=200, content_type="text/html",
                               body='<a id="fixture-return" href="' + callback.replace("&", "&amp;") + '">Return</a>')
+                launch_stage = "provider-fulfilled"
             elif f"{url.scheme}://{url.netloc}" == _ORIGIN:
                 assert url.path not in ("/requester/self-serve/callback", _CALLBACK)
                 assert not {"code", "state"}.intersection(parse_qs(url.query))
@@ -450,6 +453,8 @@ def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_co
                     assert not url.query
                 route.continue_()
             elif f"{url.scheme}://{url.netloc}" == _BACKEND and url.path in (_START, _CALLBACK):
+                if url.path == _START and route.request.method == "POST":
+                    launch_stage = "backend-start-intercepted"
                 route.continue_()
             else:
                 route.abort()
@@ -468,8 +473,19 @@ def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_co
         fields.nth(0).fill(repo)
         fields.nth(1).fill(full_name)
         box.check()
-        submit.click()
-        page.wait_for_url(_PROVIDER + "**")
+        # Observe this click's relay result before starting the navigation deadline.
+        with page.expect_response(
+            lambda response: response.url == _ORIGIN + "/requester/self-serve/sign-in"
+            and response.request.method == "POST",
+            timeout=_RELAY_RESPONSE_TIMEOUT_MS,
+        ) as sign_in:
+            submit.click()
+        assert sign_in.value.status == 200, "mounted_sign_in_relay_refused"
+        try:
+            page.wait_for_url(_PROVIDER + "**")
+        except Exception:
+            print(f"Mounted sign-in navigation failed: {launch_stage}", flush=True)
+            raise
         front_cookies = {c["name"] for c in context.cookies(_ORIGIN)}
         railway_cookies = {c["name"] for c in context.cookies(_BACKEND)}
         assert _COMPLETION_COOKIE in front_cookies and _OAUTH_COOKIE not in front_cookies
@@ -503,7 +519,7 @@ def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_co
         # Verify an actual browser POST separately from its bounded relay result.
         # A stalled click must not be misreported as a slow backend response.
         with page.expect_response(lambda result: is_accept(result.request),
-                                  timeout=_ACCEPT_RESPONSE_TIMEOUT_MS) as submitted:
+                                  timeout=_RELAY_RESPONSE_TIMEOUT_MS) as submitted:
             with page.expect_request(is_accept, timeout=6000):
                 page.get_by_role("button", name=label, exact=True).click()
         assert submitted.value.status == 200, f"ordinary_request_refused:{submitted.value.status}"
