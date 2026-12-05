@@ -577,6 +577,7 @@ def _blocked_trufflehog_history(root: Path, commits: list[object]) -> dict[str, 
 
     def git(*args: str):
         return subprocess.run(["git", *args], cwd=root, check=False, timeout=2,
+                              env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
 
     try:
@@ -598,8 +599,11 @@ def _blocked_trufflehog_history(root: Path, commits: list[object]) -> dict[str, 
     report["checkout_binding"] = "verified"
     reasons = set()
     groups = set()
+    outside: dict[str, int] = {}
     valid_commits = {value for value in commits if is_sha(value)}
-    if not all(is_sha(value) for value in commits):
+    if any(value == "Staged" for value in commits):
+        reasons.add("scanner_index_observation")
+    if not all(is_sha(value) or value == "Staged" for value in commits):
         reasons.add("observation_commit_unavailable")
     for oid in valid_commits:
         if oid == merge:
@@ -615,12 +619,39 @@ def _blocked_trufflehog_history(root: Path, commits: list[object]) -> dict[str, 
                     groups.add("pr_history_only")
                 elif head_status == 1:
                     reasons.add("outside_base_and_pr_history")
+                    outside[oid] = commits.count(oid)
                 else:
                     reasons.add("ancestry_unavailable")
             else:
                 reasons.add("ancestry_unavailable")
         except (OSError, ValueError, subprocess.SubprocessError):
             reasons.add("ancestry_unavailable")
+    if outside:
+        # Match local ref containment only. Counts can overlap across ref types
+        # and must not be interpreted as original scan provenance.
+        selectors = {
+            "local_branch": ("refs/heads/",),
+            "tag": ("refs/tags/",),
+            "remote_tracking": ("refs/remotes/",),
+            "other_ref": ("--exclude=refs/heads/*", "--exclude=refs/tags/*",
+                          "--exclude=refs/remotes/*", "refs/"),
+        }
+        counts = dict.fromkeys((*selectors, "no_visible_ref", "ref_type_unavailable"), 0)
+        for oid, observations in outside.items():
+            matches = []
+            try:
+                for category, selector in selectors.items():
+                    result = git("for-each-ref", f"--contains={oid}", "--count=1", "--format=1", *selector)
+                    if result.returncode != 0 or result.stdout not in ("", "1\n"):
+                        raise ValueError("ref_type_unavailable")
+                    if result.stdout:
+                        matches.append(category)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                matches = ["ref_type_unavailable"]
+            for category in matches or ["no_visible_ref"]:
+                counts[category] += observations
+        report["outside_observations"] = sum(outside.values())
+        report["local_ref_containment_counts"] = counts
     if reasons:
         report["indeterminate_reasons"] = sorted(reasons)
     elif groups:

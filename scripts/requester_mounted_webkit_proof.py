@@ -301,6 +301,15 @@ def _prove_accept_retry(page, directory, submission, run_id, locale):
 def _fixture_provider(directory, account):
     """Serve the synthetic browser return over a loopback-only TLS connection."""
     class Provider(BaseHTTPRequestHandler):
+        timeout = _FIXTURE_TUNNEL_IDLE_SECONDS
+
+        def handle(self):
+            try:
+                self.connection.do_handshake()
+            except OSError:
+                return
+            super().handle()
+
         def log_message(self, *_args):
             pass
 
@@ -332,7 +341,8 @@ def _fixture_provider(directory, account):
     context.load_cert_chain(directory / "cert", directory / "key")
     server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     try:
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        # Keep TLS negotiation out of the server's accept loop.
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     except Exception:
         server.server_close()
         raise
@@ -578,8 +588,10 @@ def _prove(browser, proxy, path, locale, commissioned, directory, account, *, ex
         receipt_text = page.get_by_role("status").locator("code")
         expect(receipt_text).to_have_text(run_id)
         _prove_accept_retry(page, directory, submitted.value, run_id, locale)
+        print("Mounted commissioned stage: reload", flush=True)
         page.reload()
         expect(receipt_text).to_have_text(run_id)
+        print("Mounted commissioned stage: requester standing", flush=True)
         if initially_unapproved:
             deadline = monotonic() + 20
             while not (directory / "wrong-actor-scan-observed").is_file():
@@ -591,16 +603,18 @@ def _prove(browser, proxy, path, locale, commissioned, directory, account, *, ex
             # NICO policy currently authorizes only a different synthetic actor.
             status = page.evaluate("""async run_id => {
                 const r = await fetch('/requester/self-serve/progress', {method: 'POST',
+                  signal: AbortSignal.timeout(20000),
                   headers: {'Content-Type':'application/json'}, body: JSON.stringify({run_id})});
                 return [r.status, await r.json()];
             }""", run_id)
             assert status[0] == 200 and status[1]["status"] == "completed" and status[1]["available_locales"] == []
             assert page.evaluate("""async run_id => (await fetch('/requester/self-serve/download', {
-                method: 'POST', headers: {'Content-Type':'application/json'},
+                method: 'POST', signal: AbortSignal.timeout(20000), headers: {'Content-Type':'application/json'},
                 body: JSON.stringify({run_id, locale:'en'})})).status""", run_id) == 404
         # Background issuance must finish even if the browser goes offline.
         # Change the private operator policy once; subsequent admissions are
         # discovered without further operator input.
+        print("Mounted commissioned stage: offline issuance", flush=True)
         context.set_offline(True)
         try:
             if initially_unapproved:
@@ -610,8 +624,11 @@ def _prove(browser, proxy, path, locale, commissioned, directory, account, *, ex
             context.set_offline(False)
         refresh = "Actualizar progreso" if locale == "es-MX" else "Refresh progress"
         page.get_by_role("button", name=refresh, exact=True).click()
+        print("Mounted commissioned stage: original download pair", flush=True)
         _download_pair(page, path, locale, run_id, approved)
+        print("Mounted commissioned stage: fresh sign-in recovery", flush=True)
         _prove_private_return(context, page, path, locale, run_id, approved)
+        print("Mounted commissioned stage: different requester denial", flush=True)
         account["selected"] = "colleague"
         context.clear_cookies()
         with page.expect_response(_ORIGIN + _PREFILL):
