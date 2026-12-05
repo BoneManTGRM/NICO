@@ -298,8 +298,51 @@ def _prove_accept_retry(page, directory, submission, run_id, locale):
     assert receipt == "original", "retry_different_run"
 
 
-def _proxy(front, back):
-    ports = {"nico.front.test:443": front, "nico.back.test:443": back}
+def _fixture_provider(directory, account):
+    """Serve the synthetic browser return over a loopback-only TLS connection."""
+    class Provider(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            if self.headers.get("Host") != "github.com" or len(self.path) > 4096:
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                target = urlsplit(self.path)
+                args = parse_qs(target.query, max_num_fields=16)
+            except ValueError:
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            state = args.get("state", [])
+            if (target.path != "/login/oauth/authorize" or args.get("redirect_uri") != [_BACKEND + _CALLBACK]
+                    or len(state) != 1 or not state[0] or account["selected"] not in ("owner", "colleague")):
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            callback = _BACKEND + _CALLBACK + "?" + urlencode({"code": account["selected"], "state": state[0]})
+            body = ('<a id="fixture-return" href="' + callback.replace("&", "&amp;") + '">Return</a>').encode()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(directory / "cert", directory / "key")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    try:
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+    except Exception:
+        server.server_close()
+        raise
+    Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def _proxy(front, back, provider):
+    # The provider name is mapped only to the synthetic listener, never public DNS.
+    ports = {"nico.front.test:443": front, "nico.back.test:443": back, "github.com:443": provider}
 
     class Proxy(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -425,25 +468,22 @@ def _wire_proof(front, back, cert, path, locale, commissioned):
     print(f"Mounted direct return and one-time completion verified for {locale}", flush=True)
 
 
-def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_commit, initially_unapproved):
+def _prove(browser, proxy, path, locale, commissioned, directory, account, *, expected_commit, initially_unapproved):
     from playwright.sync_api import expect
     # Ignore only the ephemeral test certificate. The proxy has no route to the internet.
     with browser.new_context(proxy={"server": proxy}, ignore_https_errors=True, service_workers="block") as context:
-        account = "owner"
+        account["selected"] = "owner"
         launch_stage = "before-backend-start"
 
         def respond(route):
             nonlocal launch_stage
             url = urlsplit(route.request.url)
             if route.request.url.startswith(_PROVIDER):
-                args = parse_qs(url.query)
-                assert args["redirect_uri"] == [_BACKEND + _CALLBACK]
-                callback = _BACKEND + _CALLBACK + "?" + urlencode(
-                    {"code": account, "state": args["state"][0]},
-                )
-                route.fulfill(status=200, content_type="text/html",
-                              body='<a id="fixture-return" href="' + callback.replace("&", "&amp;") + '">Return</a>')
-                launch_stage = "provider-fulfilled"
+                # Redirect-chain requests may bypass Playwright route callbacks.
+                # The loopback CONNECT target serves the same exact provider GET.
+                assert route.request.method == "GET"
+                route.continue_()
+                launch_stage = "provider-request-intercepted"
             elif f"{url.scheme}://{url.netloc}" == _ORIGIN:
                 assert url.path not in ("/requester/self-serve/callback", _CALLBACK)
                 assert not {"code", "state"}.intersection(parse_qs(url.query))
@@ -462,6 +502,16 @@ def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_co
         context.route("**/*", respond)
         page = context.new_page()
         page.set_default_timeout(12000)
+        start_result = "not-observed"
+
+        def observe_start(response):
+            nonlocal start_result
+            if response.url == _BACKEND + _START and response.request.method == "POST":
+                code = response.status
+                start_result = ("redirect-303" if code == 303 else "rejected"
+                                if 400 <= code < 500 else "server-error" if 500 <= code < 600 else "other")
+
+        page.on("response", observe_start)
         with page.expect_response(_ORIGIN + _PREFILL) as initialized:
             assert page.goto(_ORIGIN + path).status == 200
         assert initialized.value.status == 204
@@ -484,7 +534,7 @@ def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_co
         try:
             page.wait_for_url(_PROVIDER + "**")
         except Exception:
-            print(f"Mounted sign-in navigation failed: {launch_stage}", flush=True)
+            print(f"Mounted sign-in navigation failed: {launch_stage}; backend={start_result}", flush=True)
             raise
         front_cookies = {c["name"] for c in context.cookies(_ORIGIN)}
         railway_cookies = {c["name"] for c in context.cookies(_BACKEND)}
@@ -562,7 +612,7 @@ def _prove(browser, proxy, path, locale, commissioned, directory, *, expected_co
         page.get_by_role("button", name=refresh, exact=True).click()
         _download_pair(page, path, locale, run_id, approved)
         _prove_private_return(context, page, path, locale, run_id, approved)
-        account = "colleague"
+        account["selected"] = "colleague"
         context.clear_cookies()
         with page.expect_response(_ORIGIN + _PREFILL):
             page.reload()
@@ -768,7 +818,7 @@ def _mounted_proof(root, web, browser, commissioned):
             raise RuntimeError("fixture_port_collision")
         subprocess.run(
             ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-noenc", "-days", "1",
-             "-subj", "/CN=nico.front.test", "-addext", "subjectAltName=DNS:nico.front.test,DNS:nico.back.test,IP:127.0.0.1",
+             "-subj", "/CN=nico.front.test", "-addext", "subjectAltName=DNS:nico.front.test,DNS:nico.back.test,DNS:github.com,IP:127.0.0.1",
              "-keyout", str(directory / "key"), "-out", str(directory / "cert")],
             check=True, timeout=15, capture_output=True,
         )
@@ -797,7 +847,11 @@ def _mounted_proof(root, web, browser, commissioned):
             process = subprocess.Popen(command, cwd=cwd, env=child_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             stack.callback(_stop, process)
             _ready(process, port)
-        proxy = _proxy(front, back)
+        account = {"selected": "owner"}
+        provider = _fixture_provider(directory, account)
+        stack.callback(provider.server_close)
+        stack.callback(provider.shutdown)
+        proxy = _proxy(front, back, provider.server_port)
         stack.callback(proxy.server_close)
         stack.callback(proxy.shutdown)
         address = f"http://127.0.0.1:{proxy.server_port}"
@@ -809,7 +863,7 @@ def _mounted_proof(root, web, browser, commissioned):
             # NICO policy remains the same; each grant must pin its own run.
             (directory / "simulated-github-head").write_text(commit, encoding="ascii")
             _wire_proof(front, back, directory / "cert", path, locale, commissioned)
-            run_id = _prove(browser, address, path, locale, commissioned, directory,
+            run_id = _prove(browser, address, path, locale, commissioned, directory, account,
                             expected_commit=commit, initially_unapproved=not expected_jobs)
             if commissioned:
                 expected_jobs.append((run_id, OWNER, locale))

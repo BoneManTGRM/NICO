@@ -565,12 +565,14 @@ def _valid_sanitized_trufflehog_capture(
     return True
 
 
-def _blocked_trufflehog_history(root: Path, commits: list[object]) -> str:
-    """Classify retained observation ancestry, not credential validity or first appearance."""
-    unknown = "indeterminate"
+def _blocked_trufflehog_history(root: Path, commits: list[object]) -> dict[str, object]:
+    """Report closed aggregate provenance; never change the audit gate result."""
+    report: dict[str, object] = {"trufflehog_blocking_observation_history": "indeterminate",
+                                 "checkout_binding": "unverified", "indeterminate_reasons": []}
     if (not 1 <= len(commits) <= 4 or os.getenv("GITHUB_ACTIONS") != "true"
             or os.getenv("GITHUB_EVENT_NAME") != "pull_request"):
-        return unknown
+        report["indeterminate_reasons"] = ["outside_diagnostic_scope"]
+        return report
     is_sha = lambda value: isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
 
     def git(*args: str):
@@ -581,28 +583,49 @@ def _blocked_trufflehog_history(root: Path, commits: list[object]) -> str:
         with Path(os.environ["GITHUB_EVENT_PATH"]).open("rb") as stream:
             data = stream.read(1_048_577)
         if len(data) > 1_048_576:
-            return unknown
+            raise ValueError("event_too_large")
         pr = json.loads(data)["pull_request"]
         base, head, merge = pr["base"]["sha"], pr["head"]["sha"], os.environ["GITHUB_SHA"]
-        if not all(is_sha(value) for value in (base, head, merge, *commits)):
-            return unknown
+        if not all(is_sha(value) for value in (base, head, merge)):
+            raise ValueError("invalid_event_identity")
         checkout = git("rev-list", "--parents", "-n", "1", "HEAD")
         if checkout.returncode != 0 or checkout.stdout.split() != [merge, base, head]:
-            return unknown
-        groups = set()
-        for oid in set(commits):
-            if oid == merge:
-                return unknown
+            raise ValueError("checkout_binding_mismatch")
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError):
+        report["indeterminate_reasons"] = ["checkout_binding_unavailable"]
+        return report
+
+    report["checkout_binding"] = "verified"
+    reasons = set()
+    groups = set()
+    valid_commits = {value for value in commits if is_sha(value)}
+    if not all(is_sha(value) for value in commits):
+        reasons.add("observation_commit_unavailable")
+    for oid in valid_commits:
+        if oid == merge:
+            reasons.add("test_merge_observation")
+            continue
+        try:
             base_status = git("merge-base", "--is-ancestor", oid, base).returncode
             if base_status == 0:
                 groups.add("base_history_only")
-            elif base_status == 1 and git("merge-base", "--is-ancestor", oid, head).returncode == 0:
-                groups.add("pr_history_only")
+            elif base_status == 1:
+                head_status = git("merge-base", "--is-ancestor", oid, head).returncode
+                if head_status == 0:
+                    groups.add("pr_history_only")
+                elif head_status == 1:
+                    reasons.add("outside_base_and_pr_history")
+                else:
+                    reasons.add("ancestry_unavailable")
             else:
-                return unknown
-        return groups.pop() if len(groups) == 1 else "mixed"
-    except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError):
-        return unknown
+                reasons.add("ancestry_unavailable")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            reasons.add("ancestry_unavailable")
+    if reasons:
+        report["indeterminate_reasons"] = sorted(reasons)
+    elif groups:
+        report["trufflehog_blocking_observation_history"] = groups.pop() if len(groups) == 1 else "mixed"
+    return report
 
 
 def _trufflehog(root: Path, *, require_sanitized: bool = False,
@@ -974,7 +997,7 @@ def main() -> int:
     )
     print(json.dumps(gate, sort_keys=True))
     if commits:
-        print(json.dumps({"trufflehog_blocking_observation_history": _blocked_trufflehog_history(root, commits)}))
+        print(json.dumps(_blocked_trufflehog_history(root, commits), sort_keys=True))
     return 1 if args.enforce and gate["blockers"] else 0
 
 
