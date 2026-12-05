@@ -24,6 +24,9 @@ const RequesterEntry = require(path.resolve('apps/web/app/requester/assessment/R
 for (const mode of ['0', '1']) {
   Object.assign(process.env, {
     NICO_REQUESTER_ENTRY_ENABLED: '1', NICO_REQUESTER_HANDOFF_ENABLED: '1',
+    NICO_REQUESTER_DIRECT_RETURN_ENABLED: '1',
+    NICO_REQUESTER_ORIGIN: 'https://nico.front.test',
+    NICO_REQUESTER_BACKEND_ORIGIN: 'https://nico.back.test',
     NICO_REQUESTER_PILOT_BUILD: mode, NICO_REQUESTER_PILOT_ONLY: mode, NICO_REQUESTER_TERMS_REVISION: 'test-v1',
   });
   for (const [locale, prefix] of [['en', ''], ['es-MX', '/es']]) {

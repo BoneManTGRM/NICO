@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -563,7 +565,102 @@ def _valid_sanitized_trufflehog_capture(
     return True
 
 
-def _trufflehog(root: Path, *, require_sanitized: bool = False) -> dict[str, Any]:
+def _blocked_trufflehog_history(root: Path, commits: list[object]) -> dict[str, object]:
+    """Report closed aggregate provenance; never change the audit gate result."""
+    report: dict[str, object] = {"trufflehog_blocking_observation_history": "indeterminate",
+                                 "checkout_binding": "unverified", "indeterminate_reasons": []}
+    if (not 1 <= len(commits) <= 4 or os.getenv("GITHUB_ACTIONS") != "true"
+            or os.getenv("GITHUB_EVENT_NAME") != "pull_request"):
+        report["indeterminate_reasons"] = ["outside_diagnostic_scope"]
+        return report
+    is_sha = lambda value: isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+
+    def git(*args: str):
+        return subprocess.run(["git", *args], cwd=root, check=False, timeout=2,
+                              env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+
+    try:
+        with Path(os.environ["GITHUB_EVENT_PATH"]).open("rb") as stream:
+            data = stream.read(1_048_577)
+        if len(data) > 1_048_576:
+            raise ValueError("event_too_large")
+        pr = json.loads(data)["pull_request"]
+        base, head, merge = pr["base"]["sha"], pr["head"]["sha"], os.environ["GITHUB_SHA"]
+        if not all(is_sha(value) for value in (base, head, merge)):
+            raise ValueError("invalid_event_identity")
+        checkout = git("rev-list", "--parents", "-n", "1", "HEAD")
+        if checkout.returncode != 0 or checkout.stdout.split() != [merge, base, head]:
+            raise ValueError("checkout_binding_mismatch")
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError):
+        report["indeterminate_reasons"] = ["checkout_binding_unavailable"]
+        return report
+
+    report["checkout_binding"] = "verified"
+    reasons = set()
+    groups = set()
+    outside: dict[str, int] = {}
+    valid_commits = {value for value in commits if is_sha(value)}
+    if any(value == "Staged" for value in commits):
+        reasons.add("scanner_index_observation")
+    if not all(is_sha(value) or value == "Staged" for value in commits):
+        reasons.add("observation_commit_unavailable")
+    for oid in valid_commits:
+        if oid == merge:
+            reasons.add("test_merge_observation")
+            continue
+        try:
+            base_status = git("merge-base", "--is-ancestor", oid, base).returncode
+            if base_status == 0:
+                groups.add("base_history_only")
+            elif base_status == 1:
+                head_status = git("merge-base", "--is-ancestor", oid, head).returncode
+                if head_status == 0:
+                    groups.add("pr_history_only")
+                elif head_status == 1:
+                    reasons.add("outside_base_and_pr_history")
+                    outside[oid] = commits.count(oid)
+                else:
+                    reasons.add("ancestry_unavailable")
+            else:
+                reasons.add("ancestry_unavailable")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            reasons.add("ancestry_unavailable")
+    if outside:
+        # Match local ref containment only. Counts can overlap across ref types
+        # and must not be interpreted as original scan provenance.
+        selectors = {
+            "local_branch": ("refs/heads/",),
+            "tag": ("refs/tags/",),
+            "remote_tracking": ("refs/remotes/",),
+            "other_ref": ("--exclude=refs/heads/*", "--exclude=refs/tags/*",
+                          "--exclude=refs/remotes/*", "refs/"),
+        }
+        counts = dict.fromkeys((*selectors, "no_visible_ref", "ref_type_unavailable"), 0)
+        for oid, observations in outside.items():
+            matches = []
+            try:
+                for category, selector in selectors.items():
+                    result = git("for-each-ref", f"--contains={oid}", "--count=1", "--format=1", *selector)
+                    if result.returncode != 0 or result.stdout not in ("", "1\n"):
+                        raise ValueError("ref_type_unavailable")
+                    if result.stdout:
+                        matches.append(category)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                matches = ["ref_type_unavailable"]
+            for category in matches or ["no_visible_ref"]:
+                counts[category] += observations
+        report["outside_observations"] = sum(outside.values())
+        report["local_ref_containment_counts"] = counts
+    if reasons:
+        report["indeterminate_reasons"] = sorted(reasons)
+    elif groups:
+        report["trufflehog_blocking_observation_history"] = groups.pop() if len(groups) == 1 else "mixed"
+    return report
+
+
+def _trufflehog(root: Path, *, require_sanitized: bool = False,
+                blocking_commits: list[object] | None = None) -> dict[str, Any]:
     findings, error = _read_json_lines(root, "trufflehog.json")
     summary, summary_error = _read_json(root, "trufflehog-summary.json")
     sanitized_rows = isinstance(findings, list) and any("SanitizationSchema" in finding for finding in findings)
@@ -738,6 +835,8 @@ def _trufflehog(root: Path, *, require_sanitized: bool = False) -> dict[str, Any
         else:
             disposition = "blocking_unverified_non_fixture"
             blocking += 1
+        if blocking_commits is not None and len(blocking_commits) < 5 and disposition.startswith("blocking_"):
+            blocking_commits.append(finding["SourceMetadata"]["Data"]["Git"].get("commit"))
         triage.append(
             {
                 "file": path,
@@ -851,7 +950,8 @@ def evaluate_review_required(tools: dict[str, dict[str, Any]]) -> list[str]:
 
 
 def build_manifest(root: Path, *, repository: str = "", run_id: str = "",
-                   require_sanitized_trufflehog: bool = False) -> dict[str, Any]:
+                   require_sanitized_trufflehog: bool = False,
+                   trufflehog_blocking_commits: list[object] | None = None) -> dict[str, Any]:
     tools = {
         "pip-audit": _pip_audit(root),
         "npm-audit": _npm_audit(root),
@@ -859,7 +959,8 @@ def build_manifest(root: Path, *, repository: str = "", run_id: str = "",
         "semgrep": _semgrep(root),
         "osv-scanner": _osv(root),
         "gitleaks": _gitleaks(root),
-        "trufflehog": _trufflehog(root, require_sanitized=require_sanitized_trufflehog),
+        "trufflehog": _trufflehog(root, require_sanitized=require_sanitized_trufflehog,
+                                 blocking_commits=trufflehog_blocking_commits if require_sanitized_trufflehog else None),
         "typescript": _summary_tool(root, "typescript-summary.json"),
         "eslint": _eslint(root),
         "credential-scan": _credential_scan(root),
@@ -908,11 +1009,13 @@ def main() -> int:
     args = parser.parse_args()
 
     root = Path(args.root).resolve()
+    commits = [] if args.enforce and args.require_sanitized_trufflehog and os.getenv("GITHUB_EVENT_NAME") == "pull_request" else None
     manifest = build_manifest(
         root,
         repository=os.getenv("GITHUB_REPOSITORY", ""),
         run_id=os.getenv("GITHUB_RUN_ID", ""),
         require_sanitized_trufflehog=args.require_sanitized_trufflehog,
+        trufflehog_blocking_commits=commits,
     )
     (root / args.output).write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
@@ -924,6 +1027,8 @@ def main() -> int:
         encoding="utf-8",
     )
     print(json.dumps(gate, sort_keys=True))
+    if commits:
+        print(json.dumps(_blocked_trufflehog_history(root, commits), sort_keys=True))
     return 1 if args.enforce and gate["blockers"] else 0
 
 

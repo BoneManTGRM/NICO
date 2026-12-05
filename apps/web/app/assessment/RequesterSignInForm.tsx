@@ -2,8 +2,8 @@
 
 import {useEffect, useRef, useState} from "react";
 import type {FormEvent} from "react";
-import {acceptRequesterAssessment, readRequesterPrefill, requesterAuthorizationURL} from "./requesterSignInTransport";
-import {consumeCallbackProgress, RequesterAuthenticationRequired, requesterRecoveryURL} from "./requesterSignInTransport";
+import {postRequesterLaunch, acceptRequesterAssessment, readRequesterPrefill, requesterAuthorizationLaunch} from "./requesterSignInTransport";
+import {consumeCallbackProgress, RequesterAuthenticationRequired, requesterRecoveryLaunch} from "./requesterSignInTransport";
 import RequesterRunPanel from "./RequesterRunPanel";
 import type {RequesterForm, RequesterLocale, RequesterPrefill, RequesterProgress} from "./requesterSignInTransport";
 
@@ -145,11 +145,11 @@ export default function RequesterSignInForm({locale, terms, handoffEnabled = fal
         submitting.current = false;
         return;
       }
-      window.location.assign(await requesterAuthorizationURL(fetch, form, locale, terms));
+      postRequesterLaunch(window, await requesterAuthorizationLaunch(fetch, form, locale, terms));
     } catch (failure) {
       if (failure instanceof RequesterAuthenticationRequired && requestRun && handoffId) {
         try {
-          window.location.assign(await requesterRecoveryURL(fetch, {
+          postRequesterLaunch(window, await requesterRecoveryLaunch(fetch, {
             action: "accept", run_id: requestRun, handoff_id: handoffId, locale, terms_shown: terms,
           }));
           return;
@@ -175,7 +175,7 @@ export default function RequesterSignInForm({locale, terms, handoffEnabled = fal
     setBusy(true);
     setError("");
     try {
-      window.location.assign(await requesterRecoveryURL(fetch, {action: "progress", run_id: id, locale}));
+      postRequesterLaunch(window, await requesterRecoveryLaunch(fetch, {action: "progress", run_id: id, locale}));
     } catch {
       setError(labels.error);
       setBusy(false);
