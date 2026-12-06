@@ -18,6 +18,19 @@ from scripts.owned_requester_cpp_source import FIXTURES, FIXTURE_COMMIT, FIXTURE
 from tests.test_self_serve_requester_handoff import FORM
 
 
+def test_owned_requester_client_matches_the_direct_return_root():
+    import ssl
+    import httpx
+    from scripts.owned_native_frontend import _requester_client
+    from scripts import requester_mounted_webkit_proof as mounted
+
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    with _requester_client(1, tls) as client:
+        assert client.base_url == httpx.URL(mounted._ORIGIN + "/")
+        assert client.headers["Origin"] == mounted._ORIGIN
+        assert not client.follow_redirects and len(client.cookies.jar) == 0
+
+
 @pytest.mark.parametrize(("status", "change_headers", "change_content", "valid"), [
     (200, {}, False, True),
     (200, {}, True, False),

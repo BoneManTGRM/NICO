@@ -10,6 +10,14 @@ import httpx
 from scripts import requester_mounted_webkit_proof as mounted
 
 
+def _requester_client(proxy_port, tls):
+    return httpx.Client(
+        base_url=mounted._ORIGIN + "/", proxy=f"http://127.0.0.1:{proxy_port}", verify=tls,
+        trust_env=False, follow_redirects=False, timeout=15,
+        headers={"Origin": mounted._ORIGIN, "Sec-Fetch-Site": "same-origin"},
+    )
+
+
 def start_requester_fixture(stack, root, release, tree, backend_env, image, variant):
     # The owned dispatch prepares this exclusive runner-temp directory once,
     # from its checked index, and writes the source identity after a successful build.
@@ -51,10 +59,6 @@ def start_requester_fixture(stack, root, release, tree, backend_env, image, vari
     tls = ssl.create_default_context(cafile=cert)
 
     def new_client():
-        return stack.enter_context(httpx.Client(
-            base_url=mounted._ORIGIN, proxy=f"http://127.0.0.1:{proxy.server_port}", verify=tls,
-            trust_env=False, follow_redirects=False, timeout=15,
-            headers={"Origin": mounted._ORIGIN, "Sec-Fetch-Site": "same-origin"},
-        ))
+        return stack.enter_context(_requester_client(proxy.server_port, tls))
 
     return new_client
