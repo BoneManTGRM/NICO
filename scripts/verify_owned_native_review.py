@@ -134,7 +134,7 @@ def export_metadata(sha, tree):
         rows.append(json.loads(path.read_bytes()))
     run_id = os.environ["GITHUB_RUN_ID"]
     attempt = os.environ["GITHUB_RUN_ATTEMPT"]
-    require(all(re.fullmatch(r"[1-9][0-9]{0,19}", value) for value in (run_id, attempt)),
+    require(re.fullmatch(r"[1-9][0-9]{0,19}", run_id) and attempt == "1",
             "invalid_actions_identity")
     header, pdfs = bounded_metadata(rows, sha, tree, run_id, attempt)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outputs:
@@ -148,14 +148,18 @@ def verify(sha, tree, get=api):
     require(runs["total_count"] == len(FIXTURES) and len(runs["workflow_runs"]) == runs["total_count"],
             "complete_owned_runs_unavailable")
     observed = {}
+    seen_run_ids = set()
+    seen_commitments = set()
     for run in runs["workflow_runs"]:
         run_id, attempt = run["id"], run["run_attempt"]
-        require(all(type(i) is int and i > 0 for i in (run_id, attempt))
+        require(all(type(i) is int and i > 0 for i in (run_id, attempt)) and attempt == 1
                 and run["head_repository"]["full_name"] == REPO and run["head_branch"] == BRANCH
                 and run["head_sha"] == sha and run["event"] == "workflow_dispatch"
                 and run["path"] == f".github/workflows/{WORKFLOW}"
                 and run["status"] == "completed" and run["conclusion"] == "success",
                 "unexpected_or_unsuccessful_owned_run")
+        require(run_id not in seen_run_ids, "duplicate_owned_run")
+        seen_run_ids.add(run_id)
         jobs = get(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
         expected = {"contract-regressions": "success", "owned-project-integration": "success",
                     "exact-source": "skipped", "project-baseline-qualification": "skipped",
@@ -163,11 +167,14 @@ def verify(sha, tree, get=api):
         require(jobs["total_count"] == len(jobs["jobs"]) == 5 and
                 {j["name"]: j["conclusion"] for j in jobs["jobs"]} == expected
                 and all(type(j["id"]) is int and j["id"] > 0 and j["head_sha"] == sha
-                        and j["run_id"] == run_id and j["run_attempt"] == attempt
+                        and type(j["run_id"]) is int and j["run_id"] == run_id
+                        and type(j["run_attempt"]) is int and j["run_attempt"] == attempt
                         and j["status"] == "completed" for j in jobs["jobs"]), "owned_job_population_invalid")
         contract = next(j for j in jobs["jobs"] if j["name"] == "contract-regressions")
         native = next(j for j in jobs["jobs"] if j["name"] == "owned-project-integration")
-        for job, step_name in [(contract, "Verify the fixed owned requester qualification contracts"),
+        for job, step_name in [(contract, "Bind owned qualification to NICO before tool setup"),
+                               (contract, "Verify the fixed owned requester qualification contracts"),
+                               (native, "Prepare the ordinary frontend from the reviewed dispatch tree"),
                                (native, "Verify missing evidence and expired worker lease on the fixed owned fixture"),
                                (native, "Verify private issuance for the fixed owned CTest fixture"),
                                (native, "Validate both owned native receipts")]:
@@ -178,9 +185,14 @@ def verify(sha, tree, get=api):
         require(artifacts["total_count"] == 0 and artifacts["artifacts"] == [], "unexpected_public_artifact")
         variant, commitment, pdfs = read_metadata(native["steps"], sha, tree, run_id, attempt)
         require(variant not in observed, "duplicate_owned_variant")
+        require(commitment not in seen_commitments, "duplicate_owned_receipt")
+        seen_commitments.add(commitment)
         observed[variant] = {"run_id": run_id, "attempt": attempt, "job_id": native["id"],
                              "receipt_sha256": commitment, "pdf_sha256": pdfs}
     require(set(observed) == set(FIXTURES), "complete_owned_matrix_unavailable")
+    # Each certified final PDF identifies its variant's distinct source commit.
+    final_pdf_digests = {digest for row in observed.values() for digest in row["pdf_sha256"].values()}
+    require(len(final_pdf_digests) == 2 * len(FIXTURES), "duplicate_owned_pdf")
     return observed
 
 
@@ -194,6 +206,16 @@ if __name__ == "__main__":
             sys.exit(0)
         require(not sys.argv[1:], "invalid_review_mode")
         result = verify(os.environ["REVIEW_SHA"], tree)
-    except (ValueError, TypeError, KeyError, requests.RequestException):
-        raise SystemExit("The three matching hosted qualification receipts could not be verified.") from None
+    except (ValueError, TypeError, KeyError, requests.RequestException) as error:
+        codes = {
+            "complete_owned_runs_unavailable", "unexpected_or_unsuccessful_owned_run",
+            "owned_job_population_invalid", "owned_step_execution_missing",
+            "unexpected_public_artifact", "duplicate_owned_variant", "duplicate_owned_run",
+            "duplicate_owned_receipt", "duplicate_owned_pdf", "complete_owned_matrix_unavailable",
+        }
+        code = "owned_receipt_verification_failed"
+        if type(error) is ValueError and len(error.args) == 1 and type(error.args[0]) is str:
+            if error.args[0] in codes:
+                code = error.args[0]
+        raise SystemExit(f"The three matching hosted qualification receipts could not be verified ({code}).") from None
     print(json.dumps(result, sort_keys=True))

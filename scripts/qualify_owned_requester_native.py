@@ -2,13 +2,13 @@
 from contextlib import ExitStack, closing
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from http.client import HTTPMessage
 from io import BytesIO
 import json
 import os
 import re
 from pathlib import Path
 import sqlite3
-import ssl
 import subprocess
 import sys
 import traceback
@@ -20,8 +20,10 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 from pypdf import PdfReader
 
+from nico.self_serve_candidate.oauth_state import TOKEN
 from nico.self_serve_candidate.run_identity import is_requester_run_id
 from scripts import requester_mounted_webkit_proof as mounted
+from scripts.owned_native_frontend import start_requester_fixture
 from scripts.owned_requester_cpp_source import FIXTURES, IMAGE_CONFIG, IMAGE_MANIFEST, owned_source
 from scripts.qualify_cppcheck_worker_control import consume_control
 
@@ -268,6 +270,7 @@ def _backend(root, port, image, variant="cpp-only"):
                 raise AssertionError("requester did not resume the in-flight assessment")
             sleep(.05)
         row = None
+        source_tree = fixture.tree
         def fixture_claim(run_id, repository, commit_sha, customer_id, project_id):
             return (run_id == scope["run_id"] and repository == scope["repository"] and commit_sha == fixture.commit
                     and customer_id == scope["customer_id"] and project_id == scope["project_id"]
@@ -317,29 +320,83 @@ def _backend(root, port, image, variant="cpp-only"):
             for kind in ("compiler", "baseline", "runtime"):
                 summary[kind + "_sha256"] = provenance["native_artifacts"]["project-" + kind + "-evidence"]["sha256"]
             temporary = root / "worker-confirmed.tmp"
-            temporary.write_text(json.dumps(summary))
+            source_tree = provenance["provisioning"]["tree_sha"]
+            temporary.write_text(json.dumps({"source_tree": source_tree, "worker": summary}))
             temporary.replace(root / "worker-confirmed")
-        return {"tree": fixture.tree, "paths": paths, "scanner": row}
+        return {"tree": source_tree, "paths": paths, "scanner": row}
 
     mounted._backend(root, port, owned_native_scan=native)
 
 
+def _check_response_cookies(response, *expected):
+    # Preserve individual Set-Cookie fields for the mounted fixture's wire checks.
+    headers = HTTPMessage()
+    values = response.headers.get_list("set-cookie")
+    assert len(values) == len(expected)
+    for value in values:
+        headers["Set-Cookie"] = value
+    for name, age, site in expected:
+        mounted._wire_cookie(headers, name, age=age, same_site=site)
+
+
+def _direct_return(client, step, form, actor):
+    if (client.base_url != httpx.URL(mounted._ORIGIN + "/") or client.follow_redirects
+            or len(client.cookies.jar)):
+        raise ValueError("fresh_two_origin_requester_client_required")
+    assert actor in ("owner", "colleague") and step in ("sign-in", "recover")
+    assert form["locale"] in ("en", "es-MX")
+    prepared = client.post(ROUTE + step, json=form)
+    assert prepared.status_code == 200
+    launch = prepared.json()
+    assert set(launch) == {"protocol", "action", "launch"} and launch["protocol"] == "direct-return-v1"
+    assert launch["action"] == mounted._BACKEND + mounted._START and TOKEN.fullmatch(launch["launch"])
+    _check_response_cookies(prepared, (mounted._COMPLETION_COOKIE, 300, "lax"))
+
+    started = client.post(mounted._BACKEND + mounted._START, data={"launch": launch["launch"]},
+                          headers={"Origin": mounted._ORIGIN, "Sec-Fetch-Site": "cross-site"})
+    assert started.status_code == 303
+    _check_response_cookies(started, (mounted._OAUTH_COOKIE, 300, "lax"))
+    provider = urlsplit(started.headers["location"])
+    assert (provider.scheme, provider.netloc, provider.path, provider.fragment) == (
+        "https", "github.com", "/login/oauth/authorize", "")
+    query = parse_qs(provider.query, strict_parsing=True, keep_blank_values=True, max_num_fields=5)
+    assert set(query) == {"client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method"}
+    assert query["client_id"] == ["fixture_id"] and query["redirect_uri"] == [mounted._BACKEND + mounted._CALLBACK]
+    assert query["code_challenge_method"] == ["S256"]
+    for field in ("state", "code_challenge"):
+        assert len(query[field]) == 1 and TOKEN.fullmatch(query[field][0])
+
+    # The owned backend exchanges the synthetic code. Never visit the provider URL.
+    navigation = client.build_request("GET", mounted._BACKEND + mounted._CALLBACK,
+                                      params={"code": actor, "state": query["state"][0]})
+    navigation.headers.pop("Origin", None)
+    navigation.headers["Sec-Fetch-Site"] = "cross-site"
+    returned = client.send(navigation)
+    assert returned.status_code == 303 and returned.headers["location"] == mounted._ORIGIN + mounted._COMPLETE
+    assert returned.headers["referrer-policy"] == "no-referrer"
+    _check_response_cookies(returned, (mounted._OAUTH_COOKIE, 0, "lax"))
+
+    completed = client.get(mounted._COMPLETE)
+    path = "/es/requester/assessment" if form["locale"] == "es-MX" else "/requester/assessment"
+    assert completed.status_code == 303 and completed.headers["location"] == path
+    session = mounted._receipt_name(True)
+    _check_response_cookies(completed, (mounted._COMPLETION_COOKIE, 0, "lax"), (session, 120, "strict"))
+    assert [(c.domain, c.domain_specified, c.name) for c in client.cookies.jar] == [
+        (urlsplit(mounted._ORIGIN).hostname, False, session)]
+
+
 def _session(client, actor):
-    response = client.post(ROUTE + "sign-in", json=mounted.FORM)
+    _direct_return(client, "sign-in", mounted.FORM, actor)
+    response = client.get(mounted._PREFILL)
     assert response.status_code == 200
-    state = parse_qs(urlsplit(response.json()["authorization_url"]).query)["state"][0]
-    assert client.get(mounted._CALLBACK, params={"code": actor, "state": state}).status_code == 303
-    prefill = client.get(mounted._PREFILL).json()
+    prefill = response.json()
     assert {key: prefill[key] for key in mounted.FORM} == mounted.FORM
     return prefill
 
 
 def _restore(client, run, locale):
-    response = client.post(ROUTE + "recover", json={"action": "resume", "run_id": run, "locale": locale})
-    assert response.status_code == 200
-    state = parse_qs(urlsplit(response.json()["authorization_url"]).query)["state"][0]
-    callback = client.get(mounted._CALLBACK, params={"code": "owner", "state": state})
-    assert callback.status_code == 303
+    assert is_requester_run_id(run)
+    _direct_return(client, "recover", {"action": "resume", "run_id": run, "locale": locale}, "owner")
     restored = client.get(mounted._PREFILL)
     assert restored.status_code == 200
     assert (restored.json()["run_id"], restored.json()["locale"]) == (run, locale)
@@ -402,6 +459,13 @@ def _verify_native_pdf(content, locale, run, commit):
 
     _verify_certificate(content, locale=locale, run_id=run, repository=mounted.FORM["repository"], commit_sha=commit)
     pages = PdfReader(BytesIO(content)).pages
+    label, next_heading = (("Approved source PDF SHA-256", "Authorization reason") if locale == "en" else
+                           ("SHA-256 del PDF de origen", "Motivo de la autorización"))
+    cover = [part.strip() for part in pages[0].extract_text().splitlines() if part.strip()]
+    start = cover.index(label) + 1
+    assert start + 1 < len(cover) and cover[start + 1] == next_heading
+    source_sha = cover[start]
+    assert re.fullmatch(r"[0-9a-f]{64}", source_sha)
     text = " ".join(" ".join(page.extract_text().split()) for page in list(pages)[1:])
     results = {
         "en": (
@@ -421,6 +485,7 @@ def _verify_native_pdf(content, locale, run, commit):
     }
     for language, lines in results.items():
         assert all((line in text) == (language == locale) for line in lines)
+    return source_sha
 
 
 def _application_identity():
@@ -437,39 +502,20 @@ def qualify(image, variant="cpp-only"):
         raise RuntimeError("requires the isolated CI fixture Postgres service")
     with ExitStack() as stack:
         root = Path(stack.enter_context(TemporaryDirectory(prefix="nico-owned-requester-native-")))
-        port = mounted._port()
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-noenc", "-days", "1",
-                        "-subj", "/CN=nico.front.test", "-addext", "subjectAltName=IP:127.0.0.1",
-                        "-keyout", str(root / "key"), "-out", str(root / "cert")],
-                       capture_output=True, check=True, timeout=15)
         mounted._write_policy(root, mounted.OWNER)
         (root / "simulated-github-head").write_text(fixture.commit)
-        origin = f"https://127.0.0.1:{port}"
-        env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
-        env.update(NICO_REQUESTER_ORIGIN=mounted._ORIGIN, NICO_REQUESTER_GITHUB_CALLBACK=mounted._ORIGIN + mounted._CALLBACK,
-                   NICO_REQUESTER_ENTRY_ENABLED="1", NICO_REQUESTER_PREFILL_ENABLED="1", NICO_REQUESTER_HANDOFF_ENABLED="1",
-                   NICO_REQUESTER_PREFILL_RETENTION_VERIFIED="1", NICO_REQUESTER_TERMS_REVISION="ordinary-v1",
-                   NICO_REQUESTER_GITHUB_CLIENT_ID="fixture_id", NICO_REQUESTER_GITHUB_CLIENT_SECRET="fixture",
-                   NICO_REQUESTER_BACKEND_ORIGIN=origin, NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED="1",
-                   NICO_REQUESTER_ISSUER_POLICY_FILE=str(root / "issuer-policy.json"))
+        backend_env = {"NICO_REQUESTER_GITHUB_CLIENT_ID": "fixture_id", "NICO_REQUESTER_GITHUB_CLIENT_SECRET": "fixture",
+                       "NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED": "1",
+                       "NICO_REQUESTER_ISSUER_POLICY_FILE": str(root / "issuer-policy.json")}
         if os.environ.get("NICO_TEST_DATABASE_URL") == DATABASE:
-            env["NICO_TEST_DATABASE_URL"] = DATABASE
+            backend_env["NICO_TEST_DATABASE_URL"] = DATABASE
         elif os.environ.get("NICO_OWNED_NATIVE_TEST_INSTANCE"):
-            env["NICO_OWNED_NATIVE_TEST_INSTANCE"] = os.environ["NICO_OWNED_NATIVE_TEST_INSTANCE"]
-        proc = subprocess.Popen([sys.executable, "-m", __spec__.name, "--backend", str(root), str(port), image, variant],
-                                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        stack.callback(mounted._stop, proc)
-        mounted._ready(proc, port)
-
-        def client():
-            return stack.enter_context(httpx.Client(base_url=origin, verify=ssl.create_default_context(cafile=str(root / "cert")),
-                trust_env=False, follow_redirects=False, timeout=15, headers={"Origin": mounted._ORIGIN, "Sec-Fetch-Site": "same-origin"}))
+            backend_env["NICO_OWNED_NATIVE_TEST_INSTANCE"] = os.environ["NICO_OWNED_NATIVE_TEST_INSTANCE"]
+        client = start_requester_fixture(stack, root, release, tree, backend_env, image, variant)
 
         owner = client()
         form = _session(owner, "owner")
-        resumed_owner = client()
-        run = _submit_and_resume(owner, resumed_owner, form, root)
-        owner = resumed_owner
+        run = _submit_and_resume(owner, client(), form, root)
         (root / "requester-resumed").touch()
 
         db = stack.enter_context(closing(sqlite3.connect(f"file:{root / 'synthetic.sqlite'}?mode=ro", uri=True)))
@@ -491,9 +537,18 @@ def qualify(image, variant="cpp-only"):
                 if monotonic() >= deadline:
                     raise AssertionError("owned qualification observation timed out")
                 sleep(.2)
-            denials[expected_denial] = _denied_pair(owner, db, run, missing=not positive)
+            # The worker wait can outlast the requester handoff. Check each denial
+            # with a fresh owner session bound to the same assessment and locale.
+            denial_reader = client()
+            _restore(denial_reader, run, form["locale"])
+            denials[expected_denial] = _denied_pair(denial_reader, db, run, missing=not positive)
         expired = None
+        worker = None
         if positive:
+            confirmed = json.loads((root / "worker-confirmed").read_text())
+            if confirmed["source_tree"] != fixture.tree:
+                raise ValueError("owned_fixture_provisioning_mismatch")
+            worker = confirmed["worker"]
             (root / "restore-verified-evidence").touch()
         else:
             expired = json.loads((root / "expired-lease.json").read_bytes())
@@ -521,7 +576,11 @@ def qualify(image, variant="cpp-only"):
             assert colleague.post(ROUTE + "download", json=body).status_code == 404
             if positive:
                 downloaded = _verify_repeated_download(owner, run, locale, retained[locale])
-                _verify_native_pdf(downloaded, locale, run, fixture.commit)
+                certificate_sha = _verify_native_pdf(downloaded, locale, run, fixture.commit)
+                expected_sha, = db.execute(
+                    "SELECT source_pdf_sha256 FROM fixture_renders WHERE run_id=? AND locale=?", (run, locale),
+                ).fetchone()
+                assert certificate_sha == expected_sha, "retained certificate source PDF digest mismatch"
             else:
                 assert owner.post(ROUTE + "download", json=body).status_code == 404
         (root / "revoke-synthetic-owner").touch()
@@ -530,8 +589,10 @@ def qualify(image, variant="cpp-only"):
             assert owner.post(ROUTE + "download", json={"run_id": run, "locale": locale}).status_code == 404
         mounted._require_fixture_worker(root, run)
         assert _application_identity() == (release, tree)
-        receipt = _receipt_identity(run, release, json.loads((root / "worker-confirmed").read_text()) if positive else None, retained,
-                                    positive=positive, environ=os.environ, variant=variant)
+        receipt = _receipt_identity(run, release, worker, retained, positive=positive, environ=os.environ, variant=variant)
+        if positive:
+            # The release verifier compares this worker observation to its own variant pin.
+            receipt["owned_fixture_tree"] = confirmed["source_tree"]
         return {**receipt, "application_tree": tree, "owned_fixture_variant": variant, "same_run_after_retry_and_restore": True,
                 "reservations": 1, "assessments": 1, "in_flight_resume_verified": True, "ordinary_jobs": 1,
                 "authenticated_worker_jobs": int(positive), "retained_editions_verified": len(retained),

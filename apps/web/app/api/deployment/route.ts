@@ -30,6 +30,17 @@ function deploymentCommit(): string {
   return commit?.trim().toLowerCase() ?? "unavailable";
 }
 
+function vercelDeploymentEnvironment() {
+  const environment = process.env.VERCEL_ENV;
+  if (
+    process.env.VERCEL === "1" &&
+    (environment === "production" || environment === "preview" || environment === "development")
+  ) {
+    return environment;
+  }
+  return "unknown";
+}
+
 export async function GET() {
   const frontendCommit = deploymentCommit();
   const backendOrigin = safeOrigin(process.env.NEXT_PUBLIC_NICO_API_URL);
@@ -43,7 +54,7 @@ export async function GET() {
       provider,
       frontend_commit: frontendCommit,
       git_ref: (process.env.VERCEL_GIT_COMMIT_REF ?? "unavailable").slice(0, 160),
-      deployment_environment: (process.env.VERCEL_ENV ?? process.env.NODE_ENV ?? "unknown").slice(0, 40),
+      deployment_environment: vercelDeploymentEnvironment(),
       backend_origin: backendOrigin || "unavailable",
       commit_identity_available: frontendCommit !== "unavailable",
       human_review_required: true,

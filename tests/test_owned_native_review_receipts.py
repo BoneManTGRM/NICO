@@ -16,6 +16,11 @@ def runs_and_responses():
     result = {}
     runs = []
     variants = ["cpp-only", "c-only", "mixed"]
+    pdf_seals = {
+        "cpp-only": {"en": "2" * 64, "es-MX": "3" * 64},
+        "c-only": {"en": "4" * 64, "es-MX": "5" * 64},
+        "mixed": {"en": "6" * 64, "es-MX": "7" * 64},
+    }
     for i, variant in enumerate(variants, 1):
         run = dict(id=i, run_attempt=1, head_repository={"full_name": gate.REPO}, head_branch=gate.BRANCH,
                    head_sha=SHA, event="workflow_dispatch", path=".github/workflows/" + gate.WORKFLOW,
@@ -24,8 +29,10 @@ def runs_and_responses():
         jobs = []
         for index, name in enumerate(("contract-regressions", "owned-project-integration", "exact-source",
                                       "project-baseline-qualification", "llvm-toolchain-inventory")):
-            steps = [["Verify the fixed owned requester qualification contracts"],
-                     ["Verify missing evidence and expired worker lease on the fixed owned fixture",
+            steps = [["Bind owned qualification to NICO before tool setup",
+                      "Verify the fixed owned requester qualification contracts"],
+                     ["Prepare the ordinary frontend from the reviewed dispatch tree",
+                      "Verify missing evidence and expired worker lease on the fixed owned fixture",
                       "Verify private issuance for the fixed owned CTest fixture", "Validate both owned native receipts"], [], [], []][index]
             jobs.append(dict(name=name, id=i * 10 + index, head_sha=SHA, run_id=i, run_attempt=1,
                              status="completed", conclusion="success" if index < 2 else "skipped",
@@ -52,7 +59,7 @@ def runs_and_responses():
                         revoked_access_tested=True, assessment_run_id="comprun_5251" + "b"*28,
                         missing_evidence_control=no_outputs, expired_lease_control=None,
                         mismatched_evidence_control={"wrong_revision": no_outputs, "wrong_run": no_outputs},
-                        worker_evidence=worker, pdf_sha256={"en":"2"*64, "es-MX":"3"*64})
+                        worker_evidence=worker, pdf_sha256=pdf_seals[variant])
         result[f"inputs-{i}"] = json.dumps([row, positive])
     return runs, result
 
@@ -79,7 +86,8 @@ def test_each_failed_evidence_case_requires_its_own_zero_output_counts(control, 
                                      "skipped_fixture", "incomplete_step", "no_mismatch", "wrong_json_type", "leaked_grant", "missing_control",
                                      "different_tree", "wrong_attempt", "missing_locale", "missing_population", "stale_schema", "metadata_truncated",
                                      "missed_resume", "duplicate_assessment", "wrong_run_control", "lost_lease", "published_skipped",
-                                     "metadata_skipped", "metadata_missing", "metadata_duplicate", "metadata_pdf_changed", "metadata_literal", "metadata_attempt"])
+                                     "metadata_skipped", "metadata_missing", "metadata_duplicate", "metadata_pdf_changed", "metadata_literal", "metadata_attempt", "rerun", "skipped_exact_binding",
+                                     "skipped_frontend_build", "reused_final_seal"])
 def test_closed_protected_pr_evidence(mutation):
     runs, responses = runs_and_responses()
     j = responses["actions/runs/1/attempts/1/jobs?per_page=100"]["jobs"]
@@ -87,14 +95,17 @@ def test_closed_protected_pr_evidence(mutation):
     if mutation == "fork": runs[0]["head_repository"]["full_name"] = "outsider/NICO"
     if mutation == "old_head": runs[1]["head_sha"] = "c"*40
     if mutation == "old_tree": responses[k] = responses[k].replace(TREE, "c"*40)
-    if mutation == "missing_step": j[0]["steps"][0]["conclusion"] = "skipped"
-    if mutation == "skipped_fixture": j[1]["steps"][0]["conclusion"] = "skipped"
-    if mutation == "published_skipped": j[1]["steps"][1]["conclusion"] = "skipped"
+    if mutation == "rerun": runs[0]["run_attempt"] = 2
+    if mutation == "skipped_exact_binding": j[0]["steps"][0]["conclusion"] = "skipped"
+    if mutation == "missing_step": j[0]["steps"][1]["conclusion"] = "skipped"
+    if mutation == "skipped_frontend_build": j[1]["steps"][0]["conclusion"] = "skipped"
+    if mutation == "skipped_fixture": j[1]["steps"][1]["conclusion"] = "skipped"
+    if mutation == "published_skipped": j[1]["steps"][2]["conclusion"] = "skipped"
     if mutation == "missed_resume": responses[k] = responses[k].replace('"in_flight_resume_verified": true', '"in_flight_resume_verified": false')
     if mutation == "duplicate_assessment": responses[k] = responses[k].replace('"assessments": 1', '"assessments": 2')
     if mutation == "wrong_run_control": responses[k] = responses[k].replace('"wrong_run":', '"missing_run_control":')
     if mutation == "lost_lease": responses[k] = responses[k].replace('"dispatch_reservations": 1', '"dispatch_reservations": 2')
-    if mutation == "incomplete_step": j[1]["steps"][0]["status"] = "in_progress"
+    if mutation == "incomplete_step": j[1]["steps"][1]["status"] = "in_progress"
     if mutation == "no_mismatch": responses[k] = responses[k].replace('"wrong_revision":', '"missing_revision_control":')
     if mutation == "wrong_json_type": responses[k] = responses[k].replace('"grants": 0', '"grants": false')
     if mutation == "leaked_grant": responses[k] = responses[k].replace('"grants": 0', '"grants": 1')
@@ -103,6 +114,11 @@ def test_closed_protected_pr_evidence(mutation):
     if mutation == "legacy_job": j[2]["conclusion"] = "success"
     if mutation == "duplicate_variant":
         responses["inputs-2"] = responses[k].replace('"run_id": "1"', '"run_id": "2"')
+    if mutation == "reused_final_seal":
+        mixed = json.loads(responses["inputs-3"])
+        cpp_only = json.loads(responses["inputs-1"])
+        mixed[1]["pdf_sha256"]["es-MX"] = cpp_only[1]["pdf_sha256"]["en"]
+        responses["inputs-3"] = json.dumps(mixed)
     if mutation == "unbounded_receipt": responses[k] = responses[k].replace('"actions":', '"extra": "redacted", "actions":')
     if mutation == "private_payload": responses["actions/runs/2/artifacts?per_page=1"]["total_count"] = 1
     if mutation == "forged_image": responses[k] = responses[k].replace(gate.IMAGE_CONFIG, "sha256:"+"8"*64)
@@ -139,6 +155,9 @@ def test_closed_protected_pr_evidence(mutation):
         return responses[path]
     if mutation == "none":
         assert set(gate.verify(SHA, TREE, get)) == set(gate.FIXTURES)
+    elif mutation == "reused_final_seal":
+        with pytest.raises(ValueError, match="^duplicate_owned_pdf$"):
+            gate.verify(SHA, TREE, get)
     else:
         with pytest.raises(ValueError):
             gate.verify(SHA, TREE, get)

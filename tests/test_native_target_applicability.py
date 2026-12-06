@@ -150,8 +150,10 @@ def test_native_inventory_must_match_the_report_commit(tmp_path):
     assert observed('b' * 40)['evidence_required'] is True
 
 
-@pytest.mark.parametrize('drivers', [('gcc',), ('g++',), ('gcc', 'g++')], ids=['c', 'cpp', 'mixed'])
-def test_report_scope_counts_only_frozen_build_membership(drivers):
+@pytest.mark.parametrize(('drivers', 'checked_count'), [
+    (('gcc',), 1), (('g++',), 1), (('gcc', 'g++'), 2), (('gcc', 'g++'), 1),
+], ids=['c', 'cpp', 'mixed', 'mixed-partially-checked'])
+def test_report_scope_counts_only_frozen_build_membership(drivers, checked_count):
     from hashlib import sha256
     from types import SimpleNamespace
     from nico.assessment_cpp_configure_first_projection import project_configure_first_record
@@ -172,7 +174,8 @@ def test_report_scope_counts_only_frozen_build_membership(drivers):
     targets = {path: sha256(data.encode()).hexdigest() for path, data in files.items()}
     contexts = compilation_contexts(canonical_bytes(database), targets, '/work/build')
     ids = [entry['context_id'] for entry in contexts['contexts']]
-    compiler_digest = sha256(canonical_bytes(ids)).hexdigest()
+    checked = ids[:checked_count]
+    compiler_digest = sha256(canonical_bytes(checked)).hexdigest()
     report = _cpp_report()
     row, = report['scanner_execution_records']
     row['worker_provenance']['profile'] = 'cpp-configure-first-v2'
@@ -188,7 +191,7 @@ def test_report_scope_counts_only_frozen_build_membership(drivers):
         'project-baseline-evidence': {'key': 'project-baseline-evidence', 'sha256': baseline_digest},
     }
     reconstruction = {
-        'contexts': contexts, 'compiler': {'checked_contexts': ids, 'native_evidence_sha256': compiler_digest},
+        'contexts': contexts, 'compiler': {'checked_contexts': checked, 'native_evidence_sha256': compiler_digest},
         'baseline': {'native_evidence_sha256': baseline_digest, 'failed': ['owned-test'], 'collection_complete': True},
         'analysis': {'complete': False, 'required_contexts': ids, 'analyzed_contexts': ids[:1]},
     }
@@ -203,8 +206,10 @@ def test_report_scope_counts_only_frozen_build_membership(drivers):
     report['scanner_execution_records'] = [out]
     for locale, summary in [('en', 'The compiler verified'), ('es-MX', 'El compilador verificó')]:
         chapter = describe_native_build(dict(report, report_language=locale), stage)
-        assert summary in chapter['summary']
-        assert f'(gcc: {drivers.count("gcc")}, g++: {drivers.count("g++")})' in chapter['summary']
+        connector = 'of' if locale == 'en' else 'de'
+        assert f'{summary} {checked_count} {connector} {len(drivers)}' in chapter['summary']
+        driver_label = 'Configured invocations by driver' if locale == 'en' else 'Invocaciones configuradas por compilador'
+        assert f'{driver_label} (gcc: {drivers.count("gcc")}, g++: {drivers.count("g++")})' in chapter['summary']
         assert ('passed=1/2' if locale == 'en' else 'aprobadas=1/2') in chapter['summary']
     out['cpp_build_evidence']['compilation_scope']['database_sha256'] = 'e' * 64
     assert 'The compiler verified' not in describe_native_build(report, stage)['summary']

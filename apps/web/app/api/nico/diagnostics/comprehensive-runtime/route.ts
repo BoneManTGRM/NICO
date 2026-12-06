@@ -1,4 +1,5 @@
 import type {NextRequest} from "next/server";
+import {setProofServingIdentity} from "../../../../../lib/proof-serving-identity";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -20,6 +21,7 @@ type BackendResolution = {
 };
 
 type UpstreamObservation = {
+  railwayIdentity?: string | null;
   httpStatus: number | null;
   payload: JsonRecord;
   failureClass: string;
@@ -172,12 +174,14 @@ async function observeUpstream(
   url: URL,
   requestId: string,
   timeoutMs: number,
+  proofIdentity = false,
 ): Promise<UpstreamObservation> {
   try {
     const response = await fetch(url, {
       method: "GET",
       headers: {
         Accept: "application/json",
+        ...(proofIdentity ? {"X-NICO-Proof-Identity": "1"} : {}),
         "Cache-Control": "no-cache",
         "X-Request-ID": requestId,
       },
@@ -188,6 +192,7 @@ async function observeUpstream(
     const payload = record(await response.json().catch(() => null));
     return {
       httpStatus: response.status,
+      railwayIdentity: response.headers.get("X-NICO-Railway-Identity"),
       payload,
       failureClass: Object.keys(payload).length ? "" : `upstream_${response.status}_invalid_json`,
     };
@@ -269,7 +274,7 @@ function retryableDiagnostic(observation: UpstreamObservation): boolean {
   return observation.payload.retryable === true || detail.retryable === true;
 }
 
-async function observeDiagnostic(backend: URL, requestId: string): Promise<DiagnosticResult> {
+async function observeDiagnostic(backend: URL, requestId: string, proofIdentity: boolean): Promise<DiagnosticResult> {
   const startedAt = Date.now();
   const deadline = startedAt + DIAGNOSTIC_TIMEOUT_MS;
   let attempts = 0;
@@ -286,6 +291,7 @@ async function observeDiagnostic(backend: URL, requestId: string): Promise<Diagn
       new URL("/diagnostics/comprehensive-runtime", backend),
       requestId,
       remaining,
+      proofIdentity,
     );
     if (!retryableDiagnostic(latest)) {
       break;
@@ -337,7 +343,8 @@ export async function GET(request: NextRequest): Promise<Response> {
   // only inside the existing 14-second diagnostic budget. Health can wake the
   // process but can never authorize an assessment.
   const warmup = await warmBackend(resolution.backend, requestId);
-  const diagnostic = await observeDiagnostic(resolution.backend, requestId);
+  const proofIdentity = request.headers.get("X-NICO-Proof-Identity") === "1";
+  const diagnostic = await observeDiagnostic(resolution.backend, requestId, proofIdentity);
   const upstreamRequests = warmup.attempts + diagnostic.attempts;
 
   if (
@@ -346,12 +353,14 @@ export async function GET(request: NextRequest): Promise<Response> {
     && diagnostic.httpStatus < 300
     && Object.keys(diagnostic.payload).length
   ) {
+    const headers = new Headers(boundedHeaders(requestId, upstreamRequests));
+    if (proofIdentity) setProofServingIdentity(headers, diagnostic.railwayIdentity);
     return Response.json({
       ...diagnostic.payload,
       ...RELEASE_MODE_DISCLOSURE,
     }, {
       status: 200,
-      headers: boundedHeaders(requestId, upstreamRequests),
+      headers,
     });
   }
 

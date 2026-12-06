@@ -22,7 +22,7 @@ def _bound_ctest_summary(build, scope, provenance):
 
 
 
-def _ctest_observations(label, result, spanish):
+def _ctest_observations(label, result, spanish, replay_outcomes=()):
     # Only JUnit records establish test outcomes. A later replay can fail even
     # when every original CTest case passed, so use its own process result.
     from nico.native_build_report_status import _names
@@ -47,6 +47,16 @@ def _ctest_observations(label, result, spanish):
                      else f"{label} CTest: a project test failure was recorded (exit 8).")
     elif code != 0:
         lines.append(f"{label} CTest: código de salida {code}." if spanish else f"{label} CTest: exit code {code}.")
+    if code == 0 and passed == executed and any(
+        item["name"] in passed and item["binary_bound"] and item["exit_code"] != 0
+        and not item["timed_out"] and not item["output_truncated"]
+        for item in replay_outcomes
+    ):
+        lines.append(
+            f"Al menos una prueba que pasó en CTest con {label} terminó con un código de salida distinto de cero "
+            "al ejecutar de nuevo el binario de forma aislada." if spanish else
+            f"At least one test that passed in {label} CTest returned a nonzero exit code during its isolated binary replay."
+        )
     return lines
 
 
@@ -84,7 +94,7 @@ def configure_first_report_evidence(row, spanish, replay_outcomes_valid):
             continue
         result = matches[0]
         required = result.get("required")
-        lines.extend(_ctest_observations(label, result, spanish))
+        replay_outcomes = ()
         proof = _mapping(result.get("binary_replay"))
         if (type(result.get("binary_instrumentation_verified")) is bool
                 and proof.get("binary_instrumentation_verified") is result["binary_instrumentation_verified"]
@@ -92,4 +102,6 @@ def configure_first_report_evidence(row, spanish, replay_outcomes_valid):
             build["native_test_binary_evidence"][kind] = proof
             if proof["binary_instrumentation_verified"]:
                 verified.add(kind)
+                replay_outcomes = proof["native_outcomes"]
+        lines.extend(_ctest_observations(label, result, spanish, replay_outcomes))
     return build, lines, verified

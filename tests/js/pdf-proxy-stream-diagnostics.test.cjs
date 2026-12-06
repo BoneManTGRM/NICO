@@ -1,8 +1,8 @@
 'use strict';
+const runAssessmentRoute = require('./assessment-route-vm.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const vm = require('node:vm');
 const {createRequire} = require('node:module');
 const {test} = require('node:test');
 const root = path.resolve(__dirname, '../..');
@@ -14,7 +14,7 @@ function setup(fetcher, brokenLogger = false) {
   let now = 1000;
   const logs = [], calls = [], deadlines = [];
   const module = {exports: {}};
-  vm.runInNewContext(compiled, {module, exports: module.exports, URL, Headers, Response,
+  runAssessmentRoute(compiled, {module, exports: module.exports, URL, Headers, Response,
     ReadableStream, DOMException, Date: class extends Date {static now() {return now;}},
     AbortSignal: {timeout(ms) {deadlines.push(ms); return new AbortController().signal;}},
     crypto: require('node:crypto').webcrypto,

@@ -109,6 +109,8 @@ def test_owned_review_runs_both_native_checks_and_releases_only_receipts():
     assert {"nico/assessment_worker_jobs.py", "nico/assessment_worker_api.py",
             "tests/test_cpp_worker_probe_receipt.py"} <= set(events["pull_request"]["paths"])
     assert events["push"]["branches"] == ["feat/cpp-full-project-capacity"]
+    receipt_inputs = {"scripts/verify_cpp_boundary_receipt.py", "nico/ci_audit_receipt.py"}
+    assert all(receipt_inputs <= set(events[event]["paths"]) for event in ("push", "pull_request"))
     jobs = workflow["jobs"]
     boundary = jobs["boundary"]
     control = jobs["native-static-control"]

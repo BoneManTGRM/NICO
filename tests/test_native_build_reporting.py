@@ -115,12 +115,18 @@ def test_archived_source_alone_does_not_establish_native_build_input(language, u
 def test_observed_build_and_tests_survive_missing_isolated_sanitizer_replays(
     language, observed, compiler, ctest, unverified,
 ):
+    from nico.assessment_cpp_native_tests import COPY_ES, ORIGINAL_CTEST_LIMIT
+
     records = compact_scanner_records(
         {"scan_id": IDENTITY["scan_id"], "scanner_results": [_native_report_row()]}, commit_sha=REVISION,
     )
     stage = _scanner_chapter(language, UNITS, records, IDENTITY)
     assert observed in stage["summary"]
     assert compiler in stage["summary"] and ctest in stage["summary"]
+    absent = ("carece de resultados de repeticiones aisladas" if language == "es-MX"
+              else "no isolated replay outcome bound to a verified binary")
+    assert any(absent in gap for gap in stage["unavailable"])
+    assert (COPY_ES[ORIGINAL_CTEST_LIMIT] if language == "es-MX" else ORIGINAL_CTEST_LIMIT) not in stage["unavailable"]
     for sanitizer in ("ASan", "UBSan"):
         assert unverified.format(sanitizer) in stage["unavailable"]
 

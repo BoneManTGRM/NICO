@@ -1,4 +1,5 @@
 import type {NextRequest} from "next/server";
+import {setProofServingIdentity} from "../../../../../lib/proof-serving-identity";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -196,6 +197,9 @@ async function proxyAssessment(
 
   const headers = new Headers({Accept: request.headers.get("accept") || "application/json"});
   const contentType = request.headers.get("content-type");
+  const proofIdentity = request.method === "GET" && request.headers.get("X-NICO-Proof-Identity") === "1"
+    && /^\/assessment\/comprehensive-run\/comprun_[A-Za-z0-9_-]{1,120}(?:\/report\/json)?$/.test(path);
+  if (proofIdentity) headers.set("X-NICO-Proof-Identity", "1");
   if (contentType) headers.set("Content-Type", contentType);
   const browserProjection = request.headers.get("x-nico-browser-projection");
   if (browserProjection) headers.set("X-NICO-Browser-Projection", browserProjection);
@@ -231,6 +235,9 @@ async function proxyAssessment(
     for (const name of RESPONSE_HEADERS) {
       const value = response.headers.get(name);
       if (value) responseHeaders.set(name, value);
+    }
+    if (proofIdentity && response.status === 200) {
+      setProofServingIdentity(responseHeaders, response.headers.get("X-NICO-Railway-Identity"));
     }
     const responseBody = pdfDiagnostics ? pdfDiagnostics.wrap(response, responseHeaders) : response.body;
     return new Response(responseBody, {

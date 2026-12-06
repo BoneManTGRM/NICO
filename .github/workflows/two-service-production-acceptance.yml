@@ -306,6 +306,7 @@ jobs:
         run: |
           set -euo pipefail
           python scripts/production_frontend_release_identity.py \
+            --retain-native-deployment-fingerprint \
             --origin "${NICO_PRODUCTION_FRONTEND_URL}" \
             --expected-sha "${RELEASE_SHA}" \
             --expected-ui-contract "expert-engagement-v2" \
@@ -320,6 +321,9 @@ jobs:
           python - <<'PY'
           import json
           import os
+          import re
+          import time
+          from pathlib import Path
           import urllib.error
           import urllib.request
 
@@ -327,45 +331,76 @@ jobs:
           url = origin + "/api/nico/diagnostics/comprehensive-runtime"
           request = urllib.request.Request(
               url,
-              headers={"Accept": "application/json", "User-Agent": "nico-production-readiness"},
+              headers={"Accept": "application/json", "User-Agent": "nico-production-readiness", "X-NICO-Proof-Identity": "1"},
           )
-          try:
-              with urllib.request.urlopen(request, timeout=45) as response:
-                  status = response.status
-                  raw = response.read().decode("utf-8")
-          except urllib.error.HTTPError as exc:
-              status = exc.code
-              raw = exc.read().decode("utf-8", errors="replace")
-          except Exception as exc:
-              raise SystemExit(f"Assessment readiness endpoint was unreachable: {type(exc).__name__}: {exc}") from exc
+          def read_ready_identity(timeout):
+              identity = ""
+              try:
+                  with urllib.request.urlopen(request, timeout=timeout) as response:
+                      if response.geturl() != url:
+                          raise SystemExit("Production assessment readiness redirected")
+                      identity = response.headers.get("X-NICO-Proof-Identity", "")
+                      status = response.status
+                      raw = response.read().decode("utf-8")
+              except urllib.error.HTTPError as exc:
+                  status = exc.code
+                  raw = exc.read().decode("utf-8", errors="replace")
+              except Exception as exc:
+                  raise SystemExit(f"Assessment readiness endpoint was unreachable: {type(exc).__name__}: {exc}") from exc
 
-          try:
-              payload = json.loads(raw)
-          except json.JSONDecodeError as exc:
-              raise SystemExit(f"Assessment readiness returned invalid JSON (HTTP {status})") from exc
+              try:
+                  payload = json.loads(raw)
+              except json.JSONDecodeError as exc:
+                  raise SystemExit(f"Assessment readiness returned invalid JSON (HTTP {status})") from exc
 
-          detail = payload.get("detail") if isinstance(payload.get("detail"), dict) else {}
-          persistence = payload.get("persistence") if isinstance(payload.get("persistence"), dict) else {}
-          reason = str(payload.get("reason") or detail.get("code") or "unknown")
-          runtime_status = str(payload.get("status") or "unknown").lower()
-          replacement_safe = bool(
-              payload.get("survives_container_replacement_verified") is True
-              or persistence.get("survives_container_replacement_verified") is True
-          )
-          bounded = {
-              "http_status": status,
-              "runtime_status": runtime_status,
-              "reason": reason,
-              "persistence_adapter": payload.get("persistence_adapter") or persistence.get("adapter") or "unknown",
-              "storage_source": payload.get("storage_source") or "unknown",
-              "survives_container_replacement_verified": replacement_safe,
-          }
-          print("Assessment readiness:", json.dumps(bounded, sort_keys=True), flush=True)
-          if status < 200 or status >= 300 or runtime_status != "ready" or not replacement_safe:
-              raise SystemExit(
-                  "Production assessment is not safe to start. Configure Postgres or a verified persistent volume before rerunning acceptance: "
-                  + json.dumps(bounded, sort_keys=True)
+              detail = payload.get("detail") if isinstance(payload.get("detail"), dict) else {}
+              persistence = payload.get("persistence") if isinstance(payload.get("persistence"), dict) else {}
+              reason = str(payload.get("reason") or detail.get("code") or "unknown")
+              runtime_status = str(payload.get("status") or "unknown").lower()
+              replacement_safe = bool(
+                  payload.get("survives_container_replacement_verified") is True
+                  or persistence.get("survives_container_replacement_verified") is True
               )
+              bounded = {
+                  "http_status": status,
+                  "runtime_status": runtime_status,
+                  "reason": reason,
+                  "persistence_adapter": payload.get("persistence_adapter") or persistence.get("adapter") or "unknown",
+                  "storage_source": payload.get("storage_source") or "unknown",
+                  "survives_container_replacement_verified": replacement_safe,
+              }
+              if status < 200 or status >= 300 or runtime_status != "ready" or not replacement_safe:
+                  raise SystemExit(
+                      "Production assessment is not safe to start. Configure Postgres or a verified persistent volume before rerunning acceptance: "
+                      + json.dumps(bounded, sort_keys=True)
+                  )
+              return identity, bounded
+
+          release = json.loads(Path("audit-results/frontend-production-release-identity.json").read_text())
+          expected_frontend = release["final_release_observation"]["deployment_id_sha256"]
+          wait = release["runner_readiness_wait"]
+          deadline = wait["monotonic_deadline"]
+          interval = wait["interval_seconds"]
+
+          def seconds_remaining():
+              remaining = deadline - time.monotonic()
+              if remaining <= 0:
+                  raise SystemExit("Timed out waiting for the expected production serving deployments")
+              return remaining
+
+          while True:
+              identity, bounded = read_ready_identity(min(45, seconds_remaining()))
+              match = re.fullmatch(r"([0-9a-f]{40})\.([0-9a-f]{64})\.[0-9a-f]{64}", identity)
+              remaining = seconds_remaining()
+              if match and match[1] == os.environ["RELEASE_SHA"] and match[2] == expected_frontend:
+                  break
+              print("Waiting for the expected production serving deployments", flush=True)
+              time.sleep(min(interval, remaining))
+
+          print("Assessment readiness:", json.dumps(bounded, sort_keys=True), flush=True)
+          os.umask(0o077)
+          with (Path(os.environ["RUNNER_TEMP"]) / "nico-unified-serving-identity").open("x") as output:
+              output.write(identity)
           PY
 
       - name: Set up Python

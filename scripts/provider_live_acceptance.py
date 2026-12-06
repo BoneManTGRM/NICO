@@ -272,8 +272,14 @@ class ProviderReleaseFixture:
         raw = os.environ.get("NICO_PROVIDER_RELEASE_COMMISSION", "")
         if not raw or len(raw) > 1024 or provider not in _RELEASE_REPOSITORY_FORMAT:
             raise LiveAcceptanceError("provider_release_fixture_not_commissioned")
+        def unique_fields(pairs):
+            fields = dict(pairs)
+            if len(fields) != len(pairs):
+                raise ValueError("duplicate commission field")
+            return fields
+
         try:
-            fields = json.loads(raw)
+            fields = json.loads(raw, object_pairs_hook=unique_fields)
         except ValueError:
             raise LiveAcceptanceError("provider_release_fixture_not_commissioned") from None
         if (type(fields) is not dict or set(fields) != {"provider", "release_tree", "repository", "revision"}
@@ -283,6 +289,10 @@ class ProviderReleaseFixture:
                 or not re.fullmatch(_RELEASE_REPOSITORY_FORMAT[provider], fields["repository"])
                 or not re.fullmatch("" if provider == "azure_devops" else r"[a-f0-9]{40}", fields["revision"])):
             raise LiveAcceptanceError("provider_release_fixture_not_commissioned")
+        if provider == "azure_devops":
+            _, project_id, repository_id = fields["repository"].split("/")
+            if "00000000-0000-0000-0000-000000000000" in (project_id, repository_id):
+                raise LiveAcceptanceError("provider_release_fixture_not_commissioned")
         return cls(**fields)
 
     def verify_row(self, row: Mapping[str, Any]) -> None:
@@ -578,17 +588,23 @@ class GitHubAcceptanceClient:
         ):
             raise LiveAcceptanceError("provider_release_repository_mismatch")
         default_branch = _text(repo_payload.get("default_branch")) or "main"
-        commits = self._pages(
-            f"{root}/commits",
-            {"sha": revision or default_branch, "per_page": 1},
-            required=True,
-        )
-        exact_revision = _text(revision or (commits[0].get("sha") if commits else ""))
-        if release_fixture and (
-            not commits or commits[0].get("sha") != RELEASE_REVISION
-            or commits[0].get("commit", {}).get("tree", {}).get("sha") != RELEASE_TREE
-        ):
-            raise LiveAcceptanceError("provider_release_commit_mismatch")
+        if release_fixture:
+            # Only the commissioned commit is evidence; its ancestry is not.
+            commit_raw, _ = self._get(f"{root}/commits/{quote(revision, safe='')}", required=True)
+            self.pages_fetched += 1
+            metadata = commit_raw.get("commit") if isinstance(commit_raw, Mapping) else None
+            tree = metadata.get("tree") if isinstance(metadata, Mapping) else None
+            if (not isinstance(tree, Mapping) or tree.get("sha") != RELEASE_TREE
+                    or commit_raw.get("sha") != RELEASE_REVISION):
+                raise LiveAcceptanceError("provider_release_commit_mismatch")
+            exact_revision = revision
+        else:
+            commits = self._pages(
+                f"{root}/commits",
+                {"sha": revision or default_branch, "per_page": 1},
+                required=True,
+            )
+            exact_revision = _text(revision or (commits[0].get("sha") if commits else ""))
         if not exact_revision:
             raise ProviderClientError("provider_snapshot_revision_missing")
         # The tree endpoint may echo the requested object ID. Use the root tree
@@ -1099,10 +1115,10 @@ def _configured_secrets() -> list[str]:
             if (value := _text(os.environ.get(name)))]
 
 
-def verify_artifact(path: Path, *, access_mode: str, expected_outcome: str,
+def verify_artifact(path: Path | bytes, *, access_mode: str, expected_outcome: str,
                     workflow_sha: str, workflow_run_id: str,
                     workflow_run_attempt: str) -> dict[str, Any]:
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = json.loads(path.decode("utf-8") if isinstance(path, bytes) else path.read_text(encoding="utf-8"))
     if payload.get("artifact_schema") != ARTIFACT_SCHEMA or payload.get("status") != "passed":
         raise LiveAcceptanceError("provider_acceptance_artifact_not_passing")
     if payload.get("access_mode") != access_mode:
@@ -1127,7 +1143,24 @@ def verify_artifact(path: Path, *, access_mode: str, expected_outcome: str,
         raise LiveAcceptanceError("provider_acceptance_human_approval_boundary_failed")
     if payload.get("client_delivery_allowed") is not False:
         raise LiveAcceptanceError("provider_acceptance_delivery_boundary_failed")
-    if not payload.get("proof") or not all(payload["proof"].values()):
+    proof = payload.get("proof")
+    required_checks = {
+        "two_fresh_client_passes", "request_contract_safe", "raw_credential_absent",
+        "human_review_required", "human_approval_false", "client_delivery_false",
+        "anonymous_auth_headers_absent",
+    }
+    if observed_outcome == EXPECTED_SUCCESS:
+        required_checks.update({
+            "repository_identity_stable", "immutable_revision_stable", "source_fingerprint_stable",
+            "source_inventory_stable", "exact_source_inventory_stable", "pagination_complete",
+            "required_source_complete", "access_mode_bound", "credential_use_bound",
+        })
+    elif observed_outcome == EXPECTED_AUTHENTICATION_REQUIRED:
+        required_checks.update({"authentication_required_stable", "no_misleading_empty_report"})
+    else:
+        raise LiveAcceptanceError("provider_acceptance_artifact_observed_outcome_mismatch")
+    if (not isinstance(proof, dict) or not required_checks.issubset(proof)
+            or any(value is not True for value in proof.values())):
         raise LiveAcceptanceError("provider_acceptance_artifact_proof_incomplete")
     if access_mode == ANONYMOUS_PUBLIC:
         assert_anonymous_environment_clean()
@@ -1138,7 +1171,14 @@ def verify_artifact(path: Path, *, access_mode: str, expected_outcome: str,
 
 
 def write_receipt(payload: Mapping[str, Any], path: Path, *, provider: str,
-                  workflow_tree: str, evidence: Path, release_fixture: bool) -> None:
+                  workflow_tree: str, evidence: Path | bytes, release_fixture: bool) -> None:
+    evidence_bytes = evidence if isinstance(evidence, bytes) else evidence.read_bytes()
+    if release_fixture:
+        # Direct callers can still pass a path. Bind the receipt to the verified JSON
+        # before hashing the same immutable bytes, even if that path has changed.
+        recorded = json.loads(evidence_bytes.decode("utf-8"))
+        if _fingerprint(recorded) != _fingerprint(payload):
+            raise LiveAcceptanceError("provider_receipt_evidence_mismatch")
     identity = payload["workflow_identity"]
     runs = payload.get("runs", [])
     if (
@@ -1156,7 +1196,7 @@ def write_receipt(payload: Mapping[str, Any], path: Path, *, provider: str,
         "schema": "nico.provider-live-receipt.v1", "provider": provider,
         "workflow_identity": identity, "workflow_tree": workflow_tree,
         "observed_outcome": payload["observed_outcome"], "access_mode": payload["access_mode"],
-        "verified_passes": 2, "evidence_sha256": sha256(evidence.read_bytes()).hexdigest(),
+        "verified_passes": 2, "evidence_sha256": sha256(evidence_bytes).hexdigest(),
     }
     if release_fixture and provider != "github":
         fixture = ProviderReleaseFixture.commissioned(provider, workflow_tree)
@@ -1236,13 +1276,16 @@ def main() -> int:
     parser.add_argument("--receipt", type=Path)
     args = parser.parse_args()
     if args.verify_artifact is not None:
-        payload = verify_artifact(args.verify_artifact, access_mode=args.access_mode,
+        evidence = args.verify_artifact
+        if args.receipt and args.release_fixture:
+            evidence = evidence.read_bytes()
+        payload = verify_artifact(evidence, access_mode=args.access_mode,
                         expected_outcome=args.expected_outcome, workflow_sha=args.workflow_sha,
                         workflow_run_id=args.workflow_run_id,
                         workflow_run_attempt=args.workflow_run_attempt)
         if args.receipt:
             write_receipt(payload, args.receipt, provider=args.provider, workflow_tree=args.workflow_tree or "",
-                          evidence=args.verify_artifact, release_fixture=args.release_fixture)
+                          evidence=evidence, release_fixture=args.release_fixture)
         return 0
     if args.output is None or (not args.repository and not (args.release_fixture and args.provider != "github")):
         parser.error("--repository and --output are required for live proof")

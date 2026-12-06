@@ -165,6 +165,23 @@ jobs:
           "${REQUESTER_PYTHON}" -m venv "${RUNNER_TEMP}/nico-requester-fixture"
           fixture_python="${RUNNER_TEMP}/nico-requester-fixture/bin/python"
           "${fixture_python}" -m pip install --disable-pip-version-check -r requirements.txt "playwright==1.61.0"
+          # Backport microsoft/playwright#44400 in the requester venv only.
+          (
+            bundle="${RUNNER_TEMP}/nico-requester-fixture/lib/python3.11/site-packages/playwright/driver/package/lib/coreBundle.js"
+            overlay="scripts/requester_webkit_44400.patch"
+            test -f "$bundle"
+            test "$(realpath -e -- "$bundle")" = "$bundle"
+            printf '%s  %s\n' 6be5c2ea035554e9b184b1dbc7aa5e7f1fb428dd1b5c202022858dcfae9bee27 "$bundle" | sha256sum --check --status
+            printf '%s  %s\n' d9b1fa051f5b6ffe98fe82cfa7f8c3093b9c2f29d34e7451c08f1d8016413541 "$overlay" | sha256sum --check --status
+            staged="$(mktemp -- "${bundle}.XXXXXX")"
+            trap 'rm -f -- "$staged"' EXIT
+            patch --batch --forward --fuzz=0 --output="$staged" "$bundle" "$overlay"
+            patched=45bab66b64971a3bf3cab8933c41a71ffa14471f179494ff3096c04b37a68e97
+            printf '%s  %s\n' "$patched" "$staged" | sha256sum --check --status
+            chmod --reference="$bundle" "$staged"
+            mv -T -- "$staged" "$bundle"
+            printf '%s  %s\n' "$patched" "$bundle" | sha256sum --check --status
+          )
           "${fixture_python}" -c 'from nico.self_serve_candidate.oauth_callback import complete_authorization'
           "${fixture_python}" -m scripts.self_serve_oauth_browser_proof --browser webkit
 

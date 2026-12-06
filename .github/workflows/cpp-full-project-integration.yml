@@ -22,6 +22,13 @@ on:
           - c-only
           - mixed
 
+      expected_sha:
+        description: Reviewed commit for the owned qualification dispatch
+        type: string
+      expected_tree:
+        description: Reviewed tree for the owned qualification dispatch
+        type: string
+
 permissions:
   contents: read
 
@@ -40,6 +47,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - &owned_dispatch_ref
+        name: Check the ref for an owned fixture dispatch
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          (github.ref == 'refs/heads/qualification/owned-requester-evidence' ||
+          inputs.expected_sha != '' || inputs.expected_tree != '' ||
+          inputs.owned_fixture == 'c-only' || inputs.owned_fixture == 'mixed')
+        shell: bash
+        run: |
+          set -eu
+          test "$GITHUB_REPOSITORY" = BoneManTGRM/NICO
+          test "$GITHUB_REF" = refs/heads/qualification/owned-requester-evidence
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -78,9 +97,24 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - *owned_dispatch_ref
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Bind owned qualification to NICO before tool setup
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/qualification/owned-requester-evidence'
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          EXPECTED_TREE: ${{ inputs.expected_tree }}
+        shell: bash
+        run: |
+          set -eu
+          test "$GITHUB_REPOSITORY" = BoneManTGRM/NICO
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ && "$EXPECTED_TREE" =~ ^[a-f0-9]{40}$ ]]
+          test "$EXPECTED_SHA" = "$GITHUB_SHA"
+          test "$EXPECTED_SHA" = "$(git rev-parse HEAD)"
+          test "$EXPECTED_TREE" = "$(git rev-parse 'HEAD^{tree}')"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.11'
@@ -177,6 +211,38 @@ jobs:
                   contract, _, files = owned_source(Path(tmp), IMAGE_CONFIG, variant=variant)
                   assert contract["configuration"]["expected_tree_sha"] == fixture.tree and files
           PYTHON
+      - name: Set up the owned requester frontend runtime
+        if: env.OWNED_REQUESTER_ONLY == 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24'
+          package-manager-cache: false
+          token: ''
+      - name: Prepare the ordinary frontend from the reviewed dispatch tree
+        if: env.OWNED_REQUESTER_ONLY == 'true'
+        timeout-minutes: 8
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          EXPECTED_TREE: ${{ inputs.expected_tree }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$GITHUB_REPOSITORY" = BoneManTGRM/NICO
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$EXPECTED_SHA" = "$GITHUB_SHA"
+          test "$EXPECTED_SHA" = "$(git rev-parse HEAD)"
+          test "$EXPECTED_TREE" = "$(git rev-parse 'HEAD^{tree}')"
+          test "$EXPECTED_TREE" = "$(git write-tree)"
+          prepared="$RUNNER_TEMP/nico-native-frontend"
+          mkdir "$prepared"
+          git ls-files -z -- apps/web scripts/reviewer_proof_environment.py scripts/reviewer_proof_diagnostics.py scripts/reviewer_proof_node_guard.cjs |
+            git checkout-index --stdin -z --prefix="$prepared/"
+          test ! -e "$prepared/apps/web/node_modules"
+          test ! -e "$prepared/apps/web/.next"
+          python "$prepared/scripts/reviewer_proof_environment.py" >/dev/null 2>&1
+          test -s "$prepared/apps/web/.next/BUILD_ID"
+          printf '%s\n' "$EXPECTED_SHA" "$EXPECTED_TREE" > "$prepared/qualified-source"
       - name: Verify missing evidence and expired worker lease on the fixed owned fixture
         if: env.OWNED_REQUESTER_ONLY == 'true'
         env:
@@ -389,6 +455,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - *owned_dispatch_ref
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false

@@ -172,7 +172,18 @@ def test_owned_requester_dispatch_restricts_execution_to_existing_owned_jobs():
     assert all(step["if"] == "env.OWNED_REQUESTER_ONLY == 'true'" for step in [producer, header, pdfs])
     for step in after_fixture[3:]:
         assert step['if'] in (restricted, "always() && " + restricted)
-    commands = [s for s in jobs['contract-regressions']['steps'] if 'run' in s]
+    roots = ('contract-regressions', 'exact-source', 'llvm-toolchain-inventory')
+    ref_guard = jobs['contract-regressions']['steps'][0]
+    assert all(jobs[name]['steps'][0] == ref_guard for name in roots)
+    assert ref_guard['if'] == (
+        f"github.event_name == 'workflow_dispatch' && (github.ref == '{ref}' || "
+        "inputs.expected_sha != '' || inputs.expected_tree != '' || "
+        "inputs.owned_fixture == 'c-only' || inputs.owned_fixture == 'mixed')"
+    )
+    assert ref_guard['run'].splitlines() == [
+        'set -eu', 'test "$GITHUB_REPOSITORY" = BoneManTGRM/NICO', f'test "$GITHUB_REF" = {ref}',
+    ]
+    commands = [s for s in jobs['contract-regressions']['steps'][1:] if 'run' in s]
     assert {s['if'] for s in commands} == {normal, owned, "env.OWNED_NATIVE_REVIEW == 'true'"}
 
 

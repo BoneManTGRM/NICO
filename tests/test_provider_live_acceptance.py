@@ -372,9 +372,11 @@ def test_provider_changes_trigger_three_public_proofs_and_azure_access_boundary(
     assert cells[0]["repository"] == provider_live_acceptance.RELEASE_REPOSITORY
     assert cells[0]["revision"] == provider_live_acceptance.RELEASE_REVISION
     assert all("repository" not in cell for cell in cells[1:])
-    first = release["steps"][0]
-    assert first["if"] == "matrix.provider != 'github'" and "exit 1" in first["run"]
-    setting = first["env"]["NICO_PROVIDER_RELEASE_COMMISSION"]
+    github_hold, commission_guard = release["steps"][:2]
+    assert github_hold["if"] == "matrix.provider == 'github'"
+    assert github_hold["run"].strip().splitlines()[-1] == "exit 1"
+    assert commission_guard["if"] == "matrix.provider != 'github'" and "exit 1" in commission_guard["run"]
+    setting = commission_guard["env"]["NICO_PROVIDER_RELEASE_COMMISSION"]
     assert all(key in setting for key in ("secrets.NICO_CI_GITLAB_FIXTURE", "secrets.NICO_CI_BITBUCKET_FIXTURE",
                                           "secrets.NICO_CI_AZURE_DENIAL_FIXTURE"))
     assert "inputs." not in setting
@@ -510,6 +512,8 @@ def test_separately_commissioned_provider_produces_bound_receipt(monkeypatch, tm
     ({"provider": "gitlab"}, "bitbucket_cloud"), ({"release_tree": "d" * 40}, "gitlab"),
     ({"revision": "main"}, "gitlab"), ({"repository": "group/name"}, "gitlab"),
     ({"repository": "host/random-name"}, "azure_devops"), ({"repository": "../other"}, "bitbucket_cloud"),
+    ({"repository": f"owned/00000000-0000-0000-0000-000000000000/{_NATIVE_GUID}"}, "azure_devops"),
+    ({"repository": f"owned/{_NATIVE_GUID}/00000000-0000-0000-0000-000000000000"}, "azure_devops"),
     ({"other_key": "x"}, "gitlab"),
 ])
 def test_malformed_or_cross_provider_commission_stops_before_client(monkeypatch, changes, caller):
@@ -518,7 +522,19 @@ def test_malformed_or_cross_provider_commission_stops_before_client(monkeypatch,
     monkeypatch.setattr(provider_live_acceptance, "build_collector", lambda *_: pytest.fail("client constructed"))
     with pytest.raises(provider_live_acceptance.LiveAcceptanceError, match="not_commissioned"):
         provider_live_acceptance.run_acceptance(provider=caller, repository="", revision="",
+            expected_outcome="authentication_required" if caller == "azure_devops" else "success",
             access_mode="anonymous_public", release_fixture=True, workflow_tree=_RELEASE_TREE)
+
+
+@pytest.mark.parametrize("provider", ["gitlab", "bitbucket_cloud", "azure_devops"])
+@pytest.mark.parametrize("field", ["provider", "release_tree", "repository", "revision"])
+def test_release_commission_rejects_repeated_fields(monkeypatch, provider, field):
+    fixture = _native_fixture(provider)
+    # The last occurrence by itself is a valid commission.
+    raw = "{" + json.dumps(field) + ': "ambiguous", ' + json.dumps(fixture)[1:]
+    monkeypatch.setenv("NICO_PROVIDER_RELEASE_COMMISSION", raw)
+    with pytest.raises(provider_live_acceptance.LiveAcceptanceError, match="not_commissioned"):
+        provider_live_acceptance.ProviderReleaseFixture.commissioned(provider, _RELEASE_TREE)
 
 
 @pytest.mark.parametrize("status", [200, 203, 302, 404, 429, 503])
@@ -530,3 +546,46 @@ def test_ambiguous_or_failed_azure_repository_is_not_denial(monkeypatch, status)
         return httpx.Response(status, json={"value": []})
     with pytest.raises((provider_live_acceptance.ProviderClientError, provider_live_acceptance.LiveAcceptanceError)):
         _commissioned_proof(monkeypatch, fixture, respond)
+
+
+@pytest.mark.parametrize("case", ["valid", "wrong_sha", "wrong_root", "short_sha", "list", "bad_tree", "truncated"])
+def test_commissioned_github_reads_only_exact_commit_and_complete_tree(case):
+    module = provider_live_acceptance
+    revision, tree = module.RELEASE_REVISION, module.RELEASE_TREE
+    repo = module.RELEASE_REPOSITORY
+    root = f"/repos/{repo}"
+    paths = []
+
+    def respond(request):
+        path = request.url.path
+        paths.append(path)
+        if path == root:
+            return httpx.Response(200, json={"id": int(module.RELEASE_REPOSITORY_ID),
+                                             "full_name": repo, "private": False, "default_branch": "main"})
+        if path == f"{root}/commits/{revision}":
+            assert not request.url.query
+            commit = {"sha": {"wrong_sha": "0" * 40, "short_sha": revision[:7]}.get(case, revision),
+                      "commit": {"tree": None if case == "bad_tree" else
+                                 {"sha": "0" * 40 if case == "wrong_root" else tree}}}
+            return httpx.Response(200, json=[commit] if case == "list" else commit,
+                                  headers={"Link": '<https://api.github.com/unused>; rel="next"'})
+        assert path == f"{root}/git/trees/{tree}"
+        assert dict(request.url.params) == {"recursive": "1"}
+        return httpx.Response(200, json={"sha": tree, "truncated": case == "truncated",
+                                         "tree": [{"path": "README.md", "type": "blob", "sha": "1" * 40,
+                                                   "mode": "100644", "size": 1}]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        client = module.GitHubAcceptanceClient(client=http, credential_reference=module._credential_reference("github"),
+                                               retry_policy=module.RetryPolicy())
+        if case == "valid":
+            result = client.collect(repo, revision=revision, release_fixture=True)
+            assert (result.revision, result.pages_fetched, result.requests_made) == (revision, 2, 3)
+        else:
+            reason = "provider_release_tree_mismatch" if case == "truncated" else "provider_release_commit_mismatch"
+            with pytest.raises(module.LiveAcceptanceError, match=reason):
+                client.collect(repo, revision=revision, release_fixture=True)
+    expected = [root, f"{root}/commits/{revision}"]
+    if case in {"valid", "truncated"}:
+        expected.append(f"{root}/git/trees/{tree}")
+    assert paths == expected

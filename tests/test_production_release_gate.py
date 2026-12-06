@@ -72,6 +72,7 @@ def _frontend(sha: str = RELEASE_SHA) -> dict:
         "artifact_schema": FRONTEND_DEPLOYMENT_SCHEMA,
         "status": "ok",
         "provider": "vercel",
+        "deployment_environment": "production",
         "frontend_commit": sha,
     }
 
@@ -111,6 +112,19 @@ def test_complete_exact_release_is_ready_and_last_known_good_eligible():
     assert manifest["frontend"]["commit"] == RELEASE_SHA
     assert manifest["human_review_required"] is True
     assert manifest["client_delivery_allowed"] is False
+
+
+def test_exact_commit_still_requires_vercel_production_identity():
+    for field, value in (("provider", "unknown"), ("deployment_environment", "preview"),
+                         ("deployment_environment", None)):
+        frontend = _frontend()
+        if value is None:
+            del frontend[field]
+        else:
+            frontend[field] = value
+        manifest = _manifest(frontend_deployment=frontend)
+        assert "frontend_production_provider" in manifest["blockers"]
+        assert manifest["last_known_good_eligible"] is False
 
 
 def test_stale_frontend_blocks_release_and_cross_deployment_alignment():
@@ -254,7 +268,8 @@ def test_manifest_hashing_is_deterministic_for_identical_evidence():
 
 def test_sha_matching_and_safe_origin_fail_closed():
     assert sha_matches(RELEASE_SHA, RELEASE_SHA)
-    assert sha_matches(RELEASE_SHA, RELEASE_SHA[:12])
+    for length in (7, 12, 39):
+        assert not sha_matches(RELEASE_SHA, RELEASE_SHA[:length])
     assert not sha_matches(RELEASE_SHA, STALE_SHA)
     assert not sha_matches("bad", RELEASE_SHA)
     assert safe_origin("https://app.example.com/path?token=hidden") == "https://app.example.com"

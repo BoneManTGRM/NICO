@@ -12,6 +12,17 @@ function releaseSha(): string {
   return /^[0-9a-f]{40}$/i.test(value) ? value.toLowerCase() : "unknown";
 }
 
+function vercelDeploymentEnvironment() {
+  const environment = process.env.VERCEL_ENV;
+  if (
+    process.env.VERCEL === "1" &&
+    (environment === "production" || environment === "preview" || environment === "development")
+  ) {
+    return environment;
+  }
+  return "unknown";
+}
+
 export async function GET(): Promise<Response> {
   return Response.json(
     {
@@ -24,7 +35,7 @@ export async function GET(): Promise<Response> {
       deployment_id_source: process.env.VERCEL_DEPLOYMENT_ID ? "VERCEL_DEPLOYMENT_ID" : "unavailable",
       ui_contract: UI_CONTRACT,
       git_ref: String(process.env.VERCEL_GIT_COMMIT_REF || "").trim(),
-      deployment_environment: String(process.env.VERCEL_ENV || process.env.NODE_ENV || "unknown").trim(),
+      deployment_environment: vercelDeploymentEnvironment(),
     },
     {
       headers: {

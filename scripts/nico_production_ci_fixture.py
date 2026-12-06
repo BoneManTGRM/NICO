@@ -1,17 +1,17 @@
-"""Immutable, owner-controlled GitHub source for NICO's production report proofs."""
+"""Pinned NICO source for the Spanish proof. Each fresh run requires its own commission."""
 
 import argparse
 from pathlib import Path
 
 
-FIXTURE_TREE_SHA = "5694cc965cf4f1fb94a234cf4d29e23915c85a7b"
+FIXTURE_TREE_SHA = "2b34a0dcd034e872c21142b4c742b63e80c08714"
 
 
 def fixture_identity() -> tuple[str, str, str]:
-    """Return the canonical URL, tested commit and sole root of the fixture."""
-    repository = "https://github.com/BoneManTGRM/tgrm-sim-demo"
-    revision = "397116eee5d9d837c1963cbd01297ccec5698c02"
-    root = "45844ea26825512419e3133745bb7011ec44352c"
+    """Return the canonical URL, candidate commit and sole root of the fixture."""
+    repository = "https://github.com/BoneManTGRM/NICO"
+    revision = "faaa10b037eb58e4175561b96dadf0d929764df4"
+    root = "0c9f332a86cf1ab7ac4e649c41f71d553f348c2c"
     return repository, revision, root
 
 

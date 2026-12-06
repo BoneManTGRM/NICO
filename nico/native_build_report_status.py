@@ -186,10 +186,10 @@ def _configured_scope_line(row, spanish):
             or not 0 < originals + generated <= required or checked > required):
         return None
     if spanish:
-        return (f"El compilador verificó {checked} de {required} invocaciones de la configuración evaluada "
-                f"(gcc: {gcc}, g++: {gxx}). Unidades de traducción originales: {originals}. Generadas: {generated}.")
-    return (f"The compiler verified {checked} of {required} invocations in the assessed configuration "
-            f"(gcc: {gcc}, g++: {gxx}). Original translation units: {originals}. Generated: {generated}.")
+        return (f"El compilador verificó {checked} de {required} invocaciones de la configuración evaluada. "
+                f"Invocaciones configuradas por compilador (gcc: {gcc}, g++: {gxx}). Unidades de traducción originales: {originals}. Generadas: {generated}.")
+    return (f"The compiler verified {checked} of {required} invocations in the assessed configuration. "
+            f"Configured invocations by driver (gcc: {gcc}, g++: {gxx}). Original translation units: {originals}. Generated: {generated}.")
 
 
 def describe_native_build(canonical, stage):

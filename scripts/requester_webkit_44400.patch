@@ -1,0 +1,88 @@
+diff --git a/playwright/driver/package/lib/coreBundle.js b/playwright/driver/package/lib/coreBundle.js
+index 7d8468fd89fd4d292eade471c36e757c23cbec44..a185b53b6ee2f98eff7fcad66994f81bcf0023fa 100644
+--- a/playwright/driver/package/lib/coreBundle.js
++++ b/playwright/driver/package/lib/coreBundle.js
+@@ -45617,6 +45617,9 @@ var init_wkInterceptableRequest = __esm({
+           this._wallTime
+         );
+       }
++      session() {
++        return this._session;
++      }
+       adoptRequestFromNewProcess(newSession, requestId) {
+         this._session = newSession;
+         this._requestId = requestId;
+@@ -46098,13 +46101,16 @@ var init_wkPage = __esm({
+         this._provisionalPage = null;
+         this._setSession(newSession);
+       }
++      _discardProvisionalPage() {
++        const provisionalPage = this._provisionalPage;
++        this._provisionalPage = null;
++        provisionalPage._session.dispose();
++        provisionalPage.dispose();
++      }
+       _onTargetDestroyed(event) {
+         const { targetId, crashed } = event;
+         if (this._provisionalPage && this._provisionalPage._session.sessionId === targetId) {
+-          this._maybeCancelCoopNavigationRequest(this._provisionalPage);
+-          this._provisionalPage._session.dispose();
+-          this._provisionalPage.dispose();
+-          this._provisionalPage = null;
++          this._discardProvisionalPage();
+         } else if (this._session.sessionId === targetId) {
+           this._session.dispose();
+           eventsHelper.removeEventListeners(this._sessionListeners);
+@@ -46144,7 +46150,11 @@ var init_wkPage = __esm({
+         let errorText = event.error;
+         if (errorText.includes("cancelled"))
+           errorText += "; maybe frame was detached?";
++        const pendingDocument = this._page.mainFrame().pendingDocument();
++        const navigationRequest = pendingDocument?.documentId === event.loaderId ? pendingDocument.request : void 0;
+         this._page.frameManager.frameAbortedNavigation(this._page.mainFrame()._id, errorText, event.loaderId);
++        if (navigationRequest)
++          this._cancelPendingNavigationRequestIfNeeded(navigationRequest);
+       }
+       handleWindowOpen(event) {
+         this._nextWindowOpenPopupFeatures = event.windowFeatures;
+@@ -46194,7 +46204,8 @@ var init_wkPage = __esm({
+           this._page.reportAsNew(this._opener?._page, pageOrError instanceof Page ? void 0 : pageOrError);
+         } else {
+           assert(targetInfo.isProvisional);
+-          assert(!this._provisionalPage);
++          if (this._provisionalPage)
++            this._discardProvisionalPage();
+           this._provisionalPage = new WKProvisionalPage(session2, this);
+           if (targetInfo.isPaused) {
+             this._provisionalPage.initializationPromise.then(() => {
+@@ -46793,19 +46804,17 @@ var init_wkPage = __esm({
+           throw new Error("Frame has been detached.");
+         return createHandle4(context2, result2.object);
+       }
+-      _maybeCancelCoopNavigationRequest(provisionalPage) {
+-        const navigationRequest = provisionalPage.coopNavigationRequest();
+-        for (const [requestId, request2] of this._requestIdToRequest) {
+-          if (request2.request === navigationRequest) {
+-            this._onLoadingFailed(provisionalPage._session, {
+-              requestId,
+-              errorText: "Provisiolal navigation canceled.",
+-              timestamp: request2._timestamp,
+-              canceled: true
+-            });
+-            return;
+-          }
+-        }
++      _cancelPendingNavigationRequestIfNeeded(navigationRequest) {
++        const entry = [...this._requestIdToRequest].find(([, request2]) => request2.request === navigationRequest);
++        if (!entry)
++          return;
++        const [requestId, request2] = entry;
++        this._onLoadingFailed(request2.session(), {
++          requestId,
++          errorText: "Provisional navigation canceled.",
++          timestamp: request2._timestamp,
++          canceled: true
++        });
+       }
+       _adoptRequestFromNewProcess(navigationRequest, newSession, newRequestId) {
+         for (const [requestId, request2] of this._requestIdToRequest) {

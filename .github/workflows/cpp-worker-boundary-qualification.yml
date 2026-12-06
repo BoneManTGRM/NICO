@@ -18,6 +18,8 @@ on:
       - nico/snapshot_repository_evidence.py
       - scripts/qualify_cppcheck_worker_control.py
       - scripts/export_qualified_cpp_worker_image.py
+      - scripts/verify_cpp_boundary_receipt.py
+      - nico/ci_audit_receipt.py
       - scripts/promote_cpp_worker_image.py
       - scripts/cpp_worker_image_release.py
       - docker/assessment-cppcheck.Dockerfile
@@ -37,6 +39,8 @@ on:
       - nico/snapshot_repository_evidence.py
       - scripts/qualify_cppcheck_worker_control.py
       - scripts/export_qualified_cpp_worker_image.py
+      - scripts/verify_cpp_boundary_receipt.py
+      - nico/ci_audit_receipt.py
       - scripts/promote_cpp_worker_image.py
       - scripts/cpp_worker_image_release.py
       - docker/assessment-cppcheck.Dockerfile

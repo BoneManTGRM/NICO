@@ -74,14 +74,7 @@ def normalize_sha(value: Any) -> str:
 
 def sha_matches(expected: Any, observed: Any) -> bool:
     expected_text = normalize_sha(expected)
-    observed_text = str(observed or "").strip().lower()
-    if not expected_text or not observed_text or observed_text == "unavailable":
-        return False
-    if _SHA_RE.fullmatch(observed_text):
-        return observed_text == expected_text
-    if re.fullmatch(r"[0-9a-f]{7,39}", observed_text):
-        return expected_text.startswith(observed_text)
-    return False
+    return bool(expected_text and isinstance(observed, str) and normalize_sha(observed) == expected_text)
 
 
 def safe_origin(value: Any) -> str:
@@ -343,6 +336,15 @@ def build_production_release_manifest(
                 frontend.get("status") or "missing",
                 "ok",
                 "Configure Vercel commit identity and redeploy the frontend.",
+            ),
+            _check(
+                "frontend_production_provider",
+                "Frontend deployment identifies Vercel production",
+                frontend.get("provider") == "vercel" and frontend.get("deployment_environment") == "production",
+                {"vercel": frontend.get("provider") == "vercel",
+                 "production": frontend.get("deployment_environment") == "production"},
+                {"vercel": True, "production": True},
+                "Verify the production frontend origin and its Vercel deployment identity.",
             ),
             _check(
                 "frontend_release_sha",

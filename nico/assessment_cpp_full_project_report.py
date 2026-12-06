@@ -28,6 +28,7 @@ def enrich_scanner_stage(canonical, stage):
     out = deepcopy(stage)
     es = _is_spanish(canonical)
     summaries, evidence, gaps = [], [], []
+    has_bound_replay_outcome = False
     states = {'completed': 'completado', 'failed': 'falló', 'partial': 'parcial',
               'timed_out': 'tiempo agotado', 'not_attempted': 'no ejecutado'}
     labels = {'baseline': 'base', 'address': 'direcciones', 'undefined': 'comportamiento indefinido',
@@ -102,6 +103,13 @@ def enrich_scanner_stage(canonical, stage):
                 pa = str(len(passed)) if isinstance(passed, list) else ('desconocido' if es else 'unknown')
                 line += (f'; ejecutadas={ex}/{len(selected)}; aprobadas={pa}/{len(selected)}' if es
                          else f'; executed={ex}/{len(selected)}; passed={pa}/{len(selected)}')
+                group, _, test_kind = key.partition('-')
+                if profile == PROFILE and group in ('baseline', 'address', 'undefined') and test_kind in ('unit', 'integration'):
+                    populations = build.get('discovered_tests')
+                    discovered = populations.get(group) if isinstance(populations, Mapping) else None
+                    total = str(len(discovered)) if isinstance(discovered, list) else ('desconocido' if es else 'unknown')
+                    line += (f'. Casos seleccionados para esta etapa: {len(selected)}. Total descubierto por CTest en esta configuración: {total}'
+                             if es else f'. Cases selected for this stage: {len(selected)}. Total discovered by CTest in this configuration: {total}')
                 if key.startswith('baseline-'):
                     summaries.append(line + '.')
             evidence.append(line)
@@ -126,6 +134,8 @@ def enrich_scanner_stage(canonical, stage):
             summaries.append(line)
             evidence.append(line)
             for outcome in proof.get('native_outcomes') or []:
+                if outcome.get('binary_bound') is True:
+                    has_bound_replay_outcome = True
                 name = str(outcome.get('name') or '')
                 code = outcome.get('exit_code')
                 timed_out = outcome.get('timed_out') is True
@@ -246,13 +256,14 @@ def enrich_scanner_stage(canonical, stage):
         peak = build.get('memory_peak_bytes')
         if type(peak) is int:
             evidence.append(('Pico de memoria del contenedor: ' if es else 'Container memory peak: ') + str(peak) + ' bytes.')
-    has_replays = any(isinstance(r['cpp_build_evidence'].get('native_test_binary_evidence'), Mapping) for r in records)
-    if has_replays:
+    if has_bound_replay_outcome:
         from nico.assessment_cpp_native_tests import ORIGINAL_CTEST_LIMIT
         gaps.append(COPY_ES[ORIGINAL_CTEST_LIMIT] if es else ORIGINAL_CTEST_LIMIT)
     else:
-        gaps.append(COPY_ES['Sanitizer flags are verified in configuration; independent binary instrumentation is not established.'] if es
-            else 'Sanitizer flags are verified in configuration; independent binary instrumentation is not established.')
+        gaps.append('No se verificó la identidad del binario durante la ejecución original de CTest. '
+                    'Este informe carece de resultados de repeticiones aisladas vinculados a un binario verificado.' if es
+                    else 'The binary used during the original CTest execution is unverified. '
+                         'This report has no isolated replay outcome bound to a verified binary.')
     out['summary'] = ' '.join([out.get('summary', ''), *summaries])
     out['evidence'] = [*(out.get('evidence') or []), *evidence]
     out['unavailable'] = [*(out.get('unavailable') or []), *dict.fromkeys(gaps)]
