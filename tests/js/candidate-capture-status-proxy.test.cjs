@@ -1,8 +1,8 @@
 'use strict';
+const runAssessmentRoute = require('./assessment-route-vm.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const vm = require('node:vm');
 const {createRequire} = require('node:module');
 const {test} = require('node:test');
 const root = path.resolve(__dirname, '../..');
@@ -11,7 +11,7 @@ const source = fs.readFileSync(path.join(root, 'apps/web/app/api/nico/assessment
 const compiled = ts.transpileModule(source, {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020}}).outputText;
 test('count-only status preserves auth, explicit projection, and no-store transport', async () => {
   const calls = [], module = {exports: {}};
-  vm.runInNewContext(compiled, {module, exports: module.exports, URL, Headers, Response, AbortSignal, DOMException,
+  runAssessmentRoute(compiled, {module, exports: module.exports, URL, Headers, Response, AbortSignal, DOMException,
     crypto: require('node:crypto').webcrypto,
     process: {env: {NODE_ENV: 'production', NICO_API_URL: 'https://backend.test'}},
     fetch: async (url, init) => {calls.push({url: String(url), init}); return new Response('{"candidate_source_capture_diagnostics":{"status":"missing"}}', {headers: {'content-type': 'application/json'}});},

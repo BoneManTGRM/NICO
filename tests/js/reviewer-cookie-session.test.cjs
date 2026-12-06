@@ -1,4 +1,5 @@
 'use strict';
+const runAssessmentRoute = require('./assessment-route-vm.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -91,7 +92,7 @@ for (const endpoint of ['review-queue', 'review-work']) {
     const filename = path.join(ROOT, 'apps/web/app/api/nico/assessment/[...path]/route.ts');
     let calls = 0;
     const module = {exports: {}};
-    vm.runInNewContext(compile(filename), {module, exports: module.exports, URL, Headers, Response, AbortSignal, DOMException,
+    runAssessmentRoute(compile(filename), {module, exports: module.exports, URL, Headers, Response, AbortSignal, DOMException,
       crypto: require('node:crypto').webcrypto,
       process: {env: {NODE_ENV: 'production', NICO_API_URL: 'https://backend.test'}},
       fetch: async (url, init) => {
@@ -151,7 +152,7 @@ test('explicit human work submission retains reviewer and decision payload with 
 function mutationProxy(fetchImpl) {
   const filename = path.join(ROOT, 'apps/web/app/api/nico/assessment/[...path]/route.ts');
   const module = {exports: {}};
-  vm.runInNewContext(compile(filename), {module, exports: module.exports, URL, Headers, Response, AbortSignal, DOMException,
+  runAssessmentRoute(compile(filename), {module, exports: module.exports, URL, Headers, Response, AbortSignal, DOMException,
     crypto: require('node:crypto').webcrypto,
     process: {env: {NODE_ENV: 'production', NICO_API_URL: 'https://backend.test'}}, fetch: fetchImpl,
   });
@@ -215,7 +216,7 @@ for (const authenticated of [true, false]) {
       const upstreamHeaders = {'x-nico-client-delivery-allowed': 'false', 'x-nico-approval-status': 'pending_human_approval'};
       if (completed !== null) upstreamHeaders['x-nico-human-review-completed'] = completed;
       let calls = 0;
-      vm.runInNewContext(compile(filename), {module, exports: module.exports, URL, Headers, Response, AbortSignal, DOMException,
+      (authenticated ? runAssessmentRoute : vm.runInNewContext)(compile(filename), {module, exports: module.exports, URL, Headers, Response, AbortSignal, DOMException,
         crypto: require('node:crypto').webcrypto,
         process: {env: {NODE_ENV: 'production', NICO_API_URL: 'https://backend.test'}},
         fetch: async () => {calls++; return new Response('exact retained report bytes', {headers: upstreamHeaders});},

@@ -1,4 +1,5 @@
 'use strict';
+const runAssessmentRoute = require('./assessment-route-vm.cjs');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
@@ -10,7 +11,8 @@ const ts=createRequire(path.join(root,'apps/web/package.json'))('typescript');
 function load(relative){
   const module={exports:{}};const calls=[];
   const compiled=ts.transpileModule(fs.readFileSync(path.join(root,relative),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
-  vm.runInNewContext(compiled,{module,exports:module.exports,URL,Headers,Response,DOMException,AbortSignal,
+  const run = relative === 'apps/web/app/api/nico/assessment/[...path]/route.ts' ? runAssessmentRoute : vm.runInNewContext;
+  run(compiled,{module,exports:module.exports,URL,Headers,Response,DOMException,AbortSignal,
     process:{env:{NODE_ENV:'production',NICO_API_URL:'https://backend.invalid'}},
     crypto:require('node:crypto').webcrypto,
     fetch:async(url,init)=>{calls.push({url,init});throw new DOMException('Synthetic upstream deadline','TimeoutError');},

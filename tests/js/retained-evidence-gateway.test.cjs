@@ -1,23 +1,25 @@
 'use strict';
+const runAssessmentRoute = require('./assessment-route-vm.cjs');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
-const {Module, createRequire} = require('node:module');
+const {createRequire} = require('node:module');
 const {test} = require('node:test');
 const ROOT = path.resolve(__dirname, '../..');
 // This specific route wins Next.js routing over /api/nico/[...path].
 const ROUTE = path.join(ROOT, 'apps/web/app/api/nico/assessment/[...path]/route.ts');
 function shippedRoute() {
-  // Production Node 24 supports native TS; the existing Python CI harness uses
-  // Node 20 and installs the web project's TypeScript compiler.
-  if (Number(process.versions.node.split('.')[0]) >= 24) return require(ROUTE);
   const ts = createRequire(path.join(ROOT, 'apps/web/package.json'))('typescript');
   const compiled = ts.transpileModule(fs.readFileSync(ROUTE, 'utf8'), {
     compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020},
   });
-  const loaded = new Module(ROUTE, module);
-  loaded._compile(compiled.outputText, ROUTE);
-  return loaded.exports;
+  const mod = {exports: {}};
+  runAssessmentRoute(compiled.outputText, {
+    module: mod, exports: mod.exports, URL, Headers, Response, Request, ReadableStream,
+    AbortSignal, DOMException, crypto: require('node:crypto').webcrypto, console,
+    process: {env: process.env}, fetch: (...args) => global.fetch(...args),
+  }, {filename: ROUTE});
+  return mod.exports;
 }
 const api = shippedRoute();
 const TOKEN = 'synthetic-engineering-test-session';

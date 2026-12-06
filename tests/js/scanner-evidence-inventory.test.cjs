@@ -1,4 +1,5 @@
 'use strict';
+const runAssessmentRoute = require('./assessment-route-vm.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -16,7 +17,7 @@ const compiled = ts.transpileModule(fs.readFileSync(ROUTE, 'utf8'), {
 assert.equal((compiled.diagnostics || []).filter(d => d.category === ts.DiagnosticCategory.Error).length, 0);
 function load(fetchImpl) {
   const module = {exports: {}};
-  vm.runInNewContext(compiled.outputText, {
+  runAssessmentRoute(compiled.outputText, {
     module, exports: module.exports, URL, Headers, Response, AbortSignal, DOMException,
     crypto: require('node:crypto').webcrypto,
     process: {env: {NODE_ENV: 'production', NICO_API_URL: 'https://nico.test'}},
