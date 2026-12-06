@@ -22,12 +22,12 @@ class AuthorizationStart:
 
 
 def begin_authorization(flow: GithubAppFlow, *, client_id: str,
-                        intake: PendingIntake | PendingRecovery | None = None) -> AuthorizationStart:
+                        intake: PendingIntake | PendingRecovery | None = None, return_key: str | None = None) -> AuthorizationStart:
     if type(client_id) is not str or _CLIENT_ID.fullmatch(client_id) is None:
         raise ValueError("invalid GitHub App client ID")
     # Mint at the trusted app origin, never take binding from a form or query.
     binding = token_urlsafe(32)
-    params = flow.begin(trusted_browser_binding=binding, intake=intake)
+    params = flow.begin(trusted_browser_binding=binding, intake=intake, return_key=return_key)
     params["client_id"] = client_id
     return AuthorizationStart(
         "https://github.com/login/oauth/authorize?" + urlencode(params),

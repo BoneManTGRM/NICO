@@ -2,6 +2,8 @@
 """Run the unchanged two-pass evidence contract with origin-scoped authentication."""
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 import re
@@ -49,14 +51,27 @@ def authenticated_report_opener(frontend_url: str, session: str):
 
 def main(argv: list[str] | None = None) -> int:
     args = proof.parse_args(argv)
+    expected = (Path(os.environ["RUNNER_TEMP"]) / "nico-unified-serving-identity").read_text(encoding="ascii")
+    if not re.fullmatch(r"[0-9a-f]{40}\.[0-9a-f]{64}\.[0-9a-f]{64}", expected) or expected[:40] != args.expected_sha:
+        raise ValueError("production_proof_serving_identity_unavailable")
     session, retained = acquire_production_proof_session(args.frontend_url)
     try:
+        open_report = authenticated_report_opener(args.frontend_url, session)
+
+        def open_same_deployment(request: Request, *, timeout: float) -> Any:
+            request.add_header("X-NICO-Proof-Identity", "1")
+            response = open_report(request, timeout=timeout)
+            if response.headers.get("X-NICO-Proof-Identity") != expected:
+                response.close()
+                raise ValueError("production_proof_serving_identity_changed_or_unavailable")
+            return response
+
         return proof.main(
             argv,
             browser_wrapper=lambda raw: AuthenticatedBrowser(
                 raw, session=session, frontend_url=args.frontend_url,
             ),
-            open_request=authenticated_report_opener(args.frontend_url, session),
+            open_request=open_same_deployment,
         )
     finally:
         retained.clear()

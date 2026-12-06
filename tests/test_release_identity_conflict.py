@@ -63,8 +63,11 @@ b.SPECIALIST_ACCESS = {'installed':True, 'session_signing_configured':True, 'all
 b.REVIEW_SESSION_BRIDGE = {'installed':True}
 b.APPROVED_LIFECYCLE_CONSISTENCY = {'installed':True, 'cross_format_fail_closed':True}
 b.app.state.nico_comprehensive_production_runtime = {'status':'ready', 'survives_container_replacement_verified':True, 'human_review_required':True, 'client_delivery_allowed':False}
-release = {'deployment_identity_established':True, 'frontend_identity_established':True, 'backend_build_commit':'a'*40, 'frontend_build_commit':'a'*40}
-b.comprehensive_release_provenance = lambda: release
+release = {'deployment_identity_established':True, 'deployment_identity_conflict':False,
+           'backend_identity_source':'RAILWAY_GIT_COMMIT_SHA', 'railway_deployment_id':'railway-fixture',
+           'frontend_identity_established':True, 'frontend_deployment_identity_verified':True,
+           'backend_build_commit':'a'*40, 'frontend_build_commit':'a'*40}
+b._readiness_release_provenance = lambda: release
 assert b.specialist_readiness()['status'] == 'ready'
 release['frontend_build_commit'] = 'b'*40
 result = b.specialist_readiness()
@@ -73,7 +76,7 @@ assert result['release_identity_complete'] is False
 release['frontend_build_commit'] = 'a'*40
 release['deployment_identity_conflict'] = True
 assert b.specialist_readiness()['status'] == 'blocked'
-release.pop('deployment_identity_conflict')
+release['deployment_identity_conflict'] = False
 for bad in ('unavailable', '', 'short'):
     release['backend_build_commit'] = release['frontend_build_commit'] = bad
     assert b.specialist_readiness()['status'] == 'blocked'

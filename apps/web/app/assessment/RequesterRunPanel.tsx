@@ -2,7 +2,7 @@
 
 import {useEffect, useRef, useState} from "react";
 import {downloadBlob} from "./downloadBlob";
-import {readRequesterPdf, readRequesterProgress, RequesterAuthenticationRequired, RequesterReadDenied, requesterRecoveryURL} from "./requesterSignInTransport";
+import {postRequesterLaunch, readRequesterPdf, readRequesterProgress, RequesterAuthenticationRequired, RequesterReadDenied, requesterRecoveryLaunch} from "./requesterSignInTransport";
 import type {RequesterLocale, RequesterProgress} from "./requesterSignInTransport";
 
 const copy = {
@@ -157,10 +157,10 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
     const tab = language ? window.open("about:blank", "_blank") : null;
     if (tab) tab.opener = null;
     try {
-      const url = await requesterRecoveryURL(fetch, {
+      const launch = await requesterRecoveryLaunch(fetch, {
         action: language ? "download" : "progress", run_id: runId, locale: language || locale,
       });
-      (tab || window).location.assign(url);
+      postRequesterLaunch(tab || window, launch);
     } catch {
       tab?.close();
       setError(labels.authError);

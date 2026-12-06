@@ -8,7 +8,9 @@ from tests.test_specialist_readiness_closure_v1 import _bootstrap_assertions
     "native", "platform_mapping", "configured_only", "wrong_sha", "wrong_id",
     "unavailable", "redirect", "oversize", "tampered", "missing_pin",
     "backend_conflict", "backend_mismatch", "authentication", "storage",
-    "mapping_unavailable", "mapping_wrong_sha",
+    "mapping_unavailable", "mapping_wrong_sha", "backend_configured_only",
+    "missing_railway_id", "blank_railway_id", "unavailable_railway_id",
+    "local_vercel_sha_without_observation",
 ])
 def test_readiness_requires_independent_frontend_proof(fault):
     _bootstrap_assertions("fault = " + repr(fault) + "\n" + r'''
@@ -17,8 +19,15 @@ from nico import report_execution_provenance_e6 as provenance
 for key in ('NICO_RELEASE_COMMIT_SHA', 'RAILWAY_GIT_COMMIT_SHA', 'NICO_FRONTEND_BUILD_COMMIT_SHA', 'VERCEL_GIT_COMMIT_SHA', 'GITHUB_SHA'):
     os.environ.pop(key, None)
 sha = 'a' * 40
-os.environ.update(RAILWAY_GIT_COMMIT_SHA=sha, NICO_RELEASE_COMMIT_SHA=sha,
+os.environ.update(RAILWAY_GIT_COMMIT_SHA=sha, RAILWAY_DEPLOYMENT_ID="railway-fixture", NICO_RELEASE_COMMIT_SHA=sha,
                   NICO_FRONTEND_BUILD_COMMIT_SHA=sha, NICO_FRONTEND_DEPLOYMENT_ID='dpl_readiness_fixture')
+if fault == 'backend_configured_only': os.environ.pop('RAILWAY_GIT_COMMIT_SHA')
+if fault == 'missing_railway_id': os.environ.pop('RAILWAY_DEPLOYMENT_ID')
+if fault == 'blank_railway_id': os.environ['RAILWAY_DEPLOYMENT_ID'] = '   '
+if fault == 'unavailable_railway_id': os.environ['RAILWAY_DEPLOYMENT_ID'] = 'unavailable'
+if fault == 'local_vercel_sha_without_observation':
+    os.environ.pop('NICO_FRONTEND_BUILD_COMMIT_SHA')
+    os.environ['VERCEL_GIT_COMMIT_SHA'] = sha
 if fault == 'missing_pin': os.environ.pop('NICO_FRONTEND_DEPLOYMENT_ID')
 if fault == 'backend_conflict': os.environ['NICO_RELEASE_COMMIT_SHA'] = 'c' * 40
 if fault == 'backend_mismatch':
@@ -52,7 +61,7 @@ class Session:
         assert 'auth' not in kwargs and 'cookies' not in kwargs
         calls.append(url)
         if url == provenance.FRONTEND_URL:
-            return Response(raw, 503 if fault == 'unavailable' else 302 if fault == 'redirect' else 200)
+            return Response(raw, 503 if fault in {'unavailable', 'local_vercel_sha_without_observation'} else 302 if fault == 'redirect' else 200)
         assert url == 'https://api.vercel.com/v13/deployments/dpl_readiness_fixture?withGitRepoInfo=true'
         return Response(json.dumps({'id':'dpl_readiness_fixture', 'readyState':'READY', 'gitSource':{'sha':'b' * 40 if fault == 'mapping_wrong_sha' else sha}}).encode(),
                         403 if fault == 'mapping_unavailable' else 200)
@@ -65,7 +74,7 @@ if fault == 'tampered':
         return observation
     provenance.capture_frontend_release = corrupt
 # Labels remain unverified globally; readiness alone acquires independent proof.
-assert bootstrap.comprehensive_release_provenance()['frontend_identity_established'] is False
+assert bootstrap.comprehensive_release_provenance()['frontend_identity_established'] is (fault == 'local_vercel_sha_without_observation')
 result = bootstrap.specialist_readiness()
 expected_ready = fault in {'native', 'platform_mapping'}
 assert (result['status'] == 'ready') is expected_ready, result
@@ -87,8 +96,14 @@ if expected_ready:
     first_count = len(calls)
     second = bootstrap.specialist_readiness()
     assert second['status'] == 'ready' and len(calls) == first_count * 2
-elif fault not in {'backend_conflict', 'backend_mismatch', 'authentication', 'storage'}:
+elif fault.startswith('backend_') or fault.endswith('_railway_id'):
+    assert release['frontend_deployment_identity_verified'] is True
+    if fault == 'backend_configured_only':
+        assert release['deployment_identity_established'] is True
+        assert release['backend_identity_source'] == 'configured_release_label'
+elif fault not in {'authentication', 'storage'}:
     assert release['frontend_identity_established'] is False
+if fault == 'local_vercel_sha_without_observation': assert calls == [provenance.FRONTEND_URL]
 if fault == 'missing_pin': assert calls == []
-assert bootstrap.comprehensive_release_provenance()['frontend_identity_established'] is False
+assert bootstrap.comprehensive_release_provenance()['frontend_identity_established'] is (fault == 'local_vercel_sha_without_observation')
 ''')

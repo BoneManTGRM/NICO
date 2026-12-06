@@ -12,6 +12,7 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+from .direct_return import CALLBACK, DirectReturn, approved_origins
 from .github_oauth_exchange import exchange_github_actor
 from .github_target import resolve_target
 from .issuer_policy import current_native_policy, pinned_request_scope
@@ -24,7 +25,6 @@ from .prefill_store import SqlRequesterPrefill
 from .requester_handoff import OrdinaryRequesterHandoff
 
 _ISSUER_INTERVAL_SECONDS = 60
-_CALLBACK_PATH = "/requester/self-serve/callback"
 _TERMS = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _CLIENT_ID = re.compile(r"[A-Za-z0-9_]{5,128}")
 _QUERY_STATE = (
@@ -187,7 +187,12 @@ def install_requester_prefill(app, *, pilot=False):
     client_id = os.getenv("NICO_REQUESTER_GITHUB_CLIENT_ID", "")
     secret = os.getenv("NICO_REQUESTER_GITHUB_CLIENT_SECRET", "")
     terms = os.getenv("NICO_REQUESTER_TERMS_REVISION", "")
-    if (redirect != origin + _CALLBACK_PATH or not _TERMS.fullmatch(terms)
+    backend = os.getenv("NICO_REQUESTER_BACKEND_ORIGIN", "")
+    if not approved_origins(origin, backend):
+        return False
+    callback_path = "/internal/requester-pilot/self-serve/railway-callback" if pilot else CALLBACK
+    if (os.getenv("NICO_REQUESTER_DIRECT_RETURN_ENABLED") != "1" or origin == backend
+            or redirect != backend + callback_path or not _TERMS.fullmatch(terms)
             or not _CLIENT_ID.fullmatch(client_id) or not 1 <= len(secret) <= 256
             or not secret.isascii() or not secret.isalnum()):
         return False
@@ -218,10 +223,12 @@ def install_requester_prefill(app, *, pilot=False):
             return False
         retention = _Retention(state, store, handoff)
         flow = GithubAppFlow(state, configured_redirect=redirect, clock=time)
+        direct = DirectReturn(connect, dialect="postgres", front=origin, backend=backend,
+                              client_id=client_id, secret=secret, clock=time, pilot=pilot)
         router = compose_requester_prefill(
             PrefillDependencies(origin, client_id, flow, lambda: terms,
                                 partial(_exchange, client_id, secret, redirect),
-                                _unmounted_handoff, accept_new_intake=retention.ready),
+                                _unmounted_handoff, accept_new_intake=retention.ready, direct=direct),
             sessions=PrefillBrowserReceipts(store), store=store, handoff=handoff,
         )
         _verify_tables(connect)
@@ -229,7 +236,7 @@ def install_requester_prefill(app, *, pilot=False):
         native_issuer = False
         if handoff is not None:
             if handoff.reports is None:
-                unavailable = APIRouter(prefix="/requester/self-serve", include_in_schema=False)
+                unavailable = APIRouter(prefix="/requester/self-serve/direct-v1", include_in_schema=False)
 
                 @unavailable.post("/progress")
                 @unavailable.post("/download")
@@ -241,7 +248,7 @@ def install_requester_prefill(app, *, pilot=False):
             else:
                 from .report_issuance import requester_issuance_router
 
-                mounted.append(handoff.reports.router(handoff, browser_origin=origin))
+                mounted.append(handoff.reports.router(handoff, browser_origin=origin, direct=direct))
                 if handoff.reports.delivery_ready:
                     native_issuer = os.getenv("NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED") == "1"
                     mounted.append(requester_issuance_router(handoff.reports.store, automatic=native_issuer, pilot=pilot))

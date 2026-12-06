@@ -9,6 +9,7 @@ import json
 from multiprocessing import get_context
 import os
 from secrets import token_hex
+from urllib.parse import parse_qs, urlsplit
 import time
 
 from fastapi.testclient import TestClient
@@ -24,7 +25,7 @@ from scripts.postgres_self_serve_candidate_proof import FIXTURE
 from scripts.requester_pilot import create_app
 import test_requester_worker_recovery as recovery
 from test_self_serve_requester_handoff import (
-    APP, CALLBACK, COLLEAGUE, COMMIT, FORM, INSTALLATION, ORIGIN, OWNER, PREFIX, REPOSITORY, SyntheticGitHub,
+    APP, COLLEAGUE, COMMIT, FORM, INSTALLATION, OWNER, PREFIX, REPOSITORY, SyntheticGitHub,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -32,6 +33,9 @@ pytestmark = pytest.mark.skipif(
 )
 PILOT = "nico_requester_pilot"
 PRIVATE = "/internal/requester-pilot/self-serve"
+FRONT = "https://nico.front.test"
+BACKEND = "https://nico.back.test"
+CALLBACK = BACKEND + PRIVATE + "/railway-callback"
 POLICY = {"policy": "ordinary-zero-review-en-es-MX-v1", "recipient_actor_id": OWNER, "app_id": APP,
           "installation_id": INSTALLATION, "repository_id": REPOSITORY, "commit_sha": COMMIT}
 
@@ -78,9 +82,9 @@ def isolated_database(monkeypatch):
 def _start_pilot():
     # Only the GitHub HTTP transport is simulated. Unrecognized outbound calls
     # are rejected by SyntheticGitHub. Async issuer calls stay inside the real app.
-    recovery._provider = SyntheticGitHub()
+    recovery._provider = SyntheticGitHub(callback=CALLBACK)
     httpx.HTTPTransport.handle_request = lambda _transport, request: recovery._provider(request)
-    recovery._client = TestClient(create_app(), base_url=ORIGIN, follow_redirects=False)
+    recovery._client = TestClient(create_app(), base_url=BACKEND, follow_redirects=False)
     recovery._client.__enter__()
 
 
@@ -99,10 +103,19 @@ class PilotWorkers(recovery.Workers):
         return pool
 
     def transport(self, request, *, worker=None):
-        # Mirror the Next proxy path mapping. Keep browser cookies at the actual
-        # registered callback path and pass them unchanged to the private backend.
-        url = request.url.copy_with(path=request.url.path.replace(PREFIX + "/", PRIVATE + "/", 1))
-        upstream = httpx.Request(request.method, url, headers=request.headers, content=request.content)
+        if request.url.host == "nico.back.test":
+            assert request.url.path in (PRIVATE + "/railway-start", PRIVATE + "/railway-callback")
+            return super().transport(request, worker=worker)
+        assert request.url.host == "nico.front.test" and not request.url.query
+        assert request.url.path.startswith(PREFIX + "/")
+        step = request.url.path[len(PREFIX) + 1:]
+        assert step in {"sign-in", "recover", "complete", "accept", "prefill", "progress", "download"}
+        headers = httpx.Headers(request.headers)
+        headers["Host"] = "nico.back.test"
+        headers["X-Nico-Requester-Protocol"] = "direct-return-v1"
+        method = "POST" if step == "complete" else request.method
+        upstream = httpx.Request(method, BACKEND + PRIVATE + "/direct-v1/" + step,
+                                 headers=headers, content=request.content)
         return super().transport(upstream, worker=worker)
 
     def stop(self, pool):
@@ -117,6 +130,27 @@ class PilotWorkers(recovery.Workers):
     def close(self):
         for pool in self.pools.copy():
             self.stop(pool)
+
+
+def _complete(browser, start, code="owner"):
+    assert start.status_code == 200
+    launch = start.json()
+    assert launch["protocol"] == "direct-return-v1"
+    begin = browser.post(BACKEND + PRIVATE + "/railway-start", data={"launch": launch["launch"]})
+    assert begin.status_code == 303
+    url = urlsplit(begin.headers["location"])
+    assert (url.scheme, url.netloc, url.path) == ("https", "github.com", "/login/oauth/authorize")
+    query = parse_qs(url.query)
+    assert query["redirect_uri"] == [CALLBACK] and query["code_challenge_method"] == ["S256"]
+    state, = query["state"]
+    returned = browser.get(CALLBACK, params={"code": code, "state": state})
+    assert returned.status_code == 303 and returned.headers["location"] == FRONT + PREFIX + "/complete"
+    return browser.get(returned.headers["location"])
+
+
+def _recover(browser, action, run_id, *, locale=FORM["locale"], code="owner"):
+    start = browser.post("recover", json={"action": action, "run_id": run_id, "locale": locale})
+    return _complete(browser, start, code)
 
 
 def wait_for(probe, *, timeout=45):
@@ -135,7 +169,8 @@ def test_private_pilot_two_workers_with_real_postgres(tmp_path, monkeypatch):
     for key, value in {
         "PILOT_ONLY": "1", "AUTOMATED_ISSUANCE_ENABLED": "1", "PREFILL_ENABLED": "1",
         "PREFILL_RETENTION_VERIFIED": "1", "HANDOFF_ENABLED": "1", "TERMS_REVISION": FORM["terms_shown"],
-        "ORIGIN": ORIGIN, "GITHUB_CALLBACK": CALLBACK, "GITHUB_APP_ID": str(APP),
+        "DIRECT_RETURN_ENABLED": "1", "ORIGIN": FRONT, "BACKEND_ORIGIN": BACKEND,
+        "GITHUB_CALLBACK": CALLBACK, "GITHUB_APP_ID": str(APP),
         "GITHUB_CLIENT_ID": "fixture_id", "GITHUB_CLIENT_SECRET": "synthetic", "ISSUER_POLICY_FILE": str(policy_file),
     }.items():
         monkeypatch.setenv("NICO_REQUESTER_" + key, value)
@@ -150,20 +185,25 @@ def test_private_pilot_two_workers_with_real_postgres(tmp_path, monkeypatch):
 
         workers.worker = first = workers.start()
         first_pid = first.submit(os.getpid).result(timeout=45)
-        direct = ("GET", ORIGIN + PREFIX + "/prefill", [], b"")
+        direct = ("GET", BACKEND + PREFIX + "/prefill", [], b"")
         assert first.submit(recovery._serve, direct).result(timeout=45)[0] == 404
-        with recovery._browser(workers) as browser:
+        with httpx.Client(base_url=FRONT + PREFIX + "/", headers={"Origin": FRONT},
+                          transport=httpx.MockTransport(workers.transport)) as browser:
             for field, invalid, original in (("repo_id", REPOSITORY + 1, REPOSITORY),
                                              ("installation", INSTALLATION + 1, INSTALLATION),
                                              ("commit", "a" * 40, COMMIT)):
                 first.submit(_provider, field, invalid).result(timeout=45)
-                assert recovery._callback(browser, browser.post("sign-in", json=FORM)).status_code == 403
+                assert _complete(browser, browser.post("sign-in", json=FORM)).status_code == 403
                 first.submit(_provider, field, original).result(timeout=45)
-            assert recovery._callback(browser, browser.post("sign-in", json=FORM), "colleague").status_code == 403
+            assert _complete(browser, browser.post("sign-in", json=FORM), "colleague").status_code == 403
             with connect() as db:
                 assert db.execute("SELECT count(*) FROM nico_comprehensive_intake_reservations").fetchone() == (0,)
 
-            restored = recovery._sign_in(browser)
+            assert _complete(browser, browser.post("sign-in", json=FORM)).status_code == 303
+            reply = browser.get("prefill")
+            assert reply.status_code == 200
+            restored = reply.json()
+            assert all(restored[key] == value for key, value in FORM.items())
             run_id = restored["request_run_id"]
             workers.lose_response = True
             with pytest.raises(httpx.ReadError):
@@ -183,8 +223,8 @@ def test_private_pilot_two_workers_with_real_postgres(tmp_path, monkeypatch):
             workers.worker = second = workers.start()
             assert second.submit(os.getpid).result(timeout=45) != first_pid
             assert browser.post("progress", json={"run_id": run_id}).status_code == 401
-            assert recovery._recover(browser, "resume", run_id, code="colleague").status_code == 404
-            assert recovery._recover(browser, "resume", run_id).status_code == 303
+            assert _recover(browser, "resume", run_id, code="colleague").status_code == 404
+            assert _recover(browser, "resume", run_id).status_code == 303
             assert browser.get("prefill").json()["run_id"] == run_id
 
             def active():
@@ -206,7 +246,7 @@ def test_private_pilot_two_workers_with_real_postgres(tmp_path, monkeypatch):
             assert record["terminal"] and all(step[MARKER] is True for step in record["stage_results"].values())
             assert {r[0] for r in grants} == {"en", "es-MX"}
             for language, digest, content in grants:
-                response = recovery._recover(browser, "download", run_id, locale=language)
+                response = _recover(browser, "download", run_id, locale=language)
                 assert response.status_code == 200
                 assert response.content == bytes(content) and sha256(response.content).hexdigest() == digest
                 assert response.headers["content-language"] == language and "no-store" in response.headers["cache-control"]
@@ -214,9 +254,9 @@ def test_private_pilot_two_workers_with_real_postgres(tmp_path, monkeypatch):
                 cover = page.extract_text()
                 assert HEADINGS[language] in cover and DISCLOSURES[language] in cover
                 assert run_id in cover and COMMIT in cover and FORM["repository"] in cover
-            assert recovery._recover(browser, "download", run_id, code="colleague").status_code == 404
+            assert _recover(browser, "download", run_id, code="colleague").status_code == 404
             second.submit(_provider, "revoked", {OWNER}).result(timeout=45)
-            assert recovery._recover(browser, "download", run_id).status_code in (403, 404)
+            assert _recover(browser, "download", run_id).status_code in (403, 404)
             second.submit(_provider, "revoked", set()).result(timeout=45)
             policy_file.write_text(json.dumps(POLICY | {"recipient_actor_id": COLLEAGUE}))
-            assert recovery._recover(browser, "download", run_id).status_code in (403, 404)
+            assert _recover(browser, "download", run_id).status_code in (403, 404)

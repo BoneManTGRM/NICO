@@ -1,12 +1,16 @@
 """Dormant FastAPI adapter. No app mounts it without explicit trusted services."""
 from dataclasses import dataclass
+import logging
 from typing import Annotated, Callable, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
+
+from .direct_return import COOKIE, PROTOCOL, DirectReturn, backend_request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
 from .oauth_callback import (
     ResumedIntake, begin_authorization, clear_binding_cookie, resume_intake,
@@ -17,6 +21,7 @@ from .pending_intake import PendingIntake, PendingRecovery
 from .provider_download import VerifiedSession
 from .requester_handoff import FreshSignInRequired, OrdinaryRequesterHandoff
 
+_LOG = logging.getLogger(__name__)
 _PRIVATE = {"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"}
 _RECEIPT_COOKIE_NAME = "__Host-nico_requester_oauth"
 _LIMIT = 4096
@@ -63,18 +68,19 @@ class PrefillDependencies:
     # This router deliberately cannot derive one from request data.
     consume_prefill: Callable[[Request], PendingIntake | None] | None = None
     accept_new_intake: Callable[[], bool] | None = None
+    direct: DirectReturn | None = None
 
 
 def _error(status, reason):
     return JSONResponse({"reason": reason}, status_code=status, headers=_PRIVATE)
 
 
-def _binding_values(request):
+def _binding_values(request, cookie=_RECEIPT_COOKIE_NAME):
     matches = []
     for header in request.headers.getlist("cookie"):
         for item in header.split(";"):
             name, separator, value = item.strip().partition("=")
-            if separator and name == _RECEIPT_COOKIE_NAME:
+            if separator and name == cookie:
                 matches.append(value)
     return matches
 
@@ -101,13 +107,22 @@ def requester_prefill_router(
             or origin.password is not None or origin.path or origin.fragment or origin.query
             or deps.browser_origin != f"https://{origin.netloc}"):
         raise ValueError("invalid configured requester origin")
-    if deps.flow.registered_callback != deps.browser_origin + _PREFIX + "/callback":
+    direct = deps.direct
+    expected_callback = direct.callback if direct is not None else deps.browser_origin + _PREFIX + "/callback"
+    if deps.flow.registered_callback != expected_callback:
         raise ValueError("configured requester callback does not match this route")
     router = APIRouter(prefix=_PREFIX)
 
-    @router.post("/sign-in", include_in_schema=False)
+    proxy = "/direct-v1" if direct is not None else ""
+
+    def transport_allowed(request):
+        return direct is None or (backend_request(request, direct.backend)
+                                  and request.headers.getlist("x-nico-requester-protocol") == [PROTOCOL]
+                                  and not request.url.query)
+
+    @router.post(proxy + "/sign-in", include_in_schema=False)
     async def start(request: Request):
-        if request.headers.getlist("origin") != [deps.browser_origin]:
+        if not transport_allowed(request) or request.headers.getlist("origin") != [deps.browser_origin]:
             return _error(403, "origin_not_allowed")
         if deps.accept_new_intake is not None and not deps.accept_new_intake():
             return _error(503, "requester_retention_unavailable")
@@ -121,7 +136,8 @@ def requester_prefill_router(
             draft = PendingIntake(form.repository, form.full_name, form.permission_attested, terms, form.locale)
             if draft.permission_attested is not True:
                 return _error(400, "attestation_required")
-            start = await run_in_threadpool(begin_authorization, deps.flow, client_id=deps.client_id, intake=draft)
+            if direct is None:
+                start = await run_in_threadpool(begin_authorization, deps.flow, client_id=deps.client_id, intake=draft)
         except ValueError:
             return _error(400, "invalid_intake")
         if ordinary is not None:
@@ -129,21 +145,15 @@ def requester_prefill_router(
                 await run_in_threadpool(ordinary.rotate, request)
             except Exception:
                 return _error(503, "handoff_unavailable")
+        if direct is not None:
+            try:
+                return await run_in_threadpool(direct.prepare, draft)
+            except Exception:
+                return _error(503, "sign_in_unavailable")
         return JSONResponse({"authorization_url": start.location}, status_code=200,
                             headers={**_PRIVATE, "Set-Cookie": start.cookie})
 
-    @router.get("/callback", include_in_schema=False)
-    def callback(request: Request):
-        if deps.accept_new_intake is not None and not deps.accept_new_intake():
-            return _error(503, "requester_retention_unavailable")
-        result = resume_intake(
-            deps.flow, codes=request.query_params.getlist("code"),
-            states=request.query_params.getlist("state"), binding_cookies=_binding_values(request),
-            exchange_verified=deps.exchange, current_terms=deps.terms_revision(),
-        )
-        if result is None:
-            # An invalid or old tab must not clear the current tab's binding.
-            return _error(403, "sign_in_unavailable")
+    def finish(request, result):
         if isinstance(result.intake, PendingRecovery):
             if ordinary is None:
                 return _error(404, "handoff_unavailable")
@@ -164,12 +174,78 @@ def requester_prefill_router(
                 response = _error(503, "handoff_unavailable")
         for name, value in _PRIVATE.items():
             response.headers[name] = value
-        response.headers.append("Set-Cookie", clear_binding_cookie())
         return response
 
-    @router.get("/prefill", include_in_schema=False)
+    if direct is None:
+        @router.get("/callback", include_in_schema=False)
+        def callback(request: Request):
+            if deps.accept_new_intake is not None and not deps.accept_new_intake():
+                return _error(503, "requester_retention_unavailable")
+            result = resume_intake(
+                deps.flow, codes=request.query_params.getlist("code"), states=request.query_params.getlist("state"),
+                binding_cookies=_binding_values(request), exchange_verified=deps.exchange, current_terms=deps.terms_revision(),
+            )
+            if result is None:
+                return _error(403, "sign_in_unavailable")
+            response = finish(request, result)
+            response.headers.append("Set-Cookie", clear_binding_cookie())
+            return response
+    else:
+        def ready(request):
+            return (backend_request(request, direct.backend)
+                    and (deps.accept_new_intake is None or deps.accept_new_intake()))
+
+        @router.post("/railway-start", include_in_schema=False)
+        async def railway_start(request: Request):
+            try:
+                if (not ready(request) or request.url.query or request.headers.getlist("origin") != [deps.browser_origin]
+                        or request.headers.get("content-type", "").split(";")[0] != "application/x-www-form-urlencoded"):
+                    return _error(403, "invalid_launch")
+                data = bytearray()
+                async for part in request.stream():
+                    if len(part) > 50 - len(data):
+                        return _error(413, "invalid_launch")
+                    data.extend(part)
+                if not data.startswith(b"launch=") or len(data) != 50:
+                    return _error(400, "invalid_launch")
+                return await run_in_threadpool(direct.launch, data[7:].decode("ascii"), deps)
+            except ClientDisconnect:
+                return _error(403, "sign_in_unavailable")
+            except Exception:
+                _LOG.warning("nico_requester_railway_start_failed", exc_info=False)
+                return _error(403, "sign_in_unavailable")
+
+        @router.get("/railway-callback/", include_in_schema=False)
+        def noncanonical_railway_callback():
+            # Handle this path here rather than letting the router normalize it.
+            return _error(404, "sign_in_unavailable")
+
+        @router.get("/railway-callback", include_in_schema=False)
+        def railway_callback(request: Request):
+            try:
+                if not ready(request):
+                    return _error(503, "sign_in_unavailable")
+                return direct.receive(request, _binding_values(request), deps)
+            except Exception:
+                _LOG.warning("nico_requester_railway_callback_failed", exc_info=False)
+                return _error(403, "sign_in_unavailable")
+
+        @router.post(proxy + "/complete", include_in_schema=False)
+        def complete(request: Request):
+            cookies = _binding_values(request, COOKIE)
+            if (not ready(request) or not transport_allowed(request) or len(cookies) != 1
+                    or request.headers.getlist("origin") != [deps.browser_origin]):
+                return _error(403, "sign_in_unavailable")
+            try:
+                response = finish(request, direct.redeem(cookies[0], deps))
+            except Exception:
+                response = _error(403, "sign_in_unavailable")
+            response.headers.append("Set-Cookie", f"{COOKIE}=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax")
+            return response
+
+    @router.get(proxy + "/prefill", include_in_schema=False)
     def prefill(request: Request):
-        if deps.consume_prefill is None:
+        if not transport_allowed(request) or deps.consume_prefill is None:
             return _error(404, "prefill_unavailable")
         origins = request.headers.getlist("origin")
         fetch_sites = request.headers.getlist("sec-fetch-site")
@@ -204,9 +280,9 @@ def requester_prefill_router(
         }, headers=_PRIVATE)
 
     if ordinary is not None:
-        @router.post("/recover", include_in_schema=False)
+        @router.post(proxy + "/recover", include_in_schema=False)
         async def recover(request: Request):
-            if request.headers.getlist("origin") != [deps.browser_origin]:
+            if not transport_allowed(request) or request.headers.getlist("origin") != [deps.browser_origin]:
                 return _error(403, "origin_not_allowed")
             if request.url.query:
                 return _error(400, "invalid_recovery")
@@ -219,6 +295,8 @@ def requester_prefill_router(
                 return _error(400, "invalid_recovery")
             try:
                 action = await run_in_threadpool(ordinary.recovery_action, request, form)
+                if direct is not None:
+                    return await run_in_threadpool(direct.prepare, action)
                 start = await run_in_threadpool(begin_authorization, deps.flow, client_id=deps.client_id, intake=action)
             except ValueError:
                 return _error(400, "invalid_recovery")
@@ -228,9 +306,9 @@ def requester_prefill_router(
                 return _error(503, "requester_recovery_unavailable")
             return JSONResponse({"authorization_url": start.location}, headers={**_PRIVATE, "Set-Cookie": start.cookie})
 
-        @router.post("/accept", include_in_schema=False)
+        @router.post(proxy + "/accept", include_in_schema=False)
         async def accept(request: Request):
-            if request.headers.getlist("origin") != [deps.browser_origin]:
+            if not transport_allowed(request) or request.headers.getlist("origin") != [deps.browser_origin]:
                 return _error(403, "origin_not_allowed")
             if request.url.query:
                 return _error(400, "invalid_intake")

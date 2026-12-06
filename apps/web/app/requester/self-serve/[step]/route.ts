@@ -6,7 +6,8 @@ export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 const prefix = "/requester/self-serve/";
-const oauth = "__Host-nico_requester_oauth";
+const completion = "__Host-nico_requester_completion";
+const protocol = "direct-return-v1";
 const prefill = "__Host-nico_requester_prefill";
 const session = "__Host-nico_requester_session";
 const handle = /^[A-Za-z0-9_-]{43}$/;
@@ -77,32 +78,33 @@ async function requesterTransport(request: Request): Promise<Response> {
   const privateRead = step === "progress" || step === "download";
   const accept = step === "accept";
   const recover = step === "recover";
-  if (!url.pathname.startsWith(prefix) || !(["sign-in", "callback", "prefill"].includes(step) ||
+  if (!url.pathname.startsWith(prefix) || !(["sign-in", "complete", "prefill"].includes(step) ||
       (commissioned && (accept || privateRead || recover)))) {
     return unavailable(404);
   }
   const start = step === "sign-in" || recover;
   const post = start || accept || privateRead;
   if (request.method !== (post ? "POST" : "GET")) return unavailable(405);
-  if (step !== "callback" && url.search) return unavailable(400);
-  if (url.search.length > 4096) return unavailable(400);
+  if (url.search) return unavailable(400);
 
   const origin = request.headers.get("origin");
   const fetchSite = request.headers.get("sec-fetch-site");
   if ((origin !== null && origin !== front) || (post && origin !== front) ||
       ((step === "prefill" || accept || privateRead || recover) && fetchSite !== null && fetchSite !== "same-origin")) return unavailable(403);
 
-  const headers = new Headers({Accept: "application/json"});
-  if (origin) headers.set("Origin", origin);
+  const headers = new Headers({Accept: "application/json", "X-Nico-Requester-Protocol": protocol});
+  if (step === "complete") headers.set("Origin", front);
+  else if (origin) headers.set("Origin", origin);
   if (fetchSite) headers.set("Sec-Fetch-Site", fetchSite);
   const receipt = commissioned ? session : prefill;
   if (!start || commissioned) {
     const raw = request.headers.get("cookie");
-    const cookie = filterReceipt(raw, step === "callback" ? oauth : receipt);
+    const cookie = filterReceipt(raw, step === "complete" ? completion : receipt);
+    if (step === "complete" && !cookie) return unavailable(403);
     if (accept && !cookie) return unavailable(403);
     if (privateRead && !cookie) return unavailable(401);
     if (cookie) {
-      const previous = commissioned && step === "callback" ? filterReceipt(raw, session) : null;
+      const previous = commissioned && step === "complete" ? filterReceipt(raw, session) : null;
       headers.set("Cookie", previous ? cookie + "; " + previous : cookie);
     }
   }
@@ -133,15 +135,15 @@ async function requesterTransport(request: Request): Promise<Response> {
     // Resolve the destination from the configured origin and the allowed step,
     // never by resolving a raw request path or query as a URL reference.
     const upstreamUrl = new URL(backend);
-    upstreamUrl.pathname = (mode === "pilot" ? "/internal/requester-pilot/self-serve/" : prefix) + step;
-    if (step === "callback") upstreamUrl.search = url.search;
+    const backendPrefix = mode === "pilot" ? "/internal/requester-pilot/self-serve/" : prefix;
+    upstreamUrl.pathname = backendPrefix + "direct-v1/" + step;
     if (upstreamUrl.origin !== backend) return unavailable(503);
     const upstream = await fetch(upstreamUrl, {
-      method: request.method, headers, body, redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(15_000),
+      method: step === "complete" ? "POST" : request.method, headers, body, redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(15_000),
     });
     const cookies = upstream.headers.getSetCookie();
     const out = new Headers(privateHeaders);
-    if (upstream.status === 200 && commissioned && (step === "download" || step === "callback") &&
+    if (upstream.status === 200 && commissioned && (step === "download" || step === "complete") &&
         upstream.headers.get("Content-Type") === "application/pdf") {
       const language = upstream.headers.get("Content-Language");
       const filename = /^attachment; filename="(nico-comprun_[0-9a-f]{32}-(en|es-MX)\.pdf)"$/.exec(
@@ -149,15 +151,15 @@ async function requesterTransport(request: Request): Promise<Response> {
       );
       if (!filename || language !== filename[2] || !upstream.body ||
           (step === "download" ? filename[1] !== expectedFilename || cookies.length !== 0
-            : cookies.length !== 1 || !checkedCookie(cookies[0], oauth, 0, "lax"))) return unavailable(502);
+            : cookies.length !== 1 || !checkedCookie(cookies[0], completion, 0, "lax"))) return unavailable(502);
       out.set("Content-Type", "application/pdf");
       out.set("Content-Disposition", `attachment; filename="${filename[1]}"`);
       out.set("Content-Language", language);
       out.set("X-Content-Type-Options", "nosniff");
-      if (step === "callback") out.append("Set-Cookie", cookies[0]);
+      if (step === "complete") out.append("Set-Cookie", cookies[0]);
       return new Response(upstream.body, {headers: out});
     }
-    if (upstream.status === 200 && commissioned && (step === "callback" || step === "progress") &&
+    if (upstream.status === 200 && commissioned && (step === "complete" || step === "progress") &&
         upstream.headers.get("Content-Type")?.split(";")[0] === "application/json") {
       const value = await upstream.json();
       const progress = checkedProgress(value, step === "progress" ? progressRun : value.run_id);
@@ -168,7 +170,7 @@ async function requesterTransport(request: Request): Promise<Response> {
       const locale = upstream.headers.get("Content-Language");
       if ((locale !== "en" && locale !== "es-MX") || cookies.length !== 2 ||
           cookies.filter(c => checkedCookie(c, session, 120, "strict")).length !== 1 ||
-          cookies.filter(c => checkedCookie(c, oauth, 0, "lax")).length !== 1) return unavailable(502);
+          cookies.filter(c => checkedCookie(c, completion, 0, "lax")).length !== 1) return unavailable(502);
       // Transfer only the projection authorized by this consumed callback. No bearer
       // token, grant, PDF or run data goes into the navigation URL.
       const target = locale === "en" ? "/requester/assessment" : "/es/requester/assessment";
@@ -181,11 +183,11 @@ async function requesterTransport(request: Request): Promise<Response> {
       for (const cookie of cookies) out.append("Set-Cookie", cookie);
       return new Response(`<!doctype html><html lang="${locale}"><title>NICO</title><script nonce="${nonce}">${transfer}</script><a href="${target}">NICO</a></html>`, {headers: out});
     }
-    if (upstream.status === 303 && step === "callback") {
+    if (upstream.status === 303 && step === "complete") {
       const location = upstream.headers.get("location");
       if (!location || !destinations.has(location) || cookies.length !== 2 ||
           cookies.filter((cookie) => checkedCookie(cookie, receipt, 120, "strict")).length !== 1 ||
-          cookies.filter((cookie) => checkedCookie(cookie, oauth, 0, "lax")).length !== 1) return unavailable(502);
+          cookies.filter((cookie) => checkedCookie(cookie, completion, 0, "lax")).length !== 1) return unavailable(502);
       out.set("Location", location);
       for (const cookie of cookies) out.append("Set-Cookie", cookie);
       return new Response(null, {status: 303, headers: out});
@@ -193,13 +195,13 @@ async function requesterTransport(request: Request): Promise<Response> {
     if (upstream.status === 204 && step === "prefill" && cookies.length === 0) {
       return new Response(null, {status: 204, headers: out});
     }
-    if (step === "callback" && upstream.status >= 400) {
+    if (step === "complete" && upstream.status >= 400) {
       // A top-level OAuth return can be denied after an account switch or a
       // stale grant. Give the requester a way back without exposing its cause.
       out.set("Content-Type", "text/html; charset=utf-8");
       out.set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'");
       out.set("X-Content-Type-Options", "nosniff");
-      if (cookies.length === 1 && checkedCookie(cookies[0], oauth, 0, "lax")) out.append("Set-Cookie", cookies[0]);
+      if (cookies.length === 1 && checkedCookie(cookies[0], completion, 0, "lax")) out.append("Set-Cookie", cookies[0]);
       return new Response('<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1">' +
         '<title>GitHub verification</title><main><p>GitHub verification could not complete.</p>' +
         `<a href="/requester/assessment">${mode === "pilot" ? "Return to download test" : "Return to assessment"}</a><div lang="es-MX">` +
@@ -209,12 +211,18 @@ async function requesterTransport(request: Request): Promise<Response> {
     }
     if (step === "progress" && upstream.status === 503) return unavailable(503);
     if (upstream.status >= 400 && upstream.status <= 499) return unavailable(upstream.status);
-    if (upstream.status !== 200 || step === "callback" || step === "download" ||
+    if (upstream.status !== 200 || step === "complete" || step === "download" ||
         upstream.headers.get("content-type")?.split(";")[0].trim() !== "application/json" ||
-        (start ? cookies.length !== 1 || !checkedCookie(cookies[0], oauth, 300, "lax") : cookies.length !== 0)) {
+        (start ? cookies.length !== 1 || !checkedCookie(cookies[0], completion, 300, "lax") : cookies.length !== 0)) {
       return unavailable(502);
     }
-    if (start) out.append("Set-Cookie", cookies[0]);
+    if (start) {
+      const prepared = await upstream.json();
+      if (prepared?.protocol !== protocol || typeof prepared.launch !== "string" || !handle.test(prepared.launch))
+        return unavailable(502);
+      out.append("Set-Cookie", cookies[0]);
+      return Response.json({protocol, action: backend + backendPrefix + "railway-start", launch: prepared.launch}, {headers: out});
+    }
     out.set("Content-Type", "application/json");
     return new Response(upstream.body, {status: 200, headers: out});
   } catch {

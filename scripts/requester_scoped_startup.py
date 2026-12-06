@@ -29,6 +29,10 @@ def _no_duplicate_keys(pairs):
 
 
 def prepare(argv: list[str], env: Mapping[str, str], private_root=None):
+    if not argv:
+        raise SystemExit("expected serving command")
+    # A disabled or misconfigured callback can still receive a query string.
+    argv = [*argv, "--no-access-log"]
     child = dict(env)
     raw = child.pop(RAW, None)
     if raw is None:
@@ -58,7 +62,7 @@ def prepare(argv: list[str], env: Mapping[str, str], private_root=None):
                 Path(output.name).unlink(missing_ok=True)
                 raise
         child[POLICY] = output.name
-        return [*argv, "--no-access-log"], child
+        return argv, child
     except (ValueError, OSError, RecursionError):
         # Never fall back to an unpinned route when an explicit value is invalid.
         child.pop(POLICY, None)
@@ -68,8 +72,6 @@ def prepare(argv: list[str], env: Mapping[str, str], private_root=None):
 
 def main():
     argv, env = prepare(sys.argv[1:], os.environ)
-    if not argv:
-        raise SystemExit("expected serving command")
     os.execvpe(argv[0], argv, env)
 
 
