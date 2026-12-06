@@ -152,8 +152,8 @@ def test_owned_requester_dispatch_restricts_execution_to_existing_owned_jobs():
     assert "${{ " + owned + " && '--log-driver=none' || '' }}" in postgres['options']
     assert fixture['run'].splitlines() == [
         'set -eu',
-        'test "$(docker inspect --format \'{{.HostConfig.LogConfig.Type}}\' "$OWNED_POSTGRES_ID")" = none',
-        'test "$(docker port "$OWNED_POSTGRES_ID" 5432/tcp)" = 127.0.0.1:5432',
+        'test "$(docker inspect --format \'{{.HostConfig.LogConfig.Type}}\' "$OWNED_POSTGRES_ID" 2>/dev/null)" = none || exit 68',
+        'test "$(docker port "$OWNED_POSTGRES_ID" 5432/tcp 2>/dev/null)" = 127.0.0.1:5432 || exit 69',
         'case "$OWNED_FIXTURE" in cpp-only|c-only|mixed) ;; *) exit 2 ;; esac',
         'python -m scripts.qualify_owned_requester_native --workflow-receipt missing "$OWNED_FIXTURE" 3>"$RUNNER_TEMP/nico-owned-missing.json" >/dev/null 2>&1']
     assert issued['run'].splitlines() == ['set -eu',

@@ -282,8 +282,12 @@ def _backend(root, port, image, variant="cpp-only"):
 
             # This one-attempt job loses its lease before it has published any artifacts.
             # The ordinary issuer must then withhold both editions for this same run.
-            adapter = PostgresAdapter(disposable_database(os.environ))
-            expired = expire_owned_fixture(adapter, scope, contract, fixture.commit, release, authorized=fixture_claim)
+            try:
+                adapter = PostgresAdapter(disposable_database(os.environ))
+                expired = expire_owned_fixture(adapter, scope, contract, fixture.commit, release, authorized=fixture_claim)
+            except Exception:
+                (root / "lease-control-failed").touch()
+                raise
             (root / "expired-lease.json").write_text(json.dumps(expired))
         else:
             proof = {}
@@ -494,7 +498,8 @@ def _application_identity():
     return commit, tree
 
 
-def qualify(image, variant="cpp-only"):
+def qualify(image, variant="cpp-only", *, enter_stage=lambda code: None):
+    enter_stage(70)  # Source identity and fixture startup.
     release, tree = _application_identity()
     fixture = FIXTURES[variant]
     positive = image != "missing"
@@ -513,9 +518,12 @@ def qualify(image, variant="cpp-only"):
             backend_env["NICO_OWNED_NATIVE_TEST_INSTANCE"] = os.environ["NICO_OWNED_NATIVE_TEST_INSTANCE"]
         client = start_requester_fixture(stack, root, release, tree, backend_env, image, variant)
 
+        enter_stage(71)  # Initial requester sign-in and prefill.
         owner = client()
         form = _session(owner, "owner")
+        enter_stage(72)  # Acceptance, duplicate acknowledgment and in-flight resume.
         run = _submit_and_resume(owner, client(), form, root)
+        enter_stage(73)  # Await the actual missing-evidence denial.
         (root / "requester-resumed").touch()
 
         db = stack.enter_context(closing(sqlite3.connect(f"file:{root / 'synthetic.sqlite'}?mode=ro", uri=True)))
@@ -533,15 +541,22 @@ def qualify(image, variant="cpp-only"):
                     raise AssertionError("owned native evidence denial control unexpectedly passed")
                 if (root / "native-failure").exists():
                     raise OwnedWorkerFailure(run, (root / "native-failure").read_text())
-                mounted._require_fixture_worker(root, run)
+                try:
+                    mounted._require_fixture_worker(root, run)
+                except AssertionError:
+                    if not positive and (root / "lease-control-failed").is_file():
+                        enter_stage(74)  # Backend caught a disposable Postgres/lease check failure.
+                    raise
                 if monotonic() >= deadline:
                     raise AssertionError("owned qualification observation timed out")
                 sleep(.2)
             # The worker wait can outlast the requester handoff. Check each denial
             # with a fresh owner session bound to the same assessment and locale.
+            enter_stage(75)  # Read back the denial, both unavailable editions and zero grants/renders.
             denial_reader = client()
             _restore(denial_reader, run, form["locale"])
             denials[expected_denial] = _denied_pair(denial_reader, db, run, missing=not positive)
+        enter_stage(76)  # Check retained lease evidence, ownership and the final negative receipt.
         expired = None
         worker = None
         if positive:
@@ -605,7 +620,7 @@ def qualify(image, variant="cpp-only"):
                 "revoked_access_tested": True, "synthetic_provider": True, "production_dispatch": False}
 
 
-def main(args, receipt_output):
+def main(args, receipt_output, *, workflow_receipt=False):
     if (len(args) == 5 and args[0] == "--backend" and args[4] in FIXTURES
             and args[3] in ("missing", IMAGE_CONFIG)):
         _backend(Path(args[1]), int(args[2]), args[3], args[4])
@@ -613,13 +628,25 @@ def main(args, receipt_output):
     if not (len(args) in (1, 2) and args[0] in ("missing", "published")
             and (len(args) == 1 or args[1] in FIXTURES)):
         raise SystemExit("Supply published or missing, optionally followed by cpp-only, c-only or mixed.")
+    failure_exit = 1
+
+    def enter_stage(code):
+        nonlocal failure_exit
+        if workflow_receipt and args[0] == "missing":
+            failure_exit = code
+
     try:
         receipt = qualify(IMAGE_CONFIG if args[0] == "published" else "missing",
-                          args[1] if len(args) == 2 else "cpp-only")
+                          args[1] if len(args) == 2 else "cpp-only", enter_stage=enter_stage)
     except OwnedWorkerFailure as error:
+        if workflow_receipt and args[0] == "missing":
+            raise SystemExit(77) from None
         print(f"Owned native worker failed: {error}", file=receipt_output)
         raise SystemExit(1) from None
     except Exception as error:
+        if failure_exit != 1:
+            # Actions retains only this fixed exit code. Leave the private receipt empty.
+            raise SystemExit(failure_exit) from None
         print(f"Owned native proof failed: {_worker_failure_marker(error)}", file=receipt_output)
         raise SystemExit(1) from None
     print(json.dumps(receipt, sort_keys=True), file=receipt_output)
@@ -629,6 +656,6 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--workflow-receipt"]:
         # The workflow discards process stdout and stderr, including import warnings.
         with os.fdopen(3, "w") as receipt_output:
-            main(sys.argv[2:], receipt_output)
+            main(sys.argv[2:], receipt_output, workflow_receipt=True)
     else:
         main(sys.argv[1:], sys.stdout)
