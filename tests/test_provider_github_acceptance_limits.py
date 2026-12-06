@@ -192,7 +192,7 @@ def release_responses():
             "tree": [{"path": "demo.py", "type": "blob", "sha": "c" * 40, "size": 4}]}
     repo = {"id": int(acceptance.RELEASE_REPOSITORY_ID), "full_name": acceptance.RELEASE_REPOSITORY,
             "private": False, "default_branch": "main"}
-    return [repo, [commit], tree]
+    return [repo, commit, tree]
 
 
 @pytest.mark.parametrize("stage", ["repository", "revision", "tree", "truncated"])
@@ -201,7 +201,7 @@ def test_release_acquisition_rejects_changed_provider_identity(stage):
     if stage == "repository":
         responses[0]["id"] += 1
     elif stage == "revision":
-        responses[1][0]["sha"] = "d" * 40
+        responses[1]["sha"] = "d" * 40
     elif stage == "tree":
         responses[2]["sha"] = "d" * 40
     else:
