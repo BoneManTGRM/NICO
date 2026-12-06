@@ -29,6 +29,52 @@ def require_fixture_mode(record, canonical, *, pilot):
         raise ValueError("requester_pilot_fixture_in_ordinary_issuer")
 
 
+def fixture_package(identity, created_at):
+    """The source is a generated, inert workflow fixture, with no claims about repository contents."""
+    from base64 import b64encode
+    from hashlib import sha256
+    from reportlab.pdfgen.canvas import Canvas
+    from nico.candidate_phase1_workload_refinement_v1 import refine_candidate_review_workload
+    from nico.client_finding_remediation_register_v5 import build_finding_remediation_register
+    from nico.comprehensive_client_delivery_contract_v1 import canonical_sha256
+    from nico.comprehensive_native_providers_v5 import build_canonical_scanner_finding_register
+
+    language = identity["report_language"]
+    title, note = (("Prueba sintética de NICO", "No se evaluó el repositorio.") if language == "es-MX"
+                   else ("NICO synthetic workflow test", "No repository assessment was performed."))
+    output = BytesIO()
+    canvas = Canvas(output, invariant=1)
+    canvas.setTitle(title)
+    canvas.drawString(60, 720, title)
+    canvas.drawString(60, 685, note)
+    canvas.drawString(60, 650, identity["run_id"])
+    canvas.save()
+    pdf = output.getvalue()
+    report_id = "requester-pilot-" + identity["run_id"]
+    # Measure the fixture's explicit empty populations using the ordinary NICO
+    # register builders. It has no scanner executions or repository findings.
+    scanner = build_canonical_scanner_finding_register({"scanner_results": []}, identity["commit_sha"])
+    document = {
+        "requester_pilot_fixture": True, "identity": dict(identity), "report_id": report_id,
+        "report_language": language, "generated_at": created_at.replace("+00:00", "Z"),
+        "scanner_execution_records": [], "canonical_findings": [],
+        "assessment": {"canonical_scanner_finding_register": refine_candidate_review_workload(scanner)},
+        "stage_summaries": [
+            {"stage_id": stage, "status": "not_executed", "summary": note, "requester_pilot_fixture": True}
+            for stage in ("dependency_security_static_analysis", "risk_reduction_and_executive_briefing")
+        ],
+    }
+    document["client_finding_remediation_register"] = build_finding_remediation_register(document)
+    markdown = title + "\n\n" + note
+    html = f'<h1>{title}</h1><p>{note}</p>'
+    return {"report_id": report_id, "json": document, "canonical_truth_sha256": canonical_sha256(document),
+            "approval_status": "pending_human_approval", "delivery_status": "blocked_pending_human_approval",
+            "client_delivery_allowed": False,
+            "markdown": markdown, "markdown_sha256": sha256(markdown.encode()).hexdigest(),
+            "html": html, "html_sha256": sha256(html.encode()).hexdigest(),
+            "pdf_base64": b64encode(pdf).decode("ascii"), "pdf_sha256": sha256(pdf).hexdigest()}
+
+
 def render_receipt(*, locale, identity, source_digest):
     from reportlab.lib.pagesizes import letter
     from reportlab.pdfbase.pdfmetrics import stringWidth

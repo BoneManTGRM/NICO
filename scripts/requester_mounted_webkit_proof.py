@@ -87,7 +87,7 @@ def _receipt_name(commissioned):
     return "__Host-nico_requester_session" if commissioned else "__Host-nico_requester_prefill"
 
 
-def _backend(directory, port):
+def _backend(directory, port, *, owned_native_scan=None):
     db = directory / "synthetic.sqlite"
     with closing(sqlite3.connect(db)) as cn:
         # The real dispatcher writes while the accepted requester reads its
@@ -123,6 +123,8 @@ def _backend(directory, port):
 
     def provider_client():
         github.commit = (directory / "simulated-github-head").read_text(encoding="ascii")
+        if owned_native_scan and (directory / "revoke-synthetic-owner").exists():
+            github.revoked.add(OWNER)
         return httpx.Client(transport=httpx.MockTransport(github))
 
     def exchange(client_id, secret, redirect, code, pending):
@@ -144,7 +146,7 @@ def _backend(directory, port):
     if os.environ.get("NICO_REQUESTER_HANDOFF_ENABLED") == "1":
         from nico.admin_security import ADMIN_TOKEN_ENV, COMPREHENSIVE_OPERATOR_PASSWORD_ENV, SARA_OPERATOR_PASSWORD_ENV
         from nico.self_serve_candidate import report_issuance
-        from tests.test_self_serve_report_issuance import eligible_requester_package
+        from tests.test_self_serve_report_issuance import eligible_requester_package, owned_source_stages
 
         assert all(name not in os.environ for name in (
             ADMIN_TOKEN_ENV, COMPREHENSIVE_OPERATOR_PASSWORD_ENV, SARA_OPERATOR_PASSWORD_ENV,
@@ -154,25 +156,28 @@ def _backend(directory, port):
             connection.execute(EDITIONS)
             connection.execute(GRANT_SCHEMA)
             connection.execute("CREATE TABLE fixture_jobs(run_id TEXT PRIMARY KEY, actor INTEGER, locale TEXT)")
-            connection.execute("CREATE TABLE fixture_renders(run_id TEXT, locale TEXT)")
+            connection.execute("CREATE TABLE fixture_renders(run_id TEXT, locale TEXT, source_pdf_sha256 TEXT)")
 
         render_pdf = report_issuance._prepare_automated_delivery_pdf
 
         def counted_render(record, *, expected_artifact_identity, native_requester, pilot=False):
             assert native_requester is True
+            # Native qualification compares the pre-render PDF digest to the retained certificate.
+            source_sha = expected_artifact_identity["artifact_digests"]["pdf"]["sha256"] if owned_native_scan else None
             result = render_pdf(record, expected_artifact_identity=expected_artifact_identity,
                                 native_requester=native_requester, pilot=pilot)
             identity = record["identity"]
             with closing(connect()) as connection, connection:
-                connection.execute("INSERT INTO fixture_renders VALUES (?, ?)", (identity["run_id"], identity["report_language"]))
+                connection.execute("INSERT INTO fixture_renders VALUES (?, ?, ?)",
+                                   (identity["run_id"], identity["report_language"], source_sha))
             return result
 
         report_issuance._prepare_automated_delivery_pdf = counted_render
 
         def inert_job(run_id, payload, *, browser_projection):
             assert browser_projection is True and payload == {}
-            # Persist only synthetic stage results in the ordinary run admitted by
-            # the real requester. No source checkout, scanner, or published report.
+            # Keep ordinary stages inert. The separate native qualification supplies
+            # its single owned worker result after the real requester is admitted.
             record = service.load_read_only(run_id)
             identity = record["identity"]
             reservation = service.load_public_intake(run_id)
@@ -182,14 +187,17 @@ def _backend(directory, port):
             assert identity["customer_id"] == f"github-user-{OWNER}"
             with closing(connect()) as connection, connection:
                 connection.execute("INSERT INTO fixture_jobs VALUES (?, ?, ?)", (run_id, OWNER, identity["report_language"]))
+            native = owned_native_scan(identity, reservation) if owned_native_scan else None
+            source = owned_source_stages(identity["commit_sha"], **(
+                {"tree": native["tree"], "paths": native["paths"]} if native else {}))
             for stage in COMPREHENSIVE_STAGES[len(record["completed_stages"]):]:
-                result = {"status": "complete", "summary": stage}
-                if stage == "immutable_repository_snapshot":
-                    result["snapshot"] = {"tree_sha": "b" * 40}
+                result = {"status": "complete", "summary": stage, **source.get(stage, {})}
                 if stage == "dependency_security_static_analysis":
-                    result["scan_id"] = "synthetic-review"
+                    result["scan_id"] = native["scanner"]["scan_id"] if native and native["scanner"] else "synthetic-review"
+                    if native and native["scanner"]:
+                        result["scanner_execution_records"] = [native["scanner"]]
                 if stage == FINAL_REPORT_STAGE_ID:
-                    package = eligible_requester_package(identity, "synthetic-" + run_id)
+                    package = eligible_requester_package(identity, "synthetic-" + run_id, native=native)
                     result.update(report_package=package, assessment=package["json"]["assessment"])
                 if stage == "client_acceptance_pending":
                     result["status"] = "review_required"
@@ -351,9 +359,11 @@ def _fixture_provider(directory, account):
     return server
 
 
-def _proxy(front, back, provider):
+def _proxy(front, back, provider=None):
     # The provider name is mapped only to the synthetic listener, never public DNS.
-    ports = {"nico.front.test:443": front, "nico.back.test:443": back, "github.com:443": provider}
+    ports = {"nico.front.test:443": front, "nico.back.test:443": back}
+    if provider is not None:
+        ports["github.com:443"] = provider
 
     class Proxy(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -774,6 +784,8 @@ def _wait_for_approved(directory, run_id, expected_commit):
     with closing(sqlite3.connect(f"file:{directory / 'synthetic.sqlite'}?mode=ro", uri=True)) as db:
         while monotonic() < deadline:
             _require_fixture_worker(directory, run_id)
+            if (directory / "native-denied").exists():
+                raise AssertionError("the native issuer rejected the owned worker report")
             active = db.execute("SELECT 1 FROM nico_self_serve_report_grants WHERE run_id=? AND state='active'",
                                 (run_id,)).fetchone()
             if active:

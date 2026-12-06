@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from nico.assessment_cpp_full_project_report import SUPPORTED_PROFILES, enrich_scanner_stage
 from nico.full_assessment_complexity_evidence import CPP_SOURCE_SUFFIXES
 from nico.node_scanner_applicability_v1 import valid_input_inventory
-from nico.scanner_applicability_v1 import _repository_signals
+from nico.scanner_applicability_v1 import _repository_signals, cppcheck_receipt_matches_report
 
 
 def _mapping(value):
@@ -38,30 +38,22 @@ def _source_present(canonical, commit):
     return False
 
 
-def _bound_build(canonical, row):
-    identity = _mapping(canonical.get("identity"))
+def retained_baseline_is_bound(row):
     provenance = _mapping(row.get("worker_provenance"))
-    binding = _mapping(provenance.get("identity"))
-    build = row["cpp_build_evidence"]
-    expected_scan = _mapping(_mapping(canonical.get("cpp_worker_child")).get("identity")).get("scan_id")
-    expected_scan = expected_scan or identity.get("scan_id")
-    # Older canonical reports kept only run and revision. Require the full
-    # retained receipt identity and reject conflicts in any supplied scope.
-    for key, receipt_key in (("repository", "repository_id"), ("project_id", "project_id"), ("customer_id", "customer_id")):
-        value = binding.get(receipt_key)
-        if not value or any(key in source and source[key] != value for source in (identity, row)):
-            return False
-    return (
-        (row.get("scanner_name") or row.get("tool")) == "cppcheck"
-        and all(row.get(key) is True for key in ("current_run", "exact_commit_match",
-                                                 "execution_observed_for_this_report", "raw_artifact_retention_complete"))
-        and bool(identity.get("run_id")) and binding.get("run_id") == row.get("run_id") == identity["run_id"]
-        and bool(identity.get("commit_sha")) and binding.get("revision") == row.get("commit_sha") == identity["commit_sha"]
-        and bool(row.get("scan_id")) and row["scan_id"] == binding.get("scan_id")
-        and (not expected_scan or expected_scan == row["scan_id"])
-        and provenance.get("profile") == build["profile"] and _digest(row.get("raw_artifact_sha256"))
-        and provenance.get("receipt_sha256") == row["raw_artifact_sha256"]
-    )
+    build = _mapping(row.get("cpp_build_evidence"))
+    baseline = _mapping(build.get("baseline_native_evidence"))
+    artifact = _mapping(_mapping(provenance.get("native_artifacts")).get("project-baseline-evidence"))
+    projection = _mapping(provenance.get("canonical_projection"))
+    digest = baseline.get("native_evidence_sha256")
+    return (build.get("profile") == "cpp-configure-first-v2" and baseline.get("collection_complete") is True
+            and artifact.get("key") == "project-baseline-evidence" and _digest(digest)
+            and digest == projection.get("baseline_native_sha256") == artifact.get("sha256"))
+
+
+def _bound_build(canonical, row, *, allow_baseline_only=False):
+    baseline_only = allow_baseline_only and retained_baseline_is_bound(row)
+    return (cppcheck_receipt_matches_report(canonical, row, require_scanner_observation=not baseline_only)
+            and row["worker_provenance"].get("profile") == row["cpp_build_evidence"]["profile"])
 
 
 def _observed_build(row):
@@ -177,16 +169,40 @@ def _full_project_report_evidence(build):
     return report_build, [], verified
 
 
+def _configured_scope_line(row, spanish):
+    build = row["cpp_build_evidence"]
+    scope = _mapping(build.get("compilation_scope"))
+    projection = _mapping(row["worker_provenance"].get("canonical_projection"))
+    if (not scope or not _digest(scope.get("database_sha256")) or not _digest(scope.get("compiler_sha256"))
+            or scope["database_sha256"] != build.get("compilation_database_sha256")
+            or scope["database_sha256"] != projection.get("compilation_database_sha256")
+            or scope["compiler_sha256"] != projection.get("compiler_native_sha256")):
+        return None
+    fields = ("required_contexts", "checked_contexts", "gcc_invocations", "gxx_invocations", "original_units", "generated_units")
+    if any(type(scope.get(field)) is not int or scope[field] < 0 for field in fields):
+        return None
+    required, checked, gcc, gxx, originals, generated = (scope[field] for field in fields)
+    if (required != build.get("configured_invocations") or required != gcc + gxx
+            or not 0 < originals + generated <= required or checked > required):
+        return None
+    if spanish:
+        return (f"El compilador verificó {checked} de {required} invocaciones de la configuración evaluada. "
+                f"Invocaciones configuradas por compilador (gcc: {gcc}, g++: {gxx}). Unidades de traducción originales: {originals}. Generadas: {generated}.")
+    return (f"The compiler verified {checked} of {required} invocations in the assessed configuration. "
+            f"Configured invocations by driver (gcc: {gcc}, g++: {gxx}). Original translation units: {originals}. Generated: {generated}.")
+
+
 def describe_native_build(canonical, stage):
     from nico.v2_premium_report_renderer import _is_spanish
 
     rows = [_mapping(row) for row in canonical.get("scanner_execution_records") or []]
-    projects = [row for row in rows if _mapping(row.get("cpp_build_evidence")).get("profile") in SUPPORTED_PROFILES]
+    projects = [row for row in rows if isinstance((profile := _mapping(row.get("cpp_build_evidence")).get("profile")), str)
+                and profile in SUPPORTED_PROFILES]
     if not projects and not _source_present(canonical, _mapping(canonical.get("identity")).get("commit_sha")):
         return stage
 
     spanish = _is_spanish(canonical)
-    bound_projects = [row for row in projects if _bound_build(canonical, row)]
+    bound_projects = [row for row in projects if _bound_build(canonical, row, allow_baseline_only=True)]
     if len(bound_projects) != 1 or not _observed_build(bound_projects[0]):
         summary = ("No se ha verificado si esta evaluación incluye entradas de compilación nativa."
                    if spanish else "Native build input is unverified for this assessment.")
@@ -202,6 +218,9 @@ def describe_native_build(canonical, stage):
     if build["profile"] == "cpp-configure-first-v2":
         from nico.configure_first_report import configure_first_report_evidence
         report_build, lines, verified = configure_first_report_evidence(row, spanish, _replay_outcomes_valid)
+        scope_line = _configured_scope_line(row, spanish)
+        if scope_line:
+            lines.append(scope_line)
     else:
         report_build, lines, verified = _full_project_report_evidence(build)
     stage = enrich_scanner_stage({**canonical, "scanner_execution_records": [{**row, "cpp_build_evidence": report_build}]}, stage)

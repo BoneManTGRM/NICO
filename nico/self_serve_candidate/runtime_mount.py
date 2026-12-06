@@ -258,6 +258,10 @@ def install_requester_prefill(app, *, pilot=False):
     for part in mounted:
         app.include_router(part)
     retention.attach(app, issuer=native_issuer, pilot=pilot)
+    if native_issuer and not pilot and handoff is not None:
+        from .native_worker_authority import NativeWorkerAuthority
+        app.state.requester_native_worker_authorized = NativeWorkerAuthority(
+            handoff, getattr(app.state, "requester_pinned_scope", None))
     app.state.requester_prefill_enabled = True
     app.state.requester_handoff_enabled = handoff is not None
     app.state.requester_progress_enabled = handoff is not None and handoff.reports is not None

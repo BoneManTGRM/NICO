@@ -180,6 +180,13 @@ def test_independent_certificate_check_requires_exact_label_values(locale):
                            commit_sha=expected["commit_sha"], authorizer="NICO", authorizer_role="Issuer",
                            authorized_at="fixture", authorization_reason="fixture",
                            source_pdf_sha256="5" * 64, authorization_mode="automated", report_language=locale)
+    from io import BytesIO
+    from pypdf import PdfReader
+    certificate = " ".join(PdfReader(BytesIO(raw)).pages[0].extract_text().split())
+    assert ("certifica la integridad de esta edición" if locale == "es-MX"
+            else "certifies the integrity of this edition") in certificate
+    assert ("se limitan a las comprobaciones descritas" if locale == "es-MX"
+            else "limited to the checks described") in certificate
     worker._verify_certificate(raw, **expected)
     for changed in ({"repository": "Example/Re"}, {"run_id": expected["run_id"][:-1]},
                     {"commit_sha": expected["commit_sha"][:-1]}, {"locale": "en" if locale == "es-MX" else "es-MX"}):

@@ -96,23 +96,38 @@ jobs:
       matrix:
         include:
           - provider: github
-            repository: octocat/Hello-World
+            repository: BoneManTGRM/tgrm-sim-demo
+            revision: 45844ea26825512419e3133745bb7011ec44352c
             expected_outcome: success
           - provider: gitlab
-            repository: gitlab-org/gitlab-test
             expected_outcome: success
           - provider: bitbucket_cloud
-            repository: atlassian_tutorial/helloworld
             expected_outcome: success
           - provider: azure_devops
-            repository: clearmeasurelabs/Onion-DevOps-Architecture/nico-tokenless-auth-required-fixture-does-not-exist
             expected_outcome: authentication_required
     steps:
+      - name: Block automatic GitHub qualification pending an exact NICO commission
+        if: matrix.provider == 'github'
+        run: |
+          echo "::error::Automatic GitHub qualification is blocked until the workflow verifies an exact NICO-only commission."
+          exit 1
+
+      - name: Require commissioned provider target before acquisition
+        if: matrix.provider != 'github'
+        env:
+          NICO_PROVIDER_RELEASE_COMMISSION: &provider_commission ${{ (matrix.provider == 'gitlab' && secrets.NICO_CI_GITLAB_FIXTURE) || (matrix.provider == 'bitbucket_cloud' && secrets.NICO_CI_BITBUCKET_FIXTURE) || (matrix.provider == 'azure_devops' && secrets.NICO_CI_AZURE_DENIAL_FIXTURE) || '' }}
+        run: |
+          if [ -z "$NICO_PROVIDER_RELEASE_COMMISSION" ]; then
+            echo "::error::This provider needs a commissioned NICO-owned fixture for its specified two-pass outcome."
+            exit 1
+          fi
+
       - name: Check out exact pull-request commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -126,8 +141,10 @@ jobs:
         id: acceptance
         continue-on-error: true
         env:
+          NICO_PROVIDER_RELEASE_COMMISSION: *provider_commission
           ACCEPTANCE_PROVIDER: ${{ matrix.provider }}
           ACCEPTANCE_REPOSITORY: ${{ matrix.repository }}
+          ACCEPTANCE_REVISION: ${{ matrix.revision }}
           ACCEPTANCE_OUTCOME: ${{ matrix.expected_outcome }}
           ACCEPTANCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
@@ -136,29 +153,25 @@ jobs:
           unset NICO_GITLAB_TOKEN GITLAB_TOKEN
           unset NICO_BITBUCKET_CLOUD_TOKEN BITBUCKET_TOKEN
           unset NICO_AZURE_DEVOPS_TOKEN AZURE_DEVOPS_TOKEN AZURE_DEVOPS_EXT_PAT SYSTEM_ACCESSTOKEN
+          test "$(git rev-parse HEAD)" = "$ACCEPTANCE_SHA"
           python scripts/provider_live_acceptance.py \
             --provider "${ACCEPTANCE_PROVIDER}" \
             --repository "${ACCEPTANCE_REPOSITORY}" \
+            --workflow-tree "$(git rev-parse HEAD^{tree})" \
+            --revision "${ACCEPTANCE_REVISION}" --release-fixture \
             --access-mode anonymous_public \
             --expected-outcome "${ACCEPTANCE_OUTCOME}" \
             --passes 2 \
             --workflow-sha "${ACCEPTANCE_SHA}" \
             --workflow-run-id "${GITHUB_RUN_ID}" \
             --workflow-run-attempt "${GITHUB_RUN_ATTEMPT}" \
-            --output audit-results/provider-live-acceptance.json
-
-      - name: Upload immutable anonymous evidence
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: provider-live-anonymous-${{ matrix.provider }}-${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}-${{ github.run_id }}
-          path: audit-results/provider-live-acceptance.json
-          if-no-files-found: error
-          retention-days: 90
+            --output audit-results/provider-live-acceptance.json > /dev/null 2>&1
 
       - name: Require safe anonymous evidence
         if: always()
         env:
+          NICO_PROVIDER_RELEASE_COMMISSION: *provider_commission
+          ACCEPTANCE_PROVIDER: ${{ matrix.provider }}
           ACCEPTANCE_STEP_OUTCOME: ${{ steps.acceptance.outcome }}
           ACCEPTANCE_OUTCOME: ${{ matrix.expected_outcome }}
           ACCEPTANCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
@@ -169,13 +182,25 @@ jobs:
           unset NICO_BITBUCKET_CLOUD_TOKEN BITBUCKET_TOKEN
           unset NICO_AZURE_DEVOPS_TOKEN AZURE_DEVOPS_TOKEN AZURE_DEVOPS_EXT_PAT SYSTEM_ACCESSTOKEN
           test "${ACCEPTANCE_STEP_OUTCOME}" = success
+          test "$(git rev-parse HEAD)" = "$ACCEPTANCE_SHA"
           python scripts/provider_live_acceptance.py \
+            --provider "${ACCEPTANCE_PROVIDER}" \
+            --workflow-tree "$(git rev-parse HEAD^{tree})" \
+            --receipt audit-results/provider-receipt.json --release-fixture \
             --verify-artifact audit-results/provider-live-acceptance.json \
             --access-mode anonymous_public \
             --expected-outcome "${ACCEPTANCE_OUTCOME}" \
             --workflow-sha "${ACCEPTANCE_SHA}" \
             --workflow-run-id "${GITHUB_RUN_ID}" \
             --workflow-run-attempt "${GITHUB_RUN_ATTEMPT}"
+
+      - name: Retain verified anonymous receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: provider-live-anonymous-${{ matrix.provider }}-${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: audit-results/provider-receipt.json
+          if-no-files-found: error
+          retention-days: 90
 
   anonymous-public:
     if: inputs.access_mode == 'anonymous_public'
@@ -195,6 +220,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -228,20 +254,12 @@ jobs:
             --workflow-sha "${GITHUB_SHA}" \
             --workflow-run-id "${GITHUB_RUN_ID}" \
             --workflow-run-attempt "${GITHUB_RUN_ATTEMPT}" \
-            --output audit-results/provider-live-acceptance.json
-
-      - name: Upload immutable anonymous evidence
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: provider-live-anonymous-${{ inputs.provider }}-${{ github.sha }}-${{ github.run_id }}
-          path: audit-results/provider-live-acceptance.json
-          if-no-files-found: error
-          retention-days: 90
+            --output audit-results/provider-live-acceptance.json > /dev/null 2>&1
 
       - name: Require safe anonymous evidence
         if: always()
         env:
+          ACCEPTANCE_PROVIDER: ${{ inputs.provider }}
           ACCEPTANCE_STEP_OUTCOME: ${{ steps.acceptance.outcome }}
           EXPECTED_OUTCOME: ${{ inputs.expected_outcome }}
         run: |
@@ -252,12 +270,23 @@ jobs:
           unset NICO_AZURE_DEVOPS_TOKEN AZURE_DEVOPS_TOKEN AZURE_DEVOPS_EXT_PAT SYSTEM_ACCESSTOKEN
           test "${ACCEPTANCE_STEP_OUTCOME}" = success
           python scripts/provider_live_acceptance.py \
+            --provider "${ACCEPTANCE_PROVIDER}" \
+            --workflow-tree "$(git rev-parse HEAD^{tree})" \
+            --receipt audit-results/provider-receipt.json \
             --verify-artifact audit-results/provider-live-acceptance.json \
             --access-mode anonymous_public \
             --expected-outcome "${EXPECTED_OUTCOME}" \
             --workflow-sha "${GITHUB_SHA}" \
             --workflow-run-id "${GITHUB_RUN_ID}" \
             --workflow-run-attempt "${GITHUB_RUN_ATTEMPT}"
+
+      - name: Retain verified anonymous receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: provider-live-anonymous-${{ inputs.provider }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: audit-results/provider-receipt.json
+          if-no-files-found: error
+          retention-days: 90
 
   authenticated-read-only:
     if: inputs.access_mode == 'authenticated_read_only'
@@ -281,6 +310,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -310,29 +340,32 @@ jobs:
             --workflow-sha "${GITHUB_SHA}" \
             --workflow-run-id "${GITHUB_RUN_ID}" \
             --workflow-run-attempt "${GITHUB_RUN_ATTEMPT}" \
-            --output audit-results/provider-live-acceptance.json
-
-      - name: Upload immutable authenticated evidence
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: provider-live-authenticated-${{ inputs.provider }}-${{ github.sha }}-${{ github.run_id }}
-          path: audit-results/provider-live-acceptance.json
-          if-no-files-found: error
-          retention-days: 90
+            --output audit-results/provider-live-acceptance.json > /dev/null 2>&1
 
       - name: Require safe authenticated evidence
         if: always()
         env:
+          ACCEPTANCE_PROVIDER: ${{ inputs.provider }}
           ACCEPTANCE_STEP_OUTCOME: ${{ steps.acceptance.outcome }}
           EXPECTED_OUTCOME: ${{ inputs.expected_outcome }}
         run: |
           set -euo pipefail
           test "${ACCEPTANCE_STEP_OUTCOME}" = success
           python scripts/provider_live_acceptance.py \
+            --provider "${ACCEPTANCE_PROVIDER}" \
+            --workflow-tree "$(git rev-parse HEAD^{tree})" \
+            --receipt audit-results/provider-receipt.json \
             --verify-artifact audit-results/provider-live-acceptance.json \
             --access-mode authenticated_read_only \
             --expected-outcome "${EXPECTED_OUTCOME}" \
             --workflow-sha "${GITHUB_SHA}" \
             --workflow-run-id "${GITHUB_RUN_ID}" \
             --workflow-run-attempt "${GITHUB_RUN_ATTEMPT}"
+
+      - name: Retain verified read-only receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: provider-live-authenticated-${{ inputs.provider }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: audit-results/provider-receipt.json
+          if-no-files-found: error
+          retention-days: 90

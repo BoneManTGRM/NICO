@@ -21,6 +21,58 @@ from .provider_download import VerifiedSession
 from .report_store import RequesterReportStore
 
 
+def _native_gap(canonical, identity):
+    from nico.assessment_cpp_configure_first_contract import PROFILE
+    from nico.configure_first_report import configure_first_report_evidence
+    from nico.native_build_report_status import _bound_build, _observed_build, _replay_outcomes_valid, retained_baseline_is_bound
+
+    bound_identity = canonical.get("identity")
+    if not isinstance(bound_identity, dict) or any(
+            bound_identity.get(key) != identity.get(key) for key in ("run_id", "repository", "commit_sha")):
+        return "native_checks_unverified"
+    rows = [row for row in canonical.get("scanner_execution_records") or []
+            if isinstance(row, dict) and isinstance(row.get("cpp_build_evidence"), dict)
+            and row["cpp_build_evidence"].get("profile") and _bound_build(canonical, row, allow_baseline_only=True)]
+    if len(rows) != 1 or not _observed_build(rows[0]):
+        return "native_build_unverified"
+    if rows[0]["cpp_build_evidence"].get("profile") != PROFILE:
+        return "native_profile_unsupported"
+    baseline = rows[0]["cpp_build_evidence"].get("baseline_native_evidence") or {}
+    if (retained_baseline_is_bound(rows[0]) and baseline.get("native_exit_code") == 8
+            and baseline.get("tests_passed") is False and isinstance(baseline.get("failed"), list) and baseline["failed"]):
+        return "native_baseline_failed"
+    _, _, verified = configure_first_report_evidence(rows[0], False, _replay_outcomes_valid)
+    if not verified:
+        return "native_replays_unverified"
+    if "address" not in verified:
+        return "native_asan_replay_unverified"
+    if "undefined" not in verified:
+        return "native_ubsan_replay_unverified"
+    return "native_checks_unverified"
+
+
+def _native_delivery_notice(service, run, source):
+    """Explain an absent pair on the authenticated progress route without issuing editions."""
+    from nico.native_automated_issuance import _native_inputs, native_evidence_allows_issuance
+
+    # Most progress reads use the compact browser projection. Only a terminal
+    # revision with no active grant needs the retained assessment to explain it.
+    if "stage_results" not in source:
+        source = service.load_read_only(run.run_id)
+    if source.get("revision") != run.revision or source.get("integrity_sha256") != run.integrity:
+        raise ValueError("requester_progress_changed")
+    stage = source["stage_results"].get("final_comprehensive_report_generation", {})
+    package = stage.get("report_package") or stage.get("reports") or {}
+    canonical = package.get("json") if isinstance(package, dict) else None
+    if not isinstance(canonical, dict):
+        canonical = {}
+    if not native_evidence_allows_issuance(source, canonical):
+        if not _native_inputs(source["stage_results"], canonical, source["identity"]["commit_sha"]):
+            return {"delivery_notice": "native_scope_unverified"}
+        return {"delivery_notice": _native_gap(canonical, source["identity"])}
+    return {}
+
+
 class _RunForm(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     run_id: Annotated[str, Field(min_length=40, max_length=40, pattern=r"^comprun_5251[0-9a-f]{28}$")]
@@ -97,9 +149,13 @@ class RequesterReports:
             ordinary_routes.dispatch_browser_continuation(guarded, run_id=run.run_id, payload={})
         else:
             status = "blocked"
+        locales = self.store.available_locales(run) if self.delivery_ready else []
+        notice = {}
+        if status == "completed" and self.delivery_ready and not self.store.pilot and not locales:
+            notice = _native_delivery_notice(service, run, source)
         return JSONResponse({"run_id": run.run_id, "status": status,
                              "completed_stages": len(completed), "total_stages": len(COMPREHENSIVE_STAGES),
-                             "available_locales": self.store.available_locales(run) if self.delivery_ready else []},
+                             "available_locales": locales, **notice},
                             headers=_PRIVATE)
 
     def read(self, request, *, run_id, locale, action, session, current_session=None):

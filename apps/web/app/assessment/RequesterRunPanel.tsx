@@ -1,5 +1,6 @@
 "use client";
 
+import type {NativeDeliveryNotice} from "./requesterSignInTransport";
 import {useEffect, useRef, useState} from "react";
 import {downloadBlob} from "./downloadBlob";
 import {postRequesterLaunch, readRequesterPdf, readRequesterProgress, RequesterAuthenticationRequired, RequesterReadDenied, requesterRecoveryLaunch} from "./requesterSignInTransport";
@@ -8,6 +9,17 @@ import type {RequesterLocale, RequesterProgress} from "./requesterSignInTranspor
 const copy = {
   en: {
     waiting: "The assessment is complete. Checking for approved PDFs.",
+    withheld: "Both automated PDFs are withheld.",
+    notice: {
+      native_checks_unverified: "NICO could not verify passing compiler, CTest, ASan, UBSan, and isolated replay evidence for this commit and assessment.",
+      native_scope_unverified: "The retained repository inventory could not confirm whether C/C++ checks apply to this commit.",
+      native_baseline_failed: "At least one baseline CTest case failed in the assessed project.",
+      native_build_unverified: "NICO could not verify which C or C++ sources were compiled for this commit and assessment.",
+      native_profile_unsupported: "The observed build uses a configuration outside the supported automated C/C++ checks.",
+      native_replays_unverified: "NICO could not verify the isolated ASan and UBSan test replays.",
+      native_asan_replay_unverified: "NICO could not verify the isolated ASan test replay.",
+      native_ubsan_replay_unverified: "NICO could not verify the isolated UBSan test replay.",
+    } satisfies Record<NativeDeliveryNotice, string>,
     title: "Assessment progress", stages: "Stages completed", review: "Human reviewed: No",
     queued: "Queued", running: "Running", completed: "Completed", blocked: "Blocked", failed: "Failed",
     checking: "Checking progress…", retry: "Refresh progress", signIn: "Verify with GitHub to see progress",
@@ -18,6 +30,17 @@ const copy = {
   },
   "es-MX": {
     waiting: "La evaluación ha terminado. Buscando los PDF aprobados.",
+    withheld: "Los dos PDF automatizados están retenidos.",
+    notice: {
+      native_checks_unverified: "NICO no pudo confirmar para esta revisión y evaluación que la compilación, las pruebas de CTest con y sin ASan y UBSan, y las repeticiones aisladas se completaran correctamente.",
+      native_scope_unverified: "El inventario conservado del repositorio no permite confirmar si esta revisión requiere comprobaciones de C/C++.",
+      native_baseline_failed: "Al menos una prueba base de CTest falló en el proyecto evaluado.",
+      native_build_unverified: "NICO no pudo verificar qué archivos de C o C++ se compilaron para esta revisión y evaluación.",
+      native_profile_unsupported: "Las comprobaciones automatizadas de C/C++ no admiten la configuración de compilación observada.",
+      native_replays_unverified: "NICO no pudo verificar las repeticiones aisladas de las pruebas con ASan y UBSan.",
+      native_asan_replay_unverified: "NICO no pudo verificar la repetición aislada de las pruebas con ASan.",
+      native_ubsan_replay_unverified: "NICO no pudo verificar la repetición aislada de las pruebas con UBSan.",
+    } satisfies Record<NativeDeliveryNotice, string>,
     title: "Progreso de la evaluación", stages: "Etapas completadas", review: "Revisión humana: No",
     queued: "En espera", running: "En curso", completed: "Completada", blocked: "Bloqueada", failed: "Fallida",
     checking: "Consultando el progreso…", retry: "Actualizar progreso", signIn: "Verificar con GitHub para ver el progreso",
@@ -174,7 +197,8 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
     {progress ? <>
       <p>{labels[progress.status]}{!pilotOnly && <> · {labels.stages} {progress.completed_stages}/{progress.total_stages}</>}</p>
       {!pilotOnly && progress.total_stages > 0 ? <progress aria-label={labels.stages} max={progress.total_stages} value={progress.completed_stages} /> : null}
-      {progress.status === "completed" && !progress.available_locales.length ? <p>{labels.waiting}</p> : null}
+      {progress.status === "completed" && !progress.available_locales.length ?
+        <p>{!pilotOnly && progress.delivery_notice ? `${labels.withheld} ${labels.notice[progress.delivery_notice]}` : labels.waiting}</p> : null}
       {progress.available_locales.length ? <div>
         <p>{labels.review}</p>
         {progress.available_locales.map(language =>
