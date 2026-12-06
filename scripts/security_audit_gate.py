@@ -481,6 +481,11 @@ _HISTORICAL_GITLAB_NONSECRET = {
         ("d829e01aaae071ec92bf29d73dc77cb66afe7b8b86f82d928b216bab110ece28", "approved_nonsecret_receipt_filename"),
     ("cbcecb5d9ee98d74c53f52db9e1ab5bf9132f7f0", ".github/workflows/provider-live-acceptance.yml", 112):
         ("054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760", "approved_nonsecret_secret_reference_name"),
+    # Two exact historical workflow occurrences reviewed as reference names, not values.
+    ("05fdc99a9b14f2b4d0236d7745daaa9ab0b81e82", ".github/workflows/provider-live-acceptance.yml", 112):
+        ("054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760", "approved_nonsecret_secret_reference_name"),
+    ("e7be6f32ead86812560954af56307efcb65b35d1", ".github/workflows/provider-live-acceptance.yml", 115):
+        ("054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760", "approved_nonsecret_secret_reference_name"),
 }
 
 

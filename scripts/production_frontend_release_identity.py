@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 import sys
 import time
 import urllib.error
@@ -71,15 +73,24 @@ Clock = Callable[[], float]
 Sleeper = Callable[[float], None]
 
 
-def _default_fetch(request: urllib.request.Request, timeout: float) -> HttpResult:
+class _RejectReleaseRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _default_fetch(request: urllib.request.Request, timeout: float, *, direct: bool = False) -> HttpResult:
+    open_url = urllib.request.build_opener(_RejectReleaseRedirects()).open if direct else urllib.request.urlopen
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_url(request, timeout=timeout) as response:
             return HttpResult(
                 status=int(response.status),
                 body=response.read().decode("utf-8", errors="replace"),
                 headers={str(key): str(value) for key, value in response.headers.items()},
             )
     except urllib.error.HTTPError as exc:
+        if direct and 300 <= exc.code < 400:
+            exc.close()
+            return HttpResult(status=exc.code, body="", headers={})
         return HttpResult(
             status=int(exc.code),
             body=exc.read().decode("utf-8", errors="replace"),
@@ -123,6 +134,7 @@ def probe_release(
     origin: str,
     expected_sha: str,
     attempt: int,
+    retain_native_deployment_fingerprint: bool = False,
     expected_ui_contract: str = DEFAULT_UI_CONTRACT,
     expected_deployment_environment: str = DEFAULT_DEPLOYMENT_ENVIRONMENT,
     fetch: HttpFetcher = _default_fetch,
@@ -136,8 +148,12 @@ def probe_release(
         wall_time_ns=wall_time_ns(),
     )
     request = urllib.request.Request(url, headers=_request_headers(accept="application/json"))
+    native_read = retain_native_deployment_fingerprint and fetch is _default_fetch
     try:
-        result = fetch(request, request_timeout_seconds)
+        if native_read:
+            result = _default_fetch(request, request_timeout_seconds, direct=True)
+        else:
+            result = fetch(request, request_timeout_seconds)
     except Exception as exc:
         return {
             "attempt": attempt,
@@ -149,6 +165,12 @@ def probe_release(
             "git_ref": "",
             "error": type(exc).__name__,
         }
+
+    if native_read and 300 <= result.status < 400:
+        raise ReleaseIdentityError("Production release identity redirected", {
+            "artifact_schema": ARTIFACT_SCHEMA, "status": "failed", "stage": "release_identity",
+            "expected_sha": expected_sha, "http_status": result.status, "error": "release_identity_redirect",
+        })
 
     observation: dict[str, Any] = {
         "attempt": attempt,
@@ -180,6 +202,16 @@ def probe_release(
         observed = payload.get(field)
         if isinstance(observed, str) and observed.strip() in values:
             observation[field] = observed.strip()
+    if native_read:
+        deployment = payload.get("deployment_id")
+        if (
+            observation["release_sha"] == expected_sha
+            and observation["deployment_environment"] == "production"
+            and payload.get("release_sha_source") == "VERCEL_GIT_COMMIT_SHA"
+            and payload.get("deployment_id_source") == "VERCEL_DEPLOYMENT_ID"
+            and isinstance(deployment, str) and re.fullmatch(r"dpl_[A-Za-z0-9_-]{1,120}", deployment)
+        ):
+            observation["deployment_id_sha256"] = hashlib.sha256(deployment.encode("ascii")).hexdigest()
     return observation
 
 
@@ -203,6 +235,7 @@ def wait_for_release_identity(
     *,
     origin: str,
     expected_sha: str,
+    retain_native_deployment_fingerprint: bool = False,
     expected_ui_contract: str = DEFAULT_UI_CONTRACT,
     expected_deployment_environment: str = DEFAULT_DEPLOYMENT_ENVIRONMENT,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
@@ -219,6 +252,7 @@ def wait_for_release_identity(
     while True:
         attempt += 1
         observation = probe_release(
+            retain_native_deployment_fingerprint=retain_native_deployment_fingerprint,
             origin=origin,
             expected_sha=expected_sha,
             attempt=attempt,
@@ -254,7 +288,7 @@ def wait_for_release_identity(
             expected_sha=expected_sha,
             expected_ui_contract=expected_ui_contract,
             expected_deployment_environment=expected_deployment_environment,
-        ):
+        ) and (not retain_native_deployment_fingerprint or "deployment_id_sha256" in observation):
             return observation, attempts, elapsed
 
         if elapsed >= timeout_seconds:
@@ -384,6 +418,7 @@ def verify_production_frontend(
     *,
     origin: str,
     expected_sha: str,
+    retain_native_deployment_fingerprint: bool = False,
     expected_ui_contract: str = DEFAULT_UI_CONTRACT,
     expected_deployment_environment: str = DEFAULT_DEPLOYMENT_ENVIRONMENT,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
@@ -396,7 +431,10 @@ def verify_production_frontend(
 ) -> dict[str, Any]:
     normalized_origin = _origin(origin)
     started_epoch = time.time()
+    # Both readiness steps run on the same runner. Share one polling budget.
+    readiness_deadline = clock() + timeout_seconds if retain_native_deployment_fingerprint else None
     release, attempts, elapsed = wait_for_release_identity(
+        retain_native_deployment_fingerprint=retain_native_deployment_fingerprint,
         origin=normalized_origin,
         expected_sha=expected_sha,
         expected_ui_contract=expected_ui_contract,
@@ -445,7 +483,7 @@ def verify_production_frontend(
             raise ReleaseIdentityError(str(exc), evidence) from exc
 
     page_values = tuple(pages.values())
-    return {
+    evidence = {
         "artifact_schema": ARTIFACT_SCHEMA,
         "status": "passed",
         "origin": normalized_origin,
@@ -474,6 +512,12 @@ def verify_production_frontend(
             "preview_deployment_rejected": True,
         },
     }
+    if readiness_deadline is not None:
+        evidence["runner_readiness_wait"] = {
+            "monotonic_deadline": readiness_deadline,
+            "interval_seconds": interval_seconds,
+        }
+    return evidence
 
 
 def _write(path: Path, payload: dict[str, Any]) -> None:
@@ -483,6 +527,7 @@ def _write(path: Path, payload: dict[str, Any]) -> None:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Verify that the NICO production domain serves an exact frontend release and its specialist access boundary.")
+    parser.add_argument("--retain-native-deployment-fingerprint", action="store_true")
     parser.add_argument("--origin", required=True)
     parser.add_argument("--expected-sha", required=True)
     parser.add_argument("--expected-ui-contract", default=DEFAULT_UI_CONTRACT)
@@ -498,6 +543,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         payload = verify_production_frontend(
+            retain_native_deployment_fingerprint=args.retain_native_deployment_fingerprint,
             origin=args.origin,
             expected_sha=str(args.expected_sha).strip(),
             expected_ui_contract=str(args.expected_ui_contract).strip(),

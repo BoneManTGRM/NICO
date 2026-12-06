@@ -67,33 +67,42 @@ jobs:
       - name: Load the authorized production fixture from the release commit
         run: python3 scripts/nico_production_ci_fixture.py --github-env "$GITHUB_ENV"
 
-      - name: Require exact commissioning before an automatic production assessment
-        if: github.event_name == 'push'
+      - name: Require exact commissioning before a fresh production assessment
         env:
           PRODUCTION_PROOF_COMMISSION: ${{ vars.NICO_SPANISH_PRODUCTION_PROOF_COMMISSION }}
         run: |
           python - <<'PYTHON'
           import json
           import os
+          import re
           import subprocess
           from pathlib import Path
           from scripts.nico_production_ci_fixture import FIXTURE_TREE_SHA, fixture_identity
-
-          from scripts.requester_ci_scope import touches_requester_release
+          from scripts.requester_ci_scope import MAIN_REF, REPOSITORY, touches_requester_release
 
           repository, fixture_sha, _ = fixture_identity()
           release_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
-          if (os.environ.get("RELEASE_SHA") != release_sha
+          event_name = os.environ["GITHUB_EVENT_NAME"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          if (os.environ["GITHUB_REPOSITORY"] != REPOSITORY or os.environ["GITHUB_REF"] != MAIN_REF
+                  or os.environ["GITHUB_SHA"] != release_sha or os.environ["RELEASE_SHA"] != release_sha
+                  or event_name not in ("push", "workflow_dispatch")
+                  or repository != f"https://github.com/{REPOSITORY}"
                   or os.environ.get("NICO_PRODUCTION_SMOKE_REPOSITORY") != repository
-                  or os.environ.get("NICO_PRODUCTION_FIXTURE_SHA") != fixture_sha):
+                  or os.environ.get("NICO_PRODUCTION_FIXTURE_SHA") != fixture_sha
+                  or not all(re.fullmatch(r"[0-9a-f]{40}", oid) and oid != "0" * 40
+                             for oid in (fixture_sha, FIXTURE_TREE_SHA))
+                  or not all(re.fullmatch(r"[1-9][0-9]*", value) for value in (run_id, attempt))):
               raise SystemExit("Spanish production proof cannot verify the release or fixture.")
-          if touches_requester_release(event, release_sha, os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF"]):
-              expected = "|".join(("spanish-comprehensive-five-assessments-v1", release_sha,
-                                   repository, fixture_sha, FIXTURE_TREE_SHA, os.environ["GITHUB_RUN_ID"],
-                                   os.environ["GITHUB_RUN_ATTEMPT"]))
-              if os.environ.get("PRODUCTION_PROOF_COMMISSION") != expected:
-                  raise SystemExit("Requester release lacks exact commissioning for the separate Spanish production proof.")
+          if event_name == "push":
+              event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+              # Validate the protected push range regardless of which paths changed.
+              touches_requester_release(event, release_sha, os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF"])
+          expected = "|".join(("spanish-comprehensive-five-assessments-v1", release_sha,
+                               repository, fixture_sha, FIXTURE_TREE_SHA, run_id, attempt))
+          if os.environ.get("PRODUCTION_PROOF_COMMISSION") != expected:
+              raise SystemExit("Fresh Spanish production proof lacks exact commissioning.")
           PYTHON
 
       - name: Publish pending Spanish proof status

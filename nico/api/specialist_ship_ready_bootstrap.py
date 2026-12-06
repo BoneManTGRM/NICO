@@ -112,8 +112,6 @@ def _positive_authentication_self_test(credentials: dict[str, str]) -> dict[str,
 def _readiness_release_provenance() -> dict[str, Any]:
     """Resolve configured frontend pins through a fresh, independent observation."""
     release = comprehensive_release_provenance()
-    if release.get("frontend_identity_established") is True:
-        return release
 
     from nico.report_execution_provenance_e6 import (
         observed_frontend_source,
@@ -128,12 +126,12 @@ def _readiness_release_provenance() -> dict[str, Any]:
     # observations and historical report receipts cannot establish readiness.
     observation = capture_readiness_frontend_release(expected_sha, expected_deployment)
     verified = verify_frontend_release(observation, expected_sha, expected_deployment)
+    release["frontend_identity_established"] = verified
     release["frontend_runtime_observation"] = observation
     release["frontend_deployment_identity_verified"] = verified
     release["frontend_observed_source_revision"] = observed_frontend_source(observation)
     if verified:
         release["frontend_configured_identity_source"] = release.get("frontend_identity_source")
-        release["frontend_identity_established"] = True
         release["frontend_identity_source"] = (
             "retained_native_endpoint_claim"
             if observed_native_frontend_source(observation)
@@ -168,10 +166,15 @@ def specialist_readiness() -> dict[str, Any]:
         APPROVED_LIFECYCLE_CONSISTENCY.get("installed") is True
         and APPROVED_LIFECYCLE_CONSISTENCY.get("cross_format_fail_closed") is True
     )
+    railway_deployment_id = release.get("railway_deployment_id")
     release_identity_complete = (
         release.get("deployment_identity_established") is True
         and release.get("frontend_identity_established") is True
-        and release.get("deployment_identity_conflict") is not True
+        and release.get("frontend_deployment_identity_verified") is True
+        and release.get("backend_identity_source") == "RAILWAY_GIT_COMMIT_SHA"
+        and isinstance(railway_deployment_id, str)
+        and railway_deployment_id.strip().casefold() not in {"", "unavailable", "unknown"}
+        and release.get("deployment_identity_conflict") is False
         and isinstance(release.get("backend_build_commit"), str)
         and re.fullmatch(r"[0-9a-f]{40}", release["backend_build_commit"]) is not None
         and release.get("frontend_build_commit") == release["backend_build_commit"]

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import math
+import os
 import re
 import time
 import uuid
@@ -543,6 +545,19 @@ async def operational_observability_middleware(
 
     duration_ms = round((time.perf_counter() - started) * 1000, 3)
     status_code = int(getattr(response, "status_code", 500) or 500)
+    if (
+        request.method == "GET" and status_code == 200
+        and request.headers.get("X-NICO-Proof-Identity") == "1"
+        and (path == "/diagnostics/comprehensive-runtime"
+             or re.fullmatch(r"/assessment/comprehensive-run/comprun_[A-Za-z0-9_-]{1,120}(?:/report/json)?", path))
+    ):
+        sha = os.environ.get("RAILWAY_GIT_COMMIT_SHA", "")
+        deployment = os.environ.get("RAILWAY_DEPLOYMENT_ID", "")
+        configured = os.environ.get("NICO_RELEASE_COMMIT_SHA")
+        if (re.fullmatch(r"[0-9a-f]{40}", sha) and (not configured or configured == sha)
+                and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", deployment)):
+            fingerprint = hashlib.sha256(deployment.encode("ascii")).hexdigest()
+            response.headers["X-NICO-Railway-Identity"] = f"{sha}.{fingerprint}"
     response.headers[CORRELATION_HEADER] = correlation_id
     emit_operational_event(
         correlation_id=correlation_id,
