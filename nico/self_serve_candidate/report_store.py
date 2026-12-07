@@ -342,6 +342,10 @@ class RequesterReportStore:
             existing = self._grant(cur, run, lock=True, allow_replacement=True)
             if existing and not existing.replaceable:
                 editions = tuple(self._retained(cur, run, lang, existing.seals[lang], existing.evidence) for lang in LOCALES)
+                # Another issuer may have won the prepare race. Reuse must
+                # satisfy the same current authorization as first preparation.
+                if authorize is None or authorize() is not True:
+                    raise DownloadUnavailable()
                 if return_editions:
                     return editions
                 return {e.locale: {"sha256": e.binding.sha256_hex, "size": e.binding.size} for e in editions}

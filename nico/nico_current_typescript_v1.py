@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
 import subprocess
 
 from nico import nico_current_typescript_inputs_v1 as proof
+from nico.nico_ci_typescript_evidence_v1 import _json as _read_evidence_json
 from nico import nico_owned_typescript_install_v1 as install
 from nico import nico_typescript_confined_bridge_v1 as bridge
 from nico import nico_ci_typescript_typegen_inputs_v1 as sealer
@@ -148,7 +148,7 @@ def _verify_observation(observation, raw_bytes, binding):
     _inputs(inputs)
     require(isinstance(raw_bytes, bytes) and 0 < len(raw_bytes) <= bridge.MAX_NATIVE_STDOUT
             and proof.digest(raw_bytes) == observation["native_sha256"], "typescript_original_bytes")
-    document = json.loads(raw_bytes)
+    document = _read_evidence_json(raw_bytes)
     require(document["protocol"] == bridge.PROTOCOL and document["repository"] == sealer.REPO
             and (document["commit"], document["tree"]) == (binding["commit_sha"], binding["tree_sha"])
             and proof.is_sha(document["nonce"], 64)
@@ -185,7 +185,7 @@ def observe(workspace, binding):
     """Only the original accepted worker can enter this path through normal dispatch."""
     try:
         _binding(binding)
-        selector = json.loads(os.environ.get("NICO_REQUESTER_TYPESCRIPT_COMMISSION", "null"))
+        selector = _read_evidence_json(os.environ.get("NICO_REQUESTER_TYPESCRIPT_COMMISSION", "null"))
         _selector(selector, binding)
         source, inventory = proof.assessed_sources(workspace.repo_dir, binding["commit_sha"], binding["tree_sha"])
         inventory_sha256 = proof.fingerprint(inventory)
@@ -196,7 +196,7 @@ def observe(workspace, binding):
         for parent in (Path("/data/nico-private-typescript/profiles"), install.ROOT / "profiles"):
             profile = parent / web_sha256
             try:
-                manifest = json.loads(proof.read_file(profile, "manifest.json", 2 << 20))
+                manifest = _read_evidence_json(proof.read_file(profile, "manifest.json", 2 << 20))
                 inputs = manifest["inputs"]
                 _inputs(inputs)
                 if proof.producer_commitment(selector["producer_commit"], selector["producer_tree"], inputs,
@@ -234,7 +234,7 @@ def observe(workspace, binding):
 
         # Tool identity comes only from the immutable installed NICO image,
         # independently of the private input packet.
-        runtime_manifest = json.loads(install._immutable_reader(install.ROOT / "manifest.json", 64 << 10))
+        runtime_manifest = _read_evidence_json(install._immutable_reader(install.ROOT / "manifest.json", 64 << 10))
         require(runtime_manifest["schema"] == install.SCHEMA and runtime_manifest["producer_commit"] == install._provider_producer()
                 and inputs["compiler_entry_sha256"] == runtime_manifest["compiler_entry_sha256"]
                 and inputs["compiler_package_sha256"] == runtime_manifest["compiler_package_sha256"],

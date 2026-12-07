@@ -313,8 +313,17 @@ def build_canonical_report_source(context: Mapping[str, Any]) -> dict[str, Any]:
     install_comprehensive_human_evidence_report_v2()
     canonical = bind_final_finding_roadmap(canonical, raw_stages=stages)
     canonical = bind_report_execution_provenance(canonical, raw_stages=stages)
-    from nico.comprehensive_coverage_reconciliation_v1 import reconcile_report_coverage
+    from nico.comprehensive_coverage_reconciliation_v1 import reconcile_report_coverage, snapshot_path_accounting
     canonical = reconcile_report_coverage(canonical)
+    path_accounting = snapshot_path_accounting(stages, identity)
+    if path_accounting is not None:
+        for report_stage in canonical.get("stage_summaries") or ():
+            if report_stage.get("stage_id") == "repository_and_delivery_evidence":
+                tables = list(report_stage.get("structured_tables") or ())
+                if not any(isinstance(table, Mapping) and table.get("title") == path_accounting["title"]
+                           for table in tables):
+                    report_stage["structured_tables"] = [*tables, path_accounting]
+                break
     from nico.comprehensive_score_assurance_ledger_v45 import bind_source_security_assurance
     canonical = bind_source_security_assurance(canonical)
     # Bind the brief after the verified run-specific scanner inventory is available.

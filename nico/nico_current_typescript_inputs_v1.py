@@ -146,7 +146,12 @@ def checked_inputs(native, source):
             and all(row["path"] in reads and reads[row["path"]] == row["sha256"] for row in program)
             and isinstance(roots, list) and 0 < len(roots) <= len(program)
             and len(set(roots)) == len(roots) and set(roots) <= set(filenames), "typescript_program_capture")
-    generated = {row["path"]: row["sha256"] for row in native["generated_inputs"]}
+    generated_rows = native.get("generated_inputs")
+    require(isinstance(generated_rows, list) and len(generated_rows) == len(NAMES)
+            and all(isinstance(row, dict) and isinstance(row.get("path"), str)
+                    and is_sha(row.get("sha256"), 64) for row in generated_rows),
+            "typescript_generated_capture")
+    generated = {row["path"]: row["sha256"] for row in generated_rows}
     require(set(generated) == {GENERATED + name for name in NAMES}
             and set(generated) <= set(filenames) and all(reads[p] == h for p, h in generated.items()),
             "typescript_generated_capture")

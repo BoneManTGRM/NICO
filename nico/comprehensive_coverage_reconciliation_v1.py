@@ -34,6 +34,12 @@ _ARCH_COUNT = re.compile(r"^(?:Source files|Architecture footprint source files)
 
 # NICO-authored labels only. Source paths and the retained note itself are not rewritten.
 COPY_ES = {
+    "Supported paths outside complexity eligibility": "Rutas de código compatible excluidas del análisis de complejidad",
+    "Eligible paths outside the retained sample": "Rutas elegibles fuera de la muestra conservada",
+    "Sampled eligible paths without an analyzer result": "Rutas elegibles de la muestra sin resultado del analizador",
+    "Analyzed supported paths": "Rutas de código compatible analizadas",
+    "Snapshot path reconciliation": "Conciliación de rutas de la instantánea",
+    "Snapshot complexity path accounting": "Conciliación de rutas para el análisis de complejidad de la instantánea",
     "Coverage population and availability reconciliation": "Conciliación de poblaciones y disponibilidad de cobertura",
     "Architecture footprint filter": "Filtro de archivos de arquitectura",
     "Complexity eligibility filter": "Filtro de elegibilidad para complejidad",
@@ -68,6 +74,102 @@ COPY_ES.update({
     "Build/test/sanitizer evidence is not an independent security finding or human approval.": "La evidencia de compilación, pruebas y sanitizadores no es un hallazgo de seguridad independiente ni una aprobación humana.",
     "Owned integration proof only; not a production assessment.": "Prueba de integración con código propio; no es una evaluación de producción."
 })
+
+
+def snapshot_path_accounting(stages: Mapping[str, Any], identity: Mapping[str, Any]) -> dict | None:
+    """Reconcile complexity membership to the retained Git inventory of this assessment."""
+    from nico.full_assessment_complexity_evidence import SOURCE_SUFFIXES, _is_source_path
+    from nico.snapshot_execution_inputs import verified_inventory_paths
+
+    def _sorted_paths(value):
+        return (isinstance(value, list)
+                and all(isinstance(path, str) and path for path in value)
+                and value == sorted(set(value)))
+
+    def mapping(value):
+        return value if isinstance(value, Mapping) else {}
+
+    stage = mapping(stages.get("repository_and_delivery_evidence"))
+    repo = mapping(stage.get("repository_evidence"))
+    if repo.get("source") != "github_api_snapshot_bound_read_only":
+        return None
+    table = {"title": "Snapshot complexity path accounting", "columns": ["Measure", "Value"],
+             "rows": [["Snapshot path reconciliation", "Not verified"]]}
+    snapshot = mapping(mapping(stages.get("immutable_repository_snapshot")).get("snapshot"))
+    complexity = mapping(stage.get("complexity_evidence"))
+    if complexity.get("source") != "github_api_snapshot_bound_complexity" or stage.get("status") != "complete" or snapshot.get("status") != "attached" or repo.get("status") != "attached":
+        return table
+    for key in ("run_id", "repository", "customer_id", "project_id"):
+        if not identity.get(key) or any(row.get(key) != identity[key] for row in (snapshot, repo, complexity)):
+            return table
+    commit, tree = snapshot.get("commit_sha"), snapshot.get("tree_sha")
+    if (not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (commit, tree))
+            or identity.get("commit_sha") != commit or not snapshot.get("snapshot_id")
+            or any(row.get("snapshot_id") != snapshot["snapshot_id"] or row.get("snapshot_commit_sha") != commit
+                   or row.get("snapshot_tree_sha") != tree for row in (repo, complexity))):
+        return table
+    manifest = mapping(repo.get("execution_input_manifest"))
+    profile = mapping(complexity.get("profile_coverage"))
+    if (profile.get("version") != "nico.repository_profile_coverage.v1"
+            or profile != mapping(repo.get("file_evidence")).get("profile_coverage")
+            or profile.get("inventory_complete") is not True
+            or profile.get("coverage_denominator_scope") != "complete_source_inventory"
+            or manifest.get("schema") != "nico.snapshot-execution-inputs.v1"
+            or manifest.get("snapshot_identity_verified") is not True or manifest.get("inventory_complete") is not True
+            or manifest.get("snapshot_commit_sha") != commit or manifest.get("snapshot_tree_sha") != tree):
+        return table
+    inventory = verified_inventory_paths(manifest, commit, tree)
+    if inventory is None:
+        return table
+    sampled, analyzed = profile.get("sampled_paths"), complexity.get("analyzed_source_paths")
+    submodules = profile.get("submodule_entries")
+    if (not all(_sorted_paths(paths) for paths in (inventory, sampled, analyzed))
+            or analyzed != profile.get("analyzed_source_paths") or not isinstance(submodules, list)
+            or any(not isinstance(row, Mapping) or not isinstance(row.get("path"), str) for row in submodules)):
+        return table
+    inventory, sampled, analyzed = set(inventory), set(sampled), set(analyzed)
+    source = {path for path in inventory if path.lower().endswith(SOURCE_SUFFIXES)} - {row["path"] for row in submodules}
+    eligible = {path for path in source if _is_source_path(path)}
+    members = manifest.get("members")
+    selected, missing = manifest.get("selected_paths"), manifest.get("unverified_paths")
+    exclusions = manifest.get("excluded_paths")
+    if (not isinstance(members, Mapping)
+            or not all(_sorted_paths(paths) for paths in (selected, missing, exclusions))
+            or not set(selected) <= inventory
+            or not members.keys() <= set(selected)
+            or set(selected) - members.keys() != set(missing)
+            or members.keys() & set(exclusions)
+            or not sampled <= inventory
+            or not analyzed <= (sampled & eligible)
+            or not analyzed <= members.keys()):
+        return table
+    for path in analyzed:
+        member = mapping(members[path])
+        if (type(member.get("bytes")) is not int or member["bytes"] < 0
+                or not isinstance(member.get("blob_sha"), str)
+                or not re.fullmatch(r"[0-9a-f]{40}", member["blob_sha"])
+                or not isinstance(member.get("sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", member["sha256"])):
+            return table
+    excluded, unsampled, unanalyzed = source - eligible, eligible - sampled, (sampled & eligible) - analyzed
+    counts = {"observed_source_files": len(source), "eligible_source_files": len(eligible),
+              "analyzed_source_files": len(analyzed), "sampled_eligible_source_files": len(eligible & sampled),
+              "complexity_excluded_source_files": len(excluded), "unsampled_eligible_source_files": len(unsampled)}
+    if (any(type(profile.get(k)) is not int or profile[k] != v for k, v in counts.items())
+            or type(complexity.get("files_analyzed")) is not int or complexity["files_analyzed"] != len(analyzed)
+            or profile.get("complexity_excluded_paths") != sorted(excluded)
+            or profile.get("sampled_unanalyzed_source_paths") != sorted(unanalyzed)):
+        return table
+    table["rows"] = [
+        ["Analyzed supported paths", len(analyzed)],
+        ["Sampled eligible paths without an analyzer result", len(unanalyzed)],
+        ["Eligible paths outside the retained sample", len(unsampled)],
+        ["Supported paths outside complexity eligibility", len(excluded)],
+        ["Eligible-source coverage fraction", f"{len(analyzed)} / {len(eligible)}" if eligible else "Not applicable"],
+        ["Observed supported-source coverage fraction", f"{len(analyzed)} / {len(source)}" if source else "Not applicable"],
+        ["Assessed source revision", commit],
+    ]
+    return table
 
 
 def _messages(profile: Mapping[str, Any]) -> list[str] | None:

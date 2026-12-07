@@ -195,7 +195,9 @@ def requester_issuance_router(store, *, automatic=False, pilot=False, authorize_
             return (callable(authorize_requester) and authorize_requester(run_id, actor) is True
                     and bound_native_policy(request, form.policy_scope))
 
-        if operation != "activate" and not standing_current():
+        # Do not load or parse retained editions for activation without
+        # current standing. The later check inside activation is still required.
+        if not standing_current():
             raise DownloadUnavailable()
         payload = form.model_dump()
         assert_expected_review_artifact_identity(record, form.expected_artifact_identity)
@@ -240,6 +242,10 @@ def requester_issuance_router(store, *, automatic=False, pilot=False, authorize_
             return {"state": "active", "human_reviewed": False}
         previous = store.prepared_pair(record=record, recipient=recipient, policy=form.policy_scope)
         if previous:
+            # Retained-byte verification may take time. Do not return reusable
+            # seals if requester permission or original evidence was lost.
+            if not evidence_current() or not standing_current():
+                raise DownloadUnavailable()
             editions = previous
         else:
             editions = _sealed_pair(record, payload, pilot=pilot, reservation=reservation)

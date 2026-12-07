@@ -8,10 +8,11 @@ COPY tools/owned-typecheck-install/ /owned-build/tool/
 COPY nico/nico_ci_typescript_typegen_inputs_v1.py nico/nico_current_typescript_inputs_v1.py /owned-build/support/py/nico/
 COPY scripts/nico_typecheck_confined_driver_v1.cjs scripts/nico_typecheck_virtual_host_v1.cjs scripts/nico_ci_typescript_check.cjs /owned-build/support/scripts/
 ARG RAILWAY_GIT_COMMIT_SHA
+ARG NICO_REQUIRE_OWNED_TYPESCRIPT_PROFILE=0
 RUN if [ -n "${RAILWAY_GIT_COMMIT_SHA:-}" ]; then apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libatomic1 python3 \
     && rm -rf /var/lib/apt/lists/*; fi
-RUN sh /owned-build/tool/build_inputs.sh /owned-build/current /owned-build/tool \
+RUN NICO_REQUIRE_OWNED_TYPESCRIPT_PROFILE="$NICO_REQUIRE_OWNED_TYPESCRIPT_PROFILE" sh /owned-build/tool/build_inputs.sh /owned-build/current /owned-build/tool \
     /owned-build/support /owned-install "${RAILWAY_GIT_COMMIT_SHA:-}"
 
 FROM python:3.11-slim

@@ -184,12 +184,11 @@ def corroborate_pair(connect, receipt: PhysicalPairReceipt) -> dict[str, str]:
     with store._transaction(write=False) as cur:
         now = datetime.now(UTC)
         run = store._bound(cur, receipt.run_id)
-        if (run.revision != receipt.revision or run.actor_id != receipt.actor_id
+        if (run.revision < receipt.revision or run.actor_id != receipt.actor_id
                 or run.scope.app_id != receipt.app_id
                 or run.scope.installation_id != receipt.installation_id
                 or run.scope.repository_id != receipt.repository_id
-                or run.commit != receipt.commit_sha or run.status != "review_required"
-                or run.terminal is not True):
+                or run.commit != receipt.commit_sha):
             raise ValueError("retention_run_mismatch")
         cur.execute("""SELECT state, authority_json, seals_json FROM nico_self_serve_report_grants
                        WHERE run_id=%s AND revision=%s""", key)
@@ -215,7 +214,19 @@ def corroborate_pair(connect, receipt: PhysicalPairReceipt) -> dict[str, str]:
         if _OBSERVATION in authority and authority.pop(_OBSERVATION) != _OPENED:
             raise ValueError("invalid_physical_pair_observation")
         cleaned_at = verified_time(authority.pop(_CLEANED)) if _CLEANED in authority else None
-        require_exact_json(authority, asdict(run))
+        expected = asdict(run)
+        if run.revision != receipt.revision:
+            # Only read back completed cleanup for an older revision. The original
+            # locked grant is the historical record, not a replacement authority.
+            historical_integrity = authority.get("integrity")
+            if (state != "revoked" or cleaned_at is None or type(historical_integrity) is not str
+                    or not re.fullmatch(r"[0-9a-f]{64}", historical_integrity)):
+                raise ValueError("retention_run_mismatch")
+            expected.update(revision=receipt.revision, integrity=historical_integrity,
+                            status="review_required", terminal=True)
+        elif run.status != "review_required" or run.terminal is not True:
+            raise ValueError("retention_run_mismatch")
+        require_exact_json(authority, expected)
         cur.execute("""SELECT locale, digest, size FROM nico_self_serve_retained_editions
                        WHERE run_id=%s AND revision=%s""", key)
         rows = cur.fetchall()

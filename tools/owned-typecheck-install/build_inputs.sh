@@ -6,6 +6,15 @@ tool=$2
 source_dir=$3
 out=$4
 producer=$5
+required=${NICO_REQUIRE_OWNED_TYPESCRIPT_PROFILE:-0}
+case "$required" in
+    0|1) ;;
+    *) printf '%s\n' 'Invalid owned TypeScript profile requirement.' >&2; exit 1 ;;
+esac
+if [ "$required" = 1 ] && [ -z "$producer" ]; then
+    printf '%s\n' 'Required owned TypeScript profile has no Railway build SHA.' >&2
+    exit 1
+fi
 
 case "$producer" in
     "" ) mkdir -m 0755 "$out"; printf '%s\n' 'Owned TypeScript inputs not packaged: no Railway build SHA.'; exit 0 ;;

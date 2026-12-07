@@ -189,10 +189,19 @@ def install_recovered_lock(source_root, reference, cache_root, *, npm_cache=Fals
     proof.require(observed == hashes, "typescript_locked_archive_missing")
     node = Path(shutil.which("node")).resolve(strict=True)
     npm = Path(shutil.which("npm")).resolve(strict=True)
+    # Do not inherit host npm settings (registry overrides, workspace choices,
+    # or install layout). The staged project contains only the two manifests.
+    user_config = reference / "npm-user.empty"
+    global_config = reference / "npm-global.empty"
+    for config in (user_config, global_config):
+        with config.open("xb"):
+            pass
+        config.chmod(0o400)
     env = {"PATH": str(node.parent) + os.pathsep + os.defpath, "HOME": str(reference),
            "CI": "true", "LANG": "C.UTF-8", "NPM_CONFIG_UPDATE_NOTIFIER": "false"}
     subprocess.run((node, npm, "ci", "--offline", "--ignore-scripts", "--no-fund", "--no-audit",
-                    "--fetch-retries=0", "--cache", cache), cwd=web, env=env, check=True,
+                    "--fetch-retries=0", "--cache", cache, "--userconfig", user_config,
+                    "--globalconfig", global_config), cwd=web, env=env, check=True,
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
 
 
@@ -247,7 +256,9 @@ def main():
     proof.require(args.source is not None and args.profiles is not None, "typescript_profile_arguments")
     root = args.source.resolve(strict=True)
     if args.image_reference:
-        build_image_profile(root, args.image_reference, args.profiles, args.checker)
+        packaged = build_image_profile(root, args.image_reference, args.profiles, args.checker)
+        if packaged is None and os.environ.get("NICO_REQUIRE_OWNED_TYPESCRIPT_PROFILE") == "1":
+            raise ValueError("required_current_typescript_image_profile_missing")
         return
     commit = proof.git(root, "rev-parse", "HEAD").decode().strip()
     tree = proof.git(root, "rev-parse", "HEAD^{tree}").decode().strip()
