@@ -38,6 +38,10 @@ _CANONICAL_PARITY_EXACT = {
     'All listed verification requirements pass on the exact remediation commit, the exact-SHA rerun no longer reports the condition as unresolved material risk, and no new material regression is introduced.': 'Todos los requisitos de verificación indicados se cumplen en el commit exacto de la corrección, la nueva ejecución sobre el SHA exacto ya no detecta la condición como riesgo material pendiente y no se introduce ninguna regresión material nueva.',
     "Bandit reported analysis errors for one or more selected files.": "Bandit indicó errores de análisis en uno o más archivos seleccionados.",
     "NOT_ASSESSED": "NO EVALUADO",
+    "This section lists available source measurements, CI configuration and historical activity.": "Esta sección presenta las mediciones del código, la configuración de CI y la actividad histórica disponibles.",
+    "Delivery speed is unverified. The assessment lacks timestamps linking this change to traffic on every production host in scope.": "La velocidad de entrega sigue sin verificarse. Faltan registros de cuándo cada servidor de producción incluido en el alcance atendió tráfico con este cambio.",
+    "Architecture grade is unverified. A grade requires a calibrated rubric and measurements from the assessed revision.": "La calificación de arquitectura sigue sin verificarse. Para asignarla se requieren una rúbrica calibrada y mediciones de la revisión evaluada.",
+    "Change-failure rate and recovery time are unverified. The assessment lacks incident records and production telemetry.": "La tasa de fallos por cambios y el tiempo de recuperación siguen sin verificarse. Faltan registros de incidentes y telemetría de producción.",
     "Architecture is not scored without a verified calibrated rubric and exact-source measurements; retained complexity evidence is not an architecture grade.": "La arquitectura no se puntúa sin una rúbrica calibrada y verificada y sin mediciones vinculadas a la fuente exacta; las mediciones de complejidad conservadas no constituyen una calificación de arquitectura.",
     "Unscored controls are excluded from maturity; any resulting mean change is not evidence of improved source quality.": "Los controles sin puntuación se excluyen de la madurez; cualquier cambio resultante en la media no demuestra una mejora de la calidad del código fuente.",
     "Architecture is not scored because a valid exact-source score input is unavailable; measured complexity evidence remains retained.": "La arquitectura no se puntúa porque no se dispone de una entrada de puntuación válida vinculada a la fuente exacta; se conservan las mediciones de complejidad.",
@@ -1870,6 +1874,9 @@ _RAW_CANONICAL_SUBTREES = {
     "source_function_conformance_v1",
     "architecture_policy_conformance_v1",
     "source_observation",
+    "source_risk_observations",
+    "source_risk_observation_summary",
+    "retained_measurements",
     "structured_tables",
     "profile_coverage",
     "coverage_reconciliation",
@@ -1884,6 +1891,8 @@ _RAW_CANONICAL_SUBTREES = {
     "raw_findings",
     "scanner",
     "scanner_execution_records",
+    "requested_scanner_records",
+    "requester_assessment",
 }
 _CANONICAL_PARITY_EXACT.update({
     "Bounded source-supported components, interactions, and potential trust boundaries are retained with exact source and run identity; runtime behavior remains unverified.":

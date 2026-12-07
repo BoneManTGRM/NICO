@@ -16,6 +16,15 @@ from nico.source_architecture_evidence_v1 import verified_observation, structure
 
 VERSION = "nico.comprehensive_native_providers.v1"
 Provider = Callable[[dict[str, Any]], dict[str, Any]]
+DELIVERY_TIMING_LIMIT = (
+    "Delivery speed is unverified. The assessment lacks timestamps linking this change to traffic "
+    "on every production host in scope."
+)
+ARCHITECTURE_LIMIT = (
+    "Architecture grade is unverified. A grade requires a calibrated rubric and measurements "
+    "from the assessed revision."
+)
+
 
 
 def _text(value: Any, limit: int = 900) -> str:
@@ -136,7 +145,7 @@ def _section(section_id: str, label: str, score: int | None, summary: str, evide
     findings = findings or []
     unavailable = unavailable or []
     if score is None:
-        return {"id": section_id, "label": label, "score": None, "presented_score": None, "status": "gray", "presented_status": "gray", "exclude_from_maturity": True, "summary": summary, "evidence": evidence, "findings": findings, "unavailable": unavailable}
+        return {"id": section_id, "label": label, "score": None, "source_score": None, "score_value": None, "score_status": "NOT_SCORED", "presented_score": None, "status": "gray", "presented_status": "gray", "exclude_from_maturity": True, "summary": summary, "evidence": evidence, "findings": findings, "unavailable": unavailable}
     bounded = max(0, min(100, int(score)))
     status = "red" if bounded < 45 else "yellow" if bounded < 75 or findings or unavailable else "green"
     return {"id": section_id, "label": label, "score": bounded, "source_score": bounded, "presented_score": bounded, "status": status, "presented_status": status, "summary": summary, "evidence": evidence, "findings": findings, "unavailable": unavailable}
@@ -216,6 +225,10 @@ def scanner_suite_provider(context: dict[str, Any]) -> dict[str, Any]:
     if snapshot.get("status") != "attached":
         return _result(context, "blocked", reason="attached_snapshot_required")
     scan_id = _scan_id(context)
+    from nico.self_serve_candidate.scanner_dispatch import scan_id as requester_scan_id
+
+    reservation = context.get("requester_scan_reservation")
+    pending_requester = bool(reservation and scan_id == requester_scan_id(reservation))
     cpp_contract = None
     if not scan_id:
         from nico.assessment_cpp_production_selection import select_configure_first_contract
@@ -227,7 +240,33 @@ def scanner_suite_provider(context: dict[str, Any]) -> dict[str, Any]:
             "repository_snapshot": snapshot,
             "repository_evidence": _repo(context),
         })
-    scan = get_scan(scan_id) if scan_id else start_snapshot_scan(
+    requester_fields = {}
+    if reservation:
+        from nico.self_serve_candidate.github_source_identity import source_receipt
+
+        if scan_id and scan_id != requester_scan_id(reservation):
+            return _result(context, "blocked", reason="requester_existing_scan_reconciliation_required")
+        requester_source = source_receipt(context, snapshot.get("commit_sha"), snapshot.get("tree_sha"))
+        if (snapshot.get("provider_access_observed") is not True or snapshot.get("access_mode") != "anonymous_public"
+                or snapshot.get("credential_used") is not False or snapshot.get("requester_source") != requester_source
+                or _repo(context).get("requester_source") != requester_source):
+            return _result(context, "blocked", reason="requester_scanner_source_unverified")
+        from nico.snapshot_execution_inputs import requester_inventory_binding
+
+        manifest = _repo(context).get("execution_input_manifest")
+        try:
+            inventory = requester_inventory_binding(manifest, requester_source["commit_sha"], requester_source["tree_sha"])
+        except ValueError:
+            return _result(context, "blocked", reason="requester_source_inventory_unverified")
+        requester_fields = {"requester_source": requester_source, "requester_inventory": inventory}
+        if cpp_contract is not None:
+            return _result(context, "blocked", reason="requester_native_release_required")
+    launch_options = {}
+    if cpp_contract is not None:
+        launch_options["cpp_contract"] = cpp_contract
+    elif reservation:
+        launch_options["requester_reservation"] = reservation
+    scan = get_scan(scan_id) if scan_id and not pending_requester else start_snapshot_scan(
         {
             "repository": context["repository"],
             "authorized": True,
@@ -238,6 +277,7 @@ def scanner_suite_provider(context: dict[str, Any]) -> dict[str, Any]:
             "authorization_scope": "authorized defensive repository assessment",
             "snapshot_id": snapshot.get("snapshot_id"),
             "snapshot_commit_sha": snapshot.get("commit_sha"),
+            **requester_fields,
             "provider_access_mode": (
                 snapshot.get("access_mode")
                 or snapshot.get("provider_access_mode")
@@ -253,9 +293,19 @@ def scanner_suite_provider(context: dict[str, Any]) -> dict[str, Any]:
             ),
             "tools": [],
         },
-        **({"cpp_contract": cpp_contract} if cpp_contract is not None else {}),
+        **launch_options,
     )
     status = _text(scan.get("status"), 40).lower()
+    if (reservation and status == "recovery_required"
+            and all(scan.get(field) == context[field] for field in ("run_id", "repository", "customer_id", "project_id"))
+            and scan.get("snapshot_commit_sha") == context["commit_sha"]
+            and scan.get("snapshot_id") == snapshot.get("snapshot_id")
+            and scan.get("scan_id") == (scan_id or requester_scan_id(reservation))):
+        # Recovery is an operator action on this scanner. Keep its parent
+        # resumable while the original execution awaits an explicit decision.
+        return _result(context, "running", reason="scanner_recovery_required",
+                       scan_id=scan["scan_id"], scanner_status=status,
+                       summary="The recorded scanner is awaiting operator recovery.")
     if status in {"queued", "running"}:
         return _result(context, "running", summary="The modern scanner suite is executing against the exact immutable commit.", scan_id=scan.get("scan_id"), scanner={"scan_id": scan.get("scan_id"), "status": status, "current_stage": scan.get("current_stage"), "active_tool": scan.get("active_tool"), "progress_percent": scan.get("progress_percent"), "snapshot_commit_sha": scan.get("snapshot_commit_sha")}, evidence={"scan_id": scan.get("scan_id"), "active_tool": scan.get("active_tool"), "progress_percent": scan.get("progress_percent"), "snapshot_commit_sha": scan.get("snapshot_commit_sha")})
     if verified_execution_limit(scan, context["commit_sha"]):
@@ -288,7 +338,7 @@ def technical_analysis_provider(context: dict[str, Any]) -> dict[str, Any]:
     architecture = repo.get("architecture_evidence") if isinstance(repo.get("architecture_evidence"), dict) else {}
     activity = repo.get("activity_evidence") if isinstance(repo.get("activity_evidence"), dict) else {}
     workflows = repo.get("workflow_evidence") if isinstance(repo.get("workflow_evidence"), dict) else {}
-    return _result(context, summary="CI/CD, architecture, source footprint, complexity, ownership, churn, and delivery velocity were analyzed from snapshot-bound and separately labeled historical evidence.", technical_analysis={"architecture": architecture, "activity": activity, "workflow": workflows, "complexity": complexity}, evidence={"source_file_count": architecture.get("source_file_count", 0), "test_path_count": architecture.get("test_path_count", 0), "deployment_manifests": architecture.get("deployment_manifests") or [], "workflow_file_count": workflows.get("workflow_file_count", 0), "workflow_run_count": workflows.get("workflow_run_count", 0), "successful_runs": workflows.get("successful_runs", 0), "non_success_runs": workflows.get("non_success_runs", 0), "commits_returned": activity.get("commits_returned", 0), "pull_requests_returned": activity.get("pull_requests_returned", 0), "files_analyzed": complexity.get("files_analyzed", 0), "source_loc": complexity.get("source_loc", complexity.get("loc", 0)), "complexity_score": complexity.get("complexity_score"), "risk_level": complexity.get("risk_level", complexity.get("risk"))}, unavailable_data_notes=sorted(set((repo.get("unavailable_data_notes") or []) + (complexity.get("unavailable_data_notes") or []))))
+    return _result(context, summary="This section lists available source measurements, CI configuration and historical activity.", technical_analysis={"architecture": architecture, "activity": activity, "workflow": workflows, "complexity": complexity}, evidence={"source_file_count": architecture.get("source_file_count", 0), "test_path_count": architecture.get("test_path_count", 0), "deployment_manifests": architecture.get("deployment_manifests") or [], "workflow_file_count": workflows.get("workflow_file_count", 0), "workflow_run_count": workflows.get("workflow_run_count", 0), "successful_runs": workflows.get("successful_runs", 0), "non_success_runs": workflows.get("non_success_runs", 0), "commits_returned": activity.get("commits_returned", 0), "pull_requests_returned": activity.get("pull_requests_returned", 0), "files_analyzed": complexity.get("files_analyzed", 0), "source_loc": complexity.get("source_loc", complexity.get("loc", 0)), "complexity_score": complexity.get("complexity_score"), "risk_level": complexity.get("risk_level", complexity.get("risk"))}, unavailable_data_notes=sorted(set((repo.get("unavailable_data_notes") or []) + (complexity.get("unavailable_data_notes") or []))))
 
 
 def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
@@ -345,14 +395,11 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
     if successful == 0:
         ci_findings.append("No successful workflow run was available in the bounded history window.")
         ci_score -= 12
-    measured_complexity = complexity.get("complexity_score")
-    architecture_score = int(measured_complexity) if isinstance(measured_complexity, (int, float)) else 78
     architecture_findings: list[str] = []
     if str(complexity.get("risk_level") or complexity.get("risk") or "").lower() in {"high", "critical"}:
         architecture_findings.append("Complexity evidence reports concentrated high-risk hotspots.")
     commits = int(activity.get("commits_returned") or 0)
     pulls = int(activity.get("pull_requests_returned") or 0)
-    velocity_score = 84 if commits and pulls else 65
     velocity_findings = [] if commits and pulls else ["Commit or pull-request history was incomplete for delivery-process analysis."]
     sections = [
         _section("code_audit", "Code Audit", 94 - min(18, code_hits * 2), "Exact-commit sampled code signals and repository structure were reviewed.", [f"Risk pattern hits: {code_hits}.", f"Test paths in tree: {int(architecture.get('test_path_count') or 0)}."], code_findings),
@@ -360,8 +407,8 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
         _section("secrets_review", "Secrets Exposure Review", scanner_score, "Secret-scanner candidates are separated from verified material findings.", [f"Raw scanner candidates: {counts['raw']}.", f"Material findings: {counts['material']}.", f"Review-required candidates: {counts['review']}."], scanner_findings),
         _section("static_analysis", "Static Analysis", static_score, "Static analyzers were executed against the immutable snapshot and reconciled by disposition.", [f"Tools run: {', '.join(scan.get('tools_run') or [])}.", f"Failed tools: {', '.join(failed_tools) or 'none'}.", f"Timed-out tools: {', '.join(timed_out_tools) or 'none'}."], static_findings, [f"Unavailable tools: {', '.join(unavailable_tools)}."] if unavailable_tools else []),
         _section("ci_cd", "CI/CD Analysis", ci_score, "Workflow configuration and bounded operational history were reviewed separately.", [f"Workflow files: {int(workflow.get('workflow_file_count') or 0)}.", f"Successful runs: {successful}.", f"Non-success runs: {non_success}."], ci_findings),
-        _section("architecture_debt", "Architecture & Technical Debt", architecture_score, "Snapshot-bound source footprint and measured complexity evidence were evaluated.", [f"Source files: {int(architecture.get('source_file_count') or 0)}.", f"Files analyzed for complexity: {int(complexity.get('files_analyzed') or 0)}.", f"Complexity risk: {_text(complexity.get('risk_level') or complexity.get('risk') or 'unknown')}."], architecture_findings),
-        _section("velocity_complexity", "Velocity / Complexity", velocity_score, "Commit, PR, workflow, source-footprint, and complexity evidence inform work-vs-expected review.", [f"Commits returned: {commits}.", f"Pull requests returned: {pulls}."], velocity_findings),
+        _section("architecture_debt", "Architecture & Technical Debt", None, "Snapshot-bound source footprint and measured complexity evidence were evaluated.", [f"Source files: {int(architecture.get('source_file_count') or 0)}.", f"Files analyzed for complexity: {int(complexity.get('files_analyzed') or 0)}.", f"Complexity risk: {_text(complexity.get('risk_level') or complexity.get('risk') or 'unknown')}."], architecture_findings, [ARCHITECTURE_LIMIT]),
+        _section("velocity_complexity", "Velocity / Complexity", None, DELIVERY_TIMING_LIMIT, [f"Commits returned: {commits}.", f"Pull requests returned: {pulls}."], velocity_findings),
     ]
     scored = [int(item["presented_score"]) for item in sections if isinstance(item.get("presented_score"), int)]
     overall = round(sum(scored) / len(scored)) if scored else 0
@@ -487,7 +534,8 @@ def delivery_process_provider(context: dict[str, Any]) -> dict[str, Any]:
     activity = repo.get("activity_evidence") if isinstance(repo.get("activity_evidence"), dict) else {}
     workflow = repo.get("workflow_evidence") if isinstance(repo.get("workflow_evidence"), dict) else {}
     evidence = {"commits_returned": activity.get("commits_returned", 0), "pull_requests_returned": activity.get("pull_requests_returned", 0), "merged_pull_requests": activity.get("merged_pull_requests", 0), "open_pull_requests": activity.get("open_pull_requests", 0), "jobs_observed": workflow.get("jobs_observed", 0), "job_success_rate": workflow.get("job_success_rate")}
-    return _result(context, summary=delivery_process_summary(evidence), evidence=evidence)
+    return _result(context, summary=delivery_process_summary(evidence), evidence=evidence,
+                   unavailable_data_notes=[DELIVERY_TIMING_LIMIT])
 
 
 def delivery_process_summary(evidence: Any) -> str:
@@ -519,7 +567,7 @@ def historical_trends_provider(context: dict[str, Any]) -> dict[str, Any]:
     repo = _repo(context)
     activity = repo.get("activity_evidence") if isinstance(repo.get("activity_evidence"), dict) else {}
     workflow = repo.get("workflow_evidence") if isinstance(repo.get("workflow_evidence"), dict) else {}
-    return _result(context, summary="Historical change and failure signals were calculated only from bounded GitHub operational evidence observed through capture time.", evidence={"captured_through": activity.get("captured_through"), "commits_returned": activity.get("commits_returned", 0), "pull_requests_returned": activity.get("pull_requests_returned", 0), "successful_runs": workflow.get("successful_runs", 0), "non_success_runs": workflow.get("non_success_runs", 0), "successful_deployments": workflow.get("successful_deployments", 0), "non_success_deployments": workflow.get("non_success_deployments", 0)}, unavailable_data_notes=["Change-failure rate and recovery time remain estimates unless incidents and production telemetry are supplied."])
+    return _result(context, summary="Historical change and failure signals were calculated only from bounded GitHub operational evidence observed through capture time.", evidence={"captured_through": activity.get("captured_through"), "commits_returned": activity.get("commits_returned", 0), "pull_requests_returned": activity.get("pull_requests_returned", 0), "successful_runs": workflow.get("successful_runs", 0), "non_success_runs": workflow.get("non_success_runs", 0), "successful_deployments": workflow.get("successful_deployments", 0), "non_success_deployments": workflow.get("non_success_deployments", 0)}, unavailable_data_notes=[DELIVERY_TIMING_LIMIT, "Change-failure rate and recovery time are unverified. The assessment lacks incident records and production telemetry."])
 
 
 def roadmap_provider(context: dict[str, Any]) -> dict[str, Any]:

@@ -833,6 +833,19 @@ def test_pending_source_can_regenerate_without_reusing_frozen_artifacts(
     assert result["client_delivery_allowed"] is False
 
 
+@pytest.mark.parametrize("field", ["raw_artifact_sha256", "findings", "scan_id"])
+def test_same_scanner_and_finding_count_cannot_mask_different_evidence(field):
+    canonical = _canonical()
+    row = {"scanner_name": "typescript", "state": "completed", "status": "completed",
+           "artifact_hash": "1" * 64, "raw_artifact_sha256": "2" * 64, "scan_id": "scan-a",
+           "findings": [{"path": "src/first.ts", "rule_id": "TS1000"}]}
+    canonical["requested_scanner_records"] = [row]
+    before = subject._assessment_truth_projection(canonical)
+    row[field] = {"raw_artifact_sha256": "3" * 64, "scan_id": "scan-b",
+                  "findings": [{"path": "src/second.ts", "rule_id": "TS1000"}]}[field]
+    assert subject._assessment_truth_projection(canonical) != before
+
+
 def test_legacy_scanner_applicability_repair_preserves_assessment_truth_parity() -> None:
     canonical = _canonical("en")
     canonical["assessment"]["technical_score"] = 76

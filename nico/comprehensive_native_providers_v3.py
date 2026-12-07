@@ -228,34 +228,15 @@ def _immutable_delivery_score(
     activity: dict[str, Any],
     workflow: dict[str, Any],
 ) -> tuple[int | None, list[str], list[str], dict[str, Any]]:
-    """Measure sustainable delivery capacity without scoring mutable activity volume."""
-
-    score = _bounded(architecture_score * 0.60 + ci_score * 0.40) if architecture_score is not None and ci_score is not None else None
+    """Retain component evidence. Neither component measures production delivery time."""
     evidence = [
-        f"Architecture and technical-debt score: {str(architecture_score) + '/100' if architecture_score is not None else 'not scored'}.",
+        legacy.ARCHITECTURE_LIMIT,
         f"Immutable CI configuration score: {str(ci_score) + '/100' if ci_score is not None else 'not scored'}.",
-        (
-            "The delivery-capacity score is 60% architecture maintainability "
-            "and 40% immutable workflow automation."
-        ),
-        (
-            "Commit, pull-request, merge, job, and deployment counts are "
-            "retained as trend context and have no score effect."
-        ),
+        legacy.DELIVERY_TIMING_LIMIT,
     ]
-    findings: list[str] = []
-    if ci_score is None:
-        findings.append("Delivery capacity is not scored because immutable CI configuration was not assessed.")
-    if architecture_score is None:
-        findings.append("Delivery capacity is not scored because architecture has no valid exact-source score input.")
-    elif architecture_score < 75:
-        findings.append(
-            "Concentrated architecture or complexity risk constrains sustainable delivery capacity."
-        )
     contract = {
-        "version": "nico.immutable-delivery-capacity.v1",
-        "architecture_weight": 0.60,
-        "immutable_ci_weight": 0.40,
+        "version": "nico.delivery-timing.v2",
+        "verification": "unverified",
         "mutable_activity_affects_technical_score": False,
         "operational_trend": {
             "commits_returned": int(activity.get("commits_returned") or 0),
@@ -266,7 +247,7 @@ def _immutable_delivery_score(
             "score_effect": "none",
         },
     }
-    return score, evidence, findings, contract
+    return None, evidence, [], contract
 
 
 def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
@@ -322,17 +303,11 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
         "velocity_complexity",
         "Velocity / Complexity",
         velocity_score,
-        (
-            "Sustainable delivery capacity is derived from immutable architecture "
-            "maintainability and workflow automation; mutable activity volume is "
-            "unscored context."
-        ),
+        legacy.DELIVERY_TIMING_LIMIT,
         velocity_evidence,
         velocity_findings,
     )
     velocity_section["score_contract"] = velocity_contract
-    if velocity_score is None:
-        velocity_section.update(source_score=None, score_value=None, score_status="NOT_SCORED")
 
     updated_sections: list[dict[str, Any]] = []
     for section in assessment.get("sections") or []:

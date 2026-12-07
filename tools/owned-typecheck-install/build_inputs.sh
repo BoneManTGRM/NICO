@@ -29,3 +29,5 @@ python3 "$tool/stage_typecheck_reference.py" "$candidate" "$tool/historical-over
 )
 PYTHONPATH="$source_dir/py" python3 "$tool/package_owned_typecheck.py" --reference "$reference" --baseline "$baseline" \
     --scripts "$source_dir/scripts" --node /usr/local/bin/node --producer "$producer" --out "$out"
+PYTHONPATH="$source_dir/py/nico" python3 "$tool/package_current_typecheck.py" --source "$candidate" \
+    --profiles "$out/profiles" --image-reference "$reference" --checker "$source_dir/scripts/nico_ci_typescript_check.cjs"

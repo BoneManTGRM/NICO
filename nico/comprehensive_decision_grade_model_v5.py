@@ -12,6 +12,8 @@ from typing import Any, Iterable
 
 
 VERSION = "nico.comprehensive_decision_grade.v5"
+UNMEASURED_CONTROLS = frozenset({"architecture", "architecture_debt", "velocity", "velocity_complexity", "velocity_and_complexity"})
+SECTION_SCORE_FIELDS = ("score", "source_score", "presented", "presented_score", "score_value", "technical_score")
 APPENDIX_HEADING = "## Evidence Appendix"
 REVIEW_HEADING = "## Human Review and Acceptance Gate"
 
@@ -347,11 +349,12 @@ def _dedupe_records(records: Iterable[dict[str, str]], limit: int = 40) -> list[
 
 def clear_unscored_architecture_aliases(section: dict[str, Any]) -> None:
     """Keep an explicit producer exclusion authoritative over stale display aliases."""
-    if (section.get("id") not in {"architecture_debt", "velocity_complexity"}
-            or section.get("score_status") != "NOT_SCORED"
-            or section.get("exclude_from_maturity") is not True):
+    section_id = section.get("id") or section.get("section_id")
+    if section_id not in UNMEASURED_CONTROLS:
         return
-    for key in ("score", "source_score", "presented_score", "score_value", "technical_score"):
+    if section.get("score_status") != "NOT_SCORED" or section.get("exclude_from_maturity") is not True:
+        return
+    for key in SECTION_SCORE_FIELDS:
         section[key] = None
     section.update(score_band="not_scored", score_band_label="NOT SCORED", technical_score_display="NOT SCORED")
 
@@ -380,6 +383,7 @@ def _section(
             "source_score": None,
             "presented_score": None,
             "score_value": None,
+            "score_status": "NOT_SCORED",
             "status": status,
             "presented_status": status,
             "exclude_from_maturity": True,

@@ -115,6 +115,25 @@ def test_workflow_checks_after_build_and_always_retains():
     assert text.count('- "nico/nico_ci_typescript_evidence_v1.py"')==1
 
 
+def test_commission_uses_only_protected_locked_frontend_inputs():
+    workflow = yaml.load((ROOT / '.github/workflows/node.js.yml').read_text(), Loader=yaml.BaseLoader)
+    frontend = workflow['jobs']['frontend']
+    for constraint in ("github.repository_id == '1282576027'", "github.ref == 'refs/heads/main'",
+                       "github.repository == 'BoneManTGRM/NICO'", 'github.ref_protected'):
+        assert constraint in frontend['if']
+    by_name = {step['name']: step for step in frontend['steps']}
+    names = list(by_name)
+    assert names.index('Check out commissioned sources as data') < names.index('Set up Node')
+    assert by_name['Check out commissioned sources as data']['with']['persist-credentials'] == 'false'
+    assert '.nico-ts-target/apps/web/package-lock.json' in by_name['Set up Node']['with']['cache-dependency-path']
+    capture = by_name['Capture commissioned TypeScript inputs']
+    assert capture['env']['NICO_SETUP_NODE_CACHE_HIT'] == '${{ steps.node.outputs.cache-hit }}'
+    assert capture['if'] == "steps.ts_target.outcome == 'success'"
+    for name in ('Install exact frontend dependencies', 'Build frontend', 'Lint frontend'):
+        assert by_name[name]['if'] == '${{ !inputs.requester_typescript_inputs }}'
+    assert "steps.install.outcome == 'success'" in by_name['Generate npm audit evidence']['if']
+
+
 @pytest.mark.parametrize('event,branch,changed_path,eligible', [
     ('push', 'main', 'nico/specialist_access_v1.py', True),
     ('push', 'main', 'scripts/github_actions_nico_proof_auth_v1.py', True),
@@ -139,9 +158,13 @@ def test_node_workflow_exact_main_receipt_trigger(event, branch, changed_path, e
         'branches': ['main'],
         'paths': ['apps/web/**', '.github/workflows/node.js.yml',
                   'scripts/run_phase9_node_scanners.py', 'scripts/nico_ci_typescript_check.cjs',
-                  'nico/nico_ci_typescript_evidence_v1.py'],
+                  'nico/nico_ci_typescript_evidence_v1.py', 'nico/nico_current_typescript_inputs_v1.py',
+                  'nico/nico_ci_typescript_typegen_inputs_v1.py', 'tools/owned-typecheck-install/package_current_typecheck.py'],
     }
-    assert triggers['workflow_dispatch'] == ''
+    manual = triggers['workflow_dispatch']['inputs']
+    assert set(manual) == {'requester_typescript_inputs'}
+    assert manual['requester_typescript_inputs']['type'] == 'boolean'
+    assert manual['requester_typescript_inputs']['default'] == 'false'
     # The verified schema uses only positive branch/path filters. For PR events,
     # branch means the target branch. Both filters must match when paths exist.
     trigger = triggers[event]

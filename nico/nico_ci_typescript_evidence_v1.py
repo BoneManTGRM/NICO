@@ -204,7 +204,8 @@ def _validate_native_members(contents, a, target_sha):
     native_fields={'schema','status','clean','diagnostics','diagnostics_text','compiler','lockfile_sha256',
                    'generated_inputs','configuration_sha256','raw_configuration','effective_configuration',
                    'configuration_limitations','program_inputs','read_inputs','root_inputs','capture_complete','emitted_files'}
-    if not isinstance(native,dict) or set(native)!=native_fields: raise ValueError('native_schema_incomplete')
+    if not isinstance(native,dict) or set(native) not in (native_fields, native_fields | {'compiler_reads'}):
+        raise ValueError('native_schema_incomplete')
     if any(record.get(key)!=value for key,value in native.items()): raise ValueError('native_record_mismatch')
     if (record.get('capture_timed_out') is not False or record.get('capture_truncated') is not False
             or record.get('native_stderr_base64')!='' or record.get('native_stderr_sha256')!=_hash(b'')):

@@ -436,6 +436,7 @@ class ComprehensiveRunService:
         payload: Mapping[str, Any],
         now_epoch: float | None = None,
         lease_seconds: float = 300.0,
+        retry_verified_requester: bool = False,
     ) -> dict[str, Any]:
         return self._store.reserve_public_intake(
             run_id=run_id,
@@ -443,6 +444,7 @@ class ComprehensiveRunService:
             payload=payload,
             now_epoch=now_epoch,
             lease_seconds=lease_seconds,
+            retry_verified_requester=retry_verified_requester,
             updated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         )
 
@@ -715,6 +717,16 @@ class ComprehensiveRunService:
             ):
                 if field in record:
                     context[field] = deepcopy(record[field])
+            if stage_id in ("immutable_repository_snapshot", "repository_and_delivery_evidence", _SCANNER_SOURCE_STAGE_ID):
+                from nico.self_serve_candidate.run_identity import is_requester_run_id
+                from nico.self_serve_candidate.scanner_dispatch import accepted_repository
+
+                if is_requester_run_id(identity["run_id"]):
+                    reservation = self.load_public_intake(identity["run_id"])
+                    if reservation and "requester_binding" in reservation["payload"]:
+                        context["requester_github_repository_id"] = accepted_repository(identity, reservation)
+                        if stage_id == _SCANNER_SOURCE_STAGE_ID:
+                            context["requester_scan_reservation"] = reservation["request_sha256"]
             if stage_id == FINAL_REPORT_STAGE_ID:
                 return self._final_report_publication.advance(record, executor, context)
             if stage_id in BACKGROUND_STAGE_IDS:

@@ -32,6 +32,14 @@ def wrap_scanner_suite_provider(provider):
         from nico import comprehensive_native_providers as native
 
         scan = native._scan(context)
+        if not scan and context.get("requester_scan_reservation"):
+            # A recovered enqueue can already be complete before the parent
+            # persisted its first scanner receipt. Read only its bound row.
+            from nico.self_serve_candidate.scanner_dispatch import scan_id as requester_scan_id
+
+            expected = requester_scan_id(context["requester_scan_reservation"])
+            if result.get("scan_id") == expected:
+                scan = native.get_scan(expected)
         records = compact_scanner_records(
             scan if isinstance(scan, Mapping) else {},
             commit_sha=_text(context.get("commit_sha")).casefold(),

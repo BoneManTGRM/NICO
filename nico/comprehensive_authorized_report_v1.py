@@ -8,6 +8,7 @@ from typing import Any
 VERSION = "nico.comprehensive_authorized_report.v1"
 
 AUTOMATED_AUTHORIZER_ROLE = "Automated technical assessment and delivery system"
+SPANISH_AUTOMATED_AUTHORIZER_ROLE = "Sistema automatizado de evaluación técnica y entrega"
 AUTOMATED_AUTHORIZATION_REASON = (
     "Exact artifact passed independent logical verification, deterministic compilation, "
     "immutable identity validation, and the zero-unresolved-review-work gate."
@@ -94,6 +95,10 @@ def _certificate_pdf(
     authorized_at: str,
     authorization_reason: str,
     source_pdf_sha256: str,
+    assessment_evidence_sha256: str | None = None,
+    original_pdf_sha256: str | None = None,
+    report_id: str | None = None,
+    evidence_ledger_id: str | None = None,
     authorization_mode: str = "human",
     report_language: str = "en",
 ) -> bytes:
@@ -129,7 +134,7 @@ def _certificate_pdf(
         ["Run", run_id],
         ["Repository", repository],
         ["Commit", commit_sha],
-        ["Approved source PDF SHA-256", source_pdf_sha256],
+        ["Source PDF SHA-256" if automated and authorizer == "NICO" else "Approved source PDF SHA-256", source_pdf_sha256],
     ]
     heading = (
         "NICO Comprehensive — AUTHORIZED AUTOMATED TECHNICAL ASSESSMENT"
@@ -155,7 +160,7 @@ def _certificate_pdf(
             ["Revisión humana", "NO"],
             ["Autorizado por", authorizer],
             ["Función de quien autoriza", (
-                "Sistema automatizado de evaluación técnica y entrega"
+                SPANISH_AUTOMATED_AUTHORIZER_ROLE
                 if authorizer_role == AUTOMATED_AUTHORIZER_ROLE else authorizer_role
             )],
             ["Fecha de autorización", authorized_at],
@@ -196,6 +201,17 @@ def _certificate_pdf(
                 "NICO authorizes delivery of this edition under its policy for the authorized requester. "
                 "No human cybersecurity specialist reviewed or certified this report."
             )
+    if assessment_evidence_sha256 is not None:
+        rows.extend([
+            ["Informe" if spanish_automated else "Report", report_id],
+            ["Registro de evidencia" if spanish_automated else "Evidence ledger", evidence_ledger_id],
+            ["SHA-256 del PDF original" if spanish_automated else "Original PDF SHA-256", original_pdf_sha256],
+        ])
+        rows.append(["SHA-256 de la evidencia evaluada" if spanish_automated else "Assessment evidence SHA-256",
+                     assessment_evidence_sha256])
+    # The independent cover verifier reads the branded cover immediately after
+    # this certificate. Leave room for the four additional native proof rows.
+    vertical_padding = 3 if assessment_evidence_sha256 is not None else 5
     table = Table(rows, colWidths=[155, 315])
     table.setStyle(
         TableStyle(
@@ -206,8 +222,8 @@ def _certificate_pdf(
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
                 ("LEFTPADDING", (0, 0), (-1, -1), 6),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                ("TOPPADDING", (0, 0), (-1, -1), 5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("TOPPADDING", (0, 0), (-1, -1), vertical_padding),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), vertical_padding),
             ]
         )
     )
@@ -396,6 +412,10 @@ def build_authorized_report_pdf(
         authorized_at=str(delivery_authorization.get("authorized_at") or ""),
         authorization_reason=str(delivery_authorization.get("authorization_reason") or ""),
         source_pdf_sha256=source_pdf_sha256,
+        assessment_evidence_sha256=delivery_authorization.get("assessment_evidence_sha256"),
+        original_pdf_sha256=delivery_authorization.get("original_pdf_sha256"),
+        report_id=delivery_authorization.get("report_id"),
+        evidence_ledger_id=delivery_authorization.get("evidence_ledger_id"),
         authorization_mode=authorization_mode,
         report_language=report_language,
     )
@@ -476,7 +496,10 @@ def build_authorized_report_pdf(
                     raise ValueError("automated_pdf_cover_label_mismatch")
 
     output = PdfWriter()
-    for page in PdfReader(io.BytesIO(certificate)).pages:
+    certificate_pages = PdfReader(io.BytesIO(certificate)).pages
+    if delivery_authorization.get("assessment_evidence_sha256") is not None and len(certificate_pages) != 1:
+        raise ValueError("requester_authorization_certificate_page_count")
+    for page in certificate_pages:
         output.add_page(page)
     if authorization_mode == "automated":
         # Import the report as one document, not as independent pages: the latter

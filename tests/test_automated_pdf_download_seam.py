@@ -15,6 +15,7 @@ from nico import comprehensive_automated_delivery_v1 as delivery
 from nico.comprehensive_client_delivery_contract_v1 import canonical_sha256
 from nico.comprehensive_review_decision_v1 import review_artifact_identity
 from nico.comprehensive_same_run_locale_report_v1 import build_same_run_locale_pdf_response
+from nico.self_serve_candidate.report_evidence import original_report_evidence
 
 
 TIMESTAMP = "2026-08-21T16:00:00Z"
@@ -152,12 +153,37 @@ def test_native_requester_certificate_names_its_own_issuer(locale, disclosure, p
     record, _ = _fixture(locale)
     prepared = delivery._prepare_automated_delivery_pdf(
         record, expected_artifact_identity=review_artifact_identity(record),
-        authorized_at=TIMESTAMP, native_requester=True,
+        authorized_at=TIMESTAMP, native_requester=True, original_evidence=original_report_evidence(record),
     )
     cover = " ".join(PdfReader(io.BytesIO(prepared.pdf_bytes)).pages[0].extract_text().split())
     assert prepared.authorization["authorizer_identity"] == "NICO"
     assert prepared.authorization["human_reviewed"] is False
+    assert prepared.authorization["assessment_evidence_sha256"] in cover
+    assert prepared.authorization["report_language"] == locale
+    assert prepared.authorization["final_pdf_sha256"] == hashlib.sha256(prepared.pdf_bytes).hexdigest()
+    assert prepared.authorization["final_pdf_size_bytes"] == len(prepared.pdf_bytes)
+    sealed = dict(prepared.authorization)
+    assert sealed.pop("authorization_sha256") == canonical_sha256(sealed)
     assert disclosure in cover and purpose in cover and "SARA" not in cover
+
+
+@pytest.mark.parametrize("field", ["canonical_truth_sha256", "pdf_sha256"])
+def test_requester_rejects_a_stale_source_seal(field):
+    record, _ = _fixture("en")
+    original = original_report_evidence(record)
+    record["reports"][field] = "0" * 64
+    with pytest.raises(ValueError, match="source_seal_mismatch"):
+        delivery._prepare_automated_delivery_pdf(
+            record, expected_artifact_identity=review_artifact_identity(record),
+            authorized_at=TIMESTAMP, native_requester=True, original_evidence=original,
+        )
+
+
+def test_requester_edition_cannot_supply_its_own_original():
+    record, _ = _fixture("en")
+    with pytest.raises(ValueError, match="original_report_evidence_required"):
+        delivery._prepare_automated_delivery_pdf(record, expected_artifact_identity=review_artifact_identity(record),
+                                                 native_requester=True)
 
 
 def test_untrusted_language_preference_does_not_translate_english_edition():
@@ -295,6 +321,7 @@ def test_automated_certificate_and_cover_agree_on_delivery_and_review(locale, na
     prepared = delivery._prepare_automated_delivery_pdf(
         record, expected_artifact_identity=review_artifact_identity(record),
         authorized_at=TIMESTAMP, native_requester=native_requester,
+        original_evidence=original_report_evidence(record) if native_requester else None,
     )
     review = "REVISIÓN HUMANA" if spanish else "HUMAN REVIEW"
     client = "ENTREGA AL CLIENTE" if spanish else "CLIENT DELIVERY"
@@ -341,6 +368,51 @@ def test_automated_certificate_and_cover_agree_on_delivery_and_review(locale, na
             _verify_printed_cover(prepared.pdf_bytes, swapped)
         with pytest.raises(_Ineligible):
             _expected_cover_facts({"technical_score": 0}, **scope)
+
+
+def test_ordinary_activation_checks_both_final_covers_against_original_assessment():
+    from nico.self_serve_candidate.bilingual_seal import RetainedEdition
+    from nico.self_serve_candidate.issuer_worker import _Ineligible
+    from nico.self_serve_candidate.report_issuance import _verify_activation_covers
+    from nico.self_serve_candidate.sealed_readback import SealedPdf
+    from nico.v2_dark_branded_cover import _cover
+
+    def authored_record(locale, score):
+        record, _ = _fixture(locale)
+        package = record["reports"]
+        canonical = package["json"]
+        canonical["identity"]["run_id"] = record["identity"]["run_id"] = "comprun_5251" + "e" * 28
+        canonical["assessment"].update(technical_score=score, canonical_evidence_adjusted_score=70)
+        body = _cover(canonical, spanish=locale == "es-MX")
+        package.update(canonical_truth_sha256=canonical_sha256(canonical),
+                       pdf_base64=base64.b64encode(body).decode(), pdf_sha256=hashlib.sha256(body).hexdigest())
+        return record
+
+    def final_covers(score):
+        root = authored_record("en", score)
+        original = original_report_evidence(root)
+        editions = {}
+        for record in (root, authored_record("es-MX", score)):
+            locale = record["identity"]["report_language"]
+            prepared = delivery._prepare_automated_delivery_pdf(
+                record, expected_artifact_identity=review_artifact_identity(record),
+                authorized_at=TIMESTAMP, native_requester=True, original_evidence=original,
+            )
+            seal = SealedPdf(prepared.authorization["final_pdf_sha256"], prepared.authorization["final_pdf_size_bytes"])
+            editions[locale] = RetainedEdition(locale, seal, prepared.pdf_bytes)
+        return root, editions
+
+    root, correct = final_covers(73)
+    _, changed = final_covers(37)
+
+    def verify(pair):
+        _verify_activation_covers(root, {locale: ed.binding for locale, ed in pair.items()}, tuple(pair.values()))
+
+    verify(correct)
+    for locale in ("en", "es-MX"):
+        # Each substitute has a valid seal for its own bytes and a wrong printed score.
+        with pytest.raises(_Ineligible):
+            verify({**correct, locale: changed[locale]})
 
 
 @pytest.mark.parametrize("locale", ["en", "es-MX"])

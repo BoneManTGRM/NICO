@@ -3,7 +3,10 @@ import base64
 import io
 import pytest
 from pypdf import PdfReader
-from nico.retained_section_measurements_v1 import build_section_measurements, project_measurements, report_tables, score_reason
+from nico.retained_section_measurements_v1 import (
+    build_section_measurements, project_measurements, report_tables, require_requester_measurement_claims, score_reason,
+)
+from nico.repository_profile_coverage_v1 import source_coverage_metrics
 from nico.comprehensive_api_controller import _project_assessment
 from tests.test_source_function_measurement_report_v1 import collected
 
@@ -17,6 +20,76 @@ def sections():
              'score_input_provenance': {'reason': 'measured_score_missing', 'private': 'do not transport'}},
             {'id': 'ci_cd', 'configuration_maturity_score': 100},
             {'id': 'velocity_complexity', 'score': None, 'presented_score': None, 'exclude_from_maturity': True}]
+
+
+def test_requester_denominators_come_from_inventory_even_with_stale_percentage():
+    profile = {"analyzed_source_files": 2, "eligible_source_files": 4, "observed_source_files": 8,
+               "inventory_complete": True, "whole_repository_coverage_percent": 50}
+    model = {"stage_summaries": [{"profile_coverage": profile}]}
+    metrics = source_coverage_metrics(profile)
+    assert metrics["eligible_source_analysis"]["percentage"] == 50
+    assert metrics["observed_supported_source_analysis"]["percentage"] == 25
+    with pytest.raises(ValueError, match="source_coverage_mismatch"):
+        require_requester_measurement_claims(model)
+    profile["whole_repository_coverage_percent"] = 25
+    require_requester_measurement_claims(model)
+    model["source_security_assurance"] = {"coverage_metrics": deepcopy(metrics)}
+    model["source_security_assurance"]["coverage_metrics"]["eligible_source_analysis"]["denominator"] = 8
+    with pytest.raises(ValueError, match="source_coverage_mismatch"):
+        require_requester_measurement_claims(model)
+    profile["inventory_complete"] = False
+    assert all(metric["percentage"] is None for metric in source_coverage_metrics(profile).values())
+
+
+def test_disagreeing_inventory_counts_cannot_be_hidden_by_an_empty_cover():
+    profile = {"analyzed_source_files": 2, "eligible_source_files": 4, "observed_source_files": 8, "inventory_complete": True}
+    canonical = {"stage_summaries": [{"profile_coverage": profile}, {"profile_coverage": {**profile, "eligible_source_files": 5}}],
+                 "source_security_assurance": {"coverage_metrics": {}}}
+    with pytest.raises(ValueError, match="conflicting_source_populations"):
+        require_requester_measurement_claims(canonical)
+
+
+@pytest.mark.parametrize("complete,scope", [(False, "observed_paths_only"), (True, "complete_source_inventory")])
+def test_requester_accepts_the_same_withheld_percentages_as_the_cover(complete, scope):
+    from nico.comprehensive_score_assurance_ledger_v45 import bind_source_security_assurance
+
+    profile = {"analyzed_source_files": 2, "eligible_source_files": 4, "observed_source_files": 8,
+               "inventory_complete": complete, "coverage_denominator_scope": scope}
+    canonical = bind_source_security_assurance({"stage_summaries": [{"profile_coverage": profile}]})
+    metrics = canonical["source_security_assurance"]["coverage_metrics"]
+    if complete:
+        assert metrics["eligible_source_analysis"]["percentage"] is None
+        assert metrics["observed_supported_source_analysis"]["denominator"] == 8
+    else:
+        assert metrics == {}
+    require_requester_measurement_claims(canonical)
+
+
+@pytest.mark.parametrize("section_id", ["architecture", "architecture_debt", "velocity", "velocity_complexity", "velocity_and_complexity"])
+@pytest.mark.parametrize("id_field", ["id", "section_id"])
+def test_requester_rejects_legacy_score_aliases(section_id, id_field):
+    canonical = {"assessment": {"sections": [{id_field: section_id, "score": None, "presented_score": 78}]}}
+    with pytest.raises(ValueError, match="unverified_section_score"):
+        require_requester_measurement_claims(canonical)
+
+
+@pytest.mark.parametrize("claim", [
+    "Architecture and technical-debt score: 78/100.",
+    "Puntuación de arquitectura y deuda técnica: 78/100.",
+    "The delivery-capacity score is 60% architecture maintainability and 40% immutable workflow automation.",
+])
+def test_requester_rejects_printed_legacy_grade_without_numeric_aliases(claim):
+    item = {"section_id": "velocity_and_complexity", "score": None, "evidence": [claim]}
+    with pytest.raises(ValueError, match="unverified_section_score"):
+        require_requester_measurement_claims({"assessment": {"sections": [item]}})
+    item["evidence"] = ["Immutable CI configuration score: 90/100."]
+    require_requester_measurement_claims({"assessment": {"sections": [item]}})
+
+
+def test_unmeasured_control_cannot_contribute_to_the_retained_scorecard():
+    row = {"section_id": "velocity_and_complexity", "included": False, "weighted_contribution": 0}
+    with pytest.raises(ValueError, match="unverified_section_weight"):
+        require_requester_measurement_claims({"assessment": {"scoring_weights": [row]}})
 
 
 def test_collected_measurements_project_without_changing_scores(monkeypatch, tmp_path):

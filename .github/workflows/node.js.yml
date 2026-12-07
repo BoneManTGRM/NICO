@@ -10,11 +10,19 @@ on:
       - "scripts/run_phase9_node_scanners.py"
       - "scripts/nico_ci_typescript_check.cjs"
       - "nico/nico_ci_typescript_evidence_v1.py"
+      - "nico/nico_current_typescript_inputs_v1.py"
+      - "nico/nico_ci_typescript_typegen_inputs_v1.py"
+      - "tools/owned-typecheck-install/package_current_typecheck.py"
   push:
     branches:
       - main
       - upgrade/repair-first-foundation
   workflow_dispatch:
+    inputs:
+      requester_typescript_inputs:
+        description: Prepare inputs for the protected NICO target commission
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -22,33 +30,59 @@ permissions:
 jobs:
   frontend:
     name: Frontend validation
+    if: >-
+      inputs.requester_typescript_inputs != true ||
+      (github.event_name == 'workflow_dispatch' && github.repository_id == '1282576027' &&
+       github.repository == 'BoneManTGRM/NICO' && github.ref == 'refs/heads/main' && github.ref_protected)
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
     steps:
       - name: Checkout repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: ${{ !inputs.requester_typescript_inputs }}
+
+      - name: Verify the commissioned NICO target
+        id: ts_target
+        if: github.event_name == 'workflow_dispatch' && inputs.requester_typescript_inputs
+        env:
+          NICO_REQUESTER_TYPESCRIPT_TARGET: ${{ vars.NICO_REQUESTER_TYPESCRIPT_TARGET }}
+        run: python -I nico/nico_current_typescript_inputs_v1.py --commission-target >> "$GITHUB_OUTPUT"
+
+      - name: Check out commissioned sources as data
+        if: steps.ts_target.outcome == 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: BoneManTGRM/NICO
+          ref: ${{ steps.ts_target.outputs.target_sha }}
+          path: .nico-ts-target
+          persist-credentials: false
 
       - name: Set up Node
+        id: node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: "24"
           cache: npm
-          cache-dependency-path: apps/web/package-lock.json
+          cache-dependency-path: ${{ inputs.requester_typescript_inputs && '.nico-ts-target/apps/web/package-lock.json' || 'apps/web/package-lock.json' }}
 
       - name: Install exact frontend dependencies
+        if: ${{ !inputs.requester_typescript_inputs }}
         id: install
         working-directory: apps/web
         timeout-minutes: 6
         run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline > "$RUNNER_TEMP/nico-node-install.log" 2>&1
 
       - name: Build frontend
+        if: ${{ !inputs.requester_typescript_inputs }}
         id: build_frontend
         working-directory: apps/web
         timeout-minutes: 6
         run: npm run build > "$RUNNER_TEMP/nico-node-build.log" 2>&1
 
       - name: Lint frontend
+        if: ${{ !inputs.requester_typescript_inputs }}
         working-directory: apps/web
         timeout-minutes: 3
         run: npm run lint > "$RUNNER_TEMP/nico-node-lint.log" 2>&1
@@ -64,8 +98,19 @@ jobs:
           status=0
           python scripts/run_phase9_node_scanners.py --post-build-typescript --output "$evidence/private" || status=$?
           python nico/nico_ci_typescript_evidence_v1.py typescript "$evidence/private" "$evidence/typescript-receipt.json" "$status"
+          if [[ "$GITHUB_REPOSITORY_ID" == "1282576027" && "$GITHUB_REF" == refs/heads/main && "$status" == 0 ]]; then
+            python -I nico/nico_current_typescript_inputs_v1.py "$evidence/private/typescript.log" >> "$GITHUB_OUTPUT"
+          fi
           echo "receipt=$evidence/typescript-receipt.json" >> "$GITHUB_OUTPUT"
           exit "$status"
+
+      # The worker authenticates this digest in GitHub's attempt-specific job steps.
+      # Source, declarations, diagnostics and assessment identifiers remain private.
+      - name: Confirm protected TypeScript inputs ${{ steps.typescript.outputs.inputs_sha256 }}
+        if: steps.typescript.outcome == 'success' && steps.typescript.outputs.inputs_sha256 != ''
+        env:
+          INPUT_SHA256: ${{ steps.typescript.outputs.inputs_sha256 }}
+        run: '[[ "$INPUT_SHA256" =~ ^[0-9a-f]{64}$ ]]'
 
       - name: Upload exact-run TypeScript evidence
         if: always() && !cancelled() && steps.typescript.outputs.receipt != ''
@@ -75,6 +120,21 @@ jobs:
           path: ${{ steps.typescript.outputs.receipt }}
           if-no-files-found: error
           retention-days: 7
+
+      - name: Capture commissioned TypeScript inputs
+        id: ts_commission
+        if: steps.ts_target.outcome == 'success'
+        timeout-minutes: 6
+        env:
+          NICO_REQUESTER_TYPESCRIPT_TARGET: ${{ vars.NICO_REQUESTER_TYPESCRIPT_TARGET }}
+          NICO_SETUP_NODE_CACHE_HIT: ${{ steps.node.outputs.cache-hit }}
+        run: python -I tools/owned-typecheck-install/package_current_typecheck.py --commission >> "$GITHUB_OUTPUT"
+
+      - name: Confirm commissioned TypeScript inputs ${{ steps.ts_commission.outputs.inputs_sha256 }}
+        if: steps.ts_commission.outcome == 'success' && steps.ts_commission.outputs.inputs_sha256 != ''
+        env:
+          INPUT_SHA256: ${{ steps.ts_commission.outputs.inputs_sha256 }}
+        run: '[[ "$INPUT_SHA256" =~ ^[0-9a-f]{64}$ ]]'
 
       - name: Generate npm audit evidence
         id: npm_audit

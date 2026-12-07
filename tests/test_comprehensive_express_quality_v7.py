@@ -79,11 +79,29 @@ def test_comprehensive_reuses_shared_truth_and_handles_sentence_punctuation():
 
     assert static["score_value"] == 82
     assert static["assurance_label"] == "REVIEW LIMITED"
-    assert velocity["score_value"] >= 85
+    architecture = next(item for item in result["sections"] if item["id"] == "architecture_debt")
+    for section in (velocity, architecture):
+        assert section["score_value"] is None
+        assert section["exclude_from_maturity"] is True
+        assert section["id"] in result["maturity_signal"]["unscored_controls_excluded"]
     assert scanner["score_kind"] == "execution_coverage"
     assert scanner["exclude_from_maturity"] is True
     assert result["technical_score"] >= 85
     assert result["comprehensive_express_quality"]["shared_control_truth_reconciled"] is True
+
+
+def test_cached_legacy_velocity_does_not_preserve_the_old_grade_or_total():
+    from nico.comprehensive_score_truth_v1 import reconcile_scoring_result
+
+    canonical = _accepted_assessment()
+    canonical.update(technical_score=99, canonical_evidence_adjusted_score=99,
+                     comprehensive_express_quality={"status": "complete"},
+                     scoring_weights=[{"section_id": "velocity_complexity", "included": True, "technical_score": 85}])
+    result = reconcile_scoring_result({"status": "complete", "assessment": canonical})["assessment"]
+    assert result["canonical_evidence_adjusted_score"] == result["evidence_adjusted_score"] != 99
+    assert {row["section_id"] for row in result["scoring_weights"] if row["included"]}.isdisjoint(
+        {"architecture_debt", "velocity_complexity"}
+    )
 
 
 def test_comprehensive_pdf_has_express_quality_front_matter_and_exact_page_count():

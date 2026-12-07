@@ -221,7 +221,7 @@ def _resume_snapshot_scanner_run(
             target=snapshot_scanner_worker._run_snapshot_scan,
             args=(normalized_scan_id, payload),
             daemon=True,
-            **({'kwargs': {'execution_record': deepcopy(claimed)}} if claimed.get('cpp_worker_child') else {}),
+            **({'kwargs': {'execution_record': deepcopy(claimed)}} if claimed.get('cpp_worker_child') or claimed.get('requester_execution') else {}),
         )
         thread.start()
     except Exception as exc:

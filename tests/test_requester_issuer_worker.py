@@ -210,19 +210,28 @@ def test_issuer_cursor_excludes_legacy_and_invalid_namespace_before_limit(tmp_pa
 
 @pytest.mark.parametrize("locale", ["en", "es-MX"])
 def test_independent_certificate_check_requires_exact_label_values(locale):
-    from nico.comprehensive_authorized_report_v1 import _certificate_pdf
+    from nico.comprehensive_automated_delivery_v1 import _prepare_automated_delivery_pdf
+    from nico.comprehensive_review_decision_v1 import review_artifact_identity
+    from nico.self_serve_candidate.report_evidence import original_report_evidence
+    from tests.test_automated_pdf_download_seam import _fixture
 
-    expected = {"locale": locale, "run_id": "comprun_5251" + "a" * 28,
-                "repository": "Example/Repo", "commit_sha": "d" * 40}
-    raw = _certificate_pdf(run_id=expected["run_id"], repository=expected["repository"],
-                           commit_sha=expected["commit_sha"], authorizer="NICO", authorizer_role="Issuer",
-                           authorized_at="fixture", authorization_reason="fixture",
-                           source_pdf_sha256="5" * 64, authorization_mode="automated", report_language=locale)
-    worker._verify_certificate(raw, **expected)
-    for changed in ({"repository": "Example/Re"}, {"run_id": expected["run_id"][:-1]},
+    record, _ = _fixture(locale)
+    original = original_report_evidence(record)
+    prepared = _prepare_automated_delivery_pdf(record, expected_artifact_identity=review_artifact_identity(record),
+                                               native_requester=True, original_evidence=original)
+    evidence = {**original, "edition_body_sha256": {"en": "5" * 64, "es-MX": "6" * 64}}
+    evidence["edition_body_sha256"][locale] = prepared.authorization["source_pdf_sha256"]
+    expected = {"locale": locale, **{key: record["identity"][key] for key in ("run_id", "repository", "commit_sha")}}
+    assert worker._verify_certificate(prepared.pdf_bytes, **expected, evidence=evidence) == original["assessment_evidence_sha256"]
+    for changed in ({"repository": "Other/Repo"}, {"run_id": expected["run_id"][:-1]},
                     {"commit_sha": expected["commit_sha"][:-1]}, {"locale": "en" if locale == "es-MX" else "es-MX"}):
         with pytest.raises(ValueError):
-            worker._verify_certificate(raw, **(expected | changed))
+            worker._verify_certificate(prepared.pdf_bytes, **(expected | changed), evidence=evidence)
+    for changed in ({"original_pdf_sha256": "0" * 64}, {"assessment_evidence_sha256": "0" * 64},
+                    {"report_id": "different"}, {"evidence_ledger_id": "different"},
+                    {"edition_body_sha256": {"en": "0" * 64, "es-MX": "0" * 64}}):
+        with pytest.raises(ValueError):
+            worker._verify_certificate(prepared.pdf_bytes, **expected, evidence=evidence | changed)
 
 
 

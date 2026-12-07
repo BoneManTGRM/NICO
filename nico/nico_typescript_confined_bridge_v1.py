@@ -94,7 +94,7 @@ def _mount_digest(mount):
     return sha256(json.dumps(rows, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
 
 
-def _prepare_wire(policy, assessed, node_version, compiler_version, mounts):
+def _prepare_wire(policy, assessed, node_version, compiler_version, mounts, requester_context=None):
     _require(set(mounts) == set(MOUNTS), 'mount_set_invalid')
     expected = dict(policy.mount_digests)
     _require(set(expected) == set(MOUNTS) and len(policy.mount_digests) == len(MOUNTS)
@@ -119,13 +119,17 @@ def _prepare_wire(policy, assessed, node_version, compiler_version, mounts):
         _require(_mount_digest(mount) == expected[name], 'mount_digest_mismatch')
         encoded[name] = rows
     nonce = secrets.token_hex(32)
-    wire = json.dumps({'protocol': PROTOCOL, 'nonce': nonce, 'node_version': node_version,
+    request = {'protocol': PROTOCOL, 'nonce': nonce, 'node_version': node_version,
                        'assessed': {'repository': assessed.repository, 'commit': assessed.commit,
                                     'tree': assessed.tree},
                        'pin': {'repository': assessed.repository, 'commit': assessed.commit,
                                'tree': assessed.tree, 'compilerVersion': compiler_version,
-                               'mountDigests': expected}, 'mounts': encoded},
-                      separators=(',', ':'), ensure_ascii=False).encode()
+                               'mountDigests': expected}, 'mounts': encoded}
+    if requester_context is not None:
+        _require(_hex(requester_context, 64), 'requester_context_invalid')
+        request['requester_context_sha256'] = requester_context
+        request['pin']['currentBuildPackage'] = policy.typegen_pin.current_build_package
+    wire = json.dumps(request, separators=(',', ':'), ensure_ascii=False).encode()
     _require(len(wire) <= MAX_INPUT_WIRE, 'protocol_input_budget')
     return wire, nonce
 
@@ -244,7 +248,7 @@ def _validated_response(raw, nonce, assessed, runtime):
 
 def run_owned_native_bridge(*, policy, verified_producer_commit, assessed, verified_source_inventory,
                             source_mount, private_generated_bundle, dependency_mount, compiler_lib_mount,
-                            runtime):
+                            runtime, requester_context=None):
     """Only a protected integrator should call; currently not registered with NICO.
 
     An outcome here is not a completed assessment, approval, score or coverage
@@ -269,10 +273,13 @@ def run_owned_native_bridge(*, policy, verified_producer_commit, assessed, verif
             raise BoundaryUnavailable('generated_type_bytes_unverified') from exc
         mounts = MappingProxyType({'source': source_mount, 'generated': generated,
                                    'dependencies': dependency_mount, 'compilerLibs': compiler_lib_mount})
-        wire, nonce = _prepare_wire(policy, assessed, runtime.node_version, runtime.compiler_version, mounts)
+        wire, nonce = _prepare_wire(policy, assessed, runtime.node_version, runtime.compiler_version, mounts, requester_context)
         _verify_runtime(runtime, immutable=True)
         raw = _capture(runtime, wire, timeout=TIMEOUT)
         native = _validated_response(raw, nonce, assessed, runtime)
+        if requester_context is not None:
+            _require(json.loads(raw).get('requester_context_sha256') == requester_context,
+                     'requester_compiler_context_mismatch')
         return {'outcome': 'compiler_observed', 'native_sha256': sha256(raw).hexdigest(), 'native': native,
                 '_native_stdout': raw, '_native_argv': _native_command(runtime)}
     except BoundaryUnavailable as exc:

@@ -6,22 +6,28 @@ from typing import Any, Mapping
 
 from nico.full_assessment_complexity_evidence import SOURCE_SUFFIXES, _is_source_path
 from nico.hosted_assessment import MAX_FILE_BYTES, MAX_TEXT_FILES
+from nico.report_source_coverage_display_v1 import source_coverage_counts
 
 
 def source_coverage_metrics(coverage: Mapping[str, Any]) -> dict[str, Any]:
-    """Name the two existing populations without changing their calculation."""
+    """Project both fractions from the same retained counts, including old profiles."""
+    analyzed = coverage.get("analyzed_source_files")
+    complete = coverage.get("inventory_complete") is True
     result = {}
-    for name, denominator, percentage, population in (
-        ("eligible_source_analysis", "eligible_source_files", "eligible_source_coverage_percent", "complexity_eligible_supported_source_files"),
-        ("observed_supported_source_analysis", "observed_source_files", "whole_repository_coverage_percent", "observed_supported_language_source_files_including_complexity_exclusions"),
+    for name, denominator_key, population in (
+        ("eligible_source_analysis", "eligible_source_files", "complexity_eligible_supported_source_files"),
+        ("observed_supported_source_analysis", "observed_source_files", "observed_supported_language_source_files_including_complexity_exclusions"),
     ):
+        counts = source_coverage_counts(coverage, denominator_key)
+        # Raw evidence exports retain the original counts, even when the
+        # population is too incomplete or inconsistent to calculate a percentage.
         result[name] = {
-            "numerator": coverage.get("analyzed_source_files"),
-            "denominator": coverage.get(denominator),
+            "numerator": analyzed,
+            "denominator": coverage.get(denominator_key),
             "numerator_population": "analyzed_eligible_source_files",
             "denominator_population": population,
-            "percentage": coverage.get(percentage),
-            "inventory_complete": coverage.get("inventory_complete") is True,
+            "percentage": round(100 * counts[0] / counts[1], 2) if counts is not None and counts[1] else None,
+            "inventory_complete": complete,
             "all_repository_languages_covered": False,
         }
     return result
@@ -103,12 +109,6 @@ def profile_coverage(profile: Mapping[str, Any], measured: Mapping[str, Any]) ->
         "per_file_byte_limit": limits.get("per_file_byte_limit", MAX_FILE_BYTES),
         "collection_limits": dict(limits),
         "selection_method": limits.get("selection_method", "Known file paths in configured priority order, then sorted eligible paths, within unchanged file and byte limits."),
-        "eligible_source_coverage_percent": (
-            round(100 * analyzed / len(eligible), 2) if complete and eligible else None
-        ),
-        "whole_repository_coverage_percent": (
-            round(100 * analyzed / len(source), 2) if complete and source else None
-        ),
         "whole_repository_percentage_scope": "Observed supported-language source inventory, including complexity-excluded files; not all repository files or all languages.",
         "qualification": (
             "Coverage concerns eligible source files only; exclusions and unsampled files remain outside measured complexity."
@@ -117,5 +117,8 @@ def profile_coverage(profile: Mapping[str, Any], measured: Mapping[str, Any]) ->
         ),
         "absence_of_findings_proven": False,
     }
-    result["coverage_metrics"] = source_coverage_metrics(result)
+    metrics = source_coverage_metrics(result)
+    result["coverage_metrics"] = metrics
+    result["eligible_source_coverage_percent"] = metrics["eligible_source_analysis"]["percentage"]
+    result["whole_repository_coverage_percent"] = metrics["observed_supported_source_analysis"]["percentage"]
     return result

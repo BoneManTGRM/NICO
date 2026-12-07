@@ -43,6 +43,11 @@ def _hex(value, count):
     return isinstance(value, str) and fullmatch(f'[0-9a-f]{{{count}}}', value) is not None
 
 
+def verify_ordinary_inventory(commit, tree, inventory_sha256):
+    if commit == ORDINARY_COMMIT and (tree != ORDINARY_TREE or inventory_sha256 != ORDINARY_INVENTORY_SHA256):
+        raise ValueError('typegen_assessment_identity_mismatch')
+
+
 @dataclass(frozen=True)
 class TrustedTypegenPin:
     """Expected metadata and expected bytes, provided independently of the archive."""
@@ -53,14 +58,17 @@ class TrustedTypegenPin:
     target_receipt_sha256: str
     # Sorted tuple is immutable; no implicit last-write-wins if an entry repeats.
     generated_hashes: tuple[tuple[str, str], ...]
+    # Explicitly admitted only by the current protected producer, when the
+    # compiler itself read Next's fixed CommonJS package metadata.
+    current_build_package: bool = False
 
     def manifest(self):
         entries = dict(self.generated_hashes)
         historical = self.target_commit == HISTORICAL_COMMIT
-        names = NAMES | {'package.json'} if historical else NAMES
-        if self.target_commit == ORDINARY_COMMIT and (self.target_tree != ORDINARY_TREE
-                or self.source_inventory_sha256 != ORDINARY_INVENTORY_SHA256):
-            raise ValueError('typegen_assessment_identity_mismatch')
+        names = NAMES | {'package.json'} if historical or self.current_build_package else NAMES
+        verify_ordinary_inventory(self.target_commit, self.target_tree, self.source_inventory_sha256)
+        if self.current_build_package and (historical or entries.get('package.json') != HISTORICAL_PACKAGE):
+            raise ValueError('typegen_build_metadata_pin_invalid')
         if historical and (self.target_tree != HISTORICAL_TREE
                            or entries.get('package.json') != HISTORICAL_PACKAGE):
             raise ValueError('typegen_build_metadata_pin_invalid')

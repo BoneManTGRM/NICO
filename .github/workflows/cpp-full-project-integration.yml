@@ -68,7 +68,10 @@ jobs:
     timeout-minutes: 10
     services:
       postgres:
-        image: postgres:16-alpine
+        # An empty image keeps the disposable service off for a rejected PR.
+        image: >-
+          ${{ !(github.event_name == 'pull_request' && github.repository == 'BoneManTGRM/NICO' &&
+          github.base_ref == 'main' && github.head_ref == 'release/ordinary-self-serve') && 'postgres:16-alpine' || '' }}
         env:
           POSTGRES_USER: nico
           POSTGRES_PASSWORD: nico
@@ -83,6 +86,15 @@ jobs:
     env:
       NICO_TEST_DATABASE_URL: postgresql://nico:nico@127.0.0.1:5432/nico
     steps:
+      - &ordinary_native_scope
+        name: Require NICO-only qualification for the ordinary release
+        id: ordinary_scope
+        if: >-
+          github.event_name == 'pull_request' && github.repository == 'BoneManTGRM/NICO' &&
+          github.base_ref == 'main' && github.head_ref == 'release/ordinary-self-serve'
+        run: |
+          echo "::error::NICO-only native qualification is uncommissioned for this ordinary PR head. External project qualification is outside its scope."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -161,7 +173,7 @@ jobs:
           --output cpp-configuration-qualification
           --image "$(cat full-project-image-id.txt)"
       - name: Retain native success and failure evidence
-        if: always()
+        if: always() && steps.ordinary_scope.outcome != 'failure'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: cpp-project-integration-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -188,10 +200,16 @@ jobs:
 
   project-baseline-qualification:
     needs: [owned-project-integration]
+    # Report the scope failure on this check even after the first guard failed.
+    if: >-
+      !cancelled() && (success() ||
+      (github.event_name == 'pull_request' && github.repository == 'BoneManTGRM/NICO' &&
+      github.base_ref == 'main' && github.head_ref == 'release/ordinary-self-serve'))
     runs-on: ubuntu-24.04
     # 7,800s baseline+runtime + 1,030s combined static + bounded setup/artifact margin.
     timeout-minutes: 155
     steps:
+      - *ordinary_native_scope
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -261,7 +279,7 @@ jobs:
           --output cpp-baseline-qualification
           --image "$(cat full-project-image-id.txt)"
       - name: Retain native success and failure evidence
-        if: always()
+        if: always() && steps.ordinary_scope.outcome != 'failure'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: cpp-baseline-qualification-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}

@@ -194,7 +194,7 @@ jobs:
       - name: Build real frontend for isolated reviewer layout
         if: github.event_name == 'pull_request'
         timeout-minutes: 8
-        run: python scripts/reviewer_proof_environment.py
+        run: python scripts/reviewer_proof_environment.py --requester-test-receipts
 
       - name: Verify mounted bilingual form recovery in hosted WebKit
         if: github.event_name == 'pull_request'
@@ -203,6 +203,7 @@ jobs:
           set -euo pipefail
           test -x "${RUNNER_TEMP}/nico-requester-fixture/bin/python"
           "${RUNNER_TEMP}/nico-requester-fixture/bin/python" -m scripts.requester_mounted_webkit_proof
+          NICO_REQUESTER_PILOT_ONLY=1 "${RUNNER_TEMP}/nico-requester-fixture/bin/python" -m scripts.requester_mounted_webkit_proof
 
       - name: Verify synthetic reviewer lexical binding in hosted WebKit
         if: github.event_name == 'pull_request'

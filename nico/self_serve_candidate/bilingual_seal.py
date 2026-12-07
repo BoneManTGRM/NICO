@@ -23,6 +23,7 @@ class RetainedEdition:
     locale: str
     binding: SealedPdf
     content: bytes
+    source_pdf_sha256: str | None = None
 
 
 def _marker(dialect):

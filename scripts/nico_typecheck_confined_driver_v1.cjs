@@ -40,10 +40,13 @@ async function run() {
     mounts[k]=material;
   }
   const {nonce,pin,assessed}=message;
+  const requesterContext=message.requester_context_sha256;
+  if (requesterContext !== undefined) must(/^[a-f0-9]{64}$/u.test(requesterContext));
   message=null;
   const result=typecheckWithTrustedCompiler(ts,pin,mounts,assessed);
   const response=JSON.stringify({protocol:'nico.typescript.bridge.v1',nonce,node_version:process.version,
-    repository:assessed.repository,commit:assessed.commit,tree:assessed.tree,result});
+    repository:assessed.repository,commit:assessed.commit,tree:assessed.tree,result,
+    ...(requesterContext === undefined ? {} : {requester_context_sha256:requesterContext})});
   must(Buffer.byteLength(response)<=MAX_DIAGNOSTICS_WIRE);
   process.stdout.write(response);
 }

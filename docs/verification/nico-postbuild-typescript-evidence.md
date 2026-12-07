@@ -316,3 +316,44 @@ qualification credit. Ordinary CI was not interrupted.
 Final focused importer/exporter/consumer/raw-storage/retained-publication batch:
 157passed in85.00seconds,0failed,0skipped (one pre-existing syntax warning).
 Independent9-test count overlaps this batch and is not additive.
+
+## Current requester TypeScript inputs
+
+The accepted scanner runs the confined compiler against its own verified checkout.
+It binds the private stdout to the reservation, scan, source manifest, complete
+path inventory, commit, tree and exact protected producer attempt. An operator
+can select a producer only after its actual GitHub run and job IDs exist.
+
+The protected Node.js CI job commits to the accepted target's complete
+TypeScript inventory, including the web files, lockfile, Node workflow and
+three exporter files from that target. Its commitment also covers generated
+bytes, compiler build, roots, program files, successful compiler reads and
+diagnostics. The successful step name contains their commitment.
+Private input paths and bytes stay in the controller. Before using this proof,
+the worker checks the reviewed producer files and the exact run, job, attempt
+and step through authenticated GitHub metadata.
+
+For a separately approved earlier NICO target, the existing frontend job supports
+the manual `requester_typescript_inputs` input on protected main. The NICO
+repository variable `NICO_REQUESTER_TYPESCRIPT_TARGET` names the exact
+`producer_commit`, `target_commit` and `target_tree` in a JSON object. Its values
+are full Git SHAs. The job stages the approved checkout as data. The existing
+setup-node action restores NICO's Linux x64 npm cache keyed by the target lockfile. The producer
+requires a cache hit, copies only the content objects whose SHA-512 hashes match
+that lock, and invokes npm in offline mode with scripts disabled. A miss or a
+missing content object fails this mode. The original frontend install, build,
+lint and audit steps run only in the regular frontend mode.
+
+The ordinary image packages the supported current input profile alongside the
+historical install. For another exact source the private controller can use
+`tools/owned-typecheck-install/package_current_typecheck.py --source <checkout>
+--profiles /data/nico-private-typescript/profiles --native-output <typescript.log>`
+with the protected post-build files and installed dependencies. Alternatively,
+`--recovered-archives <directory>` consumes the already recovered lock members.
+
+The server-only JSON object `NICO_REQUESTER_TYPESCRIPT_COMMISSION` selects
+`target_commit`, `target_tree`, `producer_commit`, `producer_tree`, `run_id`,
+`job_id` and `run_attempt`. Use decimal strings for the last three fields.
+A missing input, different file population, changed attempt or incomplete
+private capture keeps this analyzer unverified. PDF issuance separately
+requires the original accepted scan and its other applicable analyzers.

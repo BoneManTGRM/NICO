@@ -34,9 +34,26 @@ def reconcile_comprehensive_assessment(assessment: dict[str, Any]) -> dict[str, 
     )
     from nico.express_truth_calibration_v36 import calibrate_express_truth
 
-    output = premium.polish_assessment(deepcopy(assessment))
+    from nico.comprehensive_native_providers import ARCHITECTURE_LIMIT, DELIVERY_TIMING_LIMIT
+
+    output = deepcopy(assessment)
+    limitations = {
+        "architecture": ARCHITECTURE_LIMIT, "architecture_debt": ARCHITECTURE_LIMIT,
+        "velocity": DELIVERY_TIMING_LIMIT, "velocity_complexity": DELIVERY_TIMING_LIMIT,
+        "velocity_and_complexity": DELIVERY_TIMING_LIMIT,
+    }
+    # The Comprehensive collector has no calibrated grade or traffic-linked timing
+    # measurement. Legacy stored numbers and narrative cannot establish either.
+    for section in output.get("sections") or []:
+        if not isinstance(section, dict):
+            continue
+        limit = limitations.get(section.get("id") or section.get("section_id"))
+        if limit:
+            section.update(score_status="NOT_SCORED", directly_scored=False, exclude_from_maturity=True,
+                           score_kind="not_scored", score_treatment="unmeasured", score_rationale=limit, summary=limit)
+    output = premium.polish_assessment(output)
     output = calibrate_express_truth(output)
-    output = apply_express_static_scanner_velocity_scoring_v44(output)
+    output = apply_express_static_scanner_velocity_scoring_v44(output, score_velocity=False)
 
     sections = [item for item in output.get("sections") or [] if isinstance(item, dict)]
     technical_score, weighting = premium._weighted_maturity(sections)
@@ -45,6 +62,7 @@ def reconcile_comprehensive_assessment(assessment: dict[str, Any]) -> dict[str, 
     if not isinstance(adjusted, (int, float)):
         adjusted = technical_score
 
+    adjusted = int(adjusted) if isinstance(adjusted, (int, float)) else None
     maturity = output.get("maturity_signal") if isinstance(output.get("maturity_signal"), dict) else {}
     maturity.update(
         {
@@ -52,7 +70,8 @@ def reconcile_comprehensive_assessment(assessment: dict[str, Any]) -> dict[str, 
             "source_score": technical_score,
             "presented_score": technical_score,
             "technical_score": technical_score,
-            "evidence_adjusted_score": int(adjusted) if isinstance(adjusted, (int, float)) else None,
+            "evidence_adjusted_score": adjusted,
+            "canonical_evidence_adjusted_score": adjusted,
             "score_band": band_key,
             "score_band_label": band_label,
             "scoring_method": "comprehensive_shared_truth_weighted_scored_controls_v7",
@@ -61,7 +80,8 @@ def reconcile_comprehensive_assessment(assessment: dict[str, Any]) -> dict[str, 
     )
     output["maturity_signal"] = maturity
     output["technical_score"] = technical_score
-    output["evidence_adjusted_score"] = int(adjusted) if isinstance(adjusted, (int, float)) else None
+    output["evidence_adjusted_score"] = adjusted
+    output["canonical_evidence_adjusted_score"] = adjusted
     output["scoring_weights"] = weighting
 
     repository = output.get("repository") or "the authorized repository"

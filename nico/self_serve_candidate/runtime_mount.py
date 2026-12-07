@@ -79,9 +79,9 @@ def _configured_handoff(app, store):
     if not re.fullmatch(r"[1-9][0-9]{0,18}", app_id):
         raise ValueError("invalid_requester_app_id")
 
-    def resolve(session, intake):
+    def resolve(session, intake, *, pinned_commit=None):
         with httpx.Client(trust_env=False) as client:
-            return resolve_target(client, session, app_id=int(app_id), repository=intake.repository)
+            return resolve_target(client, session, app_id=int(app_id), repository=intake.repository, pinned_commit=pinned_commit)
 
     secret = os.environ["NICO_REQUESTER_GITHUB_CLIENT_SECRET"].encode("ascii")
     key = hmac.digest(secret, b"nico ordinary requester run identity v1", "sha256")
@@ -259,8 +259,8 @@ def install_requester_prefill(app, *, pilot=False):
                 mounted.append(handoff.reports.router(handoff, browser_origin=origin, direct=direct))
                 if handoff.reports.delivery_ready:
                     native_issuer = os.getenv("NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED") == "1"
-                    mounted.append(requester_issuance_router(handoff.reports.store, automatic=native_issuer, pilot=pilot,
-                                                              authorize_requester=handoff.can_issue_reports))
+                    mounted.append(requester_issuance_router(handoff.reports.store, automatic=native_issuer,
+                                                             pilot=pilot, authorize_requester=handoff.can_issue_reports))
     except Exception:
         # Provider, DSN, or schema errors must not leak or disturb ordinary boot.
         return False

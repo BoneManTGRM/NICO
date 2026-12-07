@@ -5,6 +5,8 @@ from copy import deepcopy
 from functools import wraps
 from typing import Any, Callable
 
+from nico.comprehensive_decision_grade_model_v5 import SECTION_SCORE_FIELDS, UNMEASURED_CONTROLS
+
 VERSION = "nico.comprehensive_score_truth.v3"
 _SCORE_LINE = re.compile(
     r"^(?P<field>technical_score|source_score|presented_score|evidence_adjusted_score|canonical_evidence_adjusted_score):\s*(?P<score>\d{1,3})(?:\.0+)?$",
@@ -60,10 +62,21 @@ def _evidence_adjusted_score(assessment: dict[str, Any]) -> int | None:
 def _already_reconciled(assessment: dict[str, Any]) -> bool:
     marker = assessment.get("comprehensive_express_quality")
     quality = assessment.get("canonical_evidence_score_contract")
+    for section in assessment.get("sections") or ():
+        if isinstance(section, dict) and (section.get("id") or section.get("section_id")) in UNMEASURED_CONTROLS:
+            if (section.get("exclude_from_maturity") is not True or section.get("score_status") != "NOT_SCORED"
+                    or any(section.get(key) is not None for key in SECTION_SCORE_FIELDS)):
+                return False
+    weights = assessment.get("scoring_weights")
+    if not isinstance(weights, list):
+        return False
+    for row in weights:
+        if isinstance(row, dict) and (row.get("section_id") or row.get("id")) in UNMEASURED_CONTROLS:
+            if row.get("included") is not False or any(row.get(key) is not None for key in ("technical_score", "weighted_contribution")):
+                return False
     return (
         isinstance(marker, dict)
         and marker.get("status") == "complete"
-        and isinstance(assessment.get("scoring_weights"), list)
         and _technical_score(assessment) is not None
         and _evidence_adjusted_score(assessment) is not None
         and (not isinstance(quality, dict) or quality.get("immutable_for_downstream_report_formats") is True)

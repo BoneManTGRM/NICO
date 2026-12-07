@@ -1,5 +1,6 @@
 """Private requester progress and download transport. Neither endpoint can issue an edition."""
 from functools import partial
+from hashlib import sha256
 from typing import Annotated, Literal
 
 import httpx
@@ -19,6 +20,7 @@ from .ordinary_intake import RequesterContinuation
 from .prefill_http import _PRIVATE, _error, _read_form
 from .provider_download import VerifiedSession
 from .report_store import RequesterReportStore
+from .sealed_readback import SealedPdf
 
 
 class _RunForm(BaseModel):
@@ -97,9 +99,10 @@ class RequesterReports:
             ordinary_routes.dispatch_browser_continuation(guarded, run_id=run.run_id, payload={})
         else:
             status = "blocked"
+        locales = self.store.available_locales(run) if self.delivery_ready else []
         return JSONResponse({"run_id": run.run_id, "status": status,
                              "completed_stages": len(completed), "total_stages": len(COMPREHENSIVE_STAGES),
-                             "available_locales": self.store.available_locales(run) if self.delivery_ready else []},
+                             "available_locales": locales},
                             headers=_PRIVATE)
 
     def read(self, request, *, run_id, locale, action, session, current_session=None):
@@ -111,6 +114,12 @@ class RequesterReports:
                 return _error(503, "requester_report_storage_unavailable")
             value = private_download(run.principal, Edition(run_id, locale),
                                      store=self.store.for_authorized_run(run))
+            buffered = SealedPdf(sha256(value.content).hexdigest(), len(value.content))
+            # The PDF is only buffered. Withhold it if standing or the grant
+            # changed while loading bytes and rechecking the retained evidence.
+            if (self.authorized_run(run_id, session) != run
+                    or not self.store.active_seal_matches(run, locale, buffered)):
+                raise DownloadUnavailable()
             response = Response(value.content, headers={**_PRIVATE, **value.headers})
         elif action == "progress":
             response = self._progress(request, run, current_session)

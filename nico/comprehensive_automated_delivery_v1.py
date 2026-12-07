@@ -4,6 +4,7 @@ import base64
 import hashlib
 import io
 import json
+import re
 import zipfile
 from collections.abc import Mapping
 from copy import deepcopy
@@ -63,6 +64,7 @@ def _prepare_automated_delivery_pdf(
     authorized_at: str | None = None,
     native_requester: bool = False,
     pilot: bool = False,
+    original_evidence: Mapping[str, Any] | None = None,
 ) -> _PreparedAutomatedPdf:
     """Prepare exact authorized bytes only after the caller's review/eligibility gates.
 
@@ -102,9 +104,10 @@ def _prepare_automated_delivery_pdf(
     require_fixture_mode(record, canonical_source, pilot=pilot)
     if pilot and not native_requester:
         raise ValueError("requester_pilot_requires_native_issuer")
-    report_language = _validate_status_canonical_identity(
+    report_binding = _validate_status_canonical_identity(
         {**identity, "reports": package}, canonical_source,
-    )["report_language"]
+    )
+    report_language = report_binding["report_language"]
     for declaration in (identity.get("locale"), package.get("report_language"), package.get("locale")):
         if declaration not in (None, "") and _normalize_report_language(declaration) != report_language:
             raise ValueError("automated_delivery_retained_language_mismatch")
@@ -112,6 +115,15 @@ def _prepare_automated_delivery_pdf(
         authorized_at or datetime.now(UTC).replace(microsecond=0).isoformat()
     ).strip()
     source_pdf_sha = _sha256(source_pdf)
+    if native_requester and not pilot:
+        from nico.self_serve_candidate.report_evidence import edition_evidence
+
+        current = edition_evidence(package, identity, source_pdf_sha)
+        if (not isinstance(original_evidence, Mapping) or type(original_evidence.get("original_pdf_sha256")) is not str
+                or not re.fullmatch("[0-9a-f]{64}", original_evidence["original_pdf_sha256"])):
+            raise ValueError("requester_original_report_evidence_required")
+        if any(original_evidence.get(key) != value for key, value in current.items()):
+            raise ValueError("requester_edition_evidence_mismatch")
     authorization = {
         "artifact_schema": VERSION,
         "authorization_mode": "automated_policy",
@@ -128,22 +140,29 @@ def _prepare_automated_delivery_pdf(
         "repository": str(identity.get("repository") or ""),
         "commit_sha": str(identity.get("commit_sha") or ""),
     }
+    if native_requester:
+        authorization.update(report_language=report_language, report_id=report_binding["report_id"],
+                             evidence_ledger_id=report_binding["evidence_ledger_id"])
     if pilot:
         authorization.update(authorization_mode="private_download_test",
                              authorization_reason=DISCLOSURES[report_language])
+        authorized_pdf = render_receipt(locale=report_language, identity=identity, source_digest=source_pdf_sha)
+    else:
+        if native_requester:
+            authorization["assessment_evidence_sha256"] = original_evidence["assessment_evidence_sha256"]
+            authorization["original_pdf_sha256"] = original_evidence["original_pdf_sha256"]
+        authorized_pdf = build_authorized_report_pdf(
+            source_pdf,
+            identity=identity,
+            delivery_authorization=authorization,
+            source_pdf_sha256=source_pdf_sha,
+            authorization_mode="automated",
+            report_language=report_language,
+        )
+    if native_requester:
+        authorization["final_pdf_sha256"] = _sha256(authorized_pdf)
+        authorization["final_pdf_size_bytes"] = len(authorized_pdf)
     authorization["authorization_sha256"] = _sha256(_json_bytes(authorization))
-    if pilot:
-        receipt = render_receipt(locale=report_language, identity=identity, source_digest=source_pdf_sha)
-        return _PreparedAutomatedPdf(receipt, authorization, package, identity["run_id"])
-    authorized_pdf = build_authorized_report_pdf(
-        source_pdf,
-        identity=identity,
-        delivery_authorization=authorization,
-        source_pdf_sha256=source_pdf_sha,
-        authorization_mode="automated",
-        report_language=report_language,
-    )
-
     return _PreparedAutomatedPdf(authorized_pdf, authorization, package, identity.get("run_id"))
 
 

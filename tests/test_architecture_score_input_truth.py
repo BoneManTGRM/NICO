@@ -32,8 +32,8 @@ def test_score_input_validity_and_unknown_propagation(monkeypatch, provider, val
     assert provenance['evidence_id'] == 'complexity-test'
     assert provenance['snapshot_commit_sha'] == context['commit_sha']
     assert provenance['fallback_used'] is False
-    if provider is not v2:
-        assert sections['velocity_complexity']['presented_score'] is None
+    assert sections['velocity_complexity']['presented_score'] is None
+    assert sections['velocity_complexity']['exclude_from_maturity'] is True
     assert json.dumps(evidence, sort_keys=True) == json.dumps(before, sort_keys=True)
     assert result['client_delivery_allowed'] is False
 
@@ -68,6 +68,7 @@ def test_actual_collector_evidence_is_not_an_architecture_score(monkeypatch):
 
 def test_reconciliation_does_not_restore_stale_section_scores(monkeypatch):
     from nico.comprehensive_decision_grade_markdown_v5 import _decorate_assessment
+    from nico.comprehensive_express_quality_v7 import reconcile_comprehensive_assessment
     from nico.comprehensive_report_scanner_scoring_v51 import _normalize_assessment
     from nico.comprehensive_premium_synthesis_v6 import polish_assessment
     monkeypatch.setattr(legacy, '_repo', lambda _: _repo())
@@ -79,12 +80,18 @@ def test_reconciliation_does_not_restore_stale_section_scores(monkeypatch):
     assert population['population_change_is_quality_improvement'] is False
     for section in assessment['sections']:
         if section['id'] in ('architecture_debt','velocity_complexity'):
-            section.update(score=78, source_score=78, presented_score=87, score_value=87, technical_score=87)
-    for normalize in (_decorate_assessment, lambda a: _normalize_assessment(a, {}), polish_assessment, _decorate_assessment):
+            section.update(score=78, source_score=78, presented=87, presented_score=87, score_value=87, technical_score=87)
+        if section['id'] == 'velocity_complexity':
+            section['findings'] = []
+            section['evidence'] = [
+                "Commit velocity (3.8/week).", "Pull request traceability ratio: 100 PRs / 100 commits = 1.0.",
+                "Complexity engine current-run artifact completed.",
+            ]
+    for normalize in (_decorate_assessment, lambda a: _normalize_assessment(a, {}), polish_assessment, reconcile_comprehensive_assessment):
         assessment = normalize(assessment)
         for section in assessment['sections']:
             if section['id'] in ('architecture_debt','velocity_complexity'):
-                assert all(section.get(key) is None for key in ('score','source_score','presented_score','score_value','technical_score'))
+                assert all(section.get(key) is None for key in ('score','source_score','presented','presented_score','score_value','technical_score'))
                 assert section['exclude_from_maturity'] is True
                 assert section['technical_score_display'] == 'NOT SCORED'
 
@@ -98,6 +105,8 @@ def test_unproven_numeric_input_is_excluded():
 def test_unknown_score_copy_has_deterministic_spanish_translation():
     from nico.comprehensive_spanish_canonical_report_v87 import _localize_tree
     strings = [
+        legacy.ARCHITECTURE_LIMIT,
+        legacy.DELIVERY_TIMING_LIMIT,
         'Unscored controls are excluded from maturity; any resulting mean change is not evidence of improved source quality.',
         'Architecture is not scored because a valid exact-source score input is unavailable; measured complexity evidence remains retained.',
         'Delivery capacity is not scored because architecture has no valid exact-source score input.',
@@ -106,9 +115,12 @@ def test_unknown_score_copy_has_deterministic_spanish_translation():
     assert all(_localize_tree({'summary': value})['summary'] != value for value in strings)
 
 
-def test_unknown_and_zero_are_distinct_in_delivery_formula():
-    assert v3._immutable_delivery_score(0, 100, {}, {})[0] == 40
-    assert v3._immutable_delivery_score(None, 100, {}, {})[0] is None
+@pytest.mark.parametrize("architecture", [None, 0, 78, 100])
+def test_architecture_and_ci_cannot_measure_delivery_speed(architecture):
+    score, evidence, _, contract = v3._immutable_delivery_score(architecture, 100, {}, {})
+    assert score is None
+    assert legacy.DELIVERY_TIMING_LIMIT in evidence
+    assert contract["verification"] == "unverified"
 
 
 def test_unscored_values_remain_absent_from_rendered_scorecards(monkeypatch):

@@ -58,14 +58,15 @@ def _error(status: int, code: str) -> JSONResponse:
     return JSONResponse({"status": "blocked", "detail": {"code": code}}, status_code=status, headers=_HEADERS)
 
 
-def _raw_metadata(record: Mapping[str, Any], *, binding: Mapping[str, Any]) -> dict[str, Any]:
+def _raw_metadata(record: Mapping[str, Any], *, binding: Mapping[str, Any],
+                  requester_assessment: Mapping[str, Any] | None = None) -> dict[str, Any]:
     from nico.scanner_raw_artifact_storage_v1 import read_scanner_artifact
     read = read_scanner_artifact(
         record, binding=binding, raw_root=DEFAULT_RAW_ROOT,
         limit=MAX_SCANNER_PARSE_BYTES,
     )
     metadata = dict(read.metadata)
-    if binding.get('scanner_name') == 'typescript':
+    if requester_assessment is None and binding.get('scanner_name') == 'typescript':
         from nico.retained_typescript_status_v1 import BASIS, verified_retained_typescript
         if verified_retained_typescript(record, binding, read):
             metadata['coverage_basis'] = BASIS
@@ -81,6 +82,17 @@ def _raw_metadata(record: Mapping[str, Any], *, binding: Mapping[str, Any]) -> d
             else:
                 reason = 'retained_ci_contract_not_verified'
             metadata['retained_ci_evidence_reason'] = reason
+    if (requester_assessment is not None and binding.get("scanner_name") == "typescript"
+            and record.get("status") != "not_applicable" and metadata.get("storage_backend") == "postgres"
+            and metadata.get("availability") == "verified" and read.raw):
+        from nico.nico_current_typescript_v1 import verify_requester_typescript_observation
+
+        # The canonical, DB-selected bytes are checked against the accepted
+        # reservation and independently captured inventory, never a CI status.
+        valid = verify_requester_typescript_observation(
+            record.get("requester_typescript_observation"), read.raw, requester_assessment,
+        )
+        metadata["requester_typescript_observation_verified"] = valid is True
     if record.get('status') == 'not_applicable':
         verified = False
         inventory = _mapping(record.get('applicability_evidence'))
@@ -110,7 +122,8 @@ def _scanner_name(record: Mapping[str, Any]) -> str | None:
     return name if isinstance(name, str) and name in KNOWN_SCANNERS else None
 
 
-def _scanner_metadata(record: Mapping[str, Any], *, scan: Mapping[str, Any], commit: str) -> dict[str, Any]:
+def _scanner_metadata(record: Mapping[str, Any], *, scan: Mapping[str, Any], commit: str,
+                      requester_assessment: Mapping[str, Any] | None = None) -> dict[str, Any]:
     bindings = [record[key] for key in ("commit_sha", "snapshot_commit_sha", "target_commit_sha") if key in record]
     source_matches = bool(bindings) and all(isinstance(value, str) and value.lower() == commit for value in bindings)
     source_matches = source_matches and all(record.get(key) == scan.get(key) for key in ("run_id", "scan_id", "customer_id", "project_id", "repository") if key in record)
@@ -124,7 +137,10 @@ def _scanner_metadata(record: Mapping[str, Any], *, scan: Mapping[str, Any], com
     observed = observed if type(observed) is bool else None
     if state in {"unavailable", "not_applicable", "blocked"} and type(record.get("exit_code", record.get("returncode"))) is not int:
         observed = False
-    raw = _raw_metadata(record, binding={**{key: scan.get(key) for key in ("run_id", "scan_id", "customer_id", "project_id", "repository")}, "commit_sha": commit, "scanner_name": _scanner_name(record)}) if source_matches else {"availability": "source_mismatch"}
+    binding = {key: scan.get(key) for key in ("run_id", "scan_id", "customer_id", "project_id", "repository")}
+    binding.update(commit_sha=commit, scanner_name=_scanner_name(record))
+    raw = (_raw_metadata(record, binding=binding, requester_assessment=requester_assessment)
+           if source_matches else {"availability": "source_mismatch"})
     return {
         "scanner_name": _scanner_name(record),
         "execution_status": state if state in _STATES else "unknown",

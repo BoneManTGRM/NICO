@@ -185,6 +185,8 @@ class WorkerWorkspace:
     # Captured once by the snapshot worker before any tool prepares dependencies.
     node_input_inventory: dict | None = None
     package_input_inventory: dict | None = None
+    # Derived from the accepted reservation and checked against the worker's own Git tree.
+    requester_assessment: dict | None = None
 
     @property
     def repo_dir(self) -> Path:

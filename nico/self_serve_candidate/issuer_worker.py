@@ -1,5 +1,6 @@
 """NICO-owned background issuance using its private, independently commissioned policy."""
 from asyncio import wait_for
+from datetime import UTC, datetime
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -9,10 +10,12 @@ import httpx
 from pypdf import PdfReader
 from starlette.concurrency import run_in_threadpool
 
+from nico.comprehensive_authorized_report_v1 import AUTOMATED_AUTHORIZER_ROLE, SPANISH_AUTOMATED_AUTHORIZER_ROLE
 from nico.comprehensive_authorized_report_v1 import _automated_draft_labels, _has_draft_banner
 
 from .issuer_policy import IssuerPolicy, _NATIVE_ISSUER, current_native_policy
 from .pilot_receipt import DISCLOSURES, HEADINGS
+from .report_evidence import VERSION as REPORT_EVIDENCE_VERSION
 from .run_identity import is_requester_run_id
 
 _PREFIX = "/internal/requester-reports"
@@ -127,14 +130,13 @@ def _verify_printed_cover(content, expected, *, expected_headline=None):
         raise _Ineligible()
 
 
-def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilot=False,
-                        expected_source_pdf_sha256=None):
+def _verify_certificate(content, *, locale, run_id, repository, commit_sha, evidence=None, pilot=False):
     if len(content) > _PDF_LIMIT or not content.startswith(b"%PDF-"):
         raise _Ineligible()
     from pypdf.errors import PyPdfError
     try:
         pages = PdfReader(BytesIO(content), strict=True).pages
-        if pilot and len(pages) != 1:
+        if (pilot and len(pages) != 1) or (not pilot and len(pages) < 2):
             raise _Ineligible()
         certificate = pages[0].extract_text()
         lines = [part.strip() for part in certificate.splitlines() if part.strip()]
@@ -157,28 +159,55 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
         if (lines[:-1] != prefix + [labels[-1]] or not re.fullmatch("[0-9a-f]{64}", lines[-1])):
             raise _Ineligible()
         return
-    if locale == "en":
-        labels = ("Review mode", "Human reviewed", "Authorizer", "Authorizer role",
-                  "Run", "Repository", "Commit", "Approved source PDF SHA-256")
-        mode = "AUTOMATED TECHNICAL ASSESSMENT"
-    else:
-        labels = ("Modo de revisión", "Revisión humana", "Autorizado por", "Función de quien autoriza",
-                  "Ejecución", "Repositorio", "Revisión de código", "SHA-256 del PDF de origen")
-        mode = "EVALUACIÓN TÉCNICA AUTOMATIZADA"
+    if not isinstance(evidence, dict) or evidence.get("version") != REPORT_EVIDENCE_VERSION:
+        raise _Ineligible()
+    if locale not in _LOCALES or any(not isinstance(evidence.get(key), str) or not evidence[key]
+            for key in ("report_id", "evidence_ledger_id", "original_pdf_sha256", "assessment_evidence_sha256")):
+        raise _Ineligible()
+    bodies = evidence.get("edition_body_sha256")
+    if (not isinstance(bodies, dict) or set(bodies) != set(_LOCALES)
+            or not all(type(digest) is str and re.fullmatch("[0-9a-f]{64}", digest)
+                       for digest in (*bodies.values(), evidence["original_pdf_sha256"], evidence["assessment_evidence_sha256"]))):
+        raise _Ineligible()
+    # Read the values at their labeled positions. A matching word or hash
+    # elsewhere on the page does not establish the certificate field.
+    english = locale == "en"
+    fields = [
+        ("Report status", "Estado del informe", "AUTHORIZED FINAL" if english else "FINAL AUTORIZADO"),
+        ("Client delivery", "Entrega al cliente", "AUTHORIZED" if english else "AUTORIZADA"),
+        ("Review mode", "Modo de revisión", "AUTOMATED TECHNICAL ASSESSMENT" if english else "EVALUACIÓN TÉCNICA AUTOMATIZADA"),
+        ("Human reviewed", "Revisión humana", "NO"),
+        ("Authorizer", "Autorizado por", "NICO"),
+        ("Authorizer role", "Función de quien autoriza", AUTOMATED_AUTHORIZER_ROLE if english else SPANISH_AUTOMATED_AUTHORIZER_ROLE),
+        ("Authorized at", "Fecha de autorización", None),
+        ("Run", "Ejecución", run_id),
+        ("Repository", "Repositorio", repository),
+        ("Commit", "Revisión de código", commit_sha),
+        ("Source PDF SHA-256", "SHA-256 del PDF de origen", bodies[locale]),
+        ("Report", "Informe", evidence["report_id"]),
+        ("Evidence ledger", "Registro de evidencia", evidence["evidence_ledger_id"]),
+        ("Original PDF SHA-256", "SHA-256 del PDF original", evidence["original_pdf_sha256"]),
+        ("Assessment evidence SHA-256", "SHA-256 de la evidencia evaluada", evidence["assessment_evidence_sha256"]),
+    ]
+    labels = [field[0 if english else 1] for field in fields]
     if any(lines.count(label) != 1 for label in labels):
         raise _Ineligible()
     positions = [lines.index(label) for label in labels]
     if positions != sorted(positions):
         raise _Ineligible()
-    for index, expected in ((0, mode), (1, "NO"), (2, "NICO"), (4, run_id), (5, repository), (6, commit_sha)):
-        value = " ".join(lines[positions[index] + 1:positions[index + 1]])
-        if value != expected:
+    values = {}
+    for (key, _, expected), start, end in zip(fields, positions, [*positions[1:], positions[-1] + 2], strict=True):
+        value = " ".join(lines[start + 1:end])
+        if expected is not None and value != expected:
             raise _Ineligible()
-    digest_line = positions[-1] + 1
-    if digest_line >= len(lines) or not re.fullmatch(r"[0-9a-f]{64}", lines[digest_line]):
-        raise _Ineligible()
-    if expected_source_pdf_sha256 is not None and lines[digest_line] != expected_source_pdf_sha256:
-        raise _Ineligible()
+        values[key] = value
+    try:
+        when = datetime.fromisoformat(values["Authorized at"])
+        if when.utcoffset() != UTC.utcoffset(when):
+            raise _Ineligible()
+    except ValueError as exc:
+        raise _Ineligible() from exc
+    return values["Assessment evidence SHA-256"]
 
 
 async def _process(client, policy, candidate, *, pilot=False):
@@ -207,6 +236,7 @@ async def _process(client, policy, candidate, *, pilot=False):
     if prepared.get("human_reviewed") is not False or not isinstance(seals, dict) or set(seals) != set(_LOCALES):
         raise _Ineligible()
     verified = {}
+    evidence = None if pilot else {**inspect["report_evidence"], "edition_body_sha256": prepared["edition_body_sha256"]}
     for lang in _LOCALES:
         expected = seals[lang]
         if (not isinstance(expected, dict) or type(expected.get("size")) is not int
@@ -219,7 +249,8 @@ async def _process(client, policy, candidate, *, pilot=False):
         if verified[lang] != expected:
             raise _Ineligible()
         await run_in_threadpool(_verify_certificate, content, locale=lang, run_id=run_id,
-                                repository=repository, commit_sha=commit, pilot=pilot)
+                                repository=repository, commit_sha=commit, pilot=pilot,
+                                evidence=evidence)
     if verified["en"]["sha256"] == verified["es-MX"]["sha256"]:
         raise _Ineligible()
     result = await _read(client, "POST", path + "activate", payload={**intent, "editions": verified})

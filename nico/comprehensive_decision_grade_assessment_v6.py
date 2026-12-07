@@ -214,8 +214,6 @@ def _ci_control(workflow: dict[str, Any], successful: int, non_success: int) -> 
 
 
 def _architecture_control(complexity: dict[str, Any]) -> dict[str, Any]:
-    measured = complexity.get("complexity_score")
-    score = int(measured) if isinstance(measured, (int, float)) else 78
     functions = _bounded_int(complexity.get("functions_measured"))
     high = _bounded_int(complexity.get("high_complexity_functions"))
     ratio = complexity.get("high_complexity_ratio")
@@ -236,7 +234,6 @@ def _architecture_control(complexity: dict[str, Any]) -> dict[str, Any]:
                 f"measured complexity {_bounded_int(hotspot.get('cyclomatic_complexity'))}."
             )
     return {
-        "score": score,
         "functions": functions,
         "high": high,
         "ratio": ratio,
@@ -256,7 +253,6 @@ def _velocity_control(activity: dict[str, Any]) -> dict[str, Any]:
         "commits": commits,
         "pulls": pulls,
         "merged": merged,
-        "score": 84 if complete else 65,
         "findings": [] if complete else ["Commit or pull-request history was incomplete for delivery-process analysis."],
     }
 
@@ -388,7 +384,7 @@ def _architecture_section(
     return _section(
         "architecture_debt",
         "Architecture & Technical Debt",
-        control["score"],
+        None,
         summary,
         [
             f"Source files: {_bounded_int(architecture.get('source_file_count'))}.",
@@ -399,7 +395,7 @@ def _architecture_section(
             f"Duplicate-line ratio: {duplicate_text}.",
         ],
         control["findings"],
-        list(complexity.get("unavailable_data_notes") or []),
+        [*list(complexity.get("unavailable_data_notes") or []), providers.ARCHITECTURE_LIMIT],
     )
 
 
@@ -407,8 +403,8 @@ def _velocity_section(control: dict[str, Any]) -> dict[str, Any]:
     return _section(
         "velocity_complexity",
         "Velocity / Complexity",
-        control["score"],
-        "Commit, pull-request, workflow, source-footprint, and complexity evidence inform work-vs-expected review without claiming individual developer performance.",
+        None,
+        providers.DELIVERY_TIMING_LIMIT,
         [
             f"Commits returned: {control['commits']}.",
             f"Pull requests returned: {control['pulls']}.",

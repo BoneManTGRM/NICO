@@ -281,7 +281,7 @@ def _apply_scanner_coverage(result: dict[str, Any]) -> None:
 
 def _apply_velocity_score(result: dict[str, Any]) -> None:
     section = _section(result, "velocity_complexity")
-    if not section:
+    if not section or section.get("score_status") == "NOT_SCORED":
         return
 
     combined = " ".join(
@@ -344,9 +344,12 @@ def _apply_velocity_score(result: dict[str, Any]) -> None:
     )
 
 
-def apply_express_static_scanner_velocity_scoring_v44(result: dict[str, Any]) -> dict[str, Any]:
+def apply_express_static_scanner_velocity_scoring_v44(
+    result: dict[str, Any], *, score_velocity: bool = True
+) -> dict[str, Any]:
     _apply_static_score(result)
-    _apply_velocity_score(result)
+    if score_velocity:
+        _apply_velocity_score(result)
     _apply_scanner_coverage(result)
 
     from nico import express_truth_calibration_v36 as v36
@@ -358,7 +361,7 @@ def apply_express_static_scanner_velocity_scoring_v44(result: dict[str, Any]) ->
         "version": VERSION,
         "static_uses_bounded_evidence_backed_score": True,
         "scanner_worker_uses_execution_coverage_not_technical_double_counting": True,
-        "velocity_uses_objective_cadence_traceability_and_measurement": True,
+        "velocity_uses_objective_cadence_traceability_and_measurement": score_velocity,
         "analyzer_execution_failures_are_assurance_limitations": True,
         "candidate_triage_is_assurance_not_technical_deduction": True,
         "assurance_remains_independent": True,

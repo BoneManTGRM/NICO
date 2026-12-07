@@ -5,8 +5,8 @@ FROM node:24.22.3-bookworm-slim AS owned-typecheck-build
 WORKDIR /owned-build
 COPY apps/web/ /owned-build/current/apps/web/
 COPY tools/owned-typecheck-install/ /owned-build/tool/
-COPY nico/nico_ci_typescript_typegen_inputs_v1.py /owned-build/support/py/nico/
-COPY scripts/nico_typecheck_confined_driver_v1.cjs scripts/nico_typecheck_virtual_host_v1.cjs /owned-build/support/scripts/
+COPY nico/nico_ci_typescript_typegen_inputs_v1.py nico/nico_current_typescript_inputs_v1.py /owned-build/support/py/nico/
+COPY scripts/nico_typecheck_confined_driver_v1.cjs scripts/nico_typecheck_virtual_host_v1.cjs scripts/nico_ci_typescript_check.cjs /owned-build/support/scripts/
 ARG RAILWAY_GIT_COMMIT_SHA
 RUN if [ -n "${RAILWAY_GIT_COMMIT_SHA:-}" ]; then apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libatomic1 python3 \
@@ -119,6 +119,11 @@ RUN python -m pip install --no-cache-dir --no-deps . \
 # The payload contains tool bytes only, never a target checkout. Copy after the
 # legacy path ownership mutations; UID 10001 cannot write this hierarchy.
 COPY --from=owned-typecheck-build --chown=0:0 /owned-install/ /opt/nico-owned-typecheck/
+COPY --chown=0:0 .github/workflows/node.js.yml /opt/nico-typescript-producer/.github/workflows/
+COPY --chown=0:0 tools/owned-typecheck-install/package_current_typecheck.py /opt/nico-typescript-producer/tools/owned-typecheck-install/
+COPY --chown=0:0 scripts/run_phase9_node_scanners.py scripts/nico_ci_typescript_check.cjs /opt/nico-typescript-producer/scripts/
+COPY --chown=0:0 nico/nico_ci_typescript_evidence_v1.py nico/nico_current_typescript_inputs_v1.py nico/nico_ci_typescript_typegen_inputs_v1.py /opt/nico-typescript-producer/nico/
+
 
 USER nico
 

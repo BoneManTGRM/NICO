@@ -50,20 +50,28 @@ function collectProject(root, compilerRoot) {
     }
     for(const name of REQUIRED) if(!fs.existsSync(path.join(generatedRoot,name))) throw Error('required_generated_input_missing:'+name);
     walk(generatedRoot); output.generated_inputs=generated;
-    const configPath=path.join(web,'tsconfig.json'); const config=ts.readConfigFile(configPath,read);
+    // Only compiler-host callbacks count as compiler reads. Preflight hashes and
+    // the stability pass below are deliberately excluded from this trace.
+    const compilerReads=new Map();
+    function compilerRead(file) {
+      const value=read(file);
+      if (value!==undefined) compilerReads.set(label(path.resolve(file)),inputs.get(path.resolve(file)));
+      return value;
+    }
+    const configPath=path.join(web,'tsconfig.json'); const config=ts.readConfigFile(configPath,compilerRead);
     output.configuration_sha256=inputs.get(configPath);
     const diagnostic=d=>({code:d.code,category:ts.DiagnosticCategory[d.category],file:d.file?label(d.file.fileName):null,
       start:d.start??null,length:d.length??null,message:ts.flattenDiagnosticMessageText(d.messageText,'\n'),related:(d.relatedInformation||[]).map(diagnostic)});
     if(config.error) { output.diagnostics=[diagnostic(config.error)]; throw Error('configuration_parse_failed'); }
     output.raw_configuration=config.config;
-    const parsed=ts.parseJsonConfigFileContent(config.config,{...ts.sys,readFile:read},web,undefined,configPath);
+    const parsed=ts.parseJsonConfigFileContent(config.config,{...ts.sys,readFile:compilerRead},web,undefined,configPath);
     if(parsed.errors.length) { output.diagnostics=parsed.errors.map(diagnostic); throw Error('configuration_incomplete'); }
     const options={...parsed.options,noEmit:true,incremental:false};
     output.effective_configuration=options;
     output.configuration_limitations={declaration_semantics_checked:!Boolean(options.skipLibCheck),
       javascript_semantics_checked:Boolean(options.checkJs),strict_mode:Boolean(options.strict),
       scope:'TypeScript diagnostics under the retained project configuration; not runtime or exhaustive semantic verification'};
-    const host=ts.createCompilerHost(options); host.readFile=read;
+    const host=ts.createCompilerHost(options); host.readFile=compilerRead;
     host.writeFile=()=>{throw Error('emission_forbidden');};
     const program=ts.createProgram(parsed.fileNames,options,host);
     const diagnostics=ts.getPreEmitDiagnostics(program);
@@ -73,6 +81,8 @@ function collectProject(root, compilerRoot) {
     if(!output.program_inputs.length||output.program_inputs.some(row=>!row.sha256)) throw Error('program_input_capture_incomplete');
     for(const file of inputs.keys()) read(file);
     output.read_inputs=[...inputs].map(([file,sha256])=>({path:label(file),sha256})).sort((a,b)=>a.path.localeCompare(b.path));
+    if (output.program_inputs.some(row=>compilerReads.get(row.path)!==row.sha256)) throw Error('compiler_read_capture_incomplete');
+    output.compiler_reads=Object.fromEntries(compilerReads);
     output.root_inputs=parsed.fileNames.map(label).sort();
     output.status='completed'; output.clean=!diagnostics.some(d=>d.category===ts.DiagnosticCategory.Error);
     output.capture_complete=true; output.emitted_files=0;

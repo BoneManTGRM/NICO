@@ -189,44 +189,6 @@ def _ci_score(workflow: dict[str, Any]) -> tuple[int, list[str], list[str]]:
     return _bounded(score), evidence, findings
 
 
-def _velocity_score(activity: dict[str, Any], workflow: dict[str, Any]) -> tuple[int, list[str], list[str]]:
-    commits = int(activity.get("commits_returned") or 0)
-    pulls = int(activity.get("pull_requests_returned") or 0)
-    merged = int(activity.get("merged_pull_requests") or 0)
-    job_rate_raw = workflow.get("job_success_rate")
-    job_rate = float(job_rate_raw) if isinstance(job_rate_raw, (int, float)) else 0.0
-    score = 62
-    findings: list[str] = []
-    if commits >= 50:
-        score += 10
-    elif commits:
-        score += 5
-    else:
-        findings.append("Commit history was unavailable for delivery-process analysis.")
-    if pulls >= 50:
-        score += 10
-    elif pulls:
-        score += 5
-    else:
-        findings.append("Pull-request history was unavailable for delivery-process analysis.")
-    merge_ratio = merged / pulls if pulls else 0.0
-    if merge_ratio >= 0.75:
-        score += 7
-    elif merge_ratio >= 0.50:
-        score += 4
-    if job_rate >= 0.98:
-        score += 7
-    elif job_rate >= 0.90:
-        score += 4
-    evidence = [
-        f"Commits returned: {commits}.",
-        f"Pull requests returned: {pulls}.",
-        f"Merged pull requests: {merged}; merge ratio: {merge_ratio:.3f}.",
-        f"Observed job success rate: {job_rate:.3f}.",
-    ]
-    return _bounded(score), evidence, findings
-
-
 def _score_population(sections: list[dict[str, Any]]) -> dict[str, Any]:
     excluded = [item["id"] for item in sections if item.get("exclude_from_maturity") is True]
     return {"scored_section_count": sum(type(item.get("presented_score")) is int and item.get("exclude_from_maturity") is not True for item in sections),
@@ -333,7 +295,6 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
     architecture_findings: list[str] = []
     if str(complexity.get("risk_level") or complexity.get("risk") or "").casefold() in {"high", "critical"}:
         architecture_findings.append("Complexity evidence reports concentrated high-risk hotspots.")
-    velocity_score, velocity_evidence, velocity_findings = _velocity_score(activity, workflow)
 
     sections = [
         {
@@ -374,10 +335,13 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
         legacy._section(
             "velocity_complexity",
             "Velocity / Complexity",
-            velocity_score,
-            "Commit, pull-request, merge, and current job evidence inform delivery throughput without evaluating individual developer performance.",
-            velocity_evidence,
-            velocity_findings,
+            None,
+            legacy.DELIVERY_TIMING_LIMIT,
+            [f"{label}: {activity[key]}." for key, label in (
+                ("commits_returned", "Commits returned"),
+                ("pull_requests_returned", "Pull requests returned"),
+                ("merged_pull_requests", "Merged pull requests"),
+            ) if type(activity.get(key)) is int and activity[key] >= 0],
         ),
     ]
 
@@ -386,7 +350,7 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
     if architecture_score is None:
         architecture_section.update(source_score=None, score_value=None, score_status="NOT_SCORED")
         architecture_section["summary"] = "Unscored controls are excluded from maturity; any resulting mean change is not evidence of improved source quality."
-        architecture_section["unavailable"].append("Architecture is not scored without a verified calibrated rubric and exact-source measurements; retained complexity evidence is not an architecture grade.")
+        architecture_section["unavailable"].append(legacy.ARCHITECTURE_LIMIT)
 
     scored = [int(item["presented_score"]) for item in sections if isinstance(item.get("presented_score"), int)]
     overall = round(sum(scored) / len(scored)) if scored else 0

@@ -181,6 +181,80 @@ def report_measurement_identity(canonical):
     return {k: original[k] for k in SCOPE_KEYS}
 
 
+def require_requester_measurement_claims(canonical):
+    """Check retained claims before sealing an existing assessment for a requester."""
+    from nico.comprehensive_client_delivery_contract_v1 import canonical_sha256
+    from nico.comprehensive_decision_grade_model_v5 import SECTION_SCORE_FIELDS, UNMEASURED_CONTROLS
+    from nico.repository_profile_coverage_v1 import source_coverage_metrics
+
+    assessment = canonical.get("assessment") or {}
+    for section in assessment.get("sections") or []:
+        section_ids = {section.get("id"), section.get("section_id")}
+        if section_ids & UNMEASURED_CONTROLS:
+            # This path has neither a calibrated architecture rubric nor measured delivery speed.
+            if any(section.get(key) is not None for key in (
+                    *SECTION_SCORE_FIELDS, "architecture_grade", "delivery_speed_score", "weighted_contribution")):
+                raise ValueError("requester_report_unverified_section_score")
+            unscored = {"", "not scored", "unscored", "unverified", "not assessed", "unavailable",
+                        "n/a", "sin puntuación", "sin verificar", "no evaluado", "no disponible"}
+            for key in ("score_status", "score_band", "score_band_label", "technical_score_display"):
+                value = section.get(key)
+                if value is not None and str(value).strip().replace("_", " ").casefold() not in unscored:
+                    raise ValueError("requester_report_unverified_section_score")
+            if section.get("directly_scored") is True or section.get("exclude_from_maturity") is False:
+                raise ValueError("requester_report_unverified_section_score")
+            # These are exact legacy producer claims that may remain in the
+            # printed section even when a newer producer strips score aliases.
+            for key in ("summary", "score_rationale", "evidence", "evidence_full", "findings", "unavailable"):
+                content = section.get(key) or []
+                for line in [content] if isinstance(content, str) else content:
+                    if not isinstance(line, str):
+                        continue
+                    if (re.search(r"(?:Architecture and technical-debt score|Puntuación de arquitectura y deuda técnica)\s*:\s*\d+(?:[.,]\d+)?\s*/\s*100", line, re.I)
+                            or line.startswith(("The delivery-capacity score is 60%", "La puntuación de capacidad de entrega se compone de un 60"))):
+                        raise ValueError("requester_report_unverified_section_score")
+
+    for model in (canonical, assessment):
+        for row in model.get("scoring_weights") or []:
+            if {row.get("id"), row.get("section_id")} & UNMEASURED_CONTROLS:
+                if row.get("included") is not False or any(row.get(key) is not None
+                        for key in ("technical_score", "weighted_contribution")):
+                    raise ValueError("requester_report_unverified_section_weight")
+
+    profile_digests = set()
+    for stage in canonical.get("stage_summaries") or []:
+        profile = stage.get("profile_coverage")
+        if not isinstance(profile, Mapping):
+            continue
+        metrics = source_coverage_metrics(profile)
+        digest = canonical_sha256(metrics)
+        # An incomplete or malformed profile can still retain one valid count.
+        # Preserve those counts and their declared scope when comparing copies.
+        population = {key: profile[key] for key in ("analyzed_source_files", "eligible_source_files",
+                      "observed_source_files", "inventory_complete") if key in profile}
+        population["coverage_denominator_scope"] = profile.get("coverage_denominator_scope", "complete_source_inventory")
+        profile_digests.add(canonical_sha256(population))
+        if "coverage_metrics" in profile and canonical_sha256(profile["coverage_metrics"]) != digest:
+            raise ValueError("requester_report_source_coverage_mismatch")
+        for key, metric in (("eligible_source_coverage_percent", "eligible_source_analysis"),
+                            ("whole_repository_coverage_percent", "observed_supported_source_analysis")):
+            if key in profile and (type(profile[key]) is bool or profile[key] != metrics[metric]["percentage"]):
+                raise ValueError("requester_report_source_coverage_mismatch")
+    # The cover can carry another copy of both populations. A conflicting or
+    # unavailable inventory cannot substantiate numeric coverage on that cover.
+    if len(profile_digests) > 1:
+        raise ValueError("requester_report_conflicting_source_populations")
+    # Use the headline's own rules for complete inventory and corroborated
+    # percentages. Partial counts can remain in the appendix without implying
+    # a measured population on the cover.
+    from nico.comprehensive_score_assurance_ledger_v45 import source_security_assurance
+    expected = canonical_sha256(source_security_assurance(canonical)["coverage_metrics"])
+    for container in (canonical, assessment):
+        assurance = container.get("source_security_assurance") or {}
+        if "coverage_metrics" in assurance and canonical_sha256(assurance["coverage_metrics"]) != expected:
+            raise ValueError("requester_report_source_coverage_mismatch")
+
+
 def report_tables(assessment, *, spanish=False, expected_identity=None):
     """Reuse the existing technical-analysis stage; no new report or score."""
     tables = []

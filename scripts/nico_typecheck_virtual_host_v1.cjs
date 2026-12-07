@@ -59,7 +59,7 @@ function admitMounts(pin, mounts) {
     return dirs.get(dir);
   }
   const historical = pin.commit === HISTORICAL_COMMIT;
-  const expectedGenerated = historical ? [...GENERATED, 'package.json'] : GENERATED;
+  const expectedGenerated = historical || pin.currentBuildPackage === true ? [...GENERATED, 'package.json'] : GENERATED;
   if (historical) requireThat(pin.tree === HISTORICAL_TREE, 'typecheck_assessment_identity');
   const rows = [
     ['source', ROOT, n => !n.startsWith('.next/') && !n.startsWith('node_modules/')],

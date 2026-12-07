@@ -197,6 +197,7 @@ def _bounded_scanner_records(
                 payload ->> 'repository' AS repository,
                 payload -> 'tools_requested' AS tools_requested,
                 payload -> 'recovery' AS recovery,
+                payload ->> 'requester_execution' AS requester_execution,
                 payload ->> 'completed_at' AS completed_at
             FROM scanner_runs
             WHERE status = ANY(%s)
@@ -364,6 +365,11 @@ def reconcile_interrupted_scanner_runs(
             continue
         status = str(record.get("status") or "")
         if status not in ACTIVE_SCANNER_STATUSES:
+            continue
+        # An accepted intent whose execution has never been claimed is safe
+        # for a freshly authorized requester to wake. No scanner has started.
+        if status == "queued" and record.get("requester_execution") == "pending":
+            fresh_active += 1
             continue
         if not scanner_is_stale(record, stale_seconds=threshold, now=current):
             fresh_active += 1

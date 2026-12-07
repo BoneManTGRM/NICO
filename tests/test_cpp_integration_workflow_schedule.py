@@ -47,6 +47,24 @@ def test_contract_tests_do_not_consume_the_native_job_execution_budget():
     assert not any(s.get('continue-on-error') for job in jobs.values() for s in job['steps'])
 
 
+def test_ordinary_native_jobs_decline_before_any_checkout_or_external_qualification():
+    workflow = yaml.safe_load((ROOT / '.github/workflows/cpp-full-project-integration.yml').read_text())
+    integration = workflow['jobs']['owned-project-integration']
+    baseline = workflow['jobs']['project-baseline-qualification']
+    scope = ("github.event_name == 'pull_request' && github.repository == 'BoneManTGRM/NICO' && "
+             "github.base_ref == 'main' && github.head_ref == 'release/ordinary-self-serve'")
+    for job in (integration, baseline):
+        guard = job['steps'][0]
+        assert guard['id'] == 'ordinary_scope' and guard['if'] == scope
+        assert guard['run'].strip().splitlines()[-1] == 'exit 1'
+        assert 'uses' not in guard and not guard.get('continue-on-error')
+        for step in job['steps'][1:]:
+            if step.get('if'):
+                assert step['if'] == "always() && steps.ordinary_scope.outcome != 'failure'"
+    assert baseline['if'] == f"!cancelled() && (success() || ({scope}))"
+    assert integration['services']['postgres']['image'] == "${{ !(" + scope + ") && 'postgres:16-alpine' || '' }}"
+
+
 def test_hard_interruption_retains_unproven_attempt_and_never_implies_execution(tmp_path):
     output = tmp_path / 'interrupted-control'
     # Abrupt exit models a CI cancellation where finally/atexit cannot run.

@@ -1,4 +1,6 @@
 name: Provider Live Acceptance
+# Surface the exact workflow commit before a pending required review starts a runner.
+run-name: Provider Live Acceptance · ${{ github.event_name }} · workflow ${{ github.workflow_sha }}
 
 on:
   push:
@@ -19,6 +21,7 @@ on:
       - nico/assessment_recovery.py
       - nico/backup_restore_readiness.py
       - scripts/provider_live_acceptance.py
+      - scripts/nico_github_source_pin.py
       - tests/test_provider_live_acceptance.py
       - tests/test_provider_live_clients.py
   pull_request:
@@ -39,6 +42,7 @@ on:
       - nico/assessment_recovery.py
       - nico/backup_restore_readiness.py
       - scripts/provider_live_acceptance.py
+      - scripts/nico_github_source_pin.py
       - tests/test_provider_live_acceptance.py
       - tests/test_provider_live_clients.py
   workflow_dispatch:
@@ -91,28 +95,160 @@ jobs:
     name: Anonymous public ${{ matrix.provider }} two-pass proof
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    environment:
+      name: provider-live-acceptance
+      deployment: false
+    permissions:
+      actions: read
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
           - provider: github
-            repository: octocat/Hello-World
             expected_outcome: success
-          - provider: gitlab
-            repository: gitlab-org/gitlab-test
-            expected_outcome: success
-          - provider: bitbucket_cloud
-            repository: atlassian_tutorial/helloworld
-            expected_outcome: success
-          - provider: azure_devops
-            repository: clearmeasurelabs/Onion-DevOps-Architecture/nico-tokenless-auth-required-fixture-does-not-exist
-            expected_outcome: authentication_required
-    steps:
+    # The NICO repository owner is the required reviewer on this existing
+    # environment. In the waiting run's review, approve with one line:
+    # nico-provider-github-environment-review-v2|BoneManTGRM/NICO|1282576027|<event>|<ref>|<workflow SHA from run title>|<release head>|<run ID>|<attempt>|<release tree>|<authorized NICO source commit>|<source tree>
+    steps: &automatic_provider_steps
+      - name: Read the NICO owner's approval of this environment and automatic attempt
+        id: owner_review
+        if: matrix.provider == 'github'
+        shell: python
+        env:
+          NICO_REVIEW_TOKEN: ${{ github.token }}
+          ACCEPTANCE_SHA: &release_sha ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id }}
+          BASE_REPOSITORY_ID: ${{ github.event.pull_request.base.repo.id }}
+        run: |
+          import http.client
+          import json
+          import os
+          import re
+
+          def approved_commission(reviews, prefix):
+              accepted = []
+              for review in reviews:
+                  if not isinstance(review, dict):
+                      raise SystemExit("Invalid NICO environment review history.")
+                  owner = review.get("user") or {}
+                  environments = review.get("environments") or []
+                  if (owner.get("type") != "User" or owner.get("id") != 235159333
+                          or not any(e.get("id") == 20889349075 and e.get("name") == "provider-live-acceptance"
+                                     for e in environments if isinstance(e, dict))):
+                      continue
+                  value = review.get("comment")
+                  if not isinstance(value, str) or not value.startswith(prefix):
+                      continue
+                  if review.get("state") != "approved" or not re.fullmatch(r"[0-9a-f]{40}\|[0-9a-f]{40}\|[0-9a-f]{40}", value[len(prefix):]):
+                      raise SystemExit("Conflicting or malformed NICO owner review.")
+                  accepted.append(value)
+              if len(set(accepted)) != 1:
+                  raise SystemExit("This automatic attempt requires one exact NICO owner review.")
+              return accepted[0]
+
+          if __name__ == "__main__":
+              env = os.environ
+              repo = "BoneManTGRM/NICO"
+              ident = "1282576027"
+              event, ref = env["GITHUB_EVENT_NAME"], env["GITHUB_REF"]
+              run, attempt = env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"]
+              head, workflow = env["ACCEPTANCE_SHA"], env["GITHUB_WORKFLOW_SHA"]
+              pr = (event == "pull_request" and re.fullmatch(r"refs/pull/[1-9][0-9]*/merge", ref)
+                    and env.get("GITHUB_BASE_REF") == "main"
+                    and env.get("HEAD_REPOSITORY_ID") == env.get("BASE_REPOSITORY_ID") == ident)
+              push = event == "push" and ref == "refs/heads/main" and head == env["GITHUB_SHA"]
+              if (not (pr or push) or env["GITHUB_REPOSITORY"] != repo or env["GITHUB_REPOSITORY_ID"] != ident
+                      or env["GITHUB_JOB"] != "anonymous-public-release" or env["GITHUB_REPOSITORY_OWNER_ID"] != "235159333"
+                      or env["GITHUB_WORKFLOW_REF"] != f"{repo}/.github/workflows/provider-live-acceptance.yml@{ref}"
+                      or not all(re.fullmatch(r"[1-9][0-9]*", value) for value in (run, attempt))
+                      or not all(re.fullmatch(r"[0-9a-f]{40}", value) for value in (workflow, head))):
+                  raise SystemExit("Unexpected NICO automatic workflow context.")
+              prefix = "|".join(("nico-provider-github-environment-review-v2", repo, ident, event, ref,
+                                 workflow, head, run, attempt, ""))
+              # One bounded read of GitHub's own review record. No redirects,
+              # checkout, provider credentials, polling or repository code.
+              connection = http.client.HTTPSConnection("api.github.com", timeout=15)
+              try:
+                  connection.request("GET", f"/repos/{repo}/actions/runs/{run}/approvals", headers={
+                      "Authorization": "Bearer " + env["NICO_REVIEW_TOKEN"],
+                      "Accept": "application/vnd.github+json", "User-Agent": "NICO-provider-environment-review",
+                  })
+                  response = connection.getresponse()
+                  body = response.read(512 * 1024 + 1)
+                  if response.status != 200 or len(body) > 512 * 1024:
+                      raise SystemExit("NICO environment review history unavailable.")
+                  reviews = json.loads(body)
+              finally:
+                  connection.close()
+              if not isinstance(reviews, list):
+                  raise SystemExit("Invalid NICO environment review history.")
+              value = approved_commission(reviews, prefix)
+              with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  print("commission=" + value, file=output)
+
+      - name: Require the commissioned provider target before checkout
+        id: commission
+        env:
+          ACCEPTANCE_PROVIDER: ${{ matrix.provider }}
+          ACCEPTANCE_SHA: *release_sha
+          HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id }}
+          BASE_REPOSITORY_ID: ${{ github.event.pull_request.base.repo.id }}
+          NICO_PROVIDER_RELEASE_COMMISSION: &provider_commission ${{ (matrix.provider == 'github' && steps.owner_review.outputs.commission) || (matrix.provider == 'gitlab' && secrets.NICO_CI_GITLAB_FIXTURE) || (matrix.provider == 'bitbucket_cloud' && secrets.NICO_CI_BITBUCKET_FIXTURE) || (matrix.provider == 'azure_devops' && secrets.NICO_CI_AZURE_DENIAL_FIXTURE) || '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$NICO_PROVIDER_RELEASE_COMMISSION" ]]; then
+            echo "::error::Missing provider commission."
+            exit 1
+          fi
+          if [[ "$ACCEPTANCE_PROVIDER" == github ]]; then
+            test "$GITHUB_REPOSITORY" = BoneManTGRM/NICO
+            test "$GITHUB_REPOSITORY_ID" = 1282576027
+            test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/provider-live-acceptance.yml@$GITHUB_REF"
+            case "$GITHUB_EVENT_NAME" in
+              pull_request)
+                test "$BASE_REPOSITORY_ID" = "$GITHUB_REPOSITORY_ID"
+                test "$HEAD_REPOSITORY_ID" = "$GITHUB_REPOSITORY_ID"
+                test "$GITHUB_BASE_REF" = main
+                [[ "$GITHUB_REF" =~ ^refs/pull/[1-9][0-9]*/merge$ ]] ;;
+              push)
+                test "$GITHUB_REF" = refs/heads/main
+                test "$ACCEPTANCE_SHA" = "$GITHUB_SHA" ;;
+              *) exit 1 ;;
+            esac
+            binding="nico-provider-github-environment-review-v2|$GITHUB_REPOSITORY|$GITHUB_REPOSITORY_ID|$GITHUB_EVENT_NAME|$GITHUB_REF|$GITHUB_WORKFLOW_SHA|$ACCEPTANCE_SHA|$GITHUB_RUN_ID|$GITHUB_RUN_ATTEMPT|"
+            if [[ "$NICO_PROVIDER_RELEASE_COMMISSION" != "$binding"* ]]; then
+              echo "::error::Commission does not match this event, head and run attempt."
+              exit 1
+            fi
+            # Release tree, authorized NICO source commit and source tree. All three
+            # are checked against actual Git or GitHub objects before issuing a receipt.
+            pins="${NICO_PROVIDER_RELEASE_COMMISSION#"$binding"}"
+            [[ "$pins" =~ ^([0-9a-f]{40})\|([0-9a-f]{40})\|([0-9a-f]{40})$ ]]
+            release_tree="${BASH_REMATCH[1]}"
+            for oid in "${BASH_REMATCH[@]:1}"; do
+              [[ "$oid" != 0000000000000000000000000000000000000000 ]]
+            done
+            printf 'release_tree=%s\n' "$release_tree" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Check out exact pull-request commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          ref: *release_sha
           fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify the commissioned GitHub checkout before installing it
+        if: matrix.provider == 'github'
+        env:
+          ACCEPTANCE_SHA: *release_sha
+          RELEASE_TREE: ${{ steps.commission.outputs.release_tree }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ACCEPTANCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$RELEASE_TREE"
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -126,42 +262,37 @@ jobs:
         id: acceptance
         continue-on-error: true
         env:
+          NICO_PROVIDER_RELEASE_COMMISSION: *provider_commission
           ACCEPTANCE_PROVIDER: ${{ matrix.provider }}
-          ACCEPTANCE_REPOSITORY: ${{ matrix.repository }}
           ACCEPTANCE_OUTCOME: ${{ matrix.expected_outcome }}
-          ACCEPTANCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          ACCEPTANCE_SHA: *release_sha
         run: |
           set -euo pipefail
           unset NICO_GITHUB_TOKEN GITHUB_TOKEN GH_TOKEN
           unset NICO_GITLAB_TOKEN GITLAB_TOKEN
           unset NICO_BITBUCKET_CLOUD_TOKEN BITBUCKET_TOKEN
           unset NICO_AZURE_DEVOPS_TOKEN AZURE_DEVOPS_TOKEN AZURE_DEVOPS_EXT_PAT SYSTEM_ACCESSTOKEN
+          test "$(git rev-parse HEAD)" = "$ACCEPTANCE_SHA"
           python scripts/provider_live_acceptance.py \
             --provider "${ACCEPTANCE_PROVIDER}" \
-            --repository "${ACCEPTANCE_REPOSITORY}" \
+            --workflow-tree "$(git rev-parse HEAD^{tree})" \
+            --release-fixture \
             --access-mode anonymous_public \
             --expected-outcome "${ACCEPTANCE_OUTCOME}" \
             --passes 2 \
             --workflow-sha "${ACCEPTANCE_SHA}" \
             --workflow-run-id "${GITHUB_RUN_ID}" \
             --workflow-run-attempt "${GITHUB_RUN_ATTEMPT}" \
-            --output audit-results/provider-live-acceptance.json
-
-      - name: Upload immutable anonymous evidence
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: provider-live-anonymous-${{ matrix.provider }}-${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}-${{ github.run_id }}
-          path: audit-results/provider-live-acceptance.json
-          if-no-files-found: error
-          retention-days: 90
+            --output audit-results/provider-live-acceptance.json > /dev/null 2>&1
 
       - name: Require safe anonymous evidence
         if: always()
         env:
+          NICO_PROVIDER_RELEASE_COMMISSION: *provider_commission
+          ACCEPTANCE_PROVIDER: ${{ matrix.provider }}
           ACCEPTANCE_STEP_OUTCOME: ${{ steps.acceptance.outcome }}
           ACCEPTANCE_OUTCOME: ${{ matrix.expected_outcome }}
-          ACCEPTANCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          ACCEPTANCE_SHA: *release_sha
         run: |
           set -euo pipefail
           unset NICO_GITHUB_TOKEN GITHUB_TOKEN GH_TOKEN
@@ -169,13 +300,42 @@ jobs:
           unset NICO_BITBUCKET_CLOUD_TOKEN BITBUCKET_TOKEN
           unset NICO_AZURE_DEVOPS_TOKEN AZURE_DEVOPS_TOKEN AZURE_DEVOPS_EXT_PAT SYSTEM_ACCESSTOKEN
           test "${ACCEPTANCE_STEP_OUTCOME}" = success
+          test "$(git rev-parse HEAD)" = "$ACCEPTANCE_SHA"
           python scripts/provider_live_acceptance.py \
+            --provider "${ACCEPTANCE_PROVIDER}" \
+            --workflow-tree "$(git rev-parse HEAD^{tree})" \
+            --receipt audit-results/provider-receipt.json --release-fixture \
             --verify-artifact audit-results/provider-live-acceptance.json \
             --access-mode anonymous_public \
             --expected-outcome "${ACCEPTANCE_OUTCOME}" \
             --workflow-sha "${ACCEPTANCE_SHA}" \
             --workflow-run-id "${GITHUB_RUN_ID}" \
             --workflow-run-attempt "${GITHUB_RUN_ATTEMPT}"
+
+      - name: Retain verified anonymous receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: provider-live-anonymous-${{ matrix.provider }}-${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: audit-results/provider-receipt.json
+          if-no-files-found: error
+          retention-days: 90
+
+  anonymous-public-release-other:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    name: Anonymous public ${{ matrix.provider }} two-pass proof
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - provider: gitlab
+            expected_outcome: success
+          - provider: bitbucket_cloud
+            expected_outcome: success
+          - provider: azure_devops
+            expected_outcome: authentication_required
+    steps: *automatic_provider_steps
 
   anonymous-public:
     if: inputs.access_mode == 'anonymous_public'

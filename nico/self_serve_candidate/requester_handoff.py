@@ -139,8 +139,11 @@ class OrdinaryRequesterHandoff:
                             secure=True, httponly=True, samesite="strict")
         return response
 
-    def _authorized_target(self, session, intake):
-        target = self._resolve(session, intake)
+    def _authorized_target(self, session, intake, *, pinned_commit=None):
+        if pinned_commit is None:
+            target = self._resolve(session, intake)
+        else:
+            target = self._resolve(session, intake, pinned_commit=pinned_commit)
         if self._pinned_scope is not None and (
             target is None or target.standing.actor_id != session.actor_id
             or not self._pinned_scope.allows_pinned_request(session.actor_id, target.standing, target.commit)
@@ -168,7 +171,7 @@ class OrdinaryRequesterHandoff:
     def _fresh_target(self, key, actor, record, session):
         if session.actor_id != actor or not self._store.session_is_active(key=key, actor_id=actor):
             return False
-        current = self._authorized_target(session, PendingIntake(**record["intake"]))
+        current = self._authorized_target(session, PendingIntake(**record["intake"]), pinned_commit=record["target"]["commit"])
         return (isinstance(current, VerifiedTarget) and asdict(current) == record["target"]
                 and self._store.session_is_active(key=key, actor_id=actor))
 
@@ -202,11 +205,23 @@ class OrdinaryRequesterHandoff:
         if shared is None:
             return None
         actor, record = shared
-        if "intake" not in record:
-            return {"run_id": record["run_id"], "locale": record["locale"], "recovered": True}
         credential = self._credential(key)
-        if (not record["accepted"] and credential is not None
-                and not self._fresh_target(key, actor, record, credential.session)):
+        if record.get("accepted") is True:
+            receipt = {"run_id": record["run_id"], "locale": record["locale"], "recovered": True}
+            # Another worker can resume using the opaque locator. It has no
+            # GitHub bearer with which to authorize disclosure of the saved form.
+            if credential is None:
+                return receipt
+            if "intake" not in record:
+                if self.reports is None:
+                    return None
+                try:
+                    session = self._run_session(key, record["run_id"])
+                    self.reports.authorized_run(record["run_id"], session)
+                    return receipt if self._run_session(key, record["run_id"]) == session else None
+                except (PermissionError, DownloadUnavailable):
+                    return None
+        if credential is not None and not self._fresh_target(key, actor, record, credential.session):
             return None
         intake = PendingIntake(**record["intake"]).with_current_terms(terms_revision())
         payload = asdict(intake)

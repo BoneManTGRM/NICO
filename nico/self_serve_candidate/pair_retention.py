@@ -12,6 +12,8 @@ from .sealed_readback import SealedPdf
 
 
 _VERIFIED = "physical_pair_verified_at_utc"
+_OBSERVATION = "physical_pair_device_observation"
+_OPENED = "opened_both_saved_editions_on_pilot_device"
 _CLEANED = "physical_pair_cleaned_at_utc"
 
 
@@ -25,6 +27,8 @@ def check_retention(authority: dict) -> None:
     """Remove valid retention metadata before comparing the immutable grant identity."""
     if _CLEANED in authority:
         raise ValueError("requester_pair_unavailable")
+    if _OBSERVATION in authority and (authority.pop(_OBSERVATION) != _OPENED or _VERIFIED not in authority):
+        raise ValueError("invalid_physical_pair_observation")
     if _VERIFIED in authority:
         start = verified_time(authority.pop(_VERIFIED))
         now = datetime.now(UTC)
@@ -49,6 +53,7 @@ class PhysicalPairReceipt(BaseModel):
     repository_id: PositiveId
     commit_sha: Annotated[str, Field(pattern=r"^[0-9a-f]{40}$", max_length=40)]
     verified_at_utc: str
+    physical_observation: Literal["opened_both_saved_editions_on_pilot_device"] | None = None
     editions: dict[Literal["en", "es-MX"], SavedEdition]
 
 
@@ -98,15 +103,30 @@ def maintain_pair(connect, receipt: PhysicalPairReceipt, *, operation: Literal["
         if _CLEANED in authority and (_VERIFIED not in authority or state != "revoked"
                                       or not deadline <= verified_time(authority[_CLEANED]) <= now):
             raise ValueError("retention_cleanup_mismatch")
+        if _OBSERVATION in authority and (authority[_OBSERVATION] != _OPENED or _VERIFIED not in authority):
+            raise ValueError("invalid_physical_pair_observation")
         if operation == "confirm":
             if _VERIFIED not in authority:
                 # A withdrawn grant cannot establish a new delivery clock.
                 # Previously confirmed receipts remain idempotent after cleanup.
                 if state != "active":
                     raise ValueError("retention_grant_inactive")
+                if receipt.physical_observation != _OPENED:
+                    raise ValueError("pilot_device_observation_required")
+                # A first physical-verification clock requires a current native
+                # grant. Older, already verified pairs keep their cleanup path.
+                from .report_store import RequesterReportStore
+
+                store = RequesterReportStore(connect, dialect="postgres")
+                run = store._bound(cur, receipt.run_id)
+                grant = store._grant(cur, run, lock=True)
+                if (run.revision != receipt.revision or not grant or grant.state != "active"
+                        or grant.seals != {lang: SealedPdf(seal.sha256, seal.size) for lang, seal in receipt.editions.items()}):
+                    raise ValueError("retention_grant_mismatch")
                 _verify_retained_pair(cur, receipt)
                 # Older workers reject the extra authority field, including on rollback.
                 authority[_VERIFIED] = receipt.verified_at_utc
+                authority[_OBSERVATION] = receipt.physical_observation
                 cur.execute("""UPDATE nico_self_serve_report_grants SET authority_json=%s
                                WHERE run_id=%s AND revision=%s""", (json.dumps(authority), *key))
         else:
@@ -180,8 +200,20 @@ def corroborate_pair(connect, receipt: PhysicalPairReceipt) -> dict[str, str]:
         require_exact_json(json.loads(row[2]), seals)
         if not isinstance(authority, dict) or authority.pop("issuer", None) != "nico":
             raise ValueError("retention_grant_mismatch")
+        # Old grants can still be corroborated and cleaned against their exact
+        # seals. This maintenance path never conveys issuance or download rights.
+        if "report_evidence" in authority:
+            from nico.comprehensive_client_delivery_contract_v1 import canonical_sha256
+            from .report_evidence import VERSION
+
+            commitment = authority.pop("report_evidence")
+            if (not isinstance(commitment, dict) or commitment.get("version") != VERSION
+                    or commitment.get("editions_sha256") != canonical_sha256(seals)):
+                raise ValueError("retention_grant_mismatch")
         if _VERIFIED not in authority or verified_time(authority.pop(_VERIFIED)) != start or now < start:
             raise ValueError("verification_time_mismatch")
+        if _OBSERVATION in authority and authority.pop(_OBSERVATION) != _OPENED:
+            raise ValueError("invalid_physical_pair_observation")
         cleaned_at = verified_time(authority.pop(_CLEANED)) if _CLEANED in authority else None
         require_exact_json(authority, asdict(run))
         cur.execute("""SELECT locale, digest, size FROM nico_self_serve_retained_editions

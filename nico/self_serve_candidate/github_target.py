@@ -1,4 +1,4 @@
-"""Resolve the canonical repository and its exact default-branch commit under one user token."""
+"""Resolve a canonical repository and either its initial head or its retained commit."""
 from dataclasses import dataclass
 import re
 
@@ -9,12 +9,23 @@ from .github_standing_client import _check_installation, _object, user_headers
 from .pending_intake import _REPOSITORY
 from .provider_download import VerifiedSession
 
+_REPOSITORY_FIELDS = """
+    databaseId nameWithOwner visibility
+    owner { ... on User { databaseId } ... on Organization { databaseId } }
+"""
 _TARGET_QUERY = """
 query RequesterTarget($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
-    databaseId nameWithOwner visibility
-    owner { ... on User { databaseId } ... on Organization { databaseId } }
+""" + _REPOSITORY_FIELDS + """
     defaultBranchRef { target { __typename oid } }
+  }
+}
+"""
+_PINNED_QUERY = """
+query RequesterPinnedTarget($owner: String!, $name: String!, $oid: GitObjectID!) {
+  repository(owner: $owner, name: $name) {
+""" + _REPOSITORY_FIELDS + """
+    object(oid: $oid) { __typename oid }
   }
 }
 """
@@ -29,11 +40,12 @@ class VerifiedTarget:
 
 
 def resolve_target(client: httpx.Client, session: VerifiedSession, *, app_id: int,
-                   repository: str) -> VerifiedTarget | None:
+                   repository: str, pinned_commit: str | None = None) -> VerifiedTarget | None:
     """Select the unique installation of this app on this repository's owning account."""
     if (type(session) is not VerifiedSession or type(session.actor_id) is not int
             or session.actor_id <= 0 or type(app_id) is not int or app_id <= 0
-            or type(repository) is not str or not _REPOSITORY.fullmatch(repository)):
+            or type(repository) is not str or not _REPOSITORY.fullmatch(repository)
+            or (pinned_commit is not None and (type(pinned_commit) is not str or not _COMMIT.fullmatch(pinned_commit)))):
         return None
     name = repository.removeprefix("https://github.com/").rstrip("/")
     owner, repo = name.split("/")
@@ -41,10 +53,12 @@ def resolve_target(client: httpx.Client, session: VerifiedSession, *, app_id: in
         return None
     try:
         headers = user_headers(session.token)
-        # A single repository object binds the numeric ID and head; a second
-        # lookup by mutable owner/name could point at a replacement repository.
+        # GitHub must return the identity and the selected commit on the same repository.
+        variables = {"owner": owner, "name": repo}
+        if pinned_commit is not None:
+            variables["oid"] = pinned_commit
         result = _object(client, "POST", "/graphql", headers, json={
-            "query": _TARGET_QUERY, "variables": {"owner": owner, "name": repo},
+            "query": _PINNED_QUERY if pinned_commit is not None else _TARGET_QUERY, "variables": variables,
         })
         if "errors" in result:
             return None
@@ -55,11 +69,12 @@ def resolve_target(client: httpx.Client, session: VerifiedSession, *, app_id: in
         repo_id = record["databaseId"]
         canonical = record["nameWithOwner"]
         owner_id = record["owner"]["databaseId"]
-        target = record["defaultBranchRef"]["target"]
+        target = record["object"] if pinned_commit is not None else record["defaultBranchRef"]["target"]
         commit = target["oid"]
         if (type(repo_id) is not int or repo_id <= 0 or type(owner_id) is not int or owner_id <= 0
                 or type(canonical) is not str or not canonical.isascii() or canonical.lower() != name.lower()
-                or target["__typename"] != "Commit" or type(commit) is not str or not _COMMIT.fullmatch(commit)):
+                or target["__typename"] != "Commit" or type(commit) is not str or not _COMMIT.fullmatch(commit)
+                or (pinned_commit is not None and commit != pinned_commit)):
             return None
 
         def owned_installation(row):

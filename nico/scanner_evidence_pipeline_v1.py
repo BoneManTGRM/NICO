@@ -723,7 +723,7 @@ def _eslint_config(workspace: WorkerWorkspace, web_dir: Path) -> tuple[Path | No
 
 
 def _run_eslint(spec: ScannerToolSpec, workspace: WorkerWorkspace, runner: Callable[..., WorkerCommandResult], preparation: ProjectCommandPreparation | None) -> dict[str, Any]:
-    if not project_commands_allowed():
+    if workspace.requester_assessment is not None or not project_commands_allowed():
         from nico.trusted_global_eslint_v1 import run_global_static_eslint
         return run_global_static_eslint(spec, workspace, runner)
     web_dir = preparation.web_dir if preparation is not None else workspace.repo_dir
@@ -813,9 +813,11 @@ def _owned_typescript_payload(
         return _unavailable(spec, str(observed.get("reason") or "owned_compiler_unverified"), source=source)
     raw_bytes, argv = observed.get("_native_stdout"), observed.get("_native_argv")
     native = observed.get("native")
+    binding = getattr(workspace, "requester_assessment", None)
     if (not isinstance(raw_bytes, bytes) or not raw_bytes or len(raw_bytes) > 4 * 1024 * 1024
             or _sha256(raw_bytes) != observed.get("native_sha256") or not isinstance(argv, tuple)
-            or not argv or not isinstance(native, dict) or native.get("diagnostics") != []
+            or not argv or not isinstance(native, dict) or not isinstance(native.get("diagnostics"), list)
+            or (binding is None and (native["diagnostics"] or "requester_typescript_observation" in observed))
             or native.get("compiler_version") != "6.0.3"
             or not isinstance(native.get("roots"), list) or not native["roots"]
             or not isinstance(native.get("program_inputs"), list) or not native["program_inputs"]
@@ -829,12 +831,19 @@ def _owned_typescript_payload(
                 or document.get("commit") != target_commit or observed["target_commit"] != target_commit
                 or document.get("tree") != target_tree or observed["target_tree"] != target_tree):
             return _unavailable(spec, "owned_compiler_receipt_identity_unverified", source=source)
+        if binding is not None:
+            from nico.nico_current_typescript_v1 import verify_requester_typescript_observation
+            if verify_requester_typescript_observation(observed.get("requester_typescript_observation"), raw_bytes, binding) is not True:
+                return _unavailable(spec, "requester_typescript_binding_unverified", source=source)
         raw_path = workspace.root / "scanner-raw" / "typescript-owned-native.json"
         raw_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(raw_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         with os.fdopen(fd, "wb") as handle:
             handle.write(raw_bytes)
         blob = _raw_blob(spec.name, raw_path, "json")
+        if "requester_typescript_observation" in observed and (blob["capture_truncated"]
+                or blob["sha256"] != observed["native_sha256"]):
+            return _unavailable(spec, "requester_compiler_private_retention_unverified", source=source)
     except (AttributeError, ValueError, OSError):
         return _unavailable(spec, "owned_compiler_capture_unverified", source=source)
     result = WorkerCommandResult(
@@ -844,10 +853,15 @@ def _owned_typescript_payload(
         ),
     )
     return _tool_payload(
-        spec, result, findings=[], capture_complete=bool(blob["present"]) and not blob["capture_truncated"],
+        spec, result, findings=[{**row, "code": f"TS{row['code']}",
+                                 "file_path": row.get("file"), "severity": "high" if row["category"] == "Error" else "low"}
+                                for row in native["diagnostics"]],
+        capture_complete=bool(blob["present"]) and not blob["capture_truncated"],
         reason="", raw_blob=blob, execution_source=source, workspace=workspace, valid_returncodes={0},
         extra={
             "scanner_tool_version": "TypeScript " + native["compiler_version"],
+            **({"requester_typescript_observation": observed["requester_typescript_observation"]}
+               if "requester_typescript_observation" in observed else {}),
             "native_typecheck_input_trace_verified": True,
             "native_typecheck_producer_commit": observed["producer_commit"],
             "native_typecheck_target_commit": observed["target_commit"],
@@ -860,11 +874,22 @@ def _owned_typescript_payload(
 
 
 def _run_typescript(spec: ScannerToolSpec, workspace: WorkerWorkspace, runner: Callable[..., WorkerCommandResult], preparation: ProjectCommandPreparation | None) -> dict[str, Any]:
-    if _owned_nico_ci(workspace):
-        from nico.nico_owned_typescript_install_v1 import observe
-
+    binding = getattr(workspace, "requester_assessment", None)
+    owned = _owned_nico_ci(workspace)
+    if binding is not None and not owned:
+        return _unavailable(spec, "requester_typescript_target_uncommissioned", source="owned_confined_native_typescript")
+    if owned:
         target_commit = _git_text(workspace, "rev-parse", "HEAD").lower()
         target_tree = _git_text(workspace, "rev-parse", "HEAD^{tree}").lower()
+        if binding is not None:
+            if not isinstance(binding, dict) or (binding.get("commit_sha"), binding.get("tree_sha")) != (target_commit, target_tree):
+                return _unavailable(spec, "requester_typescript_checkout_unverified", source="owned_confined_native_typescript")
+            from nico.nico_current_typescript_v1 import observe as observe_requester
+
+            return _owned_typescript_payload(spec, workspace, observe_requester(workspace, binding),
+                                             target_commit=target_commit, target_tree=target_tree)
+        from nico.nico_owned_typescript_install_v1 import observe
+
         observed = observe(
             workspace.repo_dir, target_repo="BoneManTGRM/NICO",
             target_commit=target_commit, target_tree=target_tree,
@@ -1202,12 +1227,14 @@ def run_canonical_scanner_tools(
     target_commit = _git_text(workspace, "rev-parse", "HEAD").lower()
     from nico.scanner_package_inventory_v1 import inspect_package_sources
     workspace = replace(workspace, package_input_inventory=inspect_package_sources(workspace.repo_dir, target_commit))
-    node_inventory = inspect_node_inputs(workspace.repo_dir, target_commit) if any(
+    node_inventory = inspect_node_inputs(
+        workspace.repo_dir, target_commit, requester_scope=workspace.requester_assessment is not None,
+    ) if any(
         spec.name in SOURCE_REASONS for spec in selected
     ) else {}
     needs_node = any(spec.name == "eslint" or (spec.name == "typescript" and not _owned_nico_ci(workspace)) for spec in selected)
     preparation = None
-    if needs_node:
+    if needs_node and workspace.requester_assessment is None:
         if project_commands_allowed():
             preparation = prepare_project_commands(workspace, runner=runner)
         else:

@@ -1,12 +1,12 @@
-"""NICO seals a synthetic bilingual pair and serves only its active private editions."""
+"""Ordinary issuance requires original observations. Transport uses disclosed test receipts."""
 import asyncio
 from dataclasses import asdict
 from hashlib import sha256
 from io import BytesIO
 import json
 from secrets import token_urlsafe
-from time import monotonic
 import sqlite3
+from time import monotonic
 from unittest.mock import MagicMock
 
 import httpx
@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from pypdf import PdfReader
 
 from nico import comprehensive_api_routes as ordinary
+from nico import comprehensive_native_providers as native
 from nico import comprehensive_native_providers_v5 as providers
 from nico.candidate_phase1_workload_refinement_v1 import refine_candidate_review_workload
 from nico.comprehensive_api_controller import ComprehensiveApiController
@@ -28,16 +29,18 @@ from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
 from nico.self_serve_candidate import report_issuance
 from nico.self_serve_candidate.issuer_policy import IssuerPolicy
 from nico.self_serve_candidate.issuer_worker import native_issuer_client
+from nico.self_serve_candidate.pilot_receipt import DISCLOSURES
 from nico.self_serve_candidate.prefill_store import SQLITE_SCHEMA as PREFILL_SCHEMA, SqlRequesterPrefill
+from nico.self_serve_candidate.provider_download import VerifiedSession
 from nico.self_serve_candidate.requester_handoff import OrdinaryRequesterHandoff
 from nico.self_serve_candidate.requester_reports import RequesterReports
 from nico.self_serve_candidate.bilingual_seal import SQLITE_SCHEMA
 from nico.self_serve_candidate.download_binding import Edition, Principal, private_download
 from nico.self_serve_candidate.pair_retention import PhysicalPairReceipt, corroborate_pair, maintain_pair
-from nico.self_serve_candidate.provider_download import RepositoryScope, VerifiedSession
+from nico.self_serve_candidate.provider_download import RepositoryScope
 from nico.self_serve_candidate.report_store import GRANT_SCHEMA, BoundRun, RequesterReportStore
-from scripts.requester_pilot import InertPilotController
 from tests.test_comprehensive_review_decision_v1 import _review_ready_record
+from scripts.requester_pilot import InertPilotController
 from tests.test_self_serve_requester_handoff import COMMIT, FORM, OWNER, SyntheticGitHub
 from tests.test_v2_premium_report_renderer import _package
 
@@ -48,6 +51,9 @@ def eligible_requester_package(identity, report_id):
     document = _package(language)["json"]
     document["report_id"] = report_id
     document["identity"].update(identity)
+    document["assessment"]["sections"] = [
+        native._section("architecture_debt", "Architecture & Technical Debt", None, native.ARCHITECTURE_LIMIT, [])
+    ]
     document["canonical_findings"] = []
     scanner = document["scanner_execution_records"][0]
     scanner.update(status="completed_no_findings", state="completed_no_findings", findings=[])
@@ -76,9 +82,8 @@ def issuer_fixture(tmp_path, monkeypatch, *, automatic=False, pilot=False):
     run_id = "comprun_5251" + "e" * 28
     record = _review_ready_record()
     identity = record["identity"]
-    identity.update(run_id=run_id, customer_id="github-user-12", project_id="github-repository-78")
-    if pilot:
-        identity.update(repository=FORM["repository"], commit_sha=COMMIT)
+    identity.update(run_id=run_id, repository=FORM["repository"], commit_sha=COMMIT,
+                    customer_id="github-user-12", project_id="github-repository-78")
     policy = IssuerPolicy(policy="ordinary-zero-review-en-es-MX-v1", recipient_actor_id=12,
                           app_id=56, installation_id=34, repository_id=78, commit_sha=identity["commit_sha"])
     policy_file = tmp_path / "fixture-delegation.json"
@@ -128,14 +133,18 @@ def issuer_fixture(tmp_path, monkeypatch, *, automatic=False, pilot=False):
                                  pilot_scope=policy if pilot else None), pilot_scope=policy if pilot else None,
     )
 
-    handoff._issue(VerifiedSession(OWNER, provider.tokens[OWNER]),
-                   {"run_id": run_id, "accepted": True, "locale": "en"}, "/en")
+    def resume():
+        handoff._issue(VerifiedSession(OWNER, provider.tokens[OWNER]),
+                       {"run_id": run_id, "accepted": True, "locale": "en"}, "/en")
+
+    resume()
     app = FastAPI()
     app.state.comprehensive_api_controller = controller
     if pilot:
         app.state.requester_pilot_scope = policy
     app.state.synthetic_issuer_provider = provider
     app.state.synthetic_issuer_handoff = handoff
+    app.state.synthetic_issuer_resume = resume
     app.include_router(report_issuance.requester_issuance_router(
         reports, automatic=automatic, pilot=pilot, authorize_requester=handoff.can_issue_reports))
     url = "/internal/requester-reports/" + run_id + "/"
@@ -158,8 +167,40 @@ def test_disabled_native_issuer_denies_even_former_operator_credentials(tmp_path
     assert not store.available_locales(store.bound_run(record["identity"]["run_id"], principal))
 
 
-def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
+def test_ordinary_issuer_denies_completed_projection_without_original_observations(tmp_path, monkeypatch):
     app, reports, record, url, _, _, principal = issuer_fixture(tmp_path, monkeypatch, automatic=True)
+    run_id = record["identity"]["run_id"]
+    policy = IssuerPolicy(policy="ordinary-zero-review-en-es-MX-v1", recipient_actor_id=12,
+                          app_id=56, installation_id=34, repository_id=78, commit_sha=record["identity"]["commit_sha"])
+    policy_file = tmp_path / "ordinary-delegation.json"
+    policy_file.write_text(policy.model_dump_json())
+    monkeypatch.setenv("NICO_REQUESTER_ISSUER_POLICY_FILE", str(policy_file))
+    monkeypatch.setenv("NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED", "1")
+    render_attempts = []
+    monkeypatch.setattr(report_issuance, "_sealed_pair", lambda *args, **kwargs: render_attempts.append(True))
+    principal_id = int(principal.subject)
+    assert app.state.synthetic_issuer_handoff.can_issue_reports(run_id, principal_id)
+
+    async def scenario():
+        async with native_issuer_client(app) as client:
+            inspection = await client.get(url + "inspect")
+            assert inspection.status_code == 200
+            intent = {"recipient_actor_id": principal_id,
+                      "expected_artifact_identity": inspection.json()["expected_artifact_identity"],
+                      "policy_scope": policy.model_dump(), "automated_authorization_confirmed": True,
+                      "exact_artifact_confirmed": True, "automated_disclosure_confirmed": True}
+            ordinary.require_automated_delivery_authorization(record, intent)
+            assert (await client.post(url + "prepare", json=intent)).status_code == 409
+            for locale in ("en", "es-MX"):
+                assert (await client.post(url + "read-" + locale, json=intent)).status_code == 409
+            assert not render_attempts
+            assert not reports.prepared_pair(record=record, recipient=principal, policy=policy)
+            assert not reports.available_locales(reports.bound_run(run_id, principal))
+    asyncio.run(scenario())
+
+
+def test_fixture_issuer_activates_only_the_exact_disclosed_test_receipts(tmp_path, monkeypatch):
+    app, reports, record, url, _, _, principal = issuer_fixture(tmp_path, monkeypatch, automatic=True, pilot=True)
     for name in ("NICO_SARA_OPERATOR_PASSWORD", "NICO_COMPREHENSIVE_OPERATOR_PASSWORD", "NICO_ADMIN_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     run_id = record["identity"]["run_id"]
@@ -180,30 +221,24 @@ def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
             for changed in ({"recipient_actor_id": 99}, {"exact_artifact_confirmed": False},
                             {"expected_artifact_identity": {"revision": 0}}):
                 assert (await client.post(url + "prepare", json=intent | changed)).status_code == 409
-            # The fixture below exercises pair lifecycle, not scanner execution.
-            # Before substituting that boundary, require the real checker to deny
-            # preparation for absent and mismatched retained status.
-            for receipt in ({}, {"scanner_evidence_verification": {"run_id": "unrelated"}}):
-                with monkeypatch.context() as blocked:
-                    blocked.setattr(report_issuance, "verify_status_scanner_evidence", lambda _: receipt)
-                    render_attempts = []
-                    blocked.setattr(report_issuance, "_sealed_pair", lambda *a, **k: render_attempts.append(1))
-                    assert (await client.post(url + "prepare", json=intent)).status_code == 409
-                    assert render_attempts == []
-
-            def pass_scanner_boundary(canonical, status, *, expected_commit, expected_run):
-                assert expected_run == status["run_id"] == canonical["identity"]["run_id"]
-                assert expected_commit == status["commit_sha"] == canonical["identity"]["commit_sha"]
-                assert status["revision"] == record["revision"]
-
-            monkeypatch.setattr(report_issuance, "verify_status_scanner_evidence", lambda status: status)
-            monkeypatch.setattr(report_issuance, "require_retained_assessment", pass_scanner_boundary)
+            provider = app.state.synthetic_issuer_provider
+            provider.revoked.add(OWNER)
+            assert (await client.post(url + "prepare", json=intent)).status_code == 409
+            provider.revoked.clear()
             prepared = await client.post(url + "prepare", json=intent)
             assert prepared.status_code == 200, prepared.text
             seals = prepared.json()["editions"]
             assert set(seals) == {"en", "es-MX"}
             bound = reports.bound_run(run_id, principal)
             assert not reports.available_locales(bound)
+            provider.admin = False
+            assert (await client.post(url + "read-en", json=intent)).status_code == 409
+            assert (await client.post(url + "activate", json=intent | {"editions": seals})).status_code == 409
+            provider.admin = True
+            handoff = app.state.synthetic_issuer_handoff
+            handoff._revoke(handoff.native_session_key(run_id, OWNER))
+            assert (await client.post(url + "activate", json=intent | {"editions": seals})).status_code == 409
+            app.state.synthetic_issuer_resume()
             with monkeypatch.context() as blocked:
                 blocked.setattr(ordinary, "_canonical_review_queue_register", lambda _: ({}, {}))
                 assert (await client.post(url + "activate", json=intent | {"editions": seals})).status_code == 409
@@ -216,23 +251,18 @@ def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
             assert (await client.post(url + "prepare", json=intent)).json()["editions"] == seals
             wrong = {**seals, "en": seals["es-MX"]}
             assert (await client.post(url + "activate", json=intent | {"editions": wrong})).status_code == 409
-            # Reject the second retained cover, including on the reuse path.
-            # The activation transaction must not make either edition available.
-            with monkeypatch.context() as blocked:
-                expected_facts = report_issuance._expected_cover_facts
-                inspected = []
-
-                def disagree_on_second_cover(*args, **kwargs):
-                    facts = expected_facts(*args, **kwargs)
-                    inspected.append(kwargs["locale"])
-                    if len(inspected) == 2:
-                        facts[52, 625] = "unexpected score"
-                    return facts
-
-                blocked.setattr(report_issuance, "_expected_cover_facts", disagree_on_second_cover)
+            # Reuse requires both retained receipt bodies to match their approved seals.
+            key = (run_id, record["revision"], "es-MX")
+            with sqlite3.connect(tmp_path / "issuance.sqlite") as db:
+                where = "WHERE run_id=? AND revision=? AND locale=?"
+                (original,) = db.execute("SELECT content FROM nico_self_serve_retained_editions " + where, key).fetchone()
+                update = "UPDATE nico_self_serve_retained_editions SET content=? " + where
+                changed = original[:-1] + bytes([original[-1] ^ 1])
+                db.execute(update, (changed, *key))
+                db.commit()
                 assert (await client.post(url + "activate", json=intent | {"editions": seals})).status_code == 409
-                assert set(inspected) == {"en", "es-MX"}
                 assert not reports.available_locales(bound)
+                db.execute(update, (original, *key))
             approved = await client.post(url + "activate", json=intent | {"editions": seals})
             assert approved.json() == {"state": "active", "human_reviewed": False}
             for locale, label in (("en", "Human reviewed NO"), ("es-MX", "Revisión humana NO")):
@@ -240,7 +270,7 @@ def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
                 assert blob.headers["Content-Language"] == locale
                 assert sha256(blob.content).hexdigest() == seals[locale]["sha256"]
                 text = " ".join(PdfReader(BytesIO(blob.content)).pages[0].extract_text().split())
-                assert label in text
+                assert label in text and DISCLOSURES[locale] in text
             revoked = await client.post(url + "revoke", json={"revision": record["revision"]})
             assert revoked.status_code == 200
             assert (await client.post(url + "activate", json=intent | {"editions": seals})).status_code == 409

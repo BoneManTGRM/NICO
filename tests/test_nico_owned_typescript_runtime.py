@@ -3,6 +3,7 @@ import gzip
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from nico import nico_owned_typescript_install_v1 as owned
@@ -151,3 +152,14 @@ def test_existing_historical_fallback_cannot_turn_into_fresh_proof(monkeypatch, 
     old = {"current_run": False, "execution_observed_for_this_report": False}
     monkeypatch.setattr(historical, "run", lambda *a: old)
     assert pipeline._run_typescript(_spec(), workspace, None, None) is old
+
+
+def test_requester_observer_must_match_original_checkout_before_compiling(monkeypatch, tmp_path):
+    binding = {"commit_sha": sealer.ORDINARY_COMMIT, "tree_sha": sealer.ORDINARY_TREE}
+    workspace = SimpleNamespace(root=tmp_path, requester_assessment=binding)
+    monkeypatch.setattr(pipeline, "_owned_nico_ci", lambda w: True)
+    refs = {"HEAD": sealer.ORDINARY_COMMIT, "HEAD^{tree}": sealer.HISTORICAL_TREE}
+    monkeypatch.setattr(pipeline, "_git_text", lambda w, cmd, ref: refs[ref])
+    result = pipeline._run_typescript(_spec(), workspace, None, None)
+    assert result["status"] == "unavailable" and result["reason"] == "requester_typescript_checkout_unverified"
+    assert "_raw_artifact_blob" not in result

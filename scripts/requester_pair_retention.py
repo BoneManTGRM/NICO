@@ -2,7 +2,9 @@
 
 On the existing backend, pass confirm, expire, or corroborate and provide the private
 PhysicalPairReceipt JSON on stdin. Confirm only after verifying both saved
-and opened PDFs on the owner's device and obtaining their byte seals.
+and opened PDFs on the pilot device and obtaining their byte seals. For
+that observation set physical_observation to opened_both_saved_editions_on_pilot_device
+and record verified_at_utc after opening the second saved file.
 Corroborate reads storage metadata only. Also verify the separate live
 requester/download result; this operation cannot prove it.
 """

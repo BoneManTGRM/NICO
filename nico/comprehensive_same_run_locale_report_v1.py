@@ -614,11 +614,27 @@ def _assessment_truth_projection(canonical: Mapping[str, Any]) -> dict[str, Any]
         if isinstance(scanner_canonical.get("assessment"), Mapping)
         else {}
     )
-    scanners = scanner_canonical.get("scanner_execution_records")
-    if not isinstance(scanners, list):
-        scanners = scanner_assessment.get("scanner_execution_records") or []
     from nico.retained_section_measurements_v1 import project_measurements, report_measurement_identity
     from nico.v2_dark_branded_cover import _score_pair as cover_score_pair
+
+    def scanner_evidence(register: str) -> tuple[Any, ...]:
+        records = scanner_canonical.get(register)
+        if not isinstance(records, list):
+            records = scanner_assessment.get(register) or []
+        fields = (
+            "state", "status", "completed", "applicable", "applicability_state",
+            "execution_state", "verified", "verified_complete", "verified_for_this_report", "exact_commit_match",
+            "repository", "run_id", "scan_id", "commit_sha", "tree_sha", "requester_assessment",
+            "raw_artifact_sha256", "raw_artifact", "evidence_reference",
+            "raw_artifact_retention_complete", "source_checkout_verified",
+            "artifact_hash", "artifact_sha256", "output_sha256", "exit_code",
+            "coverage", "findings", "applicability_evidence",
+        )
+        return tuple(sorted(
+            (str(item.get("scanner_name") or item.get("tool") or ""),
+             canonical_sha256({field: item[field] for field in fields if field in item}))
+            for item in records if isinstance(item, Mapping)
+        ))
 
     # Compare the same scoped rows the report consumes. Sorting digests keeps
     # translated row order immaterial and preserves duplicate occurrences.
@@ -655,7 +671,7 @@ def _assessment_truth_projection(canonical: Mapping[str, Any]) -> dict[str, Any]
         "source_coverage": coverage_rows,
         "identity": tuple(
             str(identity.get(field) or "")
-            for field in ("repository", "commit_sha", "run_id", "evidence_ledger_id")
+            for field in ("repository", "commit_sha", "tree_sha", "run_id", "snapshot_id", "evidence_ledger_id")
         ),
         "scores": (
             assessment.get("technical_score"),
@@ -663,27 +679,34 @@ def _assessment_truth_projection(canonical: Mapping[str, Any]) -> dict[str, Any]
             maturity.get("score"),
             maturity.get("presented_score"),
         ),
-        "scanners": tuple(
-            sorted(
-                (
-                    str(item.get("scanner_name") or item.get("tool") or ""),
-                    str(item.get("state") or item.get("status") or ""),
-                    item.get("completed"),
-                    item.get("exact_commit_match"),
-                    str(item.get("artifact_hash") or ""),
-                    len(item.get("findings") or []),
-                )
-                for item in scanners
-                if isinstance(item, Mapping)
-            )
-        ),
+        "scanners": scanner_evidence("requested_scanner_records"),
+        "scanner_executions": scanner_evidence("scanner_execution_records"),
         "candidates": _truth_records(canonical, "candidate_id"),
         "findings": _truth_records(canonical, "finding_id"),
+        "retained_registers": tuple(
+            canonical_sha256({key: container[key] for key in (
+                "canonical_findings", "candidate_register", "canonical_scanner_finding_register",
+                "client_finding_remediation_register", "raw_findings", "supplied_human_evidence",
+            ) if container.get(key)})
+            for container in (canonical, assessment)
+        ),
+        "stage_evidence": tuple(
+            (stage.get("stage_id"), canonical_sha256({
+                key: stage[key] for key in (
+                    "profile_coverage", "coverage_reconciliation", "source_observation", "structured_tables",
+                    "source_risk_observations", "source_risk_observation_summary",
+                    "architecture_policy_conformance_v1", "source_function_conformance_v1",
+                    "authorization_evidence", "execution_limit",
+                ) if key in stage
+            }))
+            for stage in canonical.get("stage_summaries") or [] if isinstance(stage, Mapping)
+        ),
         "sections": tuple(
             (
                 str(item.get("id") or item.get("section_id") or ""),
                 item.get("score"),
                 item.get("presented_score"),
+                canonical_sha256(item.get("retained_measurements")),
             )
             for item in assessment.get("sections") or []
             if isinstance(item, Mapping)
