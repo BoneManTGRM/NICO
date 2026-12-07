@@ -82,7 +82,18 @@ def _sealed_pair(record, payload, *, pilot=False, reservation=None):
         else:
             # Both customer editions use the current renderer. Even a correctly
             # hashed historical PDF can contain obsolete presentation-only claims.
-            localized = _assemble_target(package["json"], language)
+            if pilot:
+                # A private test receipt has no assessed repository. Localize the
+                # same inert fixture, not a customer report via a full assessment
+                # rebuild (which adds report registers absent from the fixture).
+                from scripts.requester_pilot import _fixture_package
+                require_fixture_mode(record, package["json"], pilot=True)
+                fixture_identity = {**record["identity"], "report_language": language}
+                if "locale" in fixture_identity:
+                    fixture_identity["locale"] = language
+                localized = _fixture_package(fixture_identity, record["created_at"])
+            else:
+                localized = _assemble_target(package["json"], language)
             localized.setdefault("report_id", source_id)
             if localized["report_id"] != source_id:
                 raise ValueError("localized_report_identity_mismatch")

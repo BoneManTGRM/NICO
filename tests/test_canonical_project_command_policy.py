@@ -113,8 +113,11 @@ def test_policy_denial_keeps_inventory_and_other_analyzers(monkeypatch, tmp_path
     monkeypatch.setattr(pipeline, "_git_text", lambda *args: commit)
     monkeypatch.setattr("nico.scanner_package_inventory_v1.inspect_package_sources", lambda *args: {})
     inventory_calls = []
-    monkeypatch.setattr("nico.node_scanner_applicability_v1.inspect_node_inputs",
-                        lambda *args: inventory_calls.append(args) or {})
+    def inspect_node_inputs(repo_dir, target, *, requester_scope):
+        inventory_calls.append((repo_dir, target, requester_scope))
+        return {}
+
+    monkeypatch.setattr("nico.node_scanner_applicability_v1.inspect_node_inputs", inspect_node_inputs)
     monkeypatch.setattr(pipeline, "node_inapplicability_result", lambda *args: None)
     monkeypatch.setattr(pipeline, "prepare_project_commands", forbid)
     monkeypatch.setattr(pipeline, "verify_source_checkout", lambda payload, *args: payload)
@@ -134,7 +137,7 @@ def test_policy_denial_keeps_inventory_and_other_analyzers(monkeypatch, tmp_path
     specs = tuple(next(spec for spec in tools.TOOL_SPECS if spec.name == name)
                   for name in ("eslint", "typescript", "bandit"))
     artifact = pipeline.run_canonical_scanner_tools(workspace, specs, runner=runner)
-    assert len(inventory_calls) == 1
+    assert inventory_calls == [(workspace.repo_dir, commit, False)]
     assert calls == ["bandit"]
     assert artifact["tools"]["bandit"]["status"] == "completed"
     for name in ("eslint", "typescript"):

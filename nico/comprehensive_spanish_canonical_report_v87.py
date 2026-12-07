@@ -3519,6 +3519,14 @@ def _localize_tree(
     preserve_engagement_literals: bool = False,
     preserve_client_literal_lines: bool = False,
 ) -> Any:
+    # Only the assessment display copy localizes the scanner's failure prose.
+    # Raw evidence and all non-presentation fields keep their original values.
+    if path == ("assessment", "requested_scanner_records") and isinstance(value, list):
+        rows = deepcopy(value)
+        for row in rows:
+            if isinstance(row, dict) and isinstance(row.get("failure_reason"), str):
+                row["failure_reason"] = _translate_presentation_field(row["failure_reason"], "unavailable")
+        return rows
     if any(segment in _RAW_CANONICAL_SUBTREES for segment in path):
         return deepcopy(value)
     if key in _PROTECTED_FIELDS:
