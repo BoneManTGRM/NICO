@@ -5,9 +5,11 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from secrets import token_urlsafe
+from time import monotonic
 import sqlite3
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
 from fastapi import FastAPI
@@ -24,13 +26,19 @@ from nico.comprehensive_run_service import ComprehensiveRunService
 from nico.comprehensive_run_store import ComprehensiveRunStore
 from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
 from nico.self_serve_candidate import report_issuance
+from nico.self_serve_candidate.issuer_policy import IssuerPolicy
 from nico.self_serve_candidate.issuer_worker import native_issuer_client
+from nico.self_serve_candidate.prefill_store import SQLITE_SCHEMA as PREFILL_SCHEMA, SqlRequesterPrefill
+from nico.self_serve_candidate.requester_handoff import OrdinaryRequesterHandoff
+from nico.self_serve_candidate.requester_reports import RequesterReports
 from nico.self_serve_candidate.bilingual_seal import SQLITE_SCHEMA
 from nico.self_serve_candidate.download_binding import Edition, Principal, private_download
 from nico.self_serve_candidate.pair_retention import PhysicalPairReceipt, corroborate_pair, maintain_pair
-from nico.self_serve_candidate.provider_download import RepositoryScope
+from nico.self_serve_candidate.provider_download import RepositoryScope, VerifiedSession
 from nico.self_serve_candidate.report_store import GRANT_SCHEMA, BoundRun, RequesterReportStore
+from scripts.requester_pilot import InertPilotController
 from tests.test_comprehensive_review_decision_v1 import _review_ready_record
+from tests.test_self_serve_requester_handoff import COMMIT, FORM, OWNER, SyntheticGitHub
 from tests.test_v2_premium_report_renderer import _package
 
 
@@ -64,12 +72,26 @@ def eligible_requester_record(identity, report_id):
     return record
 
 
-def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
+def issuer_fixture(tmp_path, monkeypatch, *, automatic=False, pilot=False):
     run_id = "comprun_5251" + "e" * 28
     record = _review_ready_record()
     identity = record["identity"]
     identity.update(run_id=run_id, customer_id="github-user-12", project_id="github-repository-78")
-    record = eligible_requester_record(identity, "synthetic-requester-edition")
+    if pilot:
+        identity.update(repository=FORM["repository"], commit_sha=COMMIT)
+    policy = IssuerPolicy(policy="ordinary-zero-review-en-es-MX-v1", recipient_actor_id=12,
+                          app_id=56, installation_id=34, repository_id=78, commit_sha=identity["commit_sha"])
+    policy_file = tmp_path / "fixture-delegation.json"
+    if pilot:
+        policy_file.write_text(policy.model_dump_json())
+        monkeypatch.setenv("NICO_REQUESTER_ISSUER_POLICY_FILE", str(policy_file))
+        monkeypatch.setenv("NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED", "1")
+        record = create_comprehensive_run_record(authorized=True, **{key: identity[key] for key in (
+            "run_id", "repository", "commit_sha", "evidence_ledger_id", "customer_id", "project_id",
+            "assessment_depth", "report_language",
+        )})
+    else:
+        record = eligible_requester_record(identity, "synthetic-requester-edition")
 
     def connect():
         return sqlite3.connect(tmp_path / "issuance.sqlite")
@@ -79,20 +101,43 @@ def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
     with connect() as db:
         db.execute(SQLITE_SCHEMA)
         db.execute(GRANT_SCHEMA)
-    service = ComprehensiveRunService(storage, {})
+        db.execute(PREFILL_SCHEMA)
+    controller = (InertPilotController(storage, policy) if pilot
+                  else ComprehensiveApiController(ComprehensiveRunService(storage, {})))
+    service = controller._service
     service._store.create(record)
     reservation = {"run_id": run_id, "provider": "github", "repository": identity["repository"],
                    "project_id": identity["project_id"], "customer_id": identity["customer_id"],
                    "requester_binding": {"actor_id": 12, "app_id": 56, "installation_id": 34,
                                          "repository_id": 78, "source_commit": identity["commit_sha"],
                                          "request_sha256": "sha256:" + "a" * 64}}
+    if pilot:
+        reservation["requester_binding"]["pilot"] = True
     lease = service.reserve_public_intake(run_id=run_id, request_sha256=ordinary._public_intake_request_sha256(reservation),
                                           payload=reservation)
     assert service.complete_public_intake(run_id=run_id, lease_id=lease["lease_id"], commit_sha=identity["commit_sha"])
-    reports = RequesterReportStore(connect, dialect="sqlite")
+    if pilot:
+        controller.continue_run(run_id, {})
+        record = service.load_read_only(run_id)
+    reports = RequesterReportStore(connect, dialect="sqlite", pilot=pilot)
+    provider = SyntheticGitHub()
+    handoff = OrdinaryRequesterHandoff(
+        resolve_target=None, accept=None, clock=monotonic, key=b"isolated requester transport test key",
+        store=SqlRequesterPrefill(connect, dialect="sqlite", clock=monotonic),
+        reports=RequesterReports(reports, client_factory=lambda: httpx.Client(transport=httpx.MockTransport(provider)),
+                                 pilot_scope=policy if pilot else None), pilot_scope=policy if pilot else None,
+    )
+
+    handoff._issue(VerifiedSession(OWNER, provider.tokens[OWNER]),
+                   {"run_id": run_id, "accepted": True, "locale": "en"}, "/en")
     app = FastAPI()
-    app.state.comprehensive_api_controller = ComprehensiveApiController(service)
-    app.include_router(report_issuance.requester_issuance_router(reports, automatic=automatic))
+    app.state.comprehensive_api_controller = controller
+    if pilot:
+        app.state.requester_pilot_scope = policy
+    app.state.synthetic_issuer_provider = provider
+    app.state.synthetic_issuer_handoff = handoff
+    app.include_router(report_issuance.requester_issuance_router(
+        reports, automatic=automatic, pilot=pilot, authorize_requester=handoff.can_issue_reports))
     url = "/internal/requester-reports/" + run_id + "/"
     sara, generic = token_urlsafe(24), token_urlsafe(24)
     monkeypatch.setenv("NICO_SARA_OPERATOR_PASSWORD", sara)

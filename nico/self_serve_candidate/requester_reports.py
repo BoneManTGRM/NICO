@@ -37,7 +37,7 @@ class RequesterReports:
         self.delivery_ready = delivery_ready
         self._pinned_scope = pilot_scope or pinned_scope
 
-    def _authorized(self, run_id, session):
+    def authorized_run(self, run_id, session):
         if type(session) is not VerifiedSession:
             raise PermissionError()
         principal = Principal("https://github.com", str(session.actor_id))
@@ -52,7 +52,7 @@ class RequesterReports:
         return run
 
     def authorized_resume(self, request, run_id, session):
-        self._authorized(run_id, session)
+        self.authorized_run(run_id, session)
 
     def can_continue(self, run_id, *, current_session, expected=None):
         try:
@@ -62,7 +62,7 @@ class RequesterReports:
                 if current_session is None:
                     return False
                 session = current_session(run_id)
-                current = self._authorized(run_id, session)
+                current = self.authorized_run(run_id, session)
                 if current_session(run_id) != session:
                     return False
             else:
@@ -103,7 +103,7 @@ class RequesterReports:
                             headers=_PRIVATE)
 
     def read(self, request, *, run_id, locale, action, session, current_session=None):
-        run = self._authorized(run_id, session)
+        run = self.authorized_run(run_id, session)
         if current_session is not None and current_session(run_id) != session:
             raise PermissionError()
         if action == "download":

@@ -125,7 +125,7 @@ def _verify_activation_covers(record, expected, editions):
         _verify_printed_cover(edition.content, facts, expected_headline=headline)
 
 
-def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRouter:
+def requester_issuance_router(store, *, automatic=False, pilot=False, authorize_requester=None) -> APIRouter:
     router = APIRouter(prefix="/internal/requester-reports", include_in_schema=False)
 
     if not automatic or store.pilot != pilot:
@@ -138,7 +138,8 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
         reservation = service.load_public_intake(run_id) or {}
         binding = reservation.get("payload", {}).get("requester_binding", {})
         actor = binding.get("actor_id")
-        if reservation.get("status") != "accepted" or type(actor) is not int or actor <= 0:
+        if (reservation.get("status") != "accepted" or type(actor) is not int or actor <= 0
+                or binding.get("pilot", False) is not pilot):
             raise DownloadUnavailable()
         record = service.load_read_only(run_id)
         if record["identity"]["run_id"] != run_id or record["identity"]["commit_sha"] != binding["source_commit"]:
@@ -167,22 +168,32 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
                     "repository": record["identity"]["repository"], "commit_sha": record["identity"]["commit_sha"]}
         if actor != form.recipient_actor_id:
             raise DownloadUnavailable()
+
+        def authorized():
+            return (bound_native_policy(request, form.policy_scope)
+                    and (not pilot or callable(authorize_requester) and authorize_requester(run_id, actor) is True))
+
+        if not authorized():
+            raise DownloadUnavailable()
         payload = form.model_dump()
         assert_expected_review_artifact_identity(record, form.expected_artifact_identity)
         ordinary.require_automated_delivery_authorization(record, payload)
-        # Derive status and canonical evidence from the very record being issued.
-        # Fresh verification reads retained scanner bytes, not requester claims.
-        status = ordinary._controller(request)._response(record, operation="status", browser_projection=True)
-        verified = verify_status_scanner_evidence(status)
-        require_retained_assessment(
-            report_package_from_record(record)["json"], verified,
-            expected_commit=record["identity"]["commit_sha"], expected_run=run_id,
-        )
+        # The marked receipt controller executes no assessment. All ordinary
+        # editions require the actual retained scan for their own source run.
+        if not pilot:
+            status = ordinary._controller(request)._response(record, operation="status", browser_projection=True)
+            verified = verify_status_scanner_evidence(status)
+            require_retained_assessment(
+                report_package_from_record(record)["json"], verified,
+                expected_commit=record["identity"]["commit_sha"], expected_run=run_id,
+            )
         if operation.startswith("read-"):
             locale = operation.removeprefix("read-")
             if locale not in _LANGUAGES:
                 raise DownloadUnavailable()
             edition = store.read_prepared(record=record, recipient=recipient, policy=form.policy_scope, locale=locale)
+            if not authorized():
+                raise DownloadUnavailable()
             return Response(edition.content, media_type="application/pdf",
                             headers={**_PRIVATE, "Content-Language": locale, "X-Content-Type-Options": "nosniff"})
         if operation == "activate":
@@ -196,14 +207,14 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
                     record, expected, store.prepared_pair(record=record, recipient=recipient, policy=form.policy_scope)
                 )
             store.activate_pair(record=record, recipient=recipient, expected=expected, policy=form.policy_scope,
-                                authorize=lambda: bound_native_policy(request, form.policy_scope))
+                                authorize=authorized)
             return {"state": "active", "human_reviewed": False}
         previous = store.prepared_pair(record=record, recipient=recipient, policy=form.policy_scope)
         if previous:
             seals = {ed.locale: {"sha256": ed.binding.sha256_hex, "size": ed.binding.size} for ed in previous}
         else:
             seals = store.prepare_pair(record=record, recipient=recipient, editions=_sealed_pair(record, payload, pilot=pilot),
-                                       policy=form.policy_scope)
+                                       policy=form.policy_scope, authorize=authorized)
         return {"editions": seals, "human_reviewed": False}
 
     @router.post("/candidates")

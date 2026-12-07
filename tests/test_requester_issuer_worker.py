@@ -7,11 +7,14 @@ import sqlite3
 
 from fastapi.testclient import TestClient
 import httpx
+from pypdf import PdfReader
 import pytest
 from reportlab.pdfgen import canvas
 
 from nico.self_serve_candidate import issuer_worker as worker
+from nico.self_serve_candidate.download_binding import Edition, private_download
 from nico.self_serve_candidate.issuer_policy import IssuerPolicy, current_native_policy
+from nico.self_serve_candidate.pilot_receipt import DISCLOSURES, HEADINGS
 from nico.self_serve_candidate.report_store import GRANT_SCHEMA, RequesterReportStore
 from tests.test_self_serve_report_issuance import issuer_fixture
 
@@ -21,7 +24,7 @@ def policy_for(commit):
             "repository_id": 78, "recipient_actor_id": 12, "commit_sha": commit}
 
 
-async def _disabled_tick(app, **kwargs):
+async def _worker_tick(app, **kwargs):
     async with worker.native_issuer_client(app) as client:
         return await worker.reconcile_requester_reports(client, **kwargs)
 
@@ -33,14 +36,31 @@ def test_worker_requires_separate_commissioning(tmp_path, monkeypatch):
         assert client.post("/internal/requester-reports/candidates", headers={"x-nico-admin-token": sara},
                            json={"policy_scope": policy}).status_code == 404
         with pytest.raises(RuntimeError, match="issuer_backend_unavailable"):
-            asyncio.run(_disabled_tick(app, policy=policy))
+            asyncio.run(_worker_tick(app, policy=policy))
     with pytest.raises(ValueError):
         IssuerPolicy.model_validate({**policy, "commit_sha": "HEAD"})
     assert not store.available_locales(store.bound_run(record["identity"]["run_id"], recipient))
 
 
+def test_worker_withholds_both_ordinary_editions_without_original_scanner_evidence(tmp_path, monkeypatch):
+    app, store, record, _, _, _, recipient = issuer_fixture(tmp_path, monkeypatch, automatic=True)
+    bound = store.bound_run(record["identity"]["run_id"], recipient)
+    policy = policy_for(bound.commit)
+    policy_file = tmp_path / "ordinary-policy.json"
+    policy_file.write_text(json.dumps(policy))
+    monkeypatch.setenv("NICO_REQUESTER_ISSUER_POLICY_FILE", str(policy_file))
+    monkeypatch.setenv("NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED", "1")
+    assert app.state.synthetic_issuer_handoff.can_issue_reports(bound.run_id, bound.actor_id)
+    outcome = asyncio.run(_worker_tick(app, policy=policy))
+    assert outcome == {"activated": 0, "blocked": 1, "next_after": None}
+    assert not store.available_locales(bound)
+    with sqlite3.connect(tmp_path / "issuance.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM nico_self_serve_report_grants").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM nico_self_serve_retained_editions").fetchone() == (0,)
+
+
 def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, monkeypatch):
-    app, store, record, url, sara, generic, recipient = issuer_fixture(tmp_path, monkeypatch, automatic=True)
+    app, store, record, url, sara, generic, recipient = issuer_fixture(tmp_path, monkeypatch, automatic=True, pilot=True)
     run_id = record["identity"]["run_id"]
     bound = store.bound_run(run_id, recipient)
     policy = policy_for(bound.commit)
@@ -101,13 +121,19 @@ def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, mo
             async with httpx.AsyncClient(base_url="https://backend.example.test",
                                          transport=httpx.MockTransport(transport)) as client:
                 async def tick(**changes):
-                    return await worker.reconcile_requester_reports(client, policy={**policy, **changes})
+                    return await worker.reconcile_requester_reports(client, policy={**policy, **changes}, pilot=True)
 
                 for changes in ({"recipient_actor_id": 99}, {"repository_id": 80}, {"app_id": 8},
                                 {"installation_id": 35}, {"commit_sha": "f" * 40}):
                     policy_file.write_text(json.dumps(policy | changes))
-                    assert await tick(**changes) == {"activated": 0, "blocked": 0, "next_after": None}
+                    with pytest.raises(RuntimeError, match="issuer_backend_unavailable"):
+                        await tick(**changes)
                 policy_file.write_text(json.dumps(policy))
+                provider = app.state.synthetic_issuer_provider
+                provider.revoked.add(bound.actor_id)
+                assert await tick() == {"activated": 0, "blocked": 1, "next_after": None}
+                assert not store.prepared_pair(record=record, recipient=recipient, policy=IssuerPolicy.model_validate(policy))
+                provider.revoked.clear()
                 for mode in ("tamper", "draft"):
                     assert await tick() == {"activated": 0, "blocked": 1, "next_after": None}
                     assert not store.available_locales(bound)
@@ -120,9 +146,11 @@ def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, mo
                 else:
                     assert result["activated"] == 0
                 assert not store.available_locales(bound)
-                from nico.self_serve_candidate.download_binding import DownloadUnavailable
-                with pytest.raises(DownloadUnavailable):
-                    store.prepared_pair(record=record, recipient=recipient)
+                assert not policy_file.exists()
+                assert (await backend.get(url + "inspect")).status_code == 409
+                pending = store.prepared_pair(record=record, recipient=recipient,
+                                              policy=IssuerPolicy.model_validate(policy))
+                assert {edition.locale for edition in pending} == {"en", "es-MX"}
                 mode = "lost"
                 policy_file.write_text(json.dumps(policy))
                 # Both workers see the same durable prepared pair. A commit can
@@ -130,13 +158,23 @@ def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, mo
                 replies = await asyncio.gather(tick(), tick())
                 assert any(reply.get("unconfirmed") == 1 for reply in replies)
                 assert store.available_locales(bound) == ["en", "es-MX"]
+                for edition in pending:
+                    reply = private_download(recipient, Edition(run_id, edition.locale), store=store.for_authorized_run(bound))
+                    saved = tmp_path / f"disclosed-{edition.locale}.pdf"
+                    saved.write_bytes(reply.content)
+                    assert sha256(saved.read_bytes()).hexdigest() == edition.binding.sha256_hex
+                    with saved.open("rb") as source:
+                        page, = PdfReader(source, strict=True).pages
+                        text = " ".join(page.extract_text().split())
+                    assert HEADINGS[edition.locale] in text and DISCLOSURES[edition.locale] in text
                 with sqlite3.connect(tmp_path / "issuance.sqlite") as db:
                     assert db.execute("SELECT state FROM nico_self_serve_report_grants").fetchall() == [("active",)]
                     assert db.execute("SELECT COUNT(*) FROM nico_self_serve_retained_editions").fetchone() == (2,)
                 mode = "retry"
                 assert (await tick())["activated"] == 0
                 assert 2 <= attempts.count(url + "activate") <= 3  # includes the declined activation
-                assert store.revoke_pair(run_id=run_id, revision=bound.revision)
+                revoked = await backend.post(url + "revoke", json={"revision": bound.revision})
+                assert revoked.status_code == 200 and revoked.json() == {"state": "revoked"}
                 assert (await tick())["activated"] == 0
                 assert not store.available_locales(bound)
     asyncio.run(scenario())

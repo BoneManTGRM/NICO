@@ -241,7 +241,7 @@ class RequesterReportStore:
             grant = self._grant(cur, run, lock=True, expected_issuer=self._native_issuer if policy is not None else "legacy")
             return tuple(self._retained(cur, run, lang, grant[1][lang]) for lang in LOCALES) if grant else ()
 
-    def prepare_pair(self, *, record, recipient, editions, policy=None):
+    def prepare_pair(self, *, record, recipient, editions, policy=None, authorize=None):
         with self._transaction(write=True) as cur:
             run = self._issuer_run(cur, record, recipient, policy)
             existing = self._grant(cur, run, lock=True, expected_issuer=self._native_issuer if policy is not None else "legacy")
@@ -250,6 +250,8 @@ class RequesterReportStore:
             else:
                 stage_bilingual(cur, dialect=self.dialect, run_id=run.run_id, revision=run.revision, editions=editions)
             seals = {e.locale: {"sha256": e.binding.sha256_hex, "size": e.binding.size} for e in editions}
+            if self.pilot and (authorize is None or authorize() is not True):
+                raise DownloadUnavailable()
             if not existing:
                 authority = asdict(run)
                 if policy is not None:
