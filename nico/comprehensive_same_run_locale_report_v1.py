@@ -652,6 +652,16 @@ def _assessment_truth_projection(canonical: Mapping[str, Any]) -> dict[str, Any]
             )
             measurement_rows.append((section["id"], row_digests))
 
+    def retained_measurement_digest(value: Any) -> str:
+        if not isinstance(value, Mapping) or not isinstance(value.get("records"), list):
+            return canonical_sha256(value)
+        # Locale renderers can order rows differently. Keep every raw record
+        # (including duplicates), along with all original envelope fields.
+        return canonical_sha256({
+            **value,
+            "records": sorted(canonical_sha256(row) for row in value["records"]),
+        })
+
     # Preserve the typed inputs to the two published source-coverage ratios.
     # Neither a missing field nor an explicit null becomes a measured zero.
     coverage_fields = ("analyzed_source_files", "eligible_source_files", "observed_source_files",
@@ -706,7 +716,7 @@ def _assessment_truth_projection(canonical: Mapping[str, Any]) -> dict[str, Any]
                 str(item.get("id") or item.get("section_id") or ""),
                 item.get("score"),
                 item.get("presented_score"),
-                canonical_sha256(item.get("retained_measurements")),
+                retained_measurement_digest(item.get("retained_measurements")),
             )
             for item in assessment.get("sections") or []
             if isinstance(item, Mapping)

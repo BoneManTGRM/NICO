@@ -77,17 +77,27 @@ def verify(shard: int) -> None:
         raise ValueError("test manifest is empty, duplicated or untracked")
     directory = Path(f"pytest-file-results-{shard}")
     deferred = 0
+    errors = []
     for index, filename in enumerate(selected, 1):
         digest = hashlib.sha256(filename.encode()).hexdigest()[:12]
         path = directory / f"{index:04d}-{digest}.xml"
         try:
             deferred += verify_report(path, file=filename)
         except (ET.ParseError, OSError, LookupError, ValueError) as exc:
-            # Only fixed messages and the reviewed file identity leave the runner.
-            category = str(exc) if type(exc) is ValueError else "missing or unreadable JUnit"
-            raise ValueError(f"{filename}: {category}") from None
+            # Send only the reviewed Git path and fixed diagnostic categories,
+            # not JUnit messages, assertion values, or captured process output.
+            known = {
+                "JUnit lacks its pytest suite", "JUnit case population is incomplete",
+                "JUnit outcome totals are failed or inconsistent", "JUnit lacks a test identity",
+                "JUnit belongs to a different test file", "JUnit records a failed test",
+                "JUnit records an unreviewed skip",
+            }
+            category = str(exc) if type(exc) is ValueError and str(exc) in known else "missing or unreadable JUnit"
+            errors.append(f"{ascii(filename)[:240]}: {category}")
     if len(list(directory.glob("*.xml"))) != len(selected):
-        raise ValueError("shard has unmatched JUnit receipts")
+        errors.append("shard has unmatched JUnit receipts")
+    if errors:
+        raise ValueError("\n".join(errors))
     print(f"Owned shard verified {len(selected)} test files; {deferred} cases require separate proof")
 
 

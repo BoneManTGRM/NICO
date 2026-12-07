@@ -2964,13 +2964,13 @@ def _translate_presentation(value: Any) -> str:
     if stripped.startswith(("Deep nesting regions:", "Complexity hotspots:")):
         raise ValueError("unrecognized Spanish nesting presentation contract")
     configuration_failure = re.fullmatch(
-        r"(eslint): \1 produced ([0-9]+) configuration error\(s\); the analyzer result is not valid source-code evidence\.",
+        r"(?P<prefix>eslint: )?eslint produced (?P<count>[0-9]+) configuration error\(s\); the analyzer result is not valid source-code evidence\.",
         stripped,
     )
     if configuration_failure:
         return (
-            f"{configuration_failure.group(1)}: {configuration_failure.group(1)} produjo "
-            f"{configuration_failure.group(2)} error(es) de configuración; el resultado del analizador no es evidencia válida del código fuente."
+            f"{configuration_failure['prefix'] or ''}eslint produjo "
+            f"{configuration_failure['count']} error(es) de configuración; el resultado del analizador no es evidencia válida del código fuente."
         )
     complexity_verification = re.fullmatch(r"Complexity is at or below ([0-9]+)\.", stripped)
     if complexity_verification:

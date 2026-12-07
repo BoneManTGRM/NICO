@@ -181,7 +181,7 @@ with tempfile.TemporaryDirectory() as directory:
     (root / 'README.md').write_text('Explicit test checkout without Node inputs.')
     inventory = inspect_node_inputs(root, f['SHA'])
 for record in raw:
-    if record['tool'] in REASONS:
+    if record['tool'] in {'npm-audit', 'typescript', 'pip-audit'}:
         record.update(status='not_applicable', applicable=False,
                       applicability_reason=REASONS[record['tool']],
                       applicability_evidence=inventory,
