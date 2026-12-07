@@ -12,7 +12,8 @@ ARG NICO_REQUIRE_OWNED_TYPESCRIPT_PROFILE=0
 RUN if [ -n "${RAILWAY_GIT_COMMIT_SHA:-}" ]; then apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libatomic1 python3 \
     && rm -rf /var/lib/apt/lists/*; fi
-RUN NICO_REQUIRE_OWNED_TYPESCRIPT_PROFILE="$NICO_REQUIRE_OWNED_TYPESCRIPT_PROFILE" sh /owned-build/tool/build_inputs.sh /owned-build/current /owned-build/tool \
+ENV NICO_REQUIRE_OWNED_TYPESCRIPT_PROFILE=${NICO_REQUIRE_OWNED_TYPESCRIPT_PROFILE}
+RUN sh /owned-build/tool/build_inputs.sh /owned-build/current /owned-build/tool \
     /owned-build/support /owned-install "${RAILWAY_GIT_COMMIT_SHA:-}"
 
 FROM python:3.11-slim
