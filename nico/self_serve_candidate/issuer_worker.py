@@ -127,7 +127,8 @@ def _verify_printed_cover(content, expected, *, expected_headline=None):
         raise _Ineligible()
 
 
-def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilot=False):
+def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilot=False,
+                        expected_source_pdf_sha256=None):
     if len(content) > _PDF_LIMIT or not content.startswith(b"%PDF-"):
         raise _Ineligible()
     from pypdf.errors import PyPdfError
@@ -173,6 +174,11 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
         value = " ".join(lines[positions[index] + 1:positions[index + 1]])
         if value != expected:
             raise _Ineligible()
+    digest_line = positions[-1] + 1
+    if digest_line >= len(lines) or not re.fullmatch(r"[0-9a-f]{64}", lines[digest_line]):
+        raise _Ineligible()
+    if expected_source_pdf_sha256 is not None and lines[digest_line] != expected_source_pdf_sha256:
+        raise _Ineligible()
 
 
 async def _process(client, policy, candidate, *, pilot=False):

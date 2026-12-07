@@ -26,6 +26,14 @@ COPY_ES = {
     # Exact authored failure reason from source_function_conformance_v1.build_conformance.
     'A verified collection contract from trusted server persistence, complete bound acquisition and measured function histograms are required.':
         'Se requiere un contrato de recopilación verificado mediante persistencia confiable del servidor, adquisición vinculada completa e histogramas de funciones medidas.',
+    'Function complexity conformance — CC<=20': 'CC ≤20: funciones que cumplen / funciones medidas',
+    'Nesting<=4 conformance (separate marginal)': 'Anidamiento ≤4: funciones que cumplen / funciones medidas (medición independiente)',
+    'Functions (enumerated; measured: CC, NESTING, LOC)': 'Funciones enumeradas y medidas en cada dimensión (CC, anidamiento y líneas de código)',
+    'Missing functions (CC, NESTING, LOC)': 'Funciones sin medición en cada dimensión (CC, anidamiento y líneas de código)',
+    'Function complexity conformance — combined descriptive totals': 'Mantenibilidad de funciones: totales descriptivos combinados',
+    'Combined descriptive totals': 'Totales descriptivos combinados',
+    'CC>20 absolute violations': 'Funciones con CC >20',
+    'Nesting>4 absolute violations': 'Funciones con anidamiento >4',
     'Conformance limitations': 'Limitaciones de conformidad',
     'Conformance qualification': 'Calificación de conformidad',
     LIMITS: (
@@ -65,6 +73,14 @@ def translate_function_measurement_copy(value: str) -> str | None:
                 return COPY_ES[base] + '; conformidad de complejidad de funciones: ' + label
     if value == LIMITS + ' ' + CONFORMANCE_LIMITATIONS:
         return COPY_ES[LIMITS] + ' ' + COPY_ES[CONFORMANCE_LIMITATIONS]
+    if value == '0 / 0 (not applicable)':
+        return '0 / 0 (no aplica)'
+    match = re.fullmatch(r'([0-9]+ / [0-9]+) \(unavailable\)', value)
+    if match:
+        return f'{match[1]} (porcentaje no disponible)'
+    match = re.fullmatch(r'Identical to the (python|javascript-typescript) complete population above; values shown once\.', value)
+    if match:
+        return f'Los totales coinciden con los de la población completa de {match[1]} que se muestra arriba.'
     match = re.fullmatch(r'(CC|NESTING|LOC) (measured functions|missing functions|maximum)', value)
     if match:
         dimension = {'CC':'CC','NESTING':'ANIDAMIENTO','LOC':'LOC'}[match[1]]

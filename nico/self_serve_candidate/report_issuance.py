@@ -97,8 +97,11 @@ def _sealed_pair(record, payload, *, pilot=False):
         )
         content = prepared.pdf_bytes
         if not pilot:
-            _verify_certificate(content, locale=language, run_id=record["identity"]["run_id"],
-                                repository=record["identity"]["repository"], commit_sha=record["identity"]["commit_sha"])
+            _verify_certificate(
+                content, locale=language, run_id=record["identity"]["run_id"],
+                repository=record["identity"]["repository"], commit_sha=record["identity"]["commit_sha"],
+                expected_source_pdf_sha256=prepared.authorization["source_pdf_sha256"],
+            )
         pair.append(RetainedEdition(language, SealedPdf(sha256(content).hexdigest(), len(content)), content))
     return tuple(pair)
 

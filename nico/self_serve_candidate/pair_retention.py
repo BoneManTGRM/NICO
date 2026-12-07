@@ -100,6 +100,10 @@ def maintain_pair(connect, receipt: PhysicalPairReceipt, *, operation: Literal["
             raise ValueError("retention_cleanup_mismatch")
         if operation == "confirm":
             if _VERIFIED not in authority:
+                # A withdrawn grant cannot establish a new delivery clock.
+                # Previously confirmed receipts remain idempotent after cleanup.
+                if state != "active":
+                    raise ValueError("retention_grant_inactive")
                 _verify_retained_pair(cur, receipt)
                 # Older workers reject the extra authority field, including on rollback.
                 authority[_VERIFIED] = receipt.verified_at_utc

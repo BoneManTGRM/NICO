@@ -803,7 +803,8 @@ def _typescript_findings(text: str) -> list[dict[str, Any]]:
 
 
 def _owned_typescript_payload(
-    spec: ScannerToolSpec, workspace: WorkerWorkspace, observed: dict[str, Any]
+    spec: ScannerToolSpec, workspace: WorkerWorkspace, observed: dict[str, Any],
+    *, target_commit: str, target_tree: str,
 ) -> dict[str, Any]:
     from nico.scanner_execution_receipt_v1 import invocation_receipt
 
@@ -825,7 +826,8 @@ def _owned_typescript_payload(
     try:
         document = json.loads(raw_bytes)
         if (document.get("result") != native or document.get("repository") != "BoneManTGRM/NICO"
-                or document.get("commit") != observed.get("target_commit") or document.get("tree") != observed.get("target_tree")):
+                or document.get("commit") != target_commit or observed["target_commit"] != target_commit
+                or document.get("tree") != target_tree or observed["target_tree"] != target_tree):
             return _unavailable(spec, "owned_compiler_receipt_identity_unverified", source=source)
         raw_path = workspace.root / "scanner-raw" / "typescript-owned-native.json"
         raw_path.parent.mkdir(parents=True, exist_ok=True)
@@ -861,13 +863,16 @@ def _run_typescript(spec: ScannerToolSpec, workspace: WorkerWorkspace, runner: C
     if _owned_nico_ci(workspace):
         from nico.nico_owned_typescript_install_v1 import observe
 
+        target_commit = _git_text(workspace, "rev-parse", "HEAD").lower()
+        target_tree = _git_text(workspace, "rev-parse", "HEAD^{tree}").lower()
         observed = observe(
             workspace.repo_dir, target_repo="BoneManTGRM/NICO",
-            target_commit=_git_text(workspace, "rev-parse", "HEAD").lower(),
-            target_tree=_git_text(workspace, "rev-parse", "HEAD^{tree}").lower(),
+            target_commit=target_commit, target_tree=target_tree,
         )
         if observed is not None:
-            return _owned_typescript_payload(spec, workspace, observed)
+            return _owned_typescript_payload(
+                spec, workspace, observed, target_commit=target_commit, target_tree=target_tree,
+            )
         from nico.nico_ci_typescript_consumer_v1 import run
         return run(spec, workspace)
     if not project_commands_allowed():

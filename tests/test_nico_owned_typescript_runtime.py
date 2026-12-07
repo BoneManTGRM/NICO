@@ -39,7 +39,9 @@ def _spec():
 def test_same_run_scanner_path_keeps_actual_bytes_then_durable_authority_binds_run(tmp_path):
     workspace = WorkerWorkspace(tmp_path / "work")
     workspace.repo_dir.mkdir(parents=True)
-    result = pipeline._owned_typescript_payload(_spec(), workspace, _native())
+    result = pipeline._owned_typescript_payload(
+        _spec(), workspace, _native(), target_commit=sealer.HISTORICAL_COMMIT, target_tree=sealer.HISTORICAL_TREE,
+    )
     blob = result.pop("_raw_artifact_blob")
     assert result["status"] == "completed" and result["execution_observed_for_this_report"] is True
     assert result["scanner_tool_version"] == "TypeScript 6.0.3"
@@ -67,7 +69,10 @@ def test_unverified_native_is_never_current_completion(tmp_path, kind):
         observed["target_tree"] = "c" * 40
     else:
         observed["native"]["compiler_version"] = "5.9.3"
-    result = pipeline._owned_typescript_payload(_spec(), WorkerWorkspace(tmp_path), observed)
+    result = pipeline._owned_typescript_payload(
+        _spec(), WorkerWorkspace(tmp_path), observed,
+        target_commit=sealer.HISTORICAL_COMMIT, target_tree=sealer.HISTORICAL_TREE,
+    )
     assert result["status"] == "unavailable" and result["execution_observed_for_this_report"] is False
     assert "_raw_artifact_blob" not in result
 
@@ -116,6 +121,25 @@ def test_normal_dispatch_uses_fresh_owned_bridge_with_exact_checkout(monkeypatch
     assert result["execution_source"] == "owned_confined_native_typescript"
     assert result["current_run"] and result["verified_for_this_report"]
     assert result["_raw_artifact_blob"]["present"]
+
+
+@pytest.mark.parametrize("commit,tree", [
+    ("b" * 40, sealer.HISTORICAL_TREE),
+    (sealer.HISTORICAL_COMMIT, "c" * 40),
+])
+def test_dispatch_refuses_observer_receipt_for_another_checkout(monkeypatch, tmp_path, commit, tree):
+    workspace = WorkerWorkspace(tmp_path)
+    monkeypatch.setattr(pipeline, "_owned_nico_ci", lambda w: True)
+    refs = {"HEAD": commit, "HEAD^{tree}": tree}
+    monkeypatch.setattr(pipeline, "_git_text", lambda w, cmd, ref: refs[ref])
+    monkeypatch.setattr(owned, "observe", lambda *args, **kwargs: _native())
+
+    result = pipeline._run_typescript(_spec(), workspace, None, None)
+
+    assert result["status"] == "unavailable" and result["execution_observed_for_this_report"] is False
+    assert result["reason"] == "owned_compiler_receipt_identity_unverified"
+    assert "_raw_artifact_blob" not in result
+    assert not (workspace.root / "scanner-raw").exists()
 
 
 def test_existing_historical_fallback_cannot_turn_into_fresh_proof(monkeypatch, tmp_path):
