@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -48,6 +49,19 @@ def authorized_text(value: str, *, authorization_mode: str = "human") -> str:
     for previous, replacement in _REPLACEMENTS:
         output = output.replace(previous, replacement)
     if authorization_mode == "automated":
+        # Replace full renderer banners before their shorter draft substrings.
+        for separator in (" | ", " · "):
+            for draft, final in (
+                (
+                    ("AUTOMATED DRAFT", "PENDING HUMAN APPROVAL", "CLIENT DELIVERY BLOCKED"),
+                    ("AUTHORIZED FINAL", "AUTOMATED VERIFICATION RECORDED", "CLIENT DELIVERY AUTHORIZED"),
+                ),
+                (
+                    ("BORRADOR AUTOMATIZADO", "APROBACIÓN HUMANA PENDIENTE", "ENTREGA AL CLIENTE BLOQUEADA"),
+                    ("FINAL AUTORIZADO", "VERIFICACIÓN AUTOMATIZADA REGISTRADA", "ENTREGA AL CLIENTE AUTORIZADA"),
+                ),
+            ):
+                output = output.replace(separator.join(draft), separator.join(final))
         for previous, replacement in (
             (
                 "DRAFT · PENDING HUMAN APPROVAL · CLIENT DELIVERY BLOCKED",
@@ -214,6 +228,151 @@ def _certificate_pdf(
     return buffer.getvalue()
 
 
+# Fixed left-hand lines from v2_dark_branded_cover._cover, by baseline.
+_AUTOMATED_COVER_LINES = {
+    "en": {
+        60: ("READ-ONLY · IMMUTABLE SNAPSHOT · HUMAN REVIEW REQUIRED",
+             "READ-ONLY · IMMUTABLE SNAPSHOT"),
+        45: ("Client delivery remains blocked until explicit authorized human approval",
+             "Client delivery authorized"),
+    },
+    "es-MX": {
+        60: ("SOLO LECTURA · INSTANTÁNEA INMUTABLE · REVISIÓN HUMANA REQUERIDA",
+             "SOLO LECTURA · INSTANTÁNEA INMUTABLE"),
+        45: ("La entrega al cliente permanece bloqueada hasta la aprobación humana autorizada explícita",
+             "La entrega al cliente queda autorizada"),
+    },
+}
+
+
+# Match a complete renderer banner, including a line wrap within the banner.
+# Ordinary prose mentioning a draft or blocked delivery remains valid evidence.
+_DRAFT_BANNER = re.compile(
+    r"^[^\S\n]*(?:(?:AUTOMATED\s+)?DRAFT\s+([·|])\s+PENDING\s+HUMAN\s+APPROVAL\s+\1\s+CLIENT\s+DELIVERY\s+BLOCKED"
+    r"|BORRADOR\s+AUTOMATIZADO\s+([·|])\s+APROBACIÓN\s+HUMANA\s+PENDIENTE\s+\2\s+ENTREGA\s+AL\s+CLIENTE\s+BLOQUEADA"
+    r"|BORRADOR\s+·\s+APROBACIÓN\s+HUMANA\s+PENDIENTE\s+·\s+ENTREGA\s+AL\s+CLIENTE\s+BLOQUEADA)[^\S\n]*$",
+    re.MULTILINE,
+)
+
+
+def _has_draft_banner(text, draft_footers):
+    return _DRAFT_BANNER.search(text) is not None or any(
+        line.strip() in draft_footers for line in text.splitlines()
+    )
+
+
+def _automated_draft_labels(run_id: str) -> set[str]:
+    from nico.comprehensive_client_ready_projection_v1 import EN_BOUNDARY, ES_BOUNDARY
+
+    return {
+        f"NICO Comprehensive · {run_id} · {boundary}" for boundary in (EN_BOUNDARY, ES_BOUNDARY)
+    }
+
+
+def _authorize_cover_lines(page, stream, writer, language):
+    from copy import copy
+    from pypdf.generic import ByteStringObject, ContentStream, NameObject, TextStringObject
+
+    lines = _AUTOMATED_COVER_LINES.get(language, {})
+    if not lines or "NICO COMPREHENSIVE" not in (page.extract_text() or "").splitlines():
+        return False
+    ops = stream.operations
+    changed = False
+    for i, (matrix, op) in enumerate(ops):
+        if (op != b"Tm" or i == 0 or ops[i - 1][1] != b"BT" or len(matrix) != 6
+                or tuple(matrix[:5]) != (1, 0, 0, 1, 42) or matrix[5] not in lines):
+            continue
+        # drawString emits a single text object. Embedded fonts may set Tf/TL
+        # inside it. Do not touch a fragment of a compound or unrelated line.
+        j = i + 1
+        while j < len(ops) and ops[j][1] in (b"Tf", b"TL"):
+            j += 1
+        if [operator for _, operator in ops[j:j + 3]] != [b"Tj", b"T*", b"ET"]:
+            continue
+        operands = ops[j][0]
+        old, new = lines[matrix[5]]
+        # Decode this show in the page's own font resources. Other text and
+        # form XObjects cannot supply the matching sentence.
+        view = copy(page)
+        isolated = ContentStream(None, writer)
+        isolated_ops = [(args, operator) for k, (args, operator) in enumerate(ops)
+                        if k == j or operator not in (b"Tj", b"TJ", b"'", b'"', b"Do")]
+        isolated.operations = isolated_ops
+        view[NameObject("/Contents")] = isolated
+        if (view.extract_text() or "").strip() != old:
+            continue
+        operand = operands[0]
+        raw = operand.original_bytes if isinstance(operand, TextStringObject) else bytes(operand)
+        if len(raw) != len(old):
+            raise ValueError("authorized_cover_line_encoding_unknown")
+        # Both replacements reuse glyphs from the same line, including accented
+        # letters. Preserve its subset encoding and verify the resulting text.
+        glyphs = dict(zip(old, raw))
+        replacement = ByteStringObject(bytes(glyphs[c] for c in new))
+        operands[0] = replacement
+        # The extractor may have serialized its private view on the first read.
+        isolated.operations = isolated_ops
+        if (view.extract_text() or "").strip() != new:
+            raise ValueError("authorized_cover_line_encoding_unknown")
+        changed = True
+    return changed
+
+
+def _cover_text_at_positions(view):
+    found = {}
+
+    def visit(text, cm, tm, _font, _size):
+        xy = tuple(tm[4:6])
+        if text.strip() and tuple(cm) == (1, 0, 0, 1, 0, 0):
+            found.setdefault(xy, []).append(text.strip())
+
+    view.extract_text(visitor_text=visit)
+    return found
+
+def _finalize_automated_cover_cards(page, stream, language: str) -> bool:
+    """Update only the two status cards drawn by v2_dark_branded_cover._cover."""
+    from copy import copy
+    from pypdf.generic import ByteStringObject, NameObject
+
+    spanish = language == "es-MX"
+    cards = {
+        320.5: ("REVISIÓN HUMANA", "Pendiente", "No") if spanish else ("HUMAN REVIEW", "Pending", "No"),
+        454.75: ("ENTREGA AL CLIENTE", "Bloqueada", "Autorizada") if spanish else ("CLIENT DELIVERY", "Blocked", "Authorized"),
+    }
+
+    before = _cover_text_at_positions(page)
+    if before.get((42, 704)) != ["NICO COMPREHENSIVE"]:
+        return False
+    if not any(before.get((x, 649)) == [label] for x, (label, _, _) in cards.items()):
+        return False
+    ops = stream.operations
+    for x, (label, draft, final) in cards.items():
+        if before.get((x, 649)) != [label] or before.get((x, 625)) != [draft]:
+            raise ValueError("automated_cover_status_card_mismatch")
+        # ReportLab drawString emits one standalone text object. Match the
+        # exact value position; other uses of Pending or Blocked stay intact.
+        positions = []
+        for i, (args, operator) in enumerate(ops):
+            if (operator != b"Tm" or tuple(args) != (1, 0, 0, 1, x, 625)
+                    or i == 0 or ops[i - 1][1] != b"BT"):
+                continue
+            j = i + 1
+            while j < len(ops) and ops[j][1] in (b"Tf", b"TL"):
+                j += 1
+            if [op for _, op in ops[j:j + 3]] == [b"Tj", b"T*", b"ET"]:
+                positions.append(j)
+        if len(positions) != 1:
+            raise ValueError("automated_cover_status_card_mismatch")
+        ops[positions[0]][0][0] = ByteStringObject(final.encode("ascii"))
+    stream.operations = ops
+    view = copy(page)
+    view[NameObject("/Contents")] = stream
+    after = _cover_text_at_positions(view)
+    if any(after.get((x, 625)) != [final] for x, (_, _, final) in cards.items()):
+        raise ValueError("automated_cover_status_card_encoding")
+    return True
+
+
 def build_authorized_report_pdf(
     source_pdf: bytes,
     *,
@@ -241,10 +400,26 @@ def build_authorized_report_pdf(
         report_language=report_language,
     )
     source_writer = PdfWriter(clone_from=io.BytesIO(source_pdf))
-    for page in source_writer.pages:
+    draft_labels = (_automated_draft_labels(str(identity.get("run_id") or ""))
+                    if authorization_mode == "automated" else None)
+    for index_in_source, page in enumerate(source_writer.pages):
+        cover_cards = False
+        footer_expectations = set()
+        if draft_labels is not None:
+            source_lines = {line.strip() for line in page.extract_text().splitlines()}
+            footer_expectations = {
+                authorized_text(line, authorization_mode="automated")
+                for line in draft_labels.intersection(source_lines)
+            }
         stream = ContentStream(page.get_contents(), source_writer)
         changed = False
-        for operands, operator in stream.operations:
+        if authorization_mode == "automated" and index_in_source == 0:
+            cover_cards = _finalize_automated_cover_cards(page, stream, report_language)
+            changed = cover_cards
+            if _authorize_cover_lines(page, stream, source_writer, report_language):
+                changed = True
+        operations = stream.operations
+        for operands, operator in operations:
             if operator in {b"Tj", b"'", b'"'}:
                 targets = operands
             elif operator == b"TJ" and operands:
@@ -276,7 +451,29 @@ def build_authorized_report_pdf(
                             changed = True
                         break
         if changed:
+            if draft_labels is not None:
+                # Cover readback can serialize the stream before the footer is edited.
+                stream.operations = operations
             page.replace_contents(stream)
+        if draft_labels is not None:
+            text = page.extract_text()
+            if (_has_draft_banner(text, draft_labels)
+                    or not footer_expectations.issubset(line.strip() for line in text.splitlines())):
+                raise ValueError("automated_pdf_delivery_label_mismatch")
+            if cover_cards:
+                from nico.comprehensive_client_ready_projection_v1 import EN_BOUNDARY, ES_BOUNDARY
+
+                boundary = ES_BOUNDARY if report_language == "es-MX" else EN_BOUNDARY
+                shown = _cover_text_at_positions(page)
+                expected = {
+                    (42, 75): authorized_text(boundary, authorization_mode="automated"),
+                    (320.5, 625): "No",
+                    (454.75, 625): "Autorizada" if report_language == "es-MX" else "Authorized",
+                }
+                for y, (_, final) in _AUTOMATED_COVER_LINES[report_language].items():
+                    expected[42, y] = final
+                if any(shown.get(position) != [value] for position, value in expected.items()):
+                    raise ValueError("automated_pdf_cover_label_mismatch")
 
     output = PdfWriter()
     for page in PdfReader(io.BytesIO(certificate)).pages:

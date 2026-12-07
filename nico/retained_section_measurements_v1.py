@@ -214,7 +214,10 @@ def report_tables(assessment, *, spanish=False, expected_identity=None):
         if spanish:
             missing = ('Falta el dato válido requerido de puntuación calibrada de arquitectura; las mediciones de código no son una puntuación calibrada de calidad arquitectónica.' if architecture else
                        'El rendimiento de entrega no está medido: no se han establecido eventos vinculados, fechas verificadas, período ni tamaño de muestra. La configuración de CI y la complejidad no son velocidad de entrega.')
-        if architecture and section.get('score') is not None:
+        if architecture and score_reason(section.get('score_input_provenance')).get('reason') == 'score_rubric_unverified':
+            missing = ('No se ha verificado la rúbrica de puntuación de arquitectura para esta evaluación.' if spanish else
+                       'The architecture scoring rubric has not been verified for this assessment.')
+        elif architecture and section.get('score') is not None:
             missing = 'Retained measurements do not change the existing scoring contract.' if not spanish else 'Las mediciones conservadas no cambian el contrato de puntuación existente.'
         rows.append(['Limitaciones' if spanish else 'Limitations', missing, ''])
         tables.append({'measurement_contract': VERSION, 'title': ('Mediciones de arquitectura conservadas' if architecture else 'Configuración de CI y evidencia de entrega') if spanish else

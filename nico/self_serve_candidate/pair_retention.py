@@ -52,6 +52,11 @@ class PhysicalPairReceipt(BaseModel):
     editions: dict[Literal["en", "es-MX"], SavedEdition]
 
 
+def _same_json(actual, expected):
+    # Python equality treats boolean and floating-point IDs as matching integers.
+    return json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
 def _verify_retained_pair(cur, receipt):
     for locale, seal in receipt.editions.items():
         if read_edition(cur, dialect="postgres", run_id=receipt.run_id, revision=receipt.revision,
@@ -75,15 +80,15 @@ def maintain_pair(connect, receipt: PhysicalPairReceipt, *, operation: Literal["
         cur.execute("""SELECT state, authority_json, seals_json FROM nico_self_serve_report_grants
                        WHERE run_id=%s AND revision=%s FOR UPDATE""", key)
         row = cur.fetchone()
-        if row is None or json.loads(row[2]) != seals:
+        if row is None or not _same_json(json.loads(row[2]), seals):
             raise ValueError("retention_grant_mismatch")
         state, authority = row[0], json.loads(row[1])
         scope = {"app_id": receipt.app_id, "installation_id": receipt.installation_id,
                  "repository_id": receipt.repository_id}
-        if (authority.get("issuer") != "nico" or authority.get("actor_id") != receipt.actor_id
-                or authority.get("scope") != scope or authority.get("commit") != receipt.commit_sha
-                or authority.get("run_id") != receipt.run_id or authority.get("revision") != receipt.revision
-                or state not in ("active", "revoked")):
+        expected = {"issuer": "nico", "actor_id": receipt.actor_id, "scope": scope,
+                    "commit": receipt.commit_sha, "run_id": receipt.run_id, "revision": receipt.revision}
+        if (state not in ("active", "revoked") or not isinstance(authority, dict)
+                or not _same_json({key: authority.get(key) for key in expected}, expected)):
             raise ValueError("retention_grant_mismatch")
         # The service's UTC clock bounds the trusted operator's observation. A retry
         # must supply the same instant, including when the original acknowledgement was lost.
@@ -146,8 +151,7 @@ def corroborate_pair(connect, receipt: PhysicalPairReceipt) -> dict[str, str]:
     key = (receipt.run_id, receipt.revision)
 
     def require_exact_json(actual, expected):
-        # In particular, Python's ordinary equality accepts boolean or float IDs.
-        if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        if not _same_json(actual, expected):
             raise ValueError("retention_binding_mismatch")
 
     store = RequesterReportStore(connect, dialect="postgres", pilot=False)

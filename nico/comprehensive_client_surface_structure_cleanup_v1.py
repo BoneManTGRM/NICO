@@ -13,6 +13,25 @@ _PREMIUM_MARKER = "__nico_premium_structured_line_cleanup_v1__"
 _PREMIUM_STAGE_MARKER = "__nico_premium_structured_stage_population_v1__"
 _PREMIUM_ENTRYPOINT_MARKER = "__nico_premium_structured_entrypoint_cleanup_v1__"
 _DIAGNOSTIC_MARKER = "__nico_raw_mapping_surface_diagnostic_v1__"
+_UNLINKED_DELIVERY_EN = (
+    "This stage summarizes source, architecture and CI evidence. "
+    "CI job duration measures how long a job ran. The retained evidence does not link a change "
+    "to its first successful production deployment, so delivery time is unknown."
+)
+_UNLINKED_DELIVERY_ES = (
+    "Esta etapa resume la evidencia de código, arquitectura e integración continua. "
+    "La duración de un trabajo de CI indica cuánto tardó en ejecutarse. La evidencia conservada "
+    "no vincula un cambio con su primer despliegue exitoso en producción, por lo que se desconoce el tiempo de entrega."
+)
+_LEGACY_DELIVERY_EN = (
+    "CI/CD, architecture, source footprint, complexity, ownership, churn, and delivery velocity "
+    "were analyzed from snapshot-bound and separately labeled historical evidence."
+)
+_LEGACY_DELIVERY_ES = (
+    "CI/CD, la arquitectura, la huella del código fuente, la complejidad, la propiedad, la "
+    "rotación del código y la velocidad de entrega se analizaron con evidencia vinculada a la "
+    "instantánea y evidencia histórica etiquetada por separado."
+)
 _CLIENT_STAGE_FIELDS = ("evidence", "findings", "unavailable", "limitations")
 _CLIENT_SURFACE_ITEM_LIMIT = 100_000
 _INTERNAL_PROPERTY_LINE = re.compile(
@@ -130,6 +149,12 @@ def sanitize_client_rendered_stage(stage: Mapping[str, Any]) -> dict[str, Any]:
 
     item = deepcopy(dict(stage))
     stage_id = _text(item.get("stage_id")).casefold()
+    if stage_id == "ci_cd_architecture_complexity_velocity":
+        # These two authored summaries predate a linked change-to-production measure.
+        if item.get("summary") == _LEGACY_DELIVERY_EN:
+            item["summary"] = _UNLINKED_DELIVERY_EN
+        elif item.get("summary") == _LEGACY_DELIVERY_ES:
+            item["summary"] = _UNLINKED_DELIVERY_ES
     for field in _CLIENT_STAGE_FIELDS:
         if field not in item:
             continue

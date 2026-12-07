@@ -8,6 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from nico import comprehensive_api_routes as ordinary
+from nico.comprehensive_score_assurance_ledger_v45 import assurance_headline, source_security_assurance
+from nico.complete_assessment_gate_v1 import require_retained_assessment
+from nico.comprehensive_scanner_inventory_v1 import verify_status_scanner_evidence
 from nico.comprehensive_automated_delivery_v1 import _prepare_automated_delivery_pdf
 from nico.comprehensive_localized_edition_v1 import _context
 from nico.comprehensive_review_decision_v1 import (
@@ -18,6 +21,7 @@ from nico.comprehensive_same_run_locale_report_v1 import _assemble_target, _vali
 from .bilingual_seal import RetainedEdition
 from .download_binding import DownloadUnavailable, Principal
 from .issuer_policy import IssuerPolicy, bound_native_policy, current_native_policy, native_issuer_origin
+from .issuer_worker import _expected_cover_facts, _verify_certificate, _verify_printed_cover
 from .pilot_receipt import require_fixture_mode
 from .prefill_http import _read_form
 from .run_identity import is_requester_run_id
@@ -92,8 +96,30 @@ def _sealed_pair(record, payload, *, pilot=False):
             edition, expected_artifact_identity=identity, native_requester=True, pilot=pilot,
         )
         content = prepared.pdf_bytes
+        if not pilot:
+            _verify_certificate(content, locale=language, run_id=record["identity"]["run_id"],
+                                repository=record["identity"]["repository"], commit_sha=record["identity"]["commit_sha"])
         pair.append(RetainedEdition(language, SealedPdf(sha256(content).hexdigest(), len(content)), content))
     return tuple(pair)
+
+
+def _verify_activation_covers(record, expected, editions):
+    if len(editions) != 2 or {e.locale: e.binding for e in editions} != expected:
+        raise DownloadUnavailable()
+    canonical = report_package_from_record(record)["json"]
+    assessment = canonical.get("assessment")
+    # Rebuild the headline from the bound stage profiles, independently of the
+    # cached headline/metrics and the PDF text being checked. Do this once per pair.
+    assurance = source_security_assurance(canonical)
+    identity = record["identity"]
+    for edition in editions:
+        facts = _expected_cover_facts(
+            assessment, locale=edition.locale, repository=identity["repository"], commit_sha=identity["commit_sha"],
+        )
+        spanish = edition.locale == "es-MX"
+        facts[42, 507] = "Postura ejecutiva" if spanish else "Executive posture"
+        headline = assurance_headline({"source_security_assurance": assurance}, spanish=spanish)
+        _verify_printed_cover(edition.content, facts, expected_headline=headline)
 
 
 def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRouter:
@@ -141,6 +167,14 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
         payload = form.model_dump()
         assert_expected_review_artifact_identity(record, form.expected_artifact_identity)
         ordinary.require_automated_delivery_authorization(record, payload)
+        # Derive status and canonical evidence from the very record being issued.
+        # Fresh verification reads retained scanner bytes, not requester claims.
+        status = ordinary._controller(request)._response(record, operation="status", browser_projection=True)
+        verified = verify_status_scanner_evidence(status)
+        require_retained_assessment(
+            report_package_from_record(record)["json"], verified,
+            expected_commit=record["identity"]["commit_sha"], expected_run=run_id,
+        )
         if operation.startswith("read-"):
             locale = operation.removeprefix("read-")
             if locale not in _LANGUAGES:
@@ -152,6 +186,12 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
             if set(form.editions) != set(_LANGUAGES):
                 raise DownloadUnavailable()
             expected = {lang: SealedPdf(seal.sha256, seal.size) for lang, seal in form.editions.items()}
+            if not pilot:
+                # This also checks previously prepared bytes. Parse outside the
+                # read transaction; activate_pair rechecks the same seals.
+                _verify_activation_covers(
+                    record, expected, store.prepared_pair(record=record, recipient=recipient, policy=form.policy_scope)
+                )
             store.activate_pair(record=record, recipient=recipient, expected=expected, policy=form.policy_scope,
                                 authorize=lambda: bound_native_policy(request, form.policy_scope))
             return {"state": "active", "human_reviewed": False}

@@ -23,6 +23,10 @@ NAMES = frozenset({'cache-life.d.ts', 'root-params.d.ts', 'routes.d.ts', 'valida
 HISTORICAL_COMMIT = '5eb768b5776f88bae86e972c76267915cc874c85'
 HISTORICAL_TREE = 'fd4170b422a9f623c286e9e1f3c08e01b0ec821c'
 HISTORICAL_PACKAGE = '091a04fa67c7907b98e106fcff8b964e13129754fce72d24f3025b97c4887fa3'
+# The reviewed 606dd6eb input set includes the lockfile and all 229 source paths.
+ORDINARY_COMMIT = '606dd6eb5daab8e5cb5946b6dce5d649c269e3bd'
+ORDINARY_TREE = '61e63dc773572f955e33cbda2d38364b68769d6b'
+ORDINARY_INVENTORY_SHA256 = 'd4702cbe1dea6362bbea21493d208cb9e73fda13edd81eb609880bcd1d9fcd74'
 MAX_FILE = 1024 * 1024
 MAX_SUM = 2 * 1024 * 1024
 MAX_MANIFEST = 4096
@@ -54,6 +58,9 @@ class TrustedTypegenPin:
         entries = dict(self.generated_hashes)
         historical = self.target_commit == HISTORICAL_COMMIT
         names = NAMES | {'package.json'} if historical else NAMES
+        if self.target_commit == ORDINARY_COMMIT and (self.target_tree != ORDINARY_TREE
+                or self.source_inventory_sha256 != ORDINARY_INVENTORY_SHA256):
+            raise ValueError('typegen_assessment_identity_mismatch')
         if historical and (self.target_tree != HISTORICAL_TREE
                            or entries.get('package.json') != HISTORICAL_PACKAGE):
             raise ValueError('typegen_build_metadata_pin_invalid')

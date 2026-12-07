@@ -12,27 +12,42 @@ VERSION = "nico.comprehensive_score_assurance_ledger.v45"
 _PATCH_MARKER = "_nico_comprehensive_score_assurance_ledger_v45"
 
 
-def bind_source_security_assurance(payload: Mapping[str, Any]) -> dict[str, Any]:
+def source_security_assurance(canonical: Mapping[str, Any]) -> dict[str, Any]:
     """Qualify technical signals with retained source/execution evidence, without scoring it."""
     from nico.repository_profile_coverage_v1 import source_coverage_metrics
-    output = deepcopy(dict(payload))
-    profiles = [stage["profile_coverage"] for stage in output.get("stage_summaries") or []
+    from nico.report_source_coverage_display_v1 import source_coverage_percentage
+    profiles = [stage["profile_coverage"] for stage in canonical.get("stage_summaries") or []
         if isinstance(stage, Mapping) and isinstance(stage.get("profile_coverage"), Mapping)]
     metrics = source_coverage_metrics(profiles[0]) if profiles else {}
     consistent = bool(profiles) and all(source_coverage_metrics(p) == metrics for p in profiles)
     profile = profiles[0] if consistent else {}
     counts = [profile.get(k) for k in ("analyzed_source_files", "eligible_source_files", "observed_source_files")]
     valid_counts = all(type(v) is int for v in counts) and 0 <= counts[0] <= counts[1] <= counts[2]
-    source_known = consistent and valid_counts and profile.get("inventory_complete") is True and counts[1] > 0
+    # An observed-only inventory can exhaust its sample while the actual
+    # eligible population remains unknown. Keep its counts in stage evidence.
+    full_population = consistent and valid_counts and all(
+        p.get("inventory_complete") is True
+        and p.get("coverage_denominator_scope", "complete_source_inventory") == "complete_source_inventory"
+        for p in profiles
+    )
+    if full_population:
+        for name, denominator, stored in (
+            ("eligible_source_analysis", "eligible_source_files", "eligible_source_coverage_percent"),
+            ("observed_supported_source_analysis", "observed_source_files", "whole_repository_coverage_percent"),
+        ):
+            value = source_coverage_percentage(profile, denominator, stored)
+            # Keep evidenced fractions visible; only withhold the unsupported percent.
+            metrics[name]["percentage"] = None if isinstance(value, str) else value
+    source_known = full_population and counts[1] > 0
     source_limited = source_known and counts[0] < counts[1]
-    assessment = output.get("assessment") or {}
-    records = output.get("requested_scanner_records") or assessment.get("requested_scanner_records") or []
+    assessment = canonical.get("assessment") or {}
+    records = canonical.get("requested_scanner_records") or assessment.get("requested_scanner_records") or []
     required = [r for r in records if isinstance(r, Mapping) and r.get("applicable") is not False]
     unresolved = [r for r in required if r.get("applicability_state") not in {"applicable", "applicable_to_subset"}]
     incomplete = [r for r in required if r.get("verified_complete") is not True]
-    limit = (output.get("live_scanner_evidence") or {}).get("execution_limit")
+    limit = (canonical.get("live_scanner_evidence") or {}).get("execution_limit")
     if not limit:
-        limit = next((s.get("execution_limit") for s in output.get("stage_summaries") or []
+        limit = next((s.get("execution_limit") for s in canonical.get("stage_summaries") or []
             if isinstance(s, Mapping) and s.get("execution_limit")), None)
     reasons = []
     if not source_known: reasons.append("source_coverage_unverified")
@@ -42,15 +57,20 @@ def bind_source_security_assurance(payload: Mapping[str, Any]) -> dict[str, Any]
     if unresolved: reasons.append("scanner_applicability_unproven")
     if incomplete: reasons.append("scanner_execution_incomplete")
     status = "limited" if source_limited or limit or incomplete else "unverified" if reasons else "supported_scope"
-    output["source_security_assurance"] = {
+    return {
         "version": "nico.source_security_assurance.v1", "status": status, "reasons": reasons,
-        "coverage_metrics": metrics if consistent else {},
+        "coverage_metrics": metrics if full_population else {},
         "unsampled_eligible_source_files": profile.get("unsampled_eligible_source_files"),
         "execution_limit": deepcopy(limit), "configured_scanner_count": len(records),
         "incomplete_required_scanner_count": len(incomplete), "unproven_applicability_count": len(unresolved),
         "repository_wide_security_rating": False, "technical_score_modified": False,
         "missing_evidence_is_pass": False, "missing_evidence_is_fail": False,
     }
+
+
+def bind_source_security_assurance(payload: Mapping[str, Any]) -> dict[str, Any]:
+    output = deepcopy(dict(payload))
+    output["source_security_assurance"] = source_security_assurance(output)
     output.setdefault("assessment", {})["source_security_assurance"] = deepcopy(output["source_security_assurance"])
     return output
 

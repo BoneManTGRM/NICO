@@ -258,3 +258,115 @@ def test_partial_or_unmarked_fixtures_cannot_receive_a_private_test_receipt(miss
     if missing != "all":
         with pytest.raises(ValueError, match="pilot_fixture_in_ordinary_issuer"):
             require_fixture_mode(record, canonical, pilot=False)
+
+
+@pytest.mark.parametrize("locale", ["en", "es-MX"])
+@pytest.mark.parametrize("native_requester", [False, True])
+def test_automated_certificate_and_cover_agree_on_delivery_and_review(locale, native_requester):
+    from nico.v2_dark_branded_cover import _cover
+
+    record, _ = _fixture(locale)
+    package = record["reports"]
+    spanish = locale == "es-MX"
+    from pypdf import PdfWriter
+    from nico.comprehensive_client_ready_projection_v1 import EN_BOUNDARY, ES_BOUNDARY
+
+    boundary = ES_BOUNDARY if spanish else EN_BOUNDARY
+    run_id = record["identity"]["run_id"]
+    package["json"]["assessment"].update(technical_score=None, canonical_evidence_adjusted_score=0)
+    package["canonical_truth_sha256"] = canonical_sha256(package["json"])
+    original_cover = _cover(package["json"], spanish=spanish)
+    # A second page exercises the renderer's run-prefixed footer and preserves
+    # an unrelated sentence about a historical draft in the report body.
+    body = io.BytesIO()
+    canvas_doc = canvas.Canvas(body, invariant=1)
+    history = "Borrador anterior archivado." if spanish else "A previous draft was archived."
+    canvas_doc.drawString(42, 600, history)
+    canvas_doc.drawString(39.6, 27.36, f"NICO Comprehensive · {run_id} · {boundary}")
+    canvas_doc.save()
+    writer = PdfWriter()
+    writer.add_page(PdfReader(io.BytesIO(original_cover)).pages[0])
+    writer.add_page(PdfReader(io.BytesIO(body.getvalue())).pages[0])
+    output = io.BytesIO()
+    writer.write(output)
+    source_pdf = output.getvalue()
+    package["pdf_base64"] = base64.b64encode(source_pdf).decode()
+    package["pdf_sha256"] = hashlib.sha256(source_pdf).hexdigest()
+    prepared = delivery._prepare_automated_delivery_pdf(
+        record, expected_artifact_identity=review_artifact_identity(record),
+        authorized_at=TIMESTAMP, native_requester=native_requester,
+    )
+    review = "REVISIÓN HUMANA" if spanish else "HUMAN REVIEW"
+    client = "ENTREGA AL CLIENTE" if spanish else "CLIENT DELIVERY"
+    pending, blocked = ("Pendiente", "Bloqueada") if spanish else ("Pending", "Blocked")
+    authorized = "Autorizada" if spanish else "Authorized"
+    source = " ".join(PdfReader(io.BytesIO(source_pdf)).pages[0].extract_text().split())
+    pages = PdfReader(io.BytesIO(prepared.pdf_bytes)).pages
+    certificate = " ".join(pages[0].extract_text().split())
+    cover = " ".join(pages[1].extract_text().split())
+    assert f"{review} {pending} {client} {blocked}" in source
+    assert f"{review} No {client} {authorized}" in cover
+    assert ("Revisión humana NO" if spanish else "Human reviewed NO") in certificate
+    assert ("ENTREGA AL CLIENTE AUTORIZADA" if spanish else "CLIENT DELIVERY AUTHORIZED") in certificate
+
+    strapline = ("SOLO LECTURA · INSTANTÁNEA INMUTABLE" if spanish else "READ-ONLY · IMMUTABLE SNAPSHOT")
+    old_review = "REVISIÓN HUMANA REQUERIDA" if spanish else "HUMAN REVIEW REQUIRED"
+    assert f"{strapline} · {old_review}" in source
+    assert f"{strapline} · {old_review}" not in cover
+    assert strapline in cover
+    old_delivery = ("La entrega al cliente permanece bloqueada hasta la aprobación humana autorizada explícita"
+                    if spanish else "Client delivery remains blocked until explicit authorized human approval")
+    assert old_delivery in source and old_delivery not in cover
+    assert ("La entrega al cliente queda autorizada" if spanish else "Client delivery authorized") in cover
+    final = ("FINAL AUTORIZADO · VERIFICACIÓN AUTOMATIZADA REGISTRADA · ENTREGA AL CLIENTE AUTORIZADA"
+             if spanish else "AUTHORIZED FINAL · AUTOMATED VERIFICATION RECORDED · CLIENT DELIVERY AUTHORIZED")
+    assert final in cover and boundary not in cover
+    body_text = " ".join(pages[2].extract_text().split())
+    assert f"NICO Comprehensive · {run_id} · {final}" in body_text
+    assert boundary not in body_text and history in body_text
+
+    if native_requester:
+        from nico.self_serve_candidate.issuer_worker import _Ineligible, _expected_cover_facts, _verify_printed_cover
+
+        scope = {"locale": locale, "repository": record["identity"]["repository"],
+                 "commit_sha": record["identity"]["commit_sha"]}
+        assessment = package["json"]["assessment"]
+        facts = _expected_cover_facts(assessment, **scope)
+        assert facts[52, 625] == ("SIN PUNTUACIÓN" if spanish else "NOT SCORED")
+        assert facts[186.25, 625] == "0/100"
+        _verify_printed_cover(prepared.pdf_bytes, facts)
+        swapped = _expected_cover_facts({**assessment, "technical_score": 0,
+                                         "canonical_evidence_adjusted_score": None}, **scope)
+        with pytest.raises(_Ineligible):
+            _verify_printed_cover(prepared.pdf_bytes, swapped)
+        with pytest.raises(_Ineligible):
+            _expected_cover_facts({"technical_score": 0}, **scope)
+
+
+@pytest.mark.parametrize("locale", ["en", "es-MX"])
+def test_automated_text_exports_replace_authored_status_and_remove_terminal_draft_comment(locale):
+    spanish = locale == "es-MX"
+    draft = ("BORRADOR AUTOMATIZADO · APROBACIÓN HUMANA PENDIENTE · ENTREGA AL CLIENTE BLOQUEADA"
+             if spanish else "DRAFT — HUMAN REVIEW REQUIRED — CLIENT DELIVERY NOT AUTHORIZED")
+    final = ("FINAL AUTORIZADO · VERIFICACIÓN AUTOMATIZADA REGISTRADA · ENTREGA AL CLIENTE AUTORIZADA"
+             if spanish else "AUTHORIZED FINAL · AUTOMATED VERIFICATION RECORDED · CLIENT DELIVERY AUTHORIZED")
+    marker = "<!-- CLIENT DELIVERY BLOCKED · PENDING HUMAN APPROVAL -->"
+    from nico.comprehensive_authorized_report_v1 import authorized_text
+
+    for wrap in ("**{}**", '<span class="badge">{}</span>', '<p class="warning">{}</p>'):
+        source = wrap.format(draft) + "\n" + marker + "\n"
+        assert authorized_text(source, authorization_mode="human") == source
+        assert delivery._authorized_export_text(source).strip() == wrap.format(final)
+
+
+@pytest.mark.parametrize("locale", ["en", "es-MX"])
+def test_exact_run_footer_check_preserves_historical_prose(locale):
+    from nico.comprehensive_authorized_report_v1 import _automated_draft_labels, _has_draft_banner
+    from nico.comprehensive_client_ready_projection_v1 import EN_BOUNDARY, ES_BOUNDARY
+
+    run_id = "comprun_footer"
+    label = ES_BOUNDARY if locale == "es-MX" else EN_BOUNDARY
+    footer = f"NICO Comprehensive · {run_id} · {label}"
+    exact = _automated_draft_labels(run_id)
+    assert _has_draft_banner(footer, exact)
+    assert not _has_draft_banner("«" + footer + "»", exact)

@@ -40,6 +40,11 @@ _SELECT_RUN = """SELECT r.repository, r.commit_sha, r.customer_id, r.project_id,
                  WHERE i.status='accepted' AND r.run_id=?"""
 _SELECT_GRANT = """SELECT state, authority_json, seals_json FROM nico_self_serve_report_grants
                    WHERE run_id=? AND revision=?"""
+# A previous requester grant may receive its physical receipt after activation.
+# A revision change within the assessment cannot open another automatic pair.
+_OTHER_FINAL_GRANT = """SELECT 1 FROM nico_self_serve_report_grants prior
+                        WHERE prior.run_id={run_id} AND prior.revision<>{revision}
+                          AND prior.state IN ('active','revoked') LIMIT 1"""
 _PREPARE = """INSERT INTO nico_self_serve_report_grants
               (run_id, revision, state, authority_json, seals_json) VALUES (?,?,'prepared',?,?)"""
 _ACTIVATE = """UPDATE nico_self_serve_report_grants SET state='active'
@@ -148,7 +153,8 @@ class RequesterReportStore:
     def candidate_page(self, policy, after):
         # Enumerate only terminal accepted runs in the issuer's delegated scope.
         # Prepared rows need retry after a crash. Active and revoked rows are final.
-        statement = """SELECT r.run_id FROM nico_comprehensive_runs r
+        prior_final = _OTHER_FINAL_GRANT.format(run_id="r.run_id", revision="r.revision")
+        statement = f"""SELECT r.run_id FROM nico_comprehensive_runs r
                        JOIN nico_comprehensive_intake_reservations i
                          ON i.run_id=r.run_id AND i.accepted_commit_sha=r.commit_sha
                        LEFT JOIN nico_self_serve_report_grants g
@@ -156,6 +162,7 @@ class RequesterReportStore:
                        WHERE i.status='accepted' AND r.status='review_required' AND r.terminal
                          AND r.customer_id=? AND r.project_id=? AND r.commit_sha=COALESCE(?,r.commit_sha) AND r.run_id>?
                          AND r.run_id MATCHES ? AND (g.state IS NULL OR g.state='prepared')
+                         AND NOT EXISTS ({prior_final})
                        ORDER BY r.run_id LIMIT 17"""
         with self._transaction() as cur:
             # Filter the cursor population in SQL, before LIMIT. An unrelated
@@ -189,6 +196,11 @@ class RequesterReportStore:
                 or identity.get("commit_sha") != run.commit or identity.get("repository") != run.repository
                 or record.get("revision") != run.revision or record.get("integrity_sha256") != run.integrity):
             raise DownloadUnavailable()
+        if policy is not None:
+            # Rediscoveries and direct issuer calls share the locked run check.
+            cur.execute(_OTHER_FINAL_GRANT.format(run_id=self.p, revision=self.p), (run.run_id, run.revision))
+            if cur.fetchone() is not None:
+                raise DownloadUnavailable()
         return run
 
     def _grant(self, cur, run, *, lock=False, expected_issuer=None):

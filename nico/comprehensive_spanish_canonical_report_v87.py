@@ -8,6 +8,10 @@ from typing import Any, Mapping
 
 from pypdf import PdfReader
 
+from nico.comprehensive_client_surface_structure_cleanup_v1 import (
+    _UNLINKED_DELIVERY_EN,
+    _UNLINKED_DELIVERY_ES,
+)
 from nico.comprehensive_report_package import _markdown, _pdf, _semantic_html
 from nico.comprehensive_report_spanish_text_v51 import ES_EXACT
 from nico.comprehensive_spanish_presentation_parity_v1 import (
@@ -22,6 +26,7 @@ VERSION = "nico.comprehensive-spanish-canonical-report.v87"
 # Downstream compaction identifies those semantic sections by their localized
 # titles; alternate synonyms would leave duplicate stage blocks/pages in Spanish.
 _CANONICAL_PARITY_EXACT = {
+    _UNLINKED_DELIVERY_EN: _UNLINKED_DELIVERY_ES,
     'A confirmed instance could affect security, correctness, maintainability, or delivery reliability; an unconfirmed candidate affects evidence assurance only.': 'Un caso confirmado podría afectar la seguridad, la corrección, la mantenibilidad o la fiabilidad de la entrega; un candidato no confirmado solo afecta la confianza en la evidencia.',
     'Review the exact source anchor, apply the smallest bounded correction, run targeted and full regression tests, and rerun NICO against the remediation commit.': 'Revisar la ubicación exacta en el código, aplicar el cambio mínimo, ejecutar pruebas específicas y de regresión completas, y volver a ejecutar NICO sobre el commit de la corrección.',
     'bandit retained a candidate at the exact source anchor.': 'Bandit registró un candidato en la ubicación exacta del código.',

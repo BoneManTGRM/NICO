@@ -617,7 +617,42 @@ def _assessment_truth_projection(canonical: Mapping[str, Any]) -> dict[str, Any]
     scanners = scanner_canonical.get("scanner_execution_records")
     if not isinstance(scanners, list):
         scanners = scanner_assessment.get("scanner_execution_records") or []
+    from nico.retained_section_measurements_v1 import project_measurements, report_measurement_identity
+    from nico.v2_dark_branded_cover import _score_pair as cover_score_pair
+
+    # Compare the same scoped rows the report consumes. Sorting digests keeps
+    # translated row order immaterial and preserves duplicate occurrences.
+    scope = report_measurement_identity(canonical)
+    measurement_fields = ("metric", "value", "unit", "population", "validation", "commit_sha", "provenance")
+    measurement_rows = []
+    for section in assessment.get("sections") or []:
+        if not isinstance(section, Mapping) or section.get("id") not in ("architecture_debt", "velocity_complexity"):
+            continue
+        projected = project_measurements(section.get("retained_measurements"), scope)
+        if projected:
+            row_digests = sorted(
+                canonical_sha256({key: row[key] for key in measurement_fields})
+                for row in projected["records"]
+            )
+            measurement_rows.append((section["id"], row_digests))
+
+    # Preserve the typed inputs to the two published source-coverage ratios.
+    # Neither a missing field nor an explicit null becomes a measured zero.
+    coverage_fields = ("analyzed_source_files", "eligible_source_files", "observed_source_files",
+                       "inventory_complete", "coverage_denominator_scope",
+                       "eligible_source_coverage_percent", "whole_repository_coverage_percent")
+    coverage_rows = []
+    for stage in canonical.get("stage_summaries") or []:
+        coverage = stage.get("profile_coverage") if isinstance(stage, Mapping) else None
+        if isinstance(coverage, Mapping) and coverage:
+            coverage_rows.append((stage.get("stage_id"), canonical_sha256({
+                key: coverage[key] for key in coverage_fields if key in coverage
+            })))
+
     return {
+        "cover_scores": cover_score_pair(assessment),
+        "section_measurements": measurement_rows,
+        "source_coverage": coverage_rows,
         "identity": tuple(
             str(identity.get(field) or "")
             for field in ("repository", "commit_sha", "run_id", "evidence_ledger_id")

@@ -42,6 +42,16 @@ def test_collected_measurements_project_without_changing_scores(monkeypatch, tmp
     assert 'private' not in str(projected)
     assert values(arch['retained_measurements']) == architecture
 
+    section = retained[0]
+    section['score_input_provenance']['reason'] = 'score_rubric_unverified'
+    for spanish, expected in (
+        (False, 'The architecture scoring rubric has not been verified for this assessment.'),
+        (True, 'No se ha verificado la rúbrica de puntuación de arquitectura para esta evaluación.'),
+    ):
+        table, = report_tables({'sections': [section]}, spanish=spanish, expected_identity=context)
+        assert table['rows'][-1] == ['Limitaciones' if spanish else 'Limitations', expected, '']
+    assert section['score'] is None and section['presented_score'] is None
+
 
 @pytest.mark.parametrize('damage', ['scope', 'missing', 'coverage', 'function_hash'])
 def test_conflicting_evidence_withholds_affected_aggregates_only(monkeypatch, tmp_path, damage):
@@ -381,3 +391,53 @@ def test_reports_without_measurements_do_not_gain_scope_context():
     original = _measurement_scope_fixture()
     original['assessment']['sections'][0].pop('retained_measurements')
     assert REPORT_SCOPE_KEY not in sanitize_client_identity(original)
+
+
+@pytest.mark.parametrize("source_locale,target_locale", [("en", "es-MX"), ("es-MX", "en")])
+@pytest.mark.parametrize("change", ["measurement", "coverage", "score_fallback", "same_facts"])
+def test_same_run_assembler_compares_retained_measurements_and_score_facts(monkeypatch, tmp_path, source_locale, target_locale, change):
+    from nico import comprehensive_same_run_locale_report_v1 as reports
+    from nico import phase17_canonical_artifact_rebuild_v1 as phase17
+
+    context, repo, complexity = collected(monkeypatch, tmp_path)
+    retained = sections()
+    envelopes = build_section_measurements(context, repo, complexity, retained)
+    for section in retained:
+        if section["id"] in envelopes:
+            section["retained_measurements"] = envelopes[section["id"]]
+    identity = {key: context[key] for key in ("repository", "run_id", "commit_sha", "customer_id", "project_id")}
+    source = {
+        "identity": {**identity, "report_language": source_locale},
+        "assessment": {"sections": retained, "technical_score": None, "maturity_signal": {"presented_score": 73}},
+        "stage_summaries": [{"stage_id": "source", "profile_coverage": deepcopy(complexity["profile_coverage"])}],
+    }
+    original = deepcopy(source)
+
+    def rebuild(package):
+        target = package["json"]
+        if change == "measurement":
+            records = target["assessment"]["sections"][0]["retained_measurements"]["records"]
+            row = next(row for row in records if row["metric"] == "files_analyzed")
+            assert row["value"] == 1
+            row["value"] = None
+        elif change == "coverage":
+            coverage = target["stage_summaries"][0]["profile_coverage"]
+            assert type(coverage["analyzed_source_files"]) is int and coverage["analyzed_source_files"] == 1
+            coverage["analyzed_source_files"] = True
+        elif change == "score_fallback":
+            del target["assessment"]["technical_score"]
+        else:
+            records = target["assessment"]["sections"][0]["retained_measurements"]["records"]
+            records.reverse()
+        return {"json": target, "approval_status": "pending_human_approval",
+                "delivery_status": "blocked_pending_human_approval", "client_delivery_allowed": False}
+
+    monkeypatch.setattr(phase17, "rebuild_client_artifacts", rebuild)
+    if change == "same_facts":
+        localized = reports._assemble_target(source, target_locale)
+        assert localized["json"]["identity"]["report_language"] == target_locale
+        assert localized["client_delivery_allowed"] is False
+    else:
+        with pytest.raises(ValueError, match="localized_assessment_truth_parity_mismatch"):
+            reports._assemble_target(source, target_locale)
+    assert source == original

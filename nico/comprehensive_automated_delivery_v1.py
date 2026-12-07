@@ -147,6 +147,22 @@ def _prepare_automated_delivery_pdf(
     return _PreparedAutomatedPdf(authorized_pdf, authorization, package, identity.get("run_id"))
 
 
+def _authorized_export_text(value: str) -> str:
+    marker = "<!-- CLIENT DELIVERY BLOCKED · PENDING HUMAN APPROVAL -->"
+    text = value.rstrip()
+    if text.endswith(marker):
+        value = text[:-len(marker)] + value[len(text):]
+    for draft, final in (
+        ("DRAFT — HUMAN REVIEW REQUIRED — CLIENT DELIVERY NOT AUTHORIZED",
+         "AUTHORIZED FINAL · AUTOMATED VERIFICATION RECORDED · CLIENT DELIVERY AUTHORIZED"),
+        ("BORRADOR AUTOMATIZADO · APROBACIÓN HUMANA PENDIENTE · ENTREGA AL CLIENTE BLOQUEADA",
+         "FINAL AUTORIZADO · VERIFICACIÓN AUTOMATIZADA REGISTRADA · ENTREGA AL CLIENTE AUTORIZADA"),
+    ):
+        for wrapper in ("**{}**", '<p class="warning">{}</p>', '<span class="badge">{}</span>'):
+            value = value.replace(wrapper.format(draft), wrapper.format(final))
+    return authorized_text(value, authorization_mode="automated")
+
+
 def build_automated_delivery_package(
     record: Mapping[str, Any],
     *,
@@ -175,10 +191,10 @@ def build_automated_delivery_package(
         "01_nico_comprehensive_report.pdf": prepared.pdf_bytes,
         "02_nico_comprehensive_report.json": _json_bytes(canonical_json),
         "03_nico_comprehensive_report.md": _entry_bytes(
-            authorized_text(str(package.get("markdown") or ""), authorization_mode="automated")
+            _authorized_export_text(str(package.get("markdown") or ""))
         ),
         "04_nico_comprehensive_report.html": _entry_bytes(
-            authorized_text(str(package.get("html") or ""), authorization_mode="automated")
+            _authorized_export_text(str(package.get("html") or ""))
         ),
         "05_findings.csv": _entry_bytes(package.get("findings_csv") or ""),
         "06_evidence.csv": _entry_bytes(package.get("evidence_csv") or ""),

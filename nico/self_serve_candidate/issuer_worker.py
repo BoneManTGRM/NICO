@@ -9,6 +9,8 @@ import httpx
 from pypdf import PdfReader
 from starlette.concurrency import run_in_threadpool
 
+from nico.comprehensive_authorized_report_v1 import _automated_draft_labels, _has_draft_banner
+
 from .issuer_policy import IssuerPolicy, _NATIVE_ISSUER, current_native_policy
 from .pilot_receipt import DISCLOSURES, HEADINGS
 from .run_identity import is_requester_run_id
@@ -48,16 +50,95 @@ async def _read(client, method, path, *, payload=None, language=None, limit=32_7
         return value
 
 
+def _expected_cover_facts(assessment, *, locale, repository, commit_sha):
+    from nico.v2_dark_branded_cover import _fit_line, _score_pair
+
+    # The bound scoring result stamps both fields. Missing and malformed values
+    # cannot stand in for an explicitly retained null or verified numeric zero.
+    fields = ("technical_score", "canonical_evidence_adjusted_score")
+    if not isinstance(assessment, dict) or locale not in _LOCALES:
+        raise _Ineligible()
+    for field in fields:
+        if field not in assessment:
+            raise _Ineligible()
+        value = assessment[field]
+        if value is not None and (type(value) not in (int, float) or not 0 <= value <= 100):
+            raise _Ineligible()
+    spanish = locale == "es-MX"
+    technical, adjusted = _score_pair({key: assessment[key] for key in fields}, spanish=spanish)
+    return {
+        (42, 704): "NICO COMPREHENSIVE",
+        (52, 649): "MADUREZ TÉCNICA" if spanish else "TECHNICAL MATURITY",
+        (52, 625): technical,
+        (186.25, 649): "AJUSTE POR EVIDENCIA" if spanish else "EVIDENCE-ADJUSTED",
+        (186.25, 625): adjusted,
+        (55, 577): "REPOSITORIO EVALUADO" if spanish else "ASSESSED REPOSITORY",
+        (55, 559): _fit_line(repository, "Helvetica-Bold", 11, 502),
+        (55, 546): commit_sha,
+    }
+
+
+def _verify_printed_cover(content, expected, *, expected_headline=None):
+    if len(content) > _PDF_LIMIT or not content.startswith(b"%PDF-"):
+        raise _Ineligible()
+    pages = PdfReader(BytesIO(content), strict=True).pages
+    if len(pages) < 2:
+        raise _Ineligible()
+    page = pages[1]
+    # The retained authored cover is a portrait US Letter page. Inspect only
+    # its named cells, in page space; text elsewhere cannot supply a value.
+    if (tuple(page.mediabox) != (0, 0, 612, 792) or tuple(page.cropbox) != (0, 0, 612, 792)
+            or page.rotation != 0 or page.user_unit != 1):
+        raise _Ineligible()
+    found = {}
+    # v2_dark_branded_cover._cover uses up to eight single-line drawString
+    # calls at these baselines. Read the whole paragraph, including its scope.
+    headline_cells = tuple((42, 489 - 13 * i) for i in range(8))
+
+    def text_cell(text, cm, tm, font, size):
+        xy = tuple(tm[4:6])
+        if not text.strip():
+            return
+        if expected_headline is not None and 42 <= xy[0] < 570 and 390 <= xy[1] < 500:
+            if xy not in headline_cells:
+                raise _Ineligible()
+        elif xy not in expected:
+            return
+        if (tuple(cm) != (1, 0, 0, 1, 0, 0) or tuple(tm[:4]) != (1, 0, 0, 1)
+                or font is None or size <= 0 or xy in found):
+            raise _Ineligible()
+        found[xy] = text.strip()
+
+    def check_text_mode(operator, operands, _cm, _tm):
+        if operator == b"Tr" and tuple(operands) != (0,):
+            raise _Ineligible()
+
+    page.extract_text(visitor_text=text_cell, visitor_operand_before=check_text_mode)
+    if expected_headline is not None:
+        cells = [xy for xy in headline_cells if xy in found]
+        if (not cells or cells != list(headline_cells[:len(cells)])
+                or " ".join(found.pop(xy) for xy in cells) != expected_headline):
+            raise _Ineligible()
+    if found != expected:
+        raise _Ineligible()
+
+
 def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilot=False):
-    if not content.startswith(b"%PDF-"):
+    if len(content) > _PDF_LIMIT or not content.startswith(b"%PDF-"):
         raise _Ineligible()
     from pypdf.errors import PyPdfError
     try:
         pages = PdfReader(BytesIO(content), strict=True).pages
         if pilot and len(pages) != 1:
             raise _Ineligible()
-        first_page = pages[0]
-        lines = [part.strip() for part in first_page.extract_text().splitlines() if part.strip()]
+        certificate = pages[0].extract_text()
+        lines = [part.strip() for part in certificate.splitlines() if part.strip()]
+        if not pilot:
+            draft_footers = _automated_draft_labels(run_id)
+            if _has_draft_banner(certificate, draft_footers) or any(
+                _has_draft_banner(pages[i].extract_text(), draft_footers) for i in range(1, len(pages))
+            ):
+                raise _Ineligible()
     except (PyPdfError, IndexError, KeyError, ValueError) as exc:
         raise _Ineligible() from exc
     if pilot:

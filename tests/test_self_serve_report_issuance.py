@@ -1,10 +1,14 @@
 """NICO seals a synthetic bilingual pair and serves only its active private editions."""
 import asyncio
+from dataclasses import asdict
 from hashlib import sha256
 from io import BytesIO
 import json
 from secrets import token_urlsafe
 import sqlite3
+from unittest.mock import MagicMock
+
+import pytest
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -23,7 +27,9 @@ from nico.self_serve_candidate import report_issuance
 from nico.self_serve_candidate.issuer_worker import native_issuer_client
 from nico.self_serve_candidate.bilingual_seal import SQLITE_SCHEMA
 from nico.self_serve_candidate.download_binding import Edition, Principal, private_download
-from nico.self_serve_candidate.report_store import GRANT_SCHEMA, RequesterReportStore
+from nico.self_serve_candidate.pair_retention import PhysicalPairReceipt, corroborate_pair, maintain_pair
+from nico.self_serve_candidate.provider_download import RepositoryScope
+from nico.self_serve_candidate.report_store import GRANT_SCHEMA, BoundRun, RequesterReportStore
 from tests.test_comprehensive_review_decision_v1 import _review_ready_record
 from tests.test_v2_premium_report_renderer import _package
 
@@ -129,6 +135,24 @@ def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
             for changed in ({"recipient_actor_id": 99}, {"exact_artifact_confirmed": False},
                             {"expected_artifact_identity": {"revision": 0}}):
                 assert (await client.post(url + "prepare", json=intent | changed)).status_code == 409
+            # The fixture below exercises pair lifecycle, not scanner execution.
+            # Before substituting that boundary, require the real checker to deny
+            # preparation for absent and mismatched retained status.
+            for receipt in ({}, {"scanner_evidence_verification": {"run_id": "unrelated"}}):
+                with monkeypatch.context() as blocked:
+                    blocked.setattr(report_issuance, "verify_status_scanner_evidence", lambda _: receipt)
+                    render_attempts = []
+                    blocked.setattr(report_issuance, "_sealed_pair", lambda *a, **k: render_attempts.append(1))
+                    assert (await client.post(url + "prepare", json=intent)).status_code == 409
+                    assert render_attempts == []
+
+            def pass_scanner_boundary(canonical, status, *, expected_commit, expected_run):
+                assert expected_run == status["run_id"] == canonical["identity"]["run_id"]
+                assert expected_commit == status["commit_sha"] == canonical["identity"]["commit_sha"]
+                assert status["revision"] == record["revision"]
+
+            monkeypatch.setattr(report_issuance, "verify_status_scanner_evidence", lambda status: status)
+            monkeypatch.setattr(report_issuance, "require_retained_assessment", pass_scanner_boundary)
             prepared = await client.post(url + "prepare", json=intent)
             assert prepared.status_code == 200, prepared.text
             seals = prepared.json()["editions"]
@@ -147,6 +171,23 @@ def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
             assert (await client.post(url + "prepare", json=intent)).json()["editions"] == seals
             wrong = {**seals, "en": seals["es-MX"]}
             assert (await client.post(url + "activate", json=intent | {"editions": wrong})).status_code == 409
+            # Reject the second retained cover, including on the reuse path.
+            # The activation transaction must not make either edition available.
+            with monkeypatch.context() as blocked:
+                expected_facts = report_issuance._expected_cover_facts
+                inspected = []
+
+                def disagree_on_second_cover(*args, **kwargs):
+                    facts = expected_facts(*args, **kwargs)
+                    inspected.append(kwargs["locale"])
+                    if len(inspected) == 2:
+                        facts[52, 625] = "unexpected score"
+                    return facts
+
+                blocked.setattr(report_issuance, "_expected_cover_facts", disagree_on_second_cover)
+                assert (await client.post(url + "activate", json=intent | {"editions": seals})).status_code == 409
+                assert set(inspected) == {"en", "es-MX"}
+                assert not reports.available_locales(bound)
             approved = await client.post(url + "activate", json=intent | {"editions": seals})
             assert approved.json() == {"state": "active", "human_reviewed": False}
             for locale, label in (("en", "Human reviewed NO"), ("es-MX", "Revisión humana NO")):
@@ -161,3 +202,70 @@ def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
             assert not reports.available_locales(bound)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("operation", ["confirm", "corroborate", "expire"])
+@pytest.mark.parametrize(("revision", "stored_start"), [
+    pytest.param(1, "2000-01-01T00:00:00Z", id="original"),
+    pytest.param(True, "2000-01-01T00:00:00Z", id="boolean-revision"),
+    pytest.param(1.0, "2000-01-01T00:00:00Z", id="float-revision"),
+    pytest.param(1, "2000-01-01T00:00:01Z", id="changed-verification-time"),
+])
+def test_pair_retention_binds_revision_and_original_time(operation, revision, stored_start, monkeypatch):
+    start = "2000-01-01T00:00:00Z"
+    scope = RepositoryScope(repository_id=78, installation_id=34, app_id=56)
+    run = BoundRun(run_id="comprun_5251" + "e" * 28, actor_id=12, scope=scope, repository="owner/repo",
+                   commit="a" * 40, request_digest="sha256:" + "b" * 64, revision=1,
+                   integrity="c" * 64, status="review_required", terminal=True)
+    pdfs = {"en": b"%PDF-en", "es-MX": b"%PDF-es-MX"}
+    seals = {locale: {"sha256": sha256(pdf).hexdigest(), "size": len(pdf)} for locale, pdf in pdfs.items()}
+    receipt = PhysicalPairReceipt(run_id=run.run_id, revision=run.revision, actor_id=run.actor_id,
+                                  **asdict(scope), commit_sha=run.commit, verified_at_utc=start, editions=seals)
+    authority = {**asdict(run), "issuer": "nico", "revision": revision, "physical_pair_verified_at_utc": stored_start}
+
+    if operation == "confirm" and type(revision) is not int:
+        # An invalid initial grant must never acquire its first verification timestamp.
+        del authority["physical_pair_verified_at_utc"]
+
+    # Both operator entry points receive the same grant. Record every attempted statement,
+    # including anything attempted before a transaction would otherwise roll back.
+    conn = MagicMock()
+    conn.autocommit = False
+    conn.__enter__.return_value = conn
+    cur = conn.cursor.return_value
+    cur.__enter__.return_value = cur
+    cur.rowcount = 1
+    grant = ("active", json.dumps(authority), json.dumps(seals))
+    editions = [(seals[locale]["sha256"], len(pdf), pdf) for locale, pdf in pdfs.items()]
+    cur.fetchone.side_effect = [grant, *editions]
+    cur.fetchall.return_value = [(locale, seal["sha256"], seal["size"]) for locale, seal in seals.items()]
+    monkeypatch.setattr(RequesterReportStore, "_bound", lambda self, cursor, run_id: run)
+
+    def operate():
+        if operation == "corroborate":
+            return corroborate_pair(lambda: conn, receipt)
+        return maintain_pair(lambda: conn, receipt, operation=operation)
+
+    if type(revision) is not int or stored_start != start:
+        error = "verification_time_mismatch" if stored_start != start else (
+            "retention_binding_mismatch" if operation == "corroborate" else "retention_grant_mismatch"
+        )
+        with pytest.raises(ValueError, match=f"^{error}$"):
+            operate()
+    else:
+        result = operate()
+        assert result["verified_at_utc"] == start
+        assert result["expires_at_utc"] == "2000-01-02T00:00:00Z"
+        if operation == "corroborate":
+            assert result["phase"] == "expired_pending_cleanup"
+        if operation == "expire":
+            writes = [call.args for call in cur.execute.call_args_list if call.args[0].lstrip().startswith("UPDATE")]
+            (statement, (payload, run_id, stored_revision)), = writes
+            assert "SET state='revoked'" in statement
+            assert (run_id, stored_revision) == (receipt.run_id, receipt.revision)
+            assert json.loads(payload)["physical_pair_verified_at_utc"] == start
+            deletes = [call.args[1] for call in cur.execute.call_args_list if call.args[0].lstrip().startswith("DELETE")]
+            assert deletes == [(run_id, stored_revision, locale, seal["sha256"], seal["size"])
+                               for locale, seal in seals.items()]
+            return
+    assert all(call.args[0].lstrip().startswith(("SELECT ", "SET TRANSACTION ")) for call in cur.execute.call_args_list)
