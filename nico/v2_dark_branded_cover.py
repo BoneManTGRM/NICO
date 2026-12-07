@@ -11,6 +11,7 @@ from nico.comprehensive_client_ready_projection_v1 import (
     ES_BOUNDARY,
     clean_finding_title,
 )
+from nico.self_serve_candidate.run_identity import is_requester_run_id
 
 VERSION = "nico.v2.dark-branded-cover.v3.4"
 
@@ -204,11 +205,19 @@ def _cover(canonical: Mapping[str, Any], *, spanish: bool) -> bytes:
     pdf.setFillColor(white)
     pdf.setFont("Helvetica-Bold", 15)
     pdf.drawString(left, height - 285, "Postura ejecutiva" if spanish else "Executive posture")
-    posture = _executive_posture(canonical, technical, adjusted, spanish=spanish)
-    if canonical.get("source_security_assurance"):
+    assurance = canonical.get("source_security_assurance")
+    if is_requester_run_id(identity.get("run_id")):
+        from nico.comprehensive_score_assurance_ledger_v45 import source_security_assurance
+
+        # Private activation separately derives this paragraph from retained stages.
+        assurance = source_security_assurance(canonical)
+    if assurance:
         from nico.comprehensive_score_assurance_ledger_v45 import assurance_headline
-        posture = assurance_headline(canonical, spanish=spanish)
-    has_assurance = bool(canonical.get("source_security_assurance"))
+
+        posture = assurance_headline({"source_security_assurance": assurance}, spanish=spanish)
+    else:
+        posture = _executive_posture(canonical, technical, adjusted, spanish=spanish)
+    has_assurance = bool(assurance)
     posture_size = 9.5 if has_assurance else 7.1
     posture_leading = 13 if has_assurance else 10
     pdf.setFillColor(white if has_assurance else muted)

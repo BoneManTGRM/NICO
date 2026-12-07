@@ -1,7 +1,9 @@
 """Scores must disclose the source-evidence limit at the same reading point."""
 from copy import deepcopy
+from io import BytesIO
 
 import pytest
+from pypdf import PdfReader
 
 from nico.v2_authoritative_premium_report import _html_from_markdown
 from nico.v2_premium_report_renderer import _score_summary_markdown
@@ -118,3 +120,34 @@ def test_headline_omits_stale_percent_but_preserves_verified_fraction(spanish):
     assert "1 / 4 (25.0%)" in summary
     assert "100%" not in summary
     assert result["stage_summaries"] == original["stage_summaries"] and payload == original
+
+
+@pytest.mark.parametrize("spanish", [False, True])
+@pytest.mark.parametrize("cached", [False, True], ids=["missing-cache", "stale-cache"])
+def test_requester_cover_prints_retained_stage_coverage_at_activation_cells(spanish, cached):
+    from nico.v2_dark_branded_cover import _cover
+
+    canonical = {
+        "identity": {"run_id": "comprun_5251" + "a" * 28},
+        "stage_summaries": [{"profile_coverage": {
+            "inventory_complete": True, "analyzed_source_files": 1,
+            "eligible_source_files": 2, "observed_source_files": 4,
+            "eligible_source_coverage_percent": 50.0, "whole_repository_coverage_percent": 25.0,
+        }}],
+    }
+    if cached:
+        canonical["source_security_assurance"] = {"status": "supported_scope"}
+    before = deepcopy(canonical)
+    lines = []
+
+    def collect(text, cm, tm, font, size):
+        x, y = tm[4:6]
+        if text.strip() and 42 <= x < 570 and 390 <= y < 500:
+            assert (x, y) == (42, 489 - 13 * len(lines))
+            lines.append(text.strip())
+
+    PdfReader(BytesIO(_cover(canonical, spanish=spanish))).pages[0].extract_text(visitor_text=collect)
+    headline = " ".join(lines)
+    assert ("seguridad: limitada." if spanish else "assurance: limited.") in headline
+    assert "1 / 2 (50.0%)" in headline and "1 / 4 (25.0%)" in headline
+    assert canonical == before
