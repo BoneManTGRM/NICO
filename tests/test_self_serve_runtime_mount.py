@@ -80,6 +80,49 @@ class RuntimeMount(unittest.TestCase):
         self.assertEqual(self.calls, 0)
         self.assertEqual(self.routes(), set())
 
+    def test_hosted_mount_checks_launch_configuration_before_storage(self):
+        backend = "https://nico-production-690a.up.railway.app"
+        config = {**CONFIG, "NICO_REQUESTER_ORIGIN": "https://app.nicoaudit.com",
+                  "NICO_REQUESTER_BACKEND_ORIGIN": backend,
+                  "NICO_REQUESTER_GITHUB_CALLBACK": backend + BASE + "/railway-callback"}
+        cli = ["/usr/local/bin/uvicorn", "nico.api.specialist_ship_ready_bootstrap:app"]
+        peers = {"FORWARDED_ALLOW_IPS": "192.0.2.1"}
+        factory = "nico.self_serve_candidate.runtime_mount._configured_factory"
+        for argv, settings in (
+            (cli, {}), (cli, {"FORWARDED_ALLOW_IPS": "*"}),
+            (cli + ["--forwarded-allow-ips=*"], peers),
+            (cli, peers | {"UVICORN_FORWARDED_ALLOW_IPS": "*"}),
+            (cli + ["--env-file", "late.env"], peers),
+            (cli, peers | {"NICO_REQUESTER_SCOPED_POLICY_JSON": "{}"}),
+            (["embedded-server"], peers),
+        ):
+            with self.subTest(argv=argv, settings=settings), patch("sys.argv", argv), patch(factory) as store:
+                self.assertFalse(self.install(config | settings))
+                store.assert_not_called()
+                self.assertFalse(self.app.state.requester_prefill_enabled)
+        # An explicit list only reaches the existing storage gate.
+        with patch("sys.argv", cli), patch(factory, side_effect=ValueError) as store:
+            self.assertFalse(self.install(config | peers))
+            store.assert_called_once_with(self.app)
+            self.assertFalse(self.app.state.requester_prefill_enabled)
+
+    def test_private_factory_checks_forwarding_before_reading_mount_policy(self):
+        backend = "https://nico-production-690a.up.railway.app"
+        args = ["uvicorn", "scripts.requester_pilot:create_app", "--factory"]
+        config = CONFIG | {
+            "NICO_REQUESTER_ORIGIN": "https://app.nicoaudit.com",
+            "NICO_REQUESTER_BACKEND_ORIGIN": backend,
+            "NICO_REQUESTER_GITHUB_CALLBACK": backend + "/internal/requester-pilot/self-serve/railway-callback",
+            "NICO_REQUESTER_PILOT_ONLY": "1", "NICO_REQUESTER_HANDOFF_ENABLED": "1",
+        }
+        policy = "nico.self_serve_candidate.runtime_mount.current_native_policy"
+        for peers, expected_reads in (({}, 0), ({"FORWARDED_ALLOW_IPS": "192.0.2.1"}, 1)):
+            with self.subTest(peers=peers), patch.dict(os.environ, config | peers, clear=True), \
+                    patch("sys.argv", args), patch(policy, return_value=None) as read:
+                self.assertFalse(install_requester_prefill(self.app, pilot=True))
+                self.assertEqual(read.call_count, expected_reads)
+                self.assertEqual(self.calls, 0)
+
     def test_regular_api_cannot_mount_requester_with_pilot_configuration(self):
         for mode in ("1", "", "true", "01"):
             with self.subTest(mode=mode):

@@ -1,6 +1,7 @@
 """Materialize an opt-in, exact-commit requester delegation before web workers start."""
 from __future__ import annotations
 
+from ipaddress import ip_network
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,48 @@ def _no_duplicate_keys(pairs):
     return result
 
 
+def _uses_server_env_file(argv, env):
+    return bool(env.get("UVICORN_ENV_FILE")) or any(
+        arg.partition("=")[0] == "--env-file" for arg in argv
+    )
+
+
+def _restricted_forwarded_peers(argv, env):
+    if _uses_server_env_file(argv, env):
+        return False
+    # Use an explicit server setting. A higher-priority spelling may agree with
+    # it, but a conflicting override cannot qualify this launch.
+    peers = env.get("FORWARDED_ALLOW_IPS", "")
+    if env.get("UVICORN_FORWARDED_ALLOW_IPS", peers) != peers:
+        return False
+    for index, arg in enumerate(argv):
+        option, equals, value = arg.partition("=")
+        if option == "--forwarded-allow-ips":
+            if not equals:
+                value = argv[index + 1] if index + 1 < len(argv) else ""
+            if value != peers:
+                return False
+    try:
+        for peer in peers.split(","):
+            network = ip_network(peer.strip())
+            address = network.network_address
+            if (network.prefixlen != network.max_prefixlen or "%" in peer
+                    or address.is_unspecified or address.is_multicast):
+                return False
+    except ValueError:
+        return False
+    return True
+
+
+def requester_mount_cli_configured(argv, env, *, pilot):
+    # Negative configuration check for the two documented Uvicorn commands.
+    # This has no information about a connection or the identity of its peer.
+    target = ("scripts.requester_pilot:create_app" if pilot
+              else "nico.api.specialist_ship_ready_bootstrap:app")
+    return (len(argv) >= 2 and Path(argv[0]).name == "uvicorn" and argv[1] == target
+            and RAW not in env and _restricted_forwarded_peers(argv, env))
+
+
 def prepare(argv: list[str], env: Mapping[str, str], private_root=None):
     if not argv:
         raise SystemExit("expected serving command")
@@ -35,9 +78,19 @@ def prepare(argv: list[str], env: Mapping[str, str], private_root=None):
     argv = [*argv, "--no-access-log"]
     child = dict(env)
     raw = child.pop(RAW, None)
-    if raw is None:
-        return argv, child
+    # A server env-file is loaded after this wrapper. Keep a missing mount
+    # flag closed and decline an opt-in whose final configuration is unknown.
+    if "NICO_REQUESTER_PREFILL_ENABLED" not in child and _uses_server_env_file(argv, child):
+        child["NICO_REQUESTER_PREFILL_ENABLED"] = "0"
     try:
+        if child.get("NICO_REQUESTER_PREFILL_ENABLED") == "1":
+            restricted = _restricted_forwarded_peers(argv, child)
+            print(f"requester_forwarded_peer_list_restricted={str(restricted).lower()}",
+                  file=sys.stderr, flush=True)
+            if not restricted:
+                raise ValueError("requester forwarding configuration unavailable")
+        if raw is None:
+            return argv, child
         if (
             len(raw.encode("utf-8")) > 4096
             or child.get(POLICY)

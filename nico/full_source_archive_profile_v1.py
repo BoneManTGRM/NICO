@@ -180,7 +180,11 @@ def install_full_source_archive_profile_v1() -> dict[str, Any]:
         for path, record in metadata['source_raw_input_records'].items():
             if path in source_files and matches_tree(record, inventory.get(path, {})):
                 records[path] = record
-        result['raw_input_selected_paths'] = sorted(set(result.get('raw_input_selected_paths') or []) | set(source_files))
+        # Inspected LFS pointers consume an archive slot but contain no source bytes.
+        archive_pointer_paths = {row["path"] for row in metadata["lfs_pointer_entries"]}
+        result['raw_input_selected_paths'] = sorted(
+            set(result.get('raw_input_selected_paths') or []) | set(source_files) | archive_pointer_paths
+        )
         # Archive sampling can extend a truncated API inventory. Retain the
         # observed paths before coverage validates membership, without claiming
         # that an incomplete API inventory became a complete repository tree.

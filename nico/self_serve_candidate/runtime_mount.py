@@ -5,6 +5,7 @@ from functools import partial
 import hmac
 import os
 import re
+import sys
 from time import monotonic, time
 
 import httpx
@@ -12,7 +13,7 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from .direct_return import CALLBACK, DirectReturn, approved_origins
+from .direct_return import CALLBACK, PRODUCTION_BACKEND, DirectReturn, approved_origins
 from .github_oauth_exchange import exchange_github_actor
 from .github_target import resolve_target
 from .issuer_policy import current_native_policy, pinned_request_scope
@@ -190,6 +191,13 @@ def install_requester_prefill(app, *, pilot=False):
     backend = os.getenv("NICO_REQUESTER_BACKEND_ORIGIN", "")
     if not approved_origins(origin, backend):
         return False
+    if backend == PRODUCTION_BACKEND:
+        try:
+            from scripts.requester_scoped_startup import requester_mount_cli_configured
+        except ImportError:
+            return False
+        if not requester_mount_cli_configured(sys.argv, os.environ, pilot=pilot):
+            return False
     callback_path = "/internal/requester-pilot/self-serve/railway-callback" if pilot else CALLBACK
     if (os.getenv("NICO_REQUESTER_DIRECT_RETURN_ENABLED") != "1" or origin == backend
             or redirect != backend + callback_path or not _TERMS.fullmatch(terms)

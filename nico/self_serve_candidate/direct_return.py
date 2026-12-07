@@ -18,6 +18,7 @@ from .pending_intake import PendingIntake, decode_pending, encode_pending
 from .provider_download import VerifiedSession
 
 
+PRODUCTION_BACKEND = "https://nico-production-690a.up.railway.app"
 PREFIX = "/requester/self-serve/"
 CALLBACK = PREFIX + "railway-callback"
 COMPLETE = PREFIX + "complete"
@@ -28,7 +29,7 @@ PRIVATE = {"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer
 
 def approved_origins(front, backend):
     if front == "https://app.nicoaudit.com":
-        return backend == "https://nico-production-690a.up.railway.app"
+        return backend == PRODUCTION_BACKEND
     return (not os.getenv("RAILWAY_PROJECT_ID") and front == "https://nico.front.test"
             and backend == "https://nico.back.test")
 

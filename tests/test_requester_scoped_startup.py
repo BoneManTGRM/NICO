@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -16,11 +18,60 @@ class RequesterScopedStartupTests(unittest.TestCase):
     argv = ["uvicorn", "nico.api.specialist_ship_ready_bootstrap:app", "--workers", "1"]
     document = dict(policy="ordinary-zero-review-en-es-MX-v1", app_id=123, recipient_actor_id=1,
                     installation_id=2, repository_id=3, commit_sha="a" * 40)
-    configured = {APP_ID: "123", PINNED: "1", **dict.fromkeys(CLOSED_FLAGS, "1")}
+    configured = {APP_ID: "123", PINNED: "1", "FORWARDED_ALLOW_IPS": "192.0.2.1",
+                  **dict.fromkeys(CLOSED_FLAGS, "1")}
 
     def test_default_suppresses_access_logs_and_keeps_existing_policy_file(self):
         config = {POLICY: "/retained/operator-file", "NICO_REQUESTER_PREFILL_ENABLED": "0"}
         self.assertEqual(prepare(self.argv, config), ([*self.argv, "--no-access-log"], config))
+
+    def test_forwarded_peers_are_required_for_inline_and_existing_policy(self):
+        cases = (
+            ({}, []),
+            ({"NICO_TRUST_PROXY_HEADERS": "true"}, []),
+            ({"FORWARDED_ALLOW_IPS": "*"}, []),
+            ({"FORWARDED_ALLOW_IPS": "192.0.2.1,*"}, []),
+            ({"FORWARDED_ALLOW_IPS": "192.0.2.1,"}, []),
+            ({"FORWARDED_ALLOW_IPS": "proxy.example"}, []),
+            ({"FORWARDED_ALLOW_IPS": "0.0.0.0/0,::/0"}, []),
+            ({"FORWARDED_ALLOW_IPS": "192.0.2.0/24"}, []),
+            ({"FORWARDED_ALLOW_IPS": "192.0.2.1", "UVICORN_FORWARDED_ALLOW_IPS": "*"}, []),
+            ({"FORWARDED_ALLOW_IPS": "192.0.2.1"}, ["--forwarded-allow-ips=*"]),
+            ({"FORWARDED_ALLOW_IPS": "192.0.2.1"}, ["--forwarded-allow-ips", "::1"]),
+            ({"FORWARDED_ALLOW_IPS": "192.0.2.1"}, ["--env-file=late.env"]),
+            ({"FORWARDED_ALLOW_IPS": "192.0.2.1", "UVICORN_ENV_FILE": "late.env"}, []),
+        )
+        config = dict(self.configured)
+        del config["FORWARDED_ALLOW_IPS"]
+        with tempfile.TemporaryDirectory() as root:
+            for policy in ({RAW: json.dumps(self.document)}, {POLICY: "/existing"}):
+                for settings, extra in cases:
+                    with self.subTest(settings=settings, extra=extra), redirect_stderr(StringIO()) as log:
+                        args, env = prepare(self.argv + extra, config | policy | settings, root)
+                        self.assertEqual(args, [*self.argv, *extra, "--no-access-log"])
+                        self.assertEqual([env[name] for name in CLOSED_FLAGS], ["0"] * len(CLOSED_FLAGS))
+                        self.assertNotIn(RAW, env)
+                        self.assertNotIn(POLICY, env)
+                        self.assertFalse(list(Path(root).iterdir()))
+                        self.assertEqual(log.getvalue(), "requester_forwarded_peer_list_restricted=false\n")
+
+    def test_explicit_peer_list_preserves_server_options_and_existing_policy(self):
+        peers = "192.0.2.1,2001:db8::1/128"
+        config = self.configured | {"FORWARDED_ALLOW_IPS": peers, "UVICORN_FORWARDED_ALLOW_IPS": peers,
+                                    POLICY: "/existing"}
+        for options in ([], ["--forwarded-allow-ips", peers], ["--forwarded-allow-ips=" + peers],
+                        ["--no-proxy-headers", "--ssl-certfile", "server.pem", "--ssl-keyfile", "server.key"]):
+            with self.subTest(options=options), redirect_stderr(StringIO()) as log:
+                self.assertEqual(prepare(self.argv + options, config),
+                                 ([*self.argv, *options, "--no-access-log"], config))
+                self.assertEqual(log.getvalue(), "requester_forwarded_peer_list_restricted=true\n")
+
+    def test_late_config_cannot_enable_an_implicitly_closed_mount(self):
+        with redirect_stderr(StringIO()) as log:
+            args, env = prepare(self.argv, {"UVICORN_ENV_FILE": "late.env"})
+            self.assertEqual(env["NICO_REQUESTER_PREFILL_ENABLED"], "0")
+            self.assertEqual(args, [*self.argv, "--no-access-log"])
+            self.assertEqual(log.getvalue(), "")
 
     def test_two_boots_and_authority_withdrawal(self):
         with tempfile.TemporaryDirectory() as root:
@@ -77,7 +128,8 @@ class RequesterScopedStartupTests(unittest.TestCase):
                 "TMPDIR": root,
                 "PYTHONPATH": str(Path.cwd()),
             }
-            env.pop(POLICY, None)
+            for name in (POLICY, "UVICORN_FORWARDED_ALLOW_IPS", "UVICORN_ENV_FILE"):
+                env.pop(name, None)
             subprocess.run(
                 [sys.executable, "scripts/requester_scoped_startup.py", sys.executable, str(file)],
                 env=env, check=True, capture_output=True, timeout=10,
