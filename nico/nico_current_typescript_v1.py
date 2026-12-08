@@ -181,6 +181,42 @@ def verify_requester_typescript_observation(observation, raw_bytes, expected_bin
         return False
 
 
+def _validated_profile(profile, selector, binding, inventory, inventory_sha256, web_sha256, approved, remaining):
+    manifest = _read_evidence_json(proof.read_file(profile, "manifest.json", 2 << 20))
+    inputs = manifest["inputs"]
+    _inputs(inputs)
+    commitment = proof.producer_commitment(
+        selector["producer_commit"], selector["producer_tree"], inputs,
+        binding["commit_sha"], binding["tree_sha"], inventory_sha256,
+    )
+    require(commitment == approved, "typescript_commissioned_profile_mismatch")
+    require(inputs["web_inventory_sha256"] == web_sha256
+            and inputs["configuration_sha256"] == inventory[proof.WEB + "tsconfig.json"]
+            and inputs["lockfile_sha256"] == inventory[proof.WEB + "package-lock.json"],
+            "typescript_source_inventory")
+    material = manifest["material"]
+    require(isinstance(material, dict) and 0 < len(material) <= proof.MAX_FILES
+            and proof.fingerprint(material) == inputs["material_sha256"], "typescript_material_commitment")
+    generated, dependencies, libs = {}, {}, {}
+    for path, expected in material.items():
+        require(proof.safe_path(path) and proof.is_sha(expected, 64), "typescript_material_member")
+        if path in inputs["generated"]:
+            dest, relative = generated, path.rsplit("/", 1)[-1]
+            require(inputs["generated"][path] == expected, "typescript_generated_bytes")
+        elif path.startswith(proof.DEPS):
+            dest, relative = dependencies, path[len(proof.DEPS):]
+        elif path.startswith(proof.LIB) and path.endswith(".d.ts"):
+            dest, relative = libs, path[len(proof.LIB):]
+        else:
+            raise ValueError("typescript_material_namespace")
+        raw = proof.read_file(profile, path, min(proof.MAX_FILE, remaining))
+        remaining -= len(raw)
+        require(proof.digest(raw) == expected, "typescript_material_digest")
+        dest[relative] = raw
+    require(set(generated) == {p.rsplit("/", 1)[-1] for p in inputs["generated"]}, "typescript_generated_set")
+    return inputs, generated, dependencies, libs
+
+
 def observe(workspace, binding):
     """Only the original accepted worker can enter this path through normal dispatch."""
     try:
@@ -193,44 +229,20 @@ def observe(workspace, binding):
         # Both sources of data are untrusted until the protected job commitment
         # and every material digest have been authenticated. No target-supplied paths.
         approved = _authenticated(selector)
+        remaining = proof.MAX_BYTES - sum(map(len, source.values()))
         for parent in (Path("/data/nico-private-typescript/profiles"), install.ROOT / "profiles"):
-            profile = parent / web_sha256
             try:
-                manifest = _read_evidence_json(proof.read_file(profile, "manifest.json", 2 << 20))
-                inputs = manifest["inputs"]
-                _inputs(inputs)
-                if proof.producer_commitment(selector["producer_commit"], selector["producer_tree"], inputs,
-                                             binding["commit_sha"], binding["tree_sha"], inventory_sha256) == approved:
-                    break
-            except (KeyError, TypeError, ValueError, OSError):
+                inputs, generated, dependencies, libs = _validated_profile(
+                    parent / web_sha256, selector, binding, inventory,
+                    inventory_sha256, web_sha256, approved, remaining,
+                )
+            except (KeyError, TypeError, ValueError, OSError, RecursionError):
                 continue
+            # Never combine files across copies. One complete, authenticated
+            # profile must pass before the immutable toolchain is selected.
+            break
         else:
             raise ValueError("typescript_commissioned_inputs_unavailable")
-        require(inputs["web_inventory_sha256"] == web_sha256
-                and inputs["configuration_sha256"] == inventory[proof.WEB + "tsconfig.json"]
-                and inputs["lockfile_sha256"] == inventory[proof.WEB + "package-lock.json"],
-                "typescript_source_inventory")
-        material = manifest["material"]
-        require(isinstance(material, dict) and 0 < len(material) <= proof.MAX_FILES
-                and proof.fingerprint(material) == inputs["material_sha256"], "typescript_material_commitment")
-        generated, dependencies, libs = {}, {}, {}
-        remaining = proof.MAX_BYTES - sum(map(len, source.values()))
-        for path, expected in material.items():
-            require(proof.safe_path(path) and proof.is_sha(expected, 64), "typescript_material_member")
-            if path in inputs["generated"]:
-                dest, relative = generated, path.rsplit("/", 1)[-1]
-                require(inputs["generated"][path] == expected, "typescript_generated_bytes")
-            elif path.startswith(proof.DEPS):
-                dest, relative = dependencies, path[len(proof.DEPS):]
-            elif path.startswith(proof.LIB) and path.endswith(".d.ts"):
-                dest, relative = libs, path[len(proof.LIB):]
-            else:
-                raise ValueError("typescript_material_namespace")
-            raw = proof.read_file(profile, path, min(proof.MAX_FILE, remaining))
-            remaining -= len(raw)
-            require(proof.digest(raw) == expected, "typescript_material_digest")
-            dest[relative] = raw
-        require(set(generated) == {p.rsplit("/", 1)[-1] for p in inputs["generated"]}, "typescript_generated_set")
 
         # Tool identity comes only from the immutable installed NICO image,
         # independently of the private input packet.
