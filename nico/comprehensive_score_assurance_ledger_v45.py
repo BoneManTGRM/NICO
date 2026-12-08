@@ -23,7 +23,14 @@ def bind_source_security_assurance(payload: Mapping[str, Any]) -> dict[str, Any]
     profile = profiles[0] if consistent else {}
     counts = [profile.get(k) for k in ("analyzed_source_files", "eligible_source_files", "observed_source_files")]
     valid_counts = all(type(v) is int for v in counts) and 0 <= counts[0] <= counts[1] <= counts[2]
-    source_known = consistent and valid_counts and profile.get("inventory_complete") is True and counts[1] > 0
+    # An observed-only inventory can exhaust its sample while the actual
+    # eligible population remains unknown. Keep its counts in stage evidence.
+    full_population = consistent and valid_counts and all(
+        p.get("inventory_complete") is True
+        and p.get("coverage_denominator_scope", "complete_source_inventory") == "complete_source_inventory"
+        for p in profiles
+    )
+    source_known = full_population and counts[1] > 0
     source_limited = source_known and counts[0] < counts[1]
     assessment = output.get("assessment") or {}
     records = output.get("requested_scanner_records") or assessment.get("requested_scanner_records") or []
@@ -44,7 +51,7 @@ def bind_source_security_assurance(payload: Mapping[str, Any]) -> dict[str, Any]
     status = "limited" if source_limited or limit or incomplete else "unverified" if reasons else "supported_scope"
     output["source_security_assurance"] = {
         "version": "nico.source_security_assurance.v1", "status": status, "reasons": reasons,
-        "coverage_metrics": metrics if consistent else {},
+        "coverage_metrics": metrics if full_population else {},
         "unsampled_eligible_source_files": profile.get("unsampled_eligible_source_files"),
         "execution_limit": deepcopy(limit), "configured_scanner_count": len(records),
         "incomplete_required_scanner_count": len(incomplete), "unproven_applicability_count": len(unresolved),

@@ -375,6 +375,7 @@ _SOURCE_COPY_ES = {
     "unknown": "Desconocida",
     "Eligible-source analysis coverage (%)": "Cobertura de análisis del código elegible (%)",
     "Eligible-source coverage fraction": "Fracción de cobertura del código elegible",
+    "Not applicable": "No aplica", "Not verified": "Sin verificar",
     "Observed supported-source coverage fraction": "Fracción de cobertura del código compatible observado",
     "Known file paths in configured priority order, then sorted eligible paths, within unchanged file and byte limits.": "Rutas conocidas en el orden de prioridad configurado y después rutas elegibles ordenadas, dentro de los límites existentes de archivos y bytes.",
     "Bounded API priority paths followed by sorted eligible paths; exact-SHA archive sources in sorted path order within existing archive file and byte limits. Overlapping paths are counted once.": "Rutas prioritarias de la API acotada seguidas de rutas elegibles ordenadas; código del archivo del SHA exacto en orden de ruta dentro de sus límites existentes de archivos y bytes. Cada ruta coincidente se cuenta una vez.",
@@ -444,6 +445,23 @@ def _source_cell(value: Any, *, spanish: bool) -> str:
     return (_SOURCE_COPY_ES if spanish else _SOURCE_COPY_EN).get(text, text)
 
 
+def _source_coverage_fraction(coverage: dict[str, Any], denominator_key: str) -> str:
+    analyzed = coverage.get("analyzed_source_files")
+    denominator = coverage.get(denominator_key)
+    if type(analyzed) is not int or type(denominator) is not int or not 0 <= analyzed <= denominator:
+        return "Not verified"
+    eligible = coverage.get("eligible_source_files")
+    observed = coverage.get("observed_source_files")
+    if type(eligible) is int and (eligible < analyzed or (type(observed) is int and eligible > observed)):
+        return "Not verified"
+    if (coverage.get("inventory_complete") is not True
+            or coverage.get("coverage_denominator_scope", "complete_source_inventory") != "complete_source_inventory"):
+        return "Not verified"
+    if denominator == 0:
+        return "Not applicable"
+    return f"{analyzed} / {denominator}"
+
+
 def _source_tables(stage: dict[str, Any]) -> list[dict[str, Any]]:
     tables = deepcopy(stage.get("structured_tables") or [])
     observations = stage.get("source_risk_observation_summary")
@@ -491,8 +509,8 @@ def _source_tables(stage: dict[str, Any]) -> list[dict[str, Any]]:
                                          if key == "unavailable_profile_files" and reconciliation.get("version") == COVERAGE_RECONCILIATION_VERSION
                                          else coverage.get(key))] for label, key in fields]})
         tables[-1]["rows"].extend([
-            ["Eligible-source coverage fraction", f"{coverage.get('analyzed_source_files')} / {coverage.get('eligible_source_files')}"],
-            ["Observed supported-source coverage fraction", f"{coverage.get('analyzed_source_files')} / {coverage.get('observed_source_files')}"],
+            ["Eligible-source coverage fraction", _source_coverage_fraction(coverage, "eligible_source_files")],
+            ["Observed supported-source coverage fraction", _source_coverage_fraction(coverage, "observed_source_files")],
         ])
         archive_limits = (coverage.get("collection_limits") or {}).get("exact_sha_archive") or {}
         if archive_limits:

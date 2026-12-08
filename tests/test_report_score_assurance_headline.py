@@ -73,3 +73,30 @@ def test_missing_measurement_and_incomplete_execution_remain_distinct(spanish):
     assert ("SIN PUNTUACIÓN" if spanish else "NOT SCORED") in summary
     assert ("La ejecución de analizadores está incompleta." if spanish else "Scanner execution is incomplete.") in summary
     assert "0/100" not in summary
+
+
+@pytest.mark.parametrize("spanish", [False, True])
+@pytest.mark.parametrize(("complete", "scope", "observed"), [
+    (False, "observed_paths_only", 8),
+    (True, "observed_paths_only", 8),
+    (True, "complete_source_inventory", None),
+])
+def test_observed_only_or_unknown_population_stays_out_of_score_headline(spanish, complete, scope, observed):
+    from nico.comprehensive_score_assurance_ledger_v45 import bind_source_security_assurance
+
+    coverage = {
+        "inventory_complete": complete, "coverage_denominator_scope": scope,
+        "analyzed_source_files": 4, "eligible_source_files": 4, "observed_source_files": observed,
+        "unsampled_eligible_source_files": 0,
+    }
+    # Two stages can agree on counts while disagreeing about inventory scope.
+    first = dict(coverage, coverage_denominator_scope="complete_source_inventory")
+    payload = {"stage_summaries": [{"profile_coverage": p} for p in (first, coverage)]}
+    result = bind_source_security_assurance(payload)
+    assurance = result["source_security_assurance"]
+    assert "source_coverage_unverified" in assurance["reasons"]
+    assert assurance["coverage_metrics"] == {}
+    assert result["stage_summaries"] == payload["stage_summaries"]
+    summary = _score_summary_markdown(result["assessment"], spanish=spanish)
+    assert ("Código elegible analizado" if spanish else "Eligible source analyzed") not in summary
+    assert ("Elegibles sin muestrear" if spanish else "Unsampled eligible files") not in summary
