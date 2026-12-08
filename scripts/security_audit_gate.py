@@ -664,8 +664,25 @@ def _blocked_trufflehog_history(root: Path, commits: list[object]) -> dict[str, 
     return report
 
 
+def _gitlab_blocking_match_class(
+    finding: dict[str, Any], historical_key: tuple[str, str, int] | None,
+) -> str | None:
+    """Compare redacted provenance without changing the audit disposition."""
+    if (finding.get("DetectorName") != "Gitlab" or finding.get("DetectorType") != 9
+            or finding.get("Verified") is not False or not _valid_sanitized_trufflehog_finding(finding)):
+        return None
+    if historical_key is not None:
+        # The established allowlist accepts the exact reviewed occurrence only once.
+        return "known_exact_occurrence_not_unique"
+    digest = _trufflehog_raw_digest(finding)
+    if any(digest == known for known, _ in _HISTORICAL_GITLAB_NONSECRET.values()):
+        return "known_literal_digest_different_occurrence"
+    return "no_known_literal_digest_match"
+
+
 def _trufflehog(root: Path, *, require_sanitized: bool = False,
-                blocking_commits: list[object] | None = None) -> dict[str, Any]:
+                blocking_commits: list[object] | None = None,
+                blocking_gitlab_classes: dict[str, int] | None = None) -> dict[str, Any]:
     findings, error = _read_json_lines(root, "trufflehog.json")
     summary, summary_error = _read_json(root, "trufflehog-summary.json")
     sanitized_rows = isinstance(findings, list) and any("SanitizationSchema" in finding for finding in findings)
@@ -842,6 +859,10 @@ def _trufflehog(root: Path, *, require_sanitized: bool = False,
             blocking += 1
         if blocking_commits is not None and len(blocking_commits) < 5 and disposition.startswith("blocking_"):
             blocking_commits.append(finding["SourceMetadata"]["Data"]["Git"].get("commit"))
+        if blocking_gitlab_classes is not None and disposition.startswith("blocking_"):
+            match_class = _gitlab_blocking_match_class(finding, historical_key)
+            if match_class is not None:
+                blocking_gitlab_classes[match_class] = blocking_gitlab_classes.get(match_class, 0) + 1
         triage.append(
             {
                 "file": path,
@@ -987,7 +1008,8 @@ def evaluate_review_required(tools: dict[str, dict[str, Any]]) -> list[str]:
 
 def build_manifest(root: Path, *, repository: str = "", run_id: str = "",
                    require_sanitized_trufflehog: bool = False,
-                   trufflehog_blocking_commits: list[object] | None = None) -> dict[str, Any]:
+                   trufflehog_blocking_commits: list[object] | None = None,
+                   trufflehog_gitlab_classes: dict[str, int] | None = None) -> dict[str, Any]:
     tools = {
         "pip-audit": _pip_audit(root),
         "npm-audit": _npm_audit(root),
@@ -996,7 +1018,8 @@ def build_manifest(root: Path, *, repository: str = "", run_id: str = "",
         "osv-scanner": _osv(root),
         "gitleaks": _gitleaks(root),
         "trufflehog": _trufflehog(root, require_sanitized=require_sanitized_trufflehog,
-                                 blocking_commits=trufflehog_blocking_commits if require_sanitized_trufflehog else None),
+                                 blocking_commits=trufflehog_blocking_commits if require_sanitized_trufflehog else None,
+                                 blocking_gitlab_classes=trufflehog_gitlab_classes if require_sanitized_trufflehog else None),
         "typescript": _summary_tool(root, "typescript-summary.json"),
         "eslint": _eslint(root),
         "credential-scan": _credential_scan(root),
@@ -1046,12 +1069,14 @@ def main() -> int:
 
     root = Path(args.root).resolve()
     commits = [] if args.enforce and args.require_sanitized_trufflehog and os.getenv("GITHUB_EVENT_NAME") == "pull_request" else None
+    gitlab_classes = {} if commits is not None else None
     manifest = build_manifest(
         root,
         repository=os.getenv("GITHUB_REPOSITORY", ""),
         run_id=os.getenv("GITHUB_RUN_ID", ""),
         require_sanitized_trufflehog=args.require_sanitized_trufflehog,
         trufflehog_blocking_commits=commits,
+        trufflehog_gitlab_classes=gitlab_classes,
     )
     (root / args.output).write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
@@ -1066,6 +1091,9 @@ def main() -> int:
     if commits:
         print(json.dumps(_blocked_trufflehog_history(root, commits), sort_keys=True))
         print(json.dumps(_blocking_trufflehog_summary(manifest['tools']['trufflehog']), sort_keys=True))
+        if gitlab_classes:
+            print(json.dumps({"schema": "nico.security-audit.gitlab-literal-comparison.v1",
+                              "match_classes": gitlab_classes}, sort_keys=True))
     return 1 if args.enforce and gate["blockers"] else 0
 
 
