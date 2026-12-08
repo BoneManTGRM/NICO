@@ -486,6 +486,11 @@ _HISTORICAL_GITLAB_NONSECRET = {
         ("054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760", "approved_nonsecret_secret_reference_name"),
     ("e7be6f32ead86812560954af56307efcb65b35d1", ".github/workflows/provider-live-acceptance.yml", 115):
         ("054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760", "approved_nonsecret_secret_reference_name"),
+    # Two separately authenticated workflow occurrences contain only a secret reference name.
+    ('5513ccdb5d58fba37812a861a0dd6cf12d1b87ae', '.github/workflows/provider-live-acceptance.yml', 197):
+        ('054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760', 'approved_nonsecret_secret_reference_name'),
+    ('a211fe4f666db7e864aa0103a98b8aafc15b13fd', '.github/workflows/provider-live-acceptance.yml', 118):
+        ('054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760', 'approved_nonsecret_secret_reference_name'),
 }
 
 
