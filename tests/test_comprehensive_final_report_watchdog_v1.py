@@ -146,6 +146,40 @@ def _accelerate_watchdog(monkeypatch) -> None:
     monkeypatch.setattr(background, "_max_queue_seconds", lambda: 5.0)
 
 
+def _controlled_rendering_deadline(monkeypatch):
+    # Use the real deadline predicate for exactly the named leases; SQLite,
+    # watchdog scheduling and durable recovery remain real.
+    expired = set()
+    lock = threading.Lock()
+    evaluate = background._job_deadline_state
+
+    def expire(lease_id: str) -> None:
+        with lock:
+            expired.add(lease_id)
+
+    def deadline(job, *, now_epoch: float) -> dict:
+        observed = evaluate(job, now_epoch=now_epoch)
+        if not observed["active"] or observed["phase"] != "rendering":
+            return observed
+        with lock:
+            elapsed = observed["deadline_seconds"] + 1.0 if job.get("lease_id") in expired else 0.0
+        return evaluate(job, now_epoch=observed["started_epoch"] + elapsed)
+
+    monkeypatch.setattr(background, "_job_deadline_state", deadline)
+    return expire
+
+
+def _require_recovery_start(event: threading.Event, store, run_id: str) -> None:
+    # This is a bounded harness wait, not the product's publication deadline.
+    if not event.wait(8.0):
+        persisted = store.load(run_id)
+        history = persisted.get("recovery_history") or ()
+        raise AssertionError(
+            f"watchdog did not start recovery (status={persisted.get('status')}, "
+            f"attempts={len(history)})"
+        )
+
+
 def test_watchdog_automatically_recovers_hung_renderer_without_second_advance(
     tmp_path: Path,
     monkeypatch,
@@ -163,27 +197,7 @@ def test_watchdog_automatically_recovers_hung_renderer_without_second_advance(
     call_lock = threading.Lock()
     calls = 0
 
-    # Expire only the deliberately hung lease through the real deadline
-    # evaluator. The healthy replacement must not inherit a 120 ms wall-clock
-    # race against SQLite and a contended CI runner. Queue timing, watchdog
-    # execution, recovery limits and stale-result fencing remain real.
-    expired_lease: list[str | None] = [None]
-    evaluate_deadline = background._job_deadline_state
-
-    def controlled_deadline(job, *, now_epoch: float) -> dict:
-        observed = evaluate_deadline(job, now_epoch=now_epoch)
-        if not observed["active"] or observed["phase"] != "rendering":
-            return observed
-        elapsed = (
-            observed["deadline_seconds"] + 1.0
-            if job.get("lease_id") == expired_lease[0]
-            else 0.0
-        )
-        return evaluate_deadline(
-            job, now_epoch=observed["started_epoch"] + elapsed
-        )
-
-    monkeypatch.setattr(background, "_job_deadline_state", controlled_deadline)
+    expire = _controlled_rendering_deadline(monkeypatch)
 
     def executor(context: dict) -> dict:
         nonlocal calls
@@ -192,7 +206,7 @@ def test_watchdog_automatically_recovers_hung_renderer_without_second_advance(
             attempt = calls
         if attempt == 1:
             first_started.set()
-            assert release_first.wait(3.0)
+            assert release_first.wait(30.0)
             return _valid_result(context, suffix="stale")
         if attempt == 2:
             second_started.set()
@@ -202,9 +216,13 @@ def test_watchdog_automatically_recovers_hung_renderer_without_second_advance(
     claimed = coordinator.advance(record, executor, _context(record))
     assert first_started.wait(1.0)
     first_lease = claimed["stage_results"][FINAL_REPORT_STAGE_ID]["stage_execution"]["lease_id"]
-    expired_lease[0] = first_lease
-
-    assert second_started.wait(1.5), "watchdog must relaunch the bounded recovery automatically"
+    try:
+        expire(first_lease)
+        _require_recovery_start(second_started, store, record["identity"]["run_id"])
+    except BaseException:
+        release_first.set()
+        background.reset_final_report_publication_tasks_for_tests()
+        raise
     completed = _wait_for_complete(store, record["identity"]["run_id"])
     assert len(completed.get("recovery_history") or []) == 1
     assert completed["stage_results"][FINAL_REPORT_STAGE_ID]["report_package"]["report_id"].endswith(
@@ -229,6 +247,7 @@ def test_watchdog_stops_after_single_bounded_recovery_attempt(
 ) -> None:
     background.reset_final_report_publication_tasks_for_tests()
     _accelerate_watchdog(monkeypatch)
+    expire = _controlled_rendering_deadline(monkeypatch)
     store = _store(tmp_path)
     record = _record("comprun_watchdog_exhausted")
     store.create(record)
@@ -249,19 +268,29 @@ def test_watchdog_stops_after_single_bounded_recovery_attempt(
             attempt = calls
         if attempt == 1:
             first_started.set()
-            assert release_first.wait(3.0)
+            assert release_first.wait(30.0)
             return _valid_result(context, suffix="late-first")
         if attempt == 2:
             second_started.set()
-            assert release_second.wait(3.0)
+            assert release_second.wait(30.0)
             return _valid_result(context, suffix="late-second")
         third_started.set()
         return _valid_result(context, suffix="unexpected-third")
 
-    coordinator.advance(record, executor, _context(record))
-    assert first_started.wait(1.0)
-    assert second_started.wait(1.5)
-    terminal = _wait_for_exhausted_failure(store, record["identity"]["run_id"])
+    run_id = record["identity"]["run_id"]
+    try:
+        first = coordinator.advance(record, executor, _context(record))
+        assert first_started.wait(1.0)
+        expire(first["stage_results"][FINAL_REPORT_STAGE_ID]["stage_execution"]["lease_id"])
+        _require_recovery_start(second_started, store, run_id)
+        active = store.load(run_id)
+        expire(active["stage_results"][FINAL_REPORT_STAGE_ID]["stage_execution"]["lease_id"])
+        terminal = _wait_for_exhausted_failure(store, run_id)
+    except BaseException:
+        release_first.set()
+        release_second.set()
+        background.reset_final_report_publication_tasks_for_tests()
+        raise
     assert len(terminal.get("recovery_history") or []) == 1
     assert terminal["stage_results"][FINAL_REPORT_STAGE_ID]["status"] == "blocked"
     assert terminal["stage_results"][FINAL_REPORT_STAGE_ID]["reason"] == (
