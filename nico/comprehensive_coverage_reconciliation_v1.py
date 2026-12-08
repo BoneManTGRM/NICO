@@ -7,6 +7,7 @@ import re
 from typing import Any, Mapping
 
 VERSION = "nico.report-coverage-reconciliation.v1"
+SNAPSHOT_ACCOUNTING_TITLE = "Snapshot complexity path accounting"
 ACQUISITION_NOTE = (
     "Required source evidence was acquired from credential-free exact-SHA Git to "
     "preserve the anonymous public access binding without depending on GitHub API object-read quota."
@@ -93,7 +94,7 @@ def snapshot_path_accounting(stages: Mapping[str, Any], identity: Mapping[str, A
     repo = mapping(stage.get("repository_evidence"))
     if repo.get("source") != "github_api_snapshot_bound_read_only":
         return None
-    table = {"title": "Snapshot complexity path accounting", "columns": ["Measure", "Value"],
+    table = {"title": SNAPSHOT_ACCOUNTING_TITLE, "columns": ["Measure", "Value"],
              "rows": [["Snapshot path reconciliation", "Not verified"]]}
     snapshot = mapping(mapping(stages.get("immutable_repository_snapshot")).get("snapshot"))
     complexity = mapping(stage.get("complexity_evidence"))

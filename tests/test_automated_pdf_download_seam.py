@@ -379,6 +379,8 @@ def test_ordinary_activation_checks_both_final_covers_against_original_assessmen
 
     def authored_record(locale, score):
         record, _ = _fixture(locale)
+        # This cover-only case intentionally has no applicable snapshot table.
+        record["stage_results"] = {}
         package = record["reports"]
         canonical = package["json"]
         canonical["identity"]["run_id"] = record["identity"]["run_id"] = "comprun_5251" + "e" * 28

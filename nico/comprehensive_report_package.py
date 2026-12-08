@@ -520,10 +520,25 @@ def _source_presentation_stages(stages: Any) -> list[dict[str, Any]]:
     Select the richer projection before deduplication so an earlier deployment
     stage cannot erase components, interactions, or profile coverage.
     """
+    from nico.comprehensive_coverage_reconciliation_v1 import SNAPSHOT_ACCOUNTING_TITLE
     result: list[dict[str, Any]] = []
     indices: dict[str, int] = {}
+    accounting_tables = []
     for stage in stages:
-        if not isinstance(stage, dict) or not _source_tables(stage):
+        if not isinstance(stage, dict):
+            continue
+        tables = stage.get("structured_tables")
+        if isinstance(tables, (list, tuple)):
+            reserved = [table for table in tables if isinstance(table, dict)
+                        and table.get("title") == SNAPSHOT_ACCOUNTING_TITLE]
+            if reserved:
+                if stage.get("stage_id") == "repository_and_delivery_evidence":
+                    accounting_tables.extend(reserved)
+                stage = dict(stage, structured_tables=[
+                    table for table in tables if not isinstance(table, dict)
+                    or table.get("title") != SNAPSHOT_ACCOUNTING_TITLE
+                ])
+        if not _source_tables(stage):
             continue
         observation = stage.get("source_observation") or {}
         digest = str(observation.get("observation_sha256") or "")
@@ -553,6 +568,16 @@ def _source_presentation_stages(stages: Any) -> list[dict[str, Any]]:
             coverage_owner[key] = index
         else:
             stage.pop("profile_coverage", None)
+    if len(accounting_tables) == 1:
+        owner = next((stage for stage in projected
+                      if stage.get("stage_id") == "repository_and_delivery_evidence"), None)
+        if owner is None:
+            projected.append({"stage_id": "repository_and_delivery_evidence",
+                              "structured_tables": [deepcopy(accounting_tables[0])]})
+        else:
+            owner["structured_tables"] = [
+                *(owner.get("structured_tables") or ()), deepcopy(accounting_tables[0]),
+            ]
     return [stage for stage in projected if _source_tables(stage)]
 
 
@@ -579,6 +604,7 @@ def _source_markdown(stage: dict[str, Any], *, spanish: bool) -> list[str]:
 
 
 def _source_pdf_tables(stage: dict[str, Any], *, spanish: bool, width: float, row_limit: int = 24) -> list[Any]:
+    from nico.comprehensive_coverage_reconciliation_v1 import SNAPSHOT_ACCOUNTING_TITLE
     from reportlab.lib import colors
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.platypus import CondPageBreak, Paragraph, Spacer, Table, TableStyle
@@ -685,17 +711,24 @@ def _source_pdf_tables(stage: dict[str, Any], *, spanish: bool, width: float, ro
                 ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
             ]))
             if batch_heading is not None:
-                # keepWithNext groups the heading with the entire table batch,
-                # wasting the remaining frame even though Table can split rows.
-                # Reserve only a real header and first data row (plus the note
-                # when it is the last row's NOSPLIT partner), then allow splitting.
+                # The exact-byte coverage verifier requires this compact table
+                # to be whole on one page. Other tables still split normally.
+                keep_coverage_table = (
+                    table["title"] == SNAPSHOT_ACCOUNTING_TITLE
+                    and columns == ["Measure", "Value"]
+                    and summary is None
+                    and offset == 0
+                    and len(batch) == len(rows) in (1, 7)
+                )
                 batch_heading.keepWithNext = False
                 heading_height = batch_heading.wrap(width, 100000)[1]
                 rendered.wrap(width, 100000)
-                first_rows = 3 if len(batch) <= 1 else 2
+                protected_rows = (
+                    len(rendered._rowHeights) if keep_coverage_table else (3 if len(batch) <= 1 else 2)
+                )
                 start_height = (heading_height + batch_heading.getSpaceBefore()
                                 + batch_heading.getSpaceAfter()
-                                + sum(rendered._rowHeights[:first_rows]))
+                                + sum(rendered._rowHeights[:protected_rows]))
                 flowables += [CondPageBreak(start_height), batch_heading]
             flowables += [rendered, Spacer(1, 5)]
     return flowables

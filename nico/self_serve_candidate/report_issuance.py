@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from nico import comprehensive_api_routes as ordinary
+from nico.bilingual_coverage_pdf_proof import verify_printed_coverage_pair
 from nico.comprehensive_score_assurance_ledger_v45 import assurance_headline, source_security_assurance
 from nico.complete_assessment_gate_v1 import require_retained_assessment
 from nico.comprehensive_scanner_inventory_v1 import verify_status_scanner_evidence
@@ -142,6 +143,14 @@ def _verify_activation_covers(record, expected, editions):
         facts[42, 507] = "Postura ejecutiva" if spanish else "Executive posture"
         headline = assurance_headline({"source_security_assurance": assurance}, spanish=spanish)
         _verify_printed_cover(edition.content, facts, expected_headline=headline)
+    # Verify the original assessment against the same sealed bytes whose
+    # identity and requester standing are rechecked at activation.
+    verify_printed_coverage_pair(
+        record["stage_results"], identity,
+        {edition.locale: edition.content for edition in editions},
+        {locale: seal.sha256_hex for locale, seal in expected.items()},
+        allow_not_applicable=True,
+    )
 
 
 def requester_issuance_router(store, *, automatic=False, pilot=False, authorize_requester=None) -> APIRouter:
