@@ -51,7 +51,7 @@ int fail(const char *reason)
     return 1;
 }
 
-int verify()
+int verify(bool inventory_only)
 {
     nico_coverage_reader input{stdin, 0};
     char line[NICO_COVERAGE_LINE_CAP];
@@ -85,6 +85,22 @@ int verify()
     }
     if (inventory.empty()) {
         return fail("empty_inventory");
+    }
+    if (inventory_only) {
+        if (nico_coverage_next(&input, line, &length) != NICO_COVERAGE_EOF) {
+            return fail("unexpected_inventory_only_evidence");
+        }
+        const auto eligible = static_cast<std::size_t>(std::count_if(
+            inventory.begin(), inventory.end(), [](const Entry &entry) { return entry.eligible; }));
+        if (std::printf(
+                "{\"schema\":\"nico.coverage-inventory-counts.v1\","
+                "\"eligible\":%zu,\"supported\":%zu,\"excluded\":%zu,"
+                "\"analyzer_membership_verified\":false}\n",
+                eligible, inventory.size(), inventory.size() - eligible) < 0
+            || std::fflush(stdout) == EOF) {
+            return fail("output");
+        }
+        return 0;
     }
     if (nico_coverage_next(&input, line, &length) != NICO_COVERAGE_LINE
         || std::string_view(line, length) != std::string_view(binding.data(), binding_length)) {
@@ -136,13 +152,14 @@ int verify()
 
 } // namespace
 
-int main(int argc, char **)
+int main(int argc, char **argv)
 {
-    if (argc != 1) {
-        return fail("expected_stdin_only");
+    const bool inventory_only = argc == 2 && std::string_view(argv[1]) == "--inventory-only";
+    if (argc != 1 && !inventory_only) {
+        return fail("invalid_arguments");
     }
     try {
-        return verify();
+        return verify(inventory_only);
     } catch (const std::bad_alloc &) {
         return fail("allocation");
     }

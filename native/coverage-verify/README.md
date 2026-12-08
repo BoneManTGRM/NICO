@@ -83,3 +83,27 @@ test. The test rejects a changed export, unsuccessful reconciliation, or
 different counts. Neither assessment rows nor output counts are printed by
 the harness. Pin the build's source tree and compilation database separately.
 An ordinary build with zero tests is not qualification evidence.
+
+### Generate both pins from one retained record
+
+In an authorized operator session, direct both outputs to a private location
+and do not use either file if the command fails. This does not run the
+verifier, approve the baseline, or deploy anything.
+
+    umask 077
+    PYTHONPATH=. python3 native/coverage-verify/export_retained.py --baseline-receipt \
+      < "$retained_record" > "$retained_export" 3> "$pending_receipt"
+
+The receipt carries the input digest and the expected output digest derived
+from the Python assessment accounting, not from this native verifier.
+Review both hashes and the assessment binding before using them for CTest.
+Both files are private; do not attach them to general CI logs or PRs.
+
+### Inventory-only readback
+
+The opt-in `--inventory-only` mode accepts the inventory header, its rows,
+and the empty separator line followed by EOF. Supply these only from the
+verified exact Git snapshot. It produces both denominators and the excluded
+count, with `analyzer_membership_verified: false`. Do not treat this output
+as a Comprehensive coverage, retained-run baseline, or protected release pass.
+The default verification mode still rejects missing analyzer evidence.

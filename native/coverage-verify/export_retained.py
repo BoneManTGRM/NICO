@@ -1,8 +1,11 @@
 """Project an authorized retained NICO assessment into the native coverage reader."""
 from __future__ import annotations
 
+import argparse
+import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import sys
@@ -26,7 +29,7 @@ def _object(pairs):
     return result
 
 
-def project(record: dict) -> bytes:
+def _project(record: dict) -> tuple[bytes, dict]:
     """Never derive source membership from printed counts or emit paths."""
     identity, stages = record["identity"], record["stage_results"]
     run_id, commit = identity["run_id"], identity["commit_sha"]
@@ -77,22 +80,60 @@ def project(record: dict) -> bytes:
     stream = (header + "".join(descriptors) + "\n" + header + "".join(observations)).encode("ascii")
     if len(stream) > MAX_OUTPUT_BYTES:
         raise ValueError("export_byte_budget")
-    return stream
+    # This independent reference comes from the reviewed Python accounting
+    # path, not from running the native executable or summarizing its stream.
+    rows = table["rows"]
+    analyzed_count, without_result, unsampled, excluded = (row[1] for row in rows[:4])
+    eligible = analyzed_count + without_result + unsampled
+    counts = {
+        "schema": "nico.coverage-counts.v1",
+        "analyzed": analyzed_count,
+        "sampled_without_result": without_result,
+        "unsampled": unsampled,
+        "excluded": excluded,
+        "eligible": eligible,
+        "supported": eligible + excluded,
+        "eligible_fraction_applicable": eligible != 0,
+    }
+    if counts["supported"] != len(paths):
+        raise ValueError("approved_coverage_population_mismatch")
+    expected = (json.dumps(counts, separators=(",", ":")) + "\n").encode("ascii")
+    receipt = {
+        "schema": "nico.coverage-baseline-input.v1",
+        "repository": REPOSITORY, "run_id": run_id, "commit_sha": commit, "tree_sha": tree,
+        "input_sha256": hashlib.sha256(stream).hexdigest(),
+        "expected_counts_sha256": hashlib.sha256(expected).hexdigest(),
+        "qualification_passed": False,
+    }
+    return stream, receipt
+
+
+def project(record: dict) -> bytes:
+    return _project(record)[0]
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline-receipt", action="store_true",
+                        help="write a private candidate receipt to an already-open file descriptor 3")
+    args = parser.parse_args()
     try:
         source = sys.stdin.buffer.read(MAX_RECORD_BYTES + 1)
         if len(source) > MAX_RECORD_BYTES:
             raise ValueError("record_byte_budget")
         value = json.loads(source, object_pairs_hook=_object)
-        output = project(value)
+        output, receipt = _project(value)
     except (KeyError, TypeError, ValueError, AttributeError, OSError, RecursionError):
         print("nico_coverage_export_unverified", file=sys.stderr)
         return 1
     try:
         sys.stdout.buffer.write(output)
         sys.stdout.buffer.flush()
+        if args.baseline_receipt:
+            # Keep this pending receipt off stdout and logs. The operator owns
+            # the private destinations and must check this command's exit.
+            with os.fdopen(os.dup(3), "wb") as target:
+                target.write((json.dumps(receipt, sort_keys=True) + "\n").encode("ascii"))
     except OSError:
         return 1
     return 0
