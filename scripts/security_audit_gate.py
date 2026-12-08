@@ -864,6 +864,37 @@ def _trufflehog(root: Path, *, require_sanitized: bool = False,
     )
 
 
+
+def _blocking_trufflehog_summary(scanner: dict[str, Any]) -> dict[str, Any]:
+    """Expose a closed aggregate for confirmed audit failures; never print locations or values."""
+    allowed = {"RailwayApp": "railway", "GitHub": "github", "Gitlab": "gitlab", "GitLab": "gitlab"}
+    summary: dict[str, Any] = {"schema": "nico.security-audit.blocking-trufflehog-summary.v1",
+                              "coverage": "unavailable"}
+    if scanner.get("status") != "completed" or type(scanner.get("blocking")) is not int:
+        return summary
+    rows = scanner.get("triage")
+    if not isinstance(rows, list):
+        return summary
+    kinds: dict[str, int] = {}
+    verified = unverified = 0
+    for row in rows:
+        disposition = row.get("disposition")
+        if disposition not in {"blocking_verified_secret", "blocking_unverified_non_fixture"}:
+            continue
+        if disposition == "blocking_verified_secret" and row.get("verified") is True:
+            verified += 1
+        elif disposition == "blocking_unverified_non_fixture" and row.get("verified") is False:
+            unverified += 1
+        else:
+            return summary
+        kind = allowed.get(row.get("detector"), "other")
+        kinds[kind] = kinds.get(kind, 0) + 1
+    if scanner["blocking"] != verified + unverified:
+        return summary
+    return {**summary, "coverage": "complete", "verified_observations": verified,
+            "unverified_observations": unverified, "detector_families": kinds}
+
+
 def _eslint(root: Path) -> dict[str, Any]:
     summary, error = _read_json(root, "eslint-summary.json")
     if error or not isinstance(summary, dict):
@@ -1034,6 +1065,7 @@ def main() -> int:
     print(json.dumps(gate, sort_keys=True))
     if commits:
         print(json.dumps(_blocked_trufflehog_history(root, commits), sort_keys=True))
+        print(json.dumps(_blocking_trufflehog_summary(manifest['tools']['trufflehog']), sort_keys=True))
     return 1 if args.enforce and gate["blockers"] else 0
 
 
