@@ -62,3 +62,24 @@ existing Python report on a real retained NICO run, and compare both localized
 editions. Record the exact source commit/tree, native compiler, build inputs
 and baseline separately. Do not count this build as a provider run or a native
 release pass.
+
+## Retained-record qualification mode
+
+The normal build does not run assessments. To qualify, configure with
+`-DNICO_COVERAGE_REQUIRE_BASELINE=ON` and supply these explicitly approved
+CMake cache variables:
+
+- `NICO_COVERAGE_BASELINE_INPUT`: absolute path to one approved, read-only
+  coverage export from a real retained NICO assessment.
+- `NICO_COVERAGE_BASELINE_INPUT_SHA256`: digest of those exact exported bytes.
+  Save that one export privately; the opaque IDs change on every new export.
+- `NICO_COVERAGE_BASELINE_COUNTS_SHA256`: digest of the independent, canonical
+  one-line expected counts in the executable's documented output format.
+  Derive the reference from reviewed original evidence, not from this executable.
+
+Build, then run `ctest --test-dir build/coverage-verify --output-on-failure`.
+Qualification mode refuses missing inputs at configuration and registers one
+test. The test rejects a changed export, unsuccessful reconciliation, or
+different counts. Neither assessment rows nor output counts are printed by
+the harness. Pin the build's source tree and compilation database separately.
+An ordinary build with zero tests is not qualification evidence.
