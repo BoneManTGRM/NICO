@@ -19,7 +19,7 @@ def verify(checkout, selection):
     current._selector(selection, {"commit_sha": commit, "tree_sha": tree})
     proof.require((selection["producer_commit"], selection["producer_tree"]) == (commit, tree),
                   "typescript_same_protected_revision_required")
-    _, inventory = proof.assessed_sources(checkout, commit, tree)
+    source, inventory = proof.assessed_sources(checkout, commit, tree)
     inventory_hash = proof.fingerprint(inventory)
     web_hash = proof.fingerprint({p: h for p, h in inventory.items() if p.startswith(proof.WEB)})
     profile = install.ROOT / "profiles" / web_hash
@@ -38,7 +38,8 @@ def verify(checkout, selection):
     expected = current._authenticated(selection)
     observed = proof.producer_commitment(commit, tree, inputs, commit, tree, inventory_hash)
     proof.require(observed == expected, "typescript_protected_image_commitment_mismatch")
-    remaining = proof.MAX_BYTES
+    # Match the requester's combined source and profile material budget.
+    remaining = proof.MAX_BYTES - sum(map(len, source.values()))
     for path, digest in material.items():
         proof.require(proof.is_sha(digest, 64) and (path in inputs["generated"] or path.startswith(proof.DEPS)
                       or (path.startswith(proof.LIB) and path.endswith(".d.ts"))),
