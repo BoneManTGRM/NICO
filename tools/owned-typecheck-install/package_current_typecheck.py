@@ -39,7 +39,9 @@ def store_profile(root, native, source, profiles):
     for path, expected in native["compiler_reads"].items():
         if path in source:
             continue
-        if path.startswith(proof.LIB):
+        if path == proof.COMPILER_PACKAGE:
+            origin = proof.DEPS + "typescript/package.json"
+        elif path.startswith(proof.LIB):
             origin = proof.DEPS + "typescript/lib/" + path[len(proof.LIB):]
         else:
             origin = path

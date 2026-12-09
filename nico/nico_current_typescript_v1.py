@@ -205,6 +205,9 @@ def _validated_profile(profile, selector, binding, inventory, inventory_sha256, 
             require(inputs["generated"][path] == expected, "typescript_generated_bytes")
         elif path.startswith(proof.DEPS):
             dest, relative = dependencies, path[len(proof.DEPS):]
+        elif path == proof.COMPILER_PACKAGE and binding["commit_sha"] != sealer.HISTORICAL_COMMIT:
+            require(expected == inputs["compiler_package_sha256"], "typescript_compiler_package_read_mismatch")
+            dest, relative = libs, "package.json"
         elif path.startswith(proof.LIB) and path.endswith(".d.ts"):
             dest, relative = libs, path[len(proof.LIB):]
         else:

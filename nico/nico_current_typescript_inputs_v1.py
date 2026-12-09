@@ -29,6 +29,7 @@ GENERATED = WEB + ".next/types/"
 PACKAGE = WEB + ".next/package.json"
 DEPS = WEB + "node_modules/"
 LIB = "@compiler/lib/"
+COMPILER_PACKAGE = "@compiler/package.json"
 MAX_FILE = 8 << 20
 MAX_BYTES = 32 << 20
 MAX_FILES = 12000
@@ -157,13 +158,15 @@ def checked_inputs(native, source):
             "typescript_generated_capture")
     if PACKAGE in reads:
         generated[PACKAGE] = reads[PACKAGE]
+    compiler = native["compiler"]
     for path, hash_ in reads.items():
         if path in source:
             require(source[path] == hash_, "typescript_source_read_mismatch")
+        elif path == COMPILER_PACKAGE:
+            require(hash_ == compiler["package_sha256"], "typescript_compiler_package_read_mismatch")
         else:
             require(path in generated or path.startswith(DEPS) or
                     (path.startswith(LIB) and path.endswith(".d.ts")), "typescript_read_outside_profile")
-    compiler = native["compiler"]
     require(native["configuration_sha256"] == reads.get(WEB + "tsconfig.json")
             and native["lockfile_sha256"] == source[WEB + "package-lock.json"]
             and compiler["version"] == "6.0.3" and is_sha(compiler["entry_sha256"], 64)

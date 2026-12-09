@@ -75,7 +75,9 @@ def verify(checkout, selection, *, image_paths=None):
     remaining = proof.MAX_BYTES - sum(map(len, source.values()))
     for path, digest in material.items():
         proof.require(proof.is_sha(digest, 64) and (path in inputs["generated"] or path.startswith(proof.DEPS)
-                      or (path.startswith(proof.LIB) and path.endswith(".d.ts"))),
+                      or (path.startswith(proof.LIB) and path.endswith(".d.ts"))
+                      or (path == proof.COMPILER_PACKAGE and digest == inputs["compiler_package_sha256"]
+                          and commit != current.sealer.HISTORICAL_COMMIT)),
                       "typescript_private_profile_member")
         raw = proof.read_file(profile, path, min(proof.MAX_FILE, remaining))
         proof.require(proof.digest(raw) == digest, "typescript_private_profile_member_digest")

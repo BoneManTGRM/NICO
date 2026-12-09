@@ -11,6 +11,7 @@ const { TextDecoder } = require('node:util');
 
 const ROOT = '/project/apps/web';
 const COMPILER = '/compiler/lib';
+const CURRENT_COMPILER = ROOT + '/node_modules/typescript/lib';
 const GENERATED = [
   'cache-life.d.ts', 'root-params.d.ts', 'routes.d.ts', 'validator.ts'
 ];
@@ -44,7 +45,7 @@ function isPlainMapping(value) {
   return value instanceof Map;
 }
 
-function admitMounts(pin, mounts) {
+function admitMounts(pin, mounts, compilerRoot) {
   const files = new Map(), dirs = new Map();
   let total = 0;
   function enterDirectory(dir) {
@@ -65,7 +66,7 @@ function admitMounts(pin, mounts) {
     ['source', ROOT, n => !n.startsWith('.next/') && !n.startsWith('node_modules/')],
     ['generated', ROOT+'/.next/types', n => expectedGenerated.includes(n)],
     ['dependencies', ROOT+'/node_modules', n => !n.split('/').includes('.bin')],
-    ['compilerLibs', COMPILER, n => /^lib(?:\.[\w.-]+)?\.d\.ts$/u.test(n)],
+    ['compilerLibs', compilerRoot, n => (!historical && n === 'package.json') || /^lib(?:\.[\w.-]+)?\.d\.ts$/u.test(n)],
   ];
   for (const [key, prefix, approved] of rows) {
     const mount = mounts[key];
@@ -87,7 +88,8 @@ function admitMounts(pin, mounts) {
       const digest = hash(own);
       const buildPackage = key === 'generated' && relative === 'package.json';
       if (buildPackage) requireThat(digest === HISTORICAL_PACKAGE, 'typecheck_build_metadata_digest');
-      const absolute = (buildPackage ? ROOT+'/.next' : prefix) + '/' + relative;
+      const compilerPackage = key === 'compilerLibs' && relative === 'package.json';
+      const absolute = (buildPackage ? ROOT+'/.next' : compilerPackage ? path.dirname(compilerRoot) : prefix) + '/' + relative;
       requireThat(!files.has(absolute), 'typecheck_duplicate_input');
       files.set(absolute,{ text:Text.decode(own), digest });
       enterDirectory(path.dirname(absolute)).files.add(path.basename(absolute));
@@ -130,7 +132,11 @@ function typecheckWithTrustedCompiler(ts, pin, mounts, assessed) {
       'typecheck_assessment_identity');
   requireThat(typeof pin.compilerVersion === 'string' && ts.version === pin.compilerVersion,
       'typecheck_compiler_pin');
-  const {files,dirs} = admitMounts(pin,mounts);
+  // A real node_modules namespace is required for TypeScript's package-scope
+  // lookup on its own declarations. Preserve the historical path and trace.
+  const compilerRoot = pin.commit !== HISTORICAL_COMMIT && mounts.compilerLibs?.has('package.json')
+    ? CURRENT_COMPILER : COMPILER;
+  const {files,dirs} = admitMounts(pin,mounts,compilerRoot);
   const reads = new Map();
   const sortedNames = seq => [...seq].sort();
   const readFile = name => {
@@ -172,8 +178,8 @@ function typecheckWithTrustedCompiler(ts, pin, mounts, assessed) {
   const options = {...parsed.options,noEmit:true,incremental:false};
   const host = {
     ...hostBase, useCaseSensitiveFileNames: () => true, getCanonicalFileName:normalize,
-    getDefaultLibFileName: opts => COMPILER+'/'+ts.getDefaultLibFileName(opts),
-    getDefaultLibLocation: () => COMPILER,
+    getDefaultLibFileName: opts => compilerRoot+'/'+ts.getDefaultLibFileName(opts),
+    getDefaultLibLocation: () => compilerRoot,
     getSourceFile: (name, language) => {
       const text=readFile(name);
       return text === undefined ? undefined : ts.createSourceFile(normalize(name),text,language,true);

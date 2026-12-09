@@ -68,6 +68,11 @@ def _source_blob(repo_dir: Path, relative: str, expected: str) -> bytes:
 
 
 def _trace_path(name: str) -> str:
+    compiler = "/project/apps/web/node_modules/typescript/"
+    if name == compiler + "package.json":
+        return "@compiler/package.json"
+    if name.startswith(compiler + "lib/") and name.endswith(".d.ts"):
+        return "@compiler/" + name.removeprefix(compiler)
     if name.startswith("/project/apps/web/"):
         return name.removeprefix("/project/")
     if name.startswith("/compiler/lib/"):
