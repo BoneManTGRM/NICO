@@ -4,16 +4,22 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      ordinary_compiler_preparation:
+        description: Prepare only the ordinary compiler inputs; no assessment or deployment.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-stable-v11
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-stable-v11${{ github.event_name == 'workflow_dispatch' && inputs.ordinary_compiler_preparation && '-compiler-preparation' || '' }}
   cancel-in-progress: true
 
 jobs:
   qt_applicability:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.ordinary_compiler_preparation) }}
     name: qt-applicability
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -111,6 +117,7 @@ jobs:
         if-no-files-found: error
 
   quality:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.ordinary_compiler_preparation) }}
     name: quality
     needs: qt_applicability
     env:
@@ -328,6 +335,7 @@ jobs:
         path: audit-results/
 
   test_shards:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.ordinary_compiler_preparation) }}
     name: test-shard-${{ matrix.shard }}
     needs: qt_applicability
     env:
@@ -606,7 +614,7 @@ jobs:
   test:
     name: test
     needs: [qt_applicability, quality, test_shards]
-    if: ${{ always() }}
+    if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.ordinary_compiler_preparation) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -620,3 +628,44 @@ jobs:
         test "$QUALITY_RESULT" = "success"
         test "$SHARDS_RESULT" = "success"
         echo "NICO quality checks and every isolated test file passed."
+
+  ordinary_compiler_preparation:
+    name: Prepare ordinary compiler inputs only
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.ordinary_compiler_preparation &&
+      github.repository == 'BoneManTGRM/NICO' &&
+      github.ref == 'refs/heads/release/ordinary-self-serve' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+        lfs: false
+        submodules: false
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      with:
+        node-version: 24.22.3
+        package-manager-cache: false
+    - name: Verify locked source and generate compiler inputs offline
+      shell: bash
+      run: |
+        set -euo pipefail
+        umask 077
+        export PYTHONDONTWRITEBYTECODE=1
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        test "$(git rev-parse HEAD:apps/web)" = 57532e826985ae5750c77028dc2f0b195dfa72ca
+        test "$(node --version)" = v24.22.3
+        test "$(npm --version)" = 11.19.1
+        node_bin="$(readlink -f "$(command -v node)")"
+        printf '%s  %s\n' a7ec1b37e6ff9d187e4198c5b6df9a4eb1c74dd31804fb3bac55cc4ceca1ac01 "$node_bin" | sha256sum --check --status
+        tmp="$(mktemp -d)"
+        trap 'rm -rf -- "$tmp"' EXIT
+        tool="$GITHUB_WORKSPACE/tools/owned-typecheck-install"
+        timeout --kill-after=5s 190s python3 "$tool/fetch_exact_public_tarballs.py"           "$GITHUB_WORKSPACE/apps/web/package-lock.json" "$tmp/cache"
+        python3 "$tool/prepare_ordinary_release_compiler.py" --cache "$tmp/cache"
