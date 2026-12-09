@@ -76,8 +76,10 @@ def store_profile(root, native, source, profiles):
     return inputs
 
 
-def build_image_profile(candidate, reference, profiles, checker):
+def build_image_profile(candidate, reference, profiles, checker, *, mark=None):
     """Use reviewed generator/config bytes and an owned private copy of the source."""
+    if mark is not None:
+        mark("reviewed_profile")
     web = candidate / "apps/web"
     source = {}
     for directory, dirs, files in os.walk(web, followlinks=False):
@@ -115,9 +117,13 @@ def build_image_profile(candidate, reference, profiles, checker):
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(proof.read_file(candidate, name, proof.MAX_FILE))
         (stage / "node_modules").symlink_to(modules, target_is_directory=True)
+        if mark is not None:
+            mark("next_type_generation")
         subprocess.run((node, modules / "next/dist/bin/next", "typegen"), cwd=stage, env=environment,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        check=True, timeout=120)
+        if mark is not None:
+            mark("generated_member_verification")
         types = web / ".next/types"
         types.mkdir(parents=True)
         generated = stage / ".next/types"
@@ -132,6 +138,8 @@ def build_image_profile(candidate, reference, profiles, checker):
             (types.parent / "package.json").write_bytes(proof.read_file(reference, proof.PACKAGE, 4096))
     # The protected historical payload has finished packaging at this point.
     # Give the standard collector a real (non-symlink) dependency namespace.
+    if mark is not None:
+        mark("typescript_read_capture")
     modules.rename(web / "node_modules")
     js = "const r=require(process.argv[1]).collectProject(process.argv[2],process.argv[3]);" \
          "const b=JSON.stringify(r);if(Buffer.byteLength(b)>8*1024*1024)process.exit(3);process.stdout.write(b)"
@@ -139,12 +147,14 @@ def build_image_profile(candidate, reference, profiles, checker):
         native = subprocess.check_output((node, "-e", js, checker, candidate, web / "node_modules/typescript"),
                                          cwd="/", env=environment, stdin=subprocess.DEVNULL,
                                          stderr=subprocess.DEVNULL, timeout=180)
+        if mark is not None:
+            mark("compiler_evidence_verification")
         return store_profile(candidate, json.loads(native), source, profiles)
     finally:
         (web / "node_modules").rename(modules)
 
 
-def install_recovered_lock(source_root, reference, cache_root, *, npm_cache=False):
+def install_recovered_lock(source_root, reference, cache_root, *, npm_cache=False, mark=None):
     """Seed npm from pre-provisioned bytes only; lock SRI is checked again by offline npm."""
     web = reference / "apps/web"
     web.mkdir(parents=True)
@@ -199,13 +209,17 @@ def install_recovered_lock(source_root, reference, cache_root, *, npm_cache=Fals
         config.chmod(0o400)
     env = {"PATH": str(node.parent) + os.pathsep + os.defpath, "HOME": str(reference),
            "CI": "true", "LANG": "C.UTF-8", "NPM_CONFIG_UPDATE_NOTIFIER": "false"}
+    if mark is not None:
+        mark("npm_offline_install")
     subprocess.run((node, npm, "ci", "--offline", "--ignore-scripts", "--no-fund", "--no-audit",
                     "--fetch-retries=0", "--cache", cache, "--userconfig", user_config,
                     "--globalconfig", global_config), cwd=web, env=env, check=True,
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
 
 
-def prepare_from_archives(target, commit, tree, archives, profiles, checker, *, npm_cache=False):
+def prepare_from_archives(target, commit, tree, archives, profiles, checker, *, npm_cache=False, mark=None):
+    if mark is not None:
+        mark("exact_source_inventory")
     source, inventory = proof.assessed_sources(target, commit, tree)
     proof.require(proof.digest(source[proof.WEB + "package-lock.json"]) in LOCKS, "typescript_locked_profile")
     with tempfile.TemporaryDirectory() as tmp:
@@ -214,8 +228,10 @@ def prepare_from_archives(target, commit, tree, archives, profiles, checker, *, 
             path = candidate / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(raw)
-        install_recovered_lock(candidate, reference, archives, npm_cache=npm_cache)
-        inputs = build_image_profile(candidate, reference, profiles, checker)
+        if mark is not None:
+            mark("offline_cache_seed")
+        install_recovered_lock(candidate, reference, archives, npm_cache=npm_cache, mark=mark)
+        inputs = build_image_profile(candidate, reference, profiles, checker, mark=mark)
         proof.require(inputs is not None, "typescript_target_profile_unsupported")
         return inputs, proof.fingerprint(inventory)
 
