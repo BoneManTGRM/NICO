@@ -332,7 +332,7 @@ jobs:
     needs: qt_applicability
     env:
       NICO_OWNED_QUALIFICATION: ${{ needs.qt_applicability.outputs.owned }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.qt_applicability.outputs.owned == 'false' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     timeout-minutes: 35
     strategy:
       fail-fast: false
