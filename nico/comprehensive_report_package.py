@@ -525,16 +525,16 @@ def _source_presentation_stages(stages: Any) -> list[dict[str, Any]]:
     """
     from nico.comprehensive_coverage_reconciliation_v1 import SNAPSHOT_ACCOUNTING_TITLE
     from nico.report_source_coverage_display_v1 import source_sampling_partition
-    sampling = source_sampling_partition([
-        stage["profile_coverage"] for stage in stages
-        if isinstance(stage, dict) and isinstance(stage.get("profile_coverage"), dict)
-    ])
+    profiles = []
     result: list[dict[str, Any]] = []
     indices: dict[str, int] = {}
     accounting_tables = []
     for stage in stages:
         if not isinstance(stage, dict):
             continue
+        profile = stage.get("profile_coverage")
+        if isinstance(profile, dict) and profile:
+            profiles.append(profile)
         tables = stage.get("structured_tables")
         if isinstance(tables, (list, tuple)):
             reserved = [table for table in tables if isinstance(table, dict)
@@ -586,7 +586,7 @@ def _source_presentation_stages(stages: Any) -> list[dict[str, Any]]:
             owner["structured_tables"] = [
                 *(owner.get("structured_tables") or ()), deepcopy(accounting_tables[0]),
             ]
-    if sampling is None:
+    if source_sampling_partition(profiles) is None:
         # Change only these display copies, after exact retained-profile
         # deduplication. Leave canonical records and both denominators intact.
         for stage in projected:

@@ -255,7 +255,7 @@ def test_limited_coverage_is_visible_on_score_cover_and_matches_csv(spanish):
     stage = {"stage_id": "repository_and_delivery_evidence", "title": "Source evidence", "status": "complete",
         "profile_coverage": {"version": "nico.repository_profile_coverage.v1", "inventory_complete": True,
             "observed_source_files": 484, "eligible_source_files": 137, "analyzed_source_files": 5,
-            "unsampled_eligible_source_files": 132, "eligible_source_coverage_percent": 3.65,
+            "sampled_eligible_source_files": 5, "unsampled_eligible_source_files": 132, "eligible_source_coverage_percent": 3.65,
             "whole_repository_coverage_percent": 1.03}}
     canonical = bind_source_security_assurance({"identity": {"repository": "example/control", "commit_sha": SHA},
         "stage_summaries": [stage], "assessment": {"technical_score": 74, "evidence_adjusted_score": 62}})
@@ -360,7 +360,7 @@ def test_public_report_builder_retains_limited_truth_across_artifacts(monkeypatc
         "generated_at": "2026-09-19T00:00:00Z"}
     coverage = {"version": "nico.repository_profile_coverage.v1", "inventory_complete": True,
         "observed_source_files": 484, "eligible_source_files": 137, "analyzed_source_files": 5,
-        "unsampled_eligible_source_files": 132, "eligible_source_coverage_percent": 3.65,
+        "sampled_eligible_source_files": 5, "unsampled_eligible_source_files": 132, "eligible_source_coverage_percent": 3.65,
         "whole_repository_coverage_percent": 1.03}
     scanner_records = [
         {**_limited_scan()["scanner_results"][0], "tool": name, "scanner_name": name}

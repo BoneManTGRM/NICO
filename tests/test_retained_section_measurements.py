@@ -279,11 +279,16 @@ def _installed_measurement_worker(language, directory, placeholder='no'):
         assert ('complejidadciclomáticamáxima' if language == 'es-MX' else 'Maximumcyclomaticcomplexity').casefold() in normalized.casefold()
         assert canonical['identity']['commit_sha'] in normalized
         if placeholder == 'yes':
-            for expected in ('1285files', '9924edges', '103edges', '0.0857ratio', '100/100'):
+            expected_values = dict(zip(
+                ('files_analyzed', 'import_edges', 'maximum_fan_out', 'duplicate_line_ratio', 'ci_configuration_score'),
+                ('1285archivos', '9924relaciones', '103relaciones', '0.0857proporción', '100/100') if language == 'es-MX'
+                else ('1285files', '9924edges', '103edges', '0.0857ratio', '100/100'),
+            ))
+            for expected in expected_values.values():
                 assert expected in normalized, (name if 'name' in locals() else '', expected)
             assert ('Archivosanalizadosparacomplejidad:Nodisponible' if language == 'es-MX' else 'Filesanalyzedforcomplexity:Unavailable') not in normalized
             from nico.retained_section_measurements_v1 import LABELS
-            for metric, expected in [('files_analyzed','1285files'), ('import_edges','9924edges'), ('maximum_fan_out','103edges'), ('duplicate_line_ratio','0.0857ratio'), ('ci_configuration_score','100/100')]:
+            for metric, expected in expected_values.items():
                 label = ''.join(LABELS[metric][1 if language == 'es-MX' else 0].split())
                 position = normalized.find(label + ':' + expected)
                 assert position >= 0, (metric, expected)
@@ -321,10 +326,18 @@ def test_projection_rejects_untrusted_fields_and_bounds_population():
     for field, value in [('population', 'private'), ('provenance', 'secret'), ('commit_sha', 'stale'),
                          ('validation', []), ('value', True), ('value', float('nan'))]:
         damaged = {**row, field: value}
-        projected = project_measurements({'artifact_schema': VERSION, 'identity': identity, 'records': [damaged]*100}, identity)
-        assert len(projected['records']) == 64
-        assert all(r['value'] is None for r in projected['records'])
+        envelope = {'artifact_schema': VERSION, 'identity': identity, 'records': [damaged] * 64}
+        projected = project_measurements(envelope, identity)
+        assert len(projected['records']) == 1
+        assert projected['records'][0]['value'] is None
         assert 'private' not in str(projected) and 'secret' not in str(projected)
+
+    envelope = {'artifact_schema': VERSION, 'identity': identity, 'records': [row] * 64}
+    assert [r['value'] for r in project_measurements(envelope, identity)['records']] == [2]
+    conflict = {**envelope, 'records': [row, {**row, 'value': 3}, row]}
+    assert [r['value'] for r in project_measurements(conflict, identity)['records']] == [None]
+    # A tail conflict beyond the limit cannot leave a measured value visible.
+    assert project_measurements({**envelope, 'records': [*envelope['records'], {**row, 'value': 3}]}, identity) == {}
 
 
 @pytest.mark.parametrize('key', ['run_id', 'repository', 'commit_sha', 'customer_id', 'project_id'])
