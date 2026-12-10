@@ -100,3 +100,21 @@ def test_observed_only_or_unknown_population_stays_out_of_score_headline(spanish
     summary = _score_summary_markdown(result["assessment"], spanish=spanish)
     assert ("Código elegible analizado" if spanish else "Eligible source analyzed") not in summary
     assert ("Elegibles sin muestrear" if spanish else "Unsampled eligible files") not in summary
+
+
+@pytest.mark.parametrize("spanish", [False, True])
+def test_headline_omits_stale_percent_but_preserves_verified_fraction(spanish):
+    from nico.comprehensive_score_assurance_ledger_v45 import bind_source_security_assurance
+
+    payload = {"stage_summaries": [{"profile_coverage": {
+        "inventory_complete": True, "coverage_denominator_scope": "complete_source_inventory",
+        "analyzed_source_files": 1, "eligible_source_files": 2, "observed_source_files": 4,
+        "eligible_source_coverage_percent": 100, "whole_repository_coverage_percent": 25.0,
+    }}]}
+    original = deepcopy(payload)
+    result = bind_source_security_assurance(payload)
+    summary = _score_summary_markdown(result["assessment"], spanish=spanish)
+    assert ("1 / 2 (no verificado)" if spanish else "1 / 2 (unverified)") in summary
+    assert "1 / 4 (25.0%)" in summary
+    assert "100%" not in summary
+    assert result["stage_summaries"] == original["stage_summaries"] and payload == original

@@ -445,24 +445,8 @@ def _source_cell(value: Any, *, spanish: bool) -> str:
     return (_SOURCE_COPY_ES if spanish else _SOURCE_COPY_EN).get(text, text)
 
 
-def _source_coverage_fraction(coverage: dict[str, Any], denominator_key: str) -> str:
-    analyzed = coverage.get("analyzed_source_files")
-    denominator = coverage.get(denominator_key)
-    if type(analyzed) is not int or type(denominator) is not int or not 0 <= analyzed <= denominator:
-        return "Not verified"
-    eligible = coverage.get("eligible_source_files")
-    observed = coverage.get("observed_source_files")
-    if type(eligible) is int and (eligible < analyzed or (type(observed) is int and eligible > observed)):
-        return "Not verified"
-    if (coverage.get("inventory_complete") is not True
-            or coverage.get("coverage_denominator_scope", "complete_source_inventory") != "complete_source_inventory"):
-        return "Not verified"
-    if denominator == 0:
-        return "Not applicable"
-    return f"{analyzed} / {denominator}"
-
-
 def _source_tables(stage: dict[str, Any]) -> list[dict[str, Any]]:
+    from nico.report_source_coverage_display_v1 import source_coverage_fraction, source_coverage_percentage
     tables = deepcopy(stage.get("structured_tables") or [])
     observations = stage.get("source_risk_observation_summary")
     if isinstance(observations, dict) and observations:
@@ -497,8 +481,6 @@ def _source_tables(stage: dict[str, Any]) -> list[dict[str, Any]]:
             ("Eligible source files", "eligible_source_files"), ("Sampled eligible source files", "sampled_eligible_source_files"),
             ("Analyzed source files", "analyzed_source_files"), ("Excluded source files", "complexity_excluded_source_files"),
             ("Unsampled eligible source files", "unsampled_eligible_source_files"), ("Unavailable profile files", "unavailable_profile_files"),
-            ("Whole supported-source coverage (%)", "whole_repository_coverage_percent"),
-            ("Eligible-source analysis coverage (%)", "eligible_source_coverage_percent"),
             ("File limit", "file_limit"), ("Per-file byte limit", "per_file_byte_limit"),
             ("Selection method", "selection_method"),
         ]
@@ -509,8 +491,12 @@ def _source_tables(stage: dict[str, Any]) -> list[dict[str, Any]]:
                                          if key == "unavailable_profile_files" and reconciliation.get("version") == COVERAGE_RECONCILIATION_VERSION
                                          else coverage.get(key))] for label, key in fields]})
         tables[-1]["rows"].extend([
-            ["Eligible-source coverage fraction", _source_coverage_fraction(coverage, "eligible_source_files")],
-            ["Observed supported-source coverage fraction", _source_coverage_fraction(coverage, "observed_source_files")],
+            ["Whole supported-source coverage (%)", source_coverage_percentage(
+                coverage, "observed_source_files", "whole_repository_coverage_percent")],
+            ["Eligible-source analysis coverage (%)", source_coverage_percentage(
+                coverage, "eligible_source_files", "eligible_source_coverage_percent")],
+            ["Eligible-source coverage fraction", source_coverage_fraction(coverage, "eligible_source_files")],
+            ["Observed supported-source coverage fraction", source_coverage_fraction(coverage, "observed_source_files")],
         ])
         archive_limits = (coverage.get("collection_limits") or {}).get("exact_sha_archive") or {}
         if archive_limits:

@@ -248,3 +248,22 @@ def test_source_appendix_fractions_distinguish_empty_missing_and_measured_zero(
         "observed_supported_source_analysis": (analyzed, observed),
     }
     assert stage == original
+
+
+@pytest.mark.parametrize("spanish", [False, True])
+def test_body_omits_percent_unless_population_and_math_agree(spanish):
+    from nico.comprehensive_report_package import _source_cell, _source_tables
+
+    stage = {"profile_coverage": {
+        "inventory_complete": True, "coverage_denominator_scope": "complete_source_inventory",
+        "analyzed_source_files": 1, "eligible_source_files": 2, "observed_source_files": 4,
+        "eligible_source_coverage_percent": 100.0, "whole_repository_coverage_percent": 25.0,
+    }}
+    original = deepcopy(stage)
+    by_label = dict(next(t["rows"] for t in _source_tables(stage) if t["title"] == "Bounded profile coverage"))
+    assert by_label["Eligible-source coverage fraction"] == "1 / 2"
+    assert by_label["Eligible-source analysis coverage (%)"] == "Not verified"
+    assert _source_cell(by_label["Eligible-source analysis coverage (%)"], spanish=spanish) == (
+        "Sin verificar" if spanish else "Not verified")
+    assert by_label["Whole supported-source coverage (%)"] == 25.0
+    assert stage == original

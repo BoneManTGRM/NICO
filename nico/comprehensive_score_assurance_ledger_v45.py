@@ -30,6 +30,14 @@ def bind_source_security_assurance(payload: Mapping[str, Any]) -> dict[str, Any]
         and p.get("coverage_denominator_scope", "complete_source_inventory") == "complete_source_inventory"
         for p in profiles
     )
+    if full_population:
+        from nico.report_source_coverage_display_v1 import source_coverage_percentage
+        for name, denominator, stored in (
+            ("eligible_source_analysis", "eligible_source_files", "eligible_source_coverage_percent"),
+            ("observed_supported_source_analysis", "observed_source_files", "whole_repository_coverage_percent"),
+        ):
+            fact = source_coverage_percentage(profile, denominator, stored)
+            metrics[name]["percentage"] = None if isinstance(fact, str) else fact
     source_known = full_population and counts[1] > 0
     source_limited = source_known and counts[0] < counts[1]
     assessment = output.get("assessment") or {}
