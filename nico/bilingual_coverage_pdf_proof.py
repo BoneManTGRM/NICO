@@ -72,9 +72,10 @@ def verify_printed_coverage_pair(stages, identity, pdfs, sealed_hashes, *,
                 and stage["profile_coverage"]]
     if table is None and not allow_not_applicable:
         raise ValueError("coverage_pdf_snapshot_table_not_applicable")
-    if table is None and not profiles:
-        return None
-    sampling = source_sampling_partition(profiles)
+    # Optional coverage never makes the final-byte seal optional. Authenticate
+    # both editions even when no coverage facts apply to this assessment.
+    has_coverage = table is not None or bool(profiles)
+    sampling = source_sampling_partition(profiles) if has_coverage else None
     result = {}
     for locale in sorted(_LANGUAGES):
         content = pdfs[locale]
@@ -83,6 +84,8 @@ def verify_printed_coverage_pair(stages, identity, pdfs, sealed_hashes, *,
         digest = sha256(content).hexdigest()
         if digest != sealed_hashes[locale]:
             raise ValueError("coverage_pdf_seal_mismatch")
+        if not has_coverage:
+            continue
 
         def cell(value):
             return _flat(_source_cell(value, spanish=locale == "es-MX"))
