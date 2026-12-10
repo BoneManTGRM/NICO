@@ -10,6 +10,7 @@ from pathlib import Path
 
 REPOSITORY = "BoneManTGRM/NICO"
 MAIN_REF = "refs/heads/main"
+NATIVE_REPORT_BRANCH = "refs/heads/release/native-report-seals"
 OWNED_BRANCHES = {"release/ordinary-self-serve", "qualification/owned-requester-evidence"}
 REQUESTER_PATHS = (
     "apps/web/app/requester/*", "apps/web/app/es/requester/*", "apps/web/app/assessment/*",
@@ -49,6 +50,13 @@ def owned_ci_route(event_type: str, event: dict, repository: str, ref: str, head
     if event_type == "push":
         if not head or event.get("after") != head or event.get("ref") != ref:
             raise ValueError("Unverified push checkout")
+        if ref == NATIVE_REPORT_BRANCH:
+            # Independent first publication of the report candidate. Do not
+            # extend the exception to PRs, updates, forks, or force pushes.
+            if (event.get("created") is not True or event.get("before") != "0" * 40
+                    or event.get("forced") is not False or event.get("deleted") is not False):
+                raise ValueError("Unverified initial native report branch push")
+            return True
         if ref == MAIN_REF:
             return touches_requester_release(event, head, repository, ref)
         return ref.startswith("refs/heads/") and ref.removeprefix("refs/heads/") in OWNED_BRANCHES

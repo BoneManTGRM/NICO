@@ -7,6 +7,7 @@
     "deploymentEnabled": {
       "main": true,
       "release/ordinary-self-serve": false,
+      "release/native-report-seals": false,
       "qualification/owned-requester-evidence": false,
       "fix/atlas-nico-report-evidence-20261122": false,
       "fix/atlas-nico-owned-typescript-release-20261127": false

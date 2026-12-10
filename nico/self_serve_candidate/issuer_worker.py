@@ -48,7 +48,8 @@ async def _read(client, method, path, *, payload=None, language=None, limit=32_7
         return value
 
 
-def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilot=False):
+def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilot=False,
+                        source_pdf_sha256=None):
     if not content.startswith(b"%PDF-"):
         raise _Ineligible()
     from pypdf.errors import PyPdfError
@@ -61,6 +62,9 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
     except (PyPdfError, IndexError, KeyError, ValueError) as exc:
         raise _Ineligible() from exc
     if pilot:
+        if (source_pdf_sha256 is not None
+                and (not lines or lines[-1] != source_pdf_sha256)):
+            raise _Ineligible()
         labels = (("Human reviewed", "Issuer", "Run", "Repository", "Commit", "Fixture PDF SHA-256")
                   if locale == "en" else
                   ("Revisión humana", "Emisor", "Ejecución", "Repositorio", "Revisión de código",
@@ -83,6 +87,16 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
         raise _Ineligible()
     positions = [lines.index(label) for label in labels]
     if positions != sorted(positions):
+        raise _Ineligible()
+    reason_heading = "Authorization reason" if locale == "en" else "Motivo de la autorización"
+    if lines.count(reason_heading) != 1:
+        raise _Ineligible()
+    end = lines.index(reason_heading)
+    if end <= positions[-1] + 1:
+        raise _Ineligible()
+    source = " ".join(lines[positions[-1] + 1:end])
+    if (not re.fullmatch(r"[0-9a-f]{64}", source)
+            or source_pdf_sha256 is not None and source != source_pdf_sha256):
         raise _Ineligible()
     for index, expected in ((0, mode), (1, "NO"), (2, "NICO"), (4, run_id), (5, repository), (6, commit_sha)):
         value = " ".join(lines[positions[index] + 1:positions[index + 1]])
