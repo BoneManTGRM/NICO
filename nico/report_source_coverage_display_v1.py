@@ -19,6 +19,26 @@ def source_coverage_counts(coverage: Mapping[str, Any], denominator_key: str) ->
     return analyzed, denominator
 
 
+def source_sampling_partition(profiles: list[Mapping[str, Any]]) -> tuple[int, int] | None:
+    """Return one corroborated sampled/unsampled split, never a guessed count."""
+    partitions = set()
+    for coverage in profiles:
+        counts = source_coverage_counts(coverage, "eligible_source_files")
+        observed = source_coverage_counts(coverage, "observed_source_files")
+        sampled = coverage.get("sampled_eligible_source_files")
+        unsampled = coverage.get("unsampled_eligible_source_files")
+        if (counts is None or observed is None
+                or type(sampled) is not int or type(unsampled) is not int
+                or not counts[0] <= sampled <= counts[1]
+                or sampled + unsampled != counts[1]):
+            return None
+        partitions.add((counts, observed, sampled, unsampled))
+    if len(partitions) != 1:
+        return None
+    _, _, sampled, unsampled = partitions.pop()
+    return sampled, unsampled
+
+
 def source_coverage_fraction(coverage: Mapping[str, Any], denominator_key: str) -> str:
     counts = source_coverage_counts(coverage, denominator_key)
     if counts is None:

@@ -118,14 +118,16 @@ def build_section_measurements(context, repository, complexity, sections):
 
 def project_measurements(value, expected_identity=None):
     """Bound the display schema; never accept arbitrary extra provider fields."""
-    if not isinstance(value, Mapping) or value.get('artifact_schema') != VERSION or not isinstance(value.get('records'), list):
+    if (not isinstance(value, Mapping) or value.get('artifact_schema') != VERSION
+            or not isinstance(value.get('records'), list) or len(value['records']) > 64):
         return {}
     identity = value.get('identity')
     scope_matches = isinstance(identity, Mapping) and isinstance(expected_identity, Mapping) and all(
         isinstance(expected_identity.get(k), str) and bool(expected_identity[k]) and identity.get(k) == expected_identity[k]
         for k in SCOPE_KEYS)
     records = []
-    for row in value['records'][:64]:
+    positions = {}
+    for row in value['records']:
         if not isinstance(row, Mapping) or not isinstance(row.get('metric'), str) or row['metric'] not in LABELS:
             continue
         metric = row['metric']; number = row.get('value')
@@ -145,11 +147,21 @@ def project_measurements(value, expected_identity=None):
         provenance = row.get('provenance')
         if not isinstance(provenance, str) or provenance not in {'complexity_evidence', 'complexity_evidence.profile_coverage', 'source_function_measurements', 'assessment.sections.ci_cd'}:
             provenance = 'unavailable'; number = None
-        records.append({'metric': metric, 'value': number, 'unit': LABELS[metric][2],
+        record = {'metric': metric, 'value': number, 'unit': LABELS[metric][2],
             'label_en': LABELS[metric][0], 'label_es': LABELS[metric][1],
             'population': population,
             'validation': validation if number is not None else 'unavailable', 'commit_sha': sha,
-            'provenance': provenance})
+            'provenance': provenance}
+        key = (metric, population)
+        if key not in positions:
+            positions[key] = len(records)
+            records.append(record)
+        elif records[positions[key]] != record:
+            # Do not choose a winner between incompatible retained values.
+            # The original evidence remains available; neither PDF prints a
+            # conflicting number as measured.
+            records[positions[key]].update(value=None, validation='unavailable',
+                                           provenance='unavailable')
     return {'artifact_schema': VERSION, 'records': records, 'delivery_performance_measured': False}
 
 
@@ -255,6 +267,35 @@ def require_requester_measurement_claims(canonical):
             raise ValueError("requester_report_source_coverage_mismatch")
 
 
+DISPLAY_UNITS_ES = {
+    'files': 'archivos', 'edges': 'relaciones', 'ratio': 'proporción',
+    'groups': 'grupos', 'entries': 'entradas', 'functions': 'funciones',
+    'levels': 'niveles', 'CC': 'CC', '/100': '/100',
+}
+DISPLAY_POPULATIONS = {
+    'analyzed_source': ('Analyzed source', 'Código analizado'),
+    'retained_preview': ('Retained preview', 'Vista previa conservada'),
+    'source_inventory': ('Source inventory', 'Inventario de código'),
+    'function_observations': ('Function observations', 'Observaciones de funciones'),
+    'workflow_configuration': ('Workflow configuration', 'Configuración de flujos de trabajo'),
+    'unavailable': ('Unavailable', 'No disponible'),
+}
+
+
+def _population_label(population, spanish):
+    if population in DISPLAY_POPULATIONS:
+        return DISPLAY_POPULATIONS[population][int(spanish)]
+    # The projection has already allowlisted each status, language and method.
+    _, language, method = population.split(':')
+    names = {'python': 'Python', 'javascript-typescript': 'JavaScript / TypeScript'}
+    methods = {
+        'python_ast': ('Python syntax tree', 'Árbol sintáctico de Python'),
+        'typescript_compiler_ast': ('TypeScript compiler syntax tree', 'Árbol sintáctico del compilador de TypeScript'),
+    }
+    return (('Funciones de ' if spanish else 'Functions in ') + names[language]
+            + ' (' + methods[method][int(spanish)] + ')')
+
+
 def report_tables(assessment, *, spanish=False, expected_identity=None):
     """Reuse the existing technical-analysis stage; no new report or score."""
     tables = []
@@ -267,7 +308,8 @@ def report_tables(assessment, *, spanish=False, expected_identity=None):
         architecture = section['id'] == 'architecture_debt'
         rows = []
         for record in projected['records']:
-            display = (f"{record['value']} {record['unit']}" if record['value'] is not None else 'No disponible' if spanish else 'Unavailable')
+            unit = DISPLAY_UNITS_ES[record['unit']] if spanish else record['unit']
+            display = (f"{record['value']} {unit}" if record['value'] is not None else 'No disponible' if spanish else 'Unavailable')
             states = {'scope_bound': ('scope-bound', 'vinculada al alcance'), 'measured': ('complete observed population', 'población observada completa'),
                       'partial': ('partial observed population', 'población observada parcial'), 'pending_review': ('pending review; not a confirmed defect', 'revisión pendiente; no es un defecto confirmado'),
                       'unavailable': ('unavailable', 'no disponible')}
@@ -281,7 +323,7 @@ def report_tables(assessment, *, spanish=False, expected_identity=None):
             }
             provenance = provenance_labels[record['provenance']][1 if spanish else 0]
             rows.append([record['label_es' if spanish else 'label_en'], display,
-                         f"{record['population']}; {state}; {provenance}; SHA {record['commit_sha'] or '-'}"])
+                         f"{_population_label(record['population'], spanish)}; {state}; {provenance}; SHA {record['commit_sha'] or '-'}"])
 
         missing = ('Required calibrated architecture-score input is missing or invalid; code measurements are not a calibrated architecture-quality score.' if architecture else
                    'Delivery performance is not measured: linked events, verified timestamps, observation window and sample size are not established. CI configuration and complexity are not delivery velocity.')

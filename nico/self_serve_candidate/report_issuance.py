@@ -149,7 +149,7 @@ def _verify_activation_covers(record, expected, editions):
         record["stage_results"], identity,
         {edition.locale: edition.content for edition in editions},
         {locale: seal.sha256_hex for locale, seal in expected.items()},
-        allow_not_applicable=True,
+        allow_not_applicable=True, canonical_stages=canonical.get("stage_summaries"),
     )
 
 

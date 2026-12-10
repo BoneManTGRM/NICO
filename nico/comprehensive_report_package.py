@@ -447,7 +447,7 @@ def _source_cell(value: Any, *, spanish: bool) -> str:
 
 
 def _source_tables(stage: dict[str, Any]) -> list[dict[str, Any]]:
-    from nico.report_source_coverage_display_v1 import source_coverage_fraction
+    from nico.report_source_coverage_display_v1 import source_coverage_fraction, source_sampling_partition
     tables = deepcopy(stage.get("structured_tables") or [])
     observations = stage.get("source_risk_observation_summary")
     if isinstance(observations, dict) and observations:
@@ -485,12 +485,15 @@ def _source_tables(stage: dict[str, Any]) -> list[dict[str, Any]]:
             ("File limit", "file_limit"), ("Per-file byte limit", "per_file_byte_limit"),
             ("Selection method", "selection_method"),
         ]
+        partition = source_sampling_partition([coverage])
+        sampling = dict(zip(("sampled_eligible_source_files", "unsampled_eligible_source_files"),
+                            partition if partition is not None else ("Not verified", "Not verified")))
         reconciliation = stage.get("coverage_reconciliation") or {}
         from nico.comprehensive_coverage_reconciliation_v1 import VERSION as COVERAGE_RECONCILIATION_VERSION
         tables.append({"title": "Bounded profile coverage", "columns": ["Measure", "Value"],
                        "rows": [[label, (reconciliation.get("unavailable_file_path_count")
                                          if key == "unavailable_profile_files" and reconciliation.get("version") == COVERAGE_RECONCILIATION_VERSION
-                                         else coverage.get(key))] for label, key in fields]})
+                                         else sampling.get(key, coverage.get(key)))] for label, key in fields]})
         tables[-1]["rows"].extend([
             ["Whole supported-source coverage (%)", _source_coverage_percentage(
                 coverage, "observed_source_files", "whole_repository_coverage_percent")],
@@ -521,6 +524,11 @@ def _source_presentation_stages(stages: Any) -> list[dict[str, Any]]:
     stage cannot erase components, interactions, or profile coverage.
     """
     from nico.comprehensive_coverage_reconciliation_v1 import SNAPSHOT_ACCOUNTING_TITLE
+    from nico.report_source_coverage_display_v1 import source_sampling_partition
+    sampling = source_sampling_partition([
+        stage["profile_coverage"] for stage in stages
+        if isinstance(stage, dict) and isinstance(stage.get("profile_coverage"), dict)
+    ])
     result: list[dict[str, Any]] = []
     indices: dict[str, int] = {}
     accounting_tables = []
@@ -578,6 +586,14 @@ def _source_presentation_stages(stages: Any) -> list[dict[str, Any]]:
             owner["structured_tables"] = [
                 *(owner.get("structured_tables") or ()), deepcopy(accounting_tables[0]),
             ]
+    if sampling is None:
+        # Change only these display copies, after exact retained-profile
+        # deduplication. Leave canonical records and both denominators intact.
+        for stage in projected:
+            coverage = stage.get("profile_coverage")
+            if isinstance(coverage, dict):
+                coverage.pop("sampled_eligible_source_files", None)
+                coverage.pop("unsampled_eligible_source_files", None)
     return [stage for stage in projected if _source_tables(stage)]
 
 
@@ -701,6 +717,15 @@ def _source_pdf_tables(stage: dict[str, Any], *, spanish: bool, width: float, ro
             rendered = Table(values, colWidths=[width / len(columns)] * len(columns), repeatRows=1,
                              splitInRow=1, hAlign="LEFT")
             rendered.setStyle(TableStyle([("SPAN", (0, row), (-1, row)) for row in narrative_rows]))
+            if table["title"] == "Bounded profile coverage":
+                # Keep each sampling row with its next row so the final-byte
+                # verifier can distinguish the complete cell from nearby text.
+                sampling_labels = {"Sampled eligible source files", "Unsampled eligible source files"}
+                sampling_rows = [row_index for row_index, row in enumerate(batch[:-1], 1)
+                                 if row[0] in sampling_labels]
+                rendered.setStyle(TableStyle(
+                    [("NOSPLIT", (0, row), (-1, row + 1)) for row in sampling_rows]
+                ))
             rendered.setStyle(TableStyle([
                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e0f2fe")),
                 ("GRID", (0, 0), (-1, -2), .3, colors.HexColor("#94a3b8")),

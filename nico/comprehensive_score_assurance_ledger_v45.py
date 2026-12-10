@@ -15,7 +15,7 @@ _PATCH_MARKER = "_nico_comprehensive_score_assurance_ledger_v45"
 def source_security_assurance(canonical: Mapping[str, Any]) -> dict[str, Any]:
     """Qualify technical signals with retained source/execution evidence, without scoring it."""
     from nico.repository_profile_coverage_v1 import source_coverage_metrics
-    from nico.report_source_coverage_display_v1 import source_coverage_percentage
+    from nico.report_source_coverage_display_v1 import source_coverage_percentage, source_sampling_partition
     profiles = [stage["profile_coverage"] for stage in canonical.get("stage_summaries") or []
         if isinstance(stage, Mapping) and isinstance(stage.get("profile_coverage"), Mapping)]
     metrics = source_coverage_metrics(profiles[0]) if profiles else {}
@@ -38,6 +38,7 @@ def source_security_assurance(canonical: Mapping[str, Any]) -> dict[str, Any]:
             value = source_coverage_percentage(profile, denominator, stored)
             # Keep evidenced fractions visible; only withhold the unsupported percent.
             metrics[name]["percentage"] = None if isinstance(value, str) else value
+    sampling = source_sampling_partition(profiles) if full_population else None
     source_known = full_population and counts[1] > 0
     source_limited = source_known and counts[0] < counts[1]
     assessment = canonical.get("assessment") or {}
@@ -60,7 +61,7 @@ def source_security_assurance(canonical: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "version": "nico.source_security_assurance.v1", "status": status, "reasons": reasons,
         "coverage_metrics": metrics if full_population else {},
-        "unsampled_eligible_source_files": profile.get("unsampled_eligible_source_files"),
+        "unsampled_eligible_source_files": sampling[1] if sampling is not None else None,
         "execution_limit": deepcopy(limit), "configured_scanner_count": len(records),
         "incomplete_required_scanner_count": len(incomplete), "unproven_applicability_count": len(unresolved),
         "repository_wide_security_rating": False, "technical_score_modified": False,
