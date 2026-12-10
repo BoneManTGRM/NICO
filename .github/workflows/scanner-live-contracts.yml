@@ -59,7 +59,7 @@ jobs:
             --deselect=tests/test_scanner_live_contracts.py::test_real_gitlab_checkout_and_scanners_use_complete_immutable_ancestry \
             --junitxml=audit-results/scanner-contracts.xml > /dev/null 2>&1
           python -m scripts.scanner_contract_receipt core audit-results/scanner-contracts.xml audit-results/scanner-receipt.json
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: scanner-live-contracts-${{ github.run_id }}-${{ github.run_attempt }}
           path: audit-results/scanner-receipt.json
@@ -130,7 +130,7 @@ jobs:
           mkdir -p audit-results
           python -m pytest -q tests/test_scanner_live_contracts.py::test_real_gitlab_checkout_and_scanners_use_complete_immutable_ancestry --junitxml=audit-results/gitlab-scanner-contract.xml > /dev/null 2>&1
           python -m scripts.scanner_contract_receipt gitlab audit-results/gitlab-scanner-contract.xml audit-results/receipt.json
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: approved-gitlab-integration-${{ github.run_id }}-${{ github.run_attempt }}
           path: audit-results/receipt.json
