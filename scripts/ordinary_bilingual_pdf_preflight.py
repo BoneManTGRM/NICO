@@ -1,6 +1,7 @@
 """Check retained ordinary PDFs locally without displaying report text or authorizing delivery."""
 from argparse import ArgumentParser
 from collections import defaultdict
+from hashlib import sha256
 from pathlib import Path
 import re
 import subprocess
@@ -8,13 +9,111 @@ import sys
 
 _MAX_PDF_BYTES = 32 * 1024 * 1024
 _RUN = re.compile(r"\bcomprun_[0-9a-f]{32}\b")
-_SCORE = re.compile(r"\b(100|[1-9][0-9]?|0)/100\b")
+_NUMERIC_SCORE = r"(?:100|[1-9][0-9]?|0)/100"
+_UNSCORED = {"en": "NOT SCORED", "es-MX": "SIN PUNTUACIÓN"}
 _FOOTER = re.compile(r"(?:Document page|Página del documento) [1-9][0-9]* (?:of|de) [1-9][0-9]*")
 _FONT_FLAGS = re.compile(r"\b(yes|no)\s+(?:yes|no)\s+(?:yes|no)\s+[0-9]+\s+[0-9]+\s*$")
 _LABELS = {
     "en": ("TECHNICAL MATURITY", "EVIDENCE-ADJUSTED"),
     "es-MX": ("MADUREZ TÉCNICA", "AJUSTE POR EVIDENCIA"),
 }
+
+
+_FINAL_MARKERS = {
+    "en": ("CLIENT DELIVERY AUTHORIZED", "Client Delivery Authorization Certificate",
+           "Human reviewed", "Run", "Commit"),
+    "es-MX": ("ENTREGA AL CLIENTE AUTORIZADA", "Certificado de autorización de entrega al cliente",
+              "Revisión humana", "Ejecución", "Revisión de código"),
+}
+
+
+# Use only page chrome, where the renderer prints the complete status
+# banner. The detailed report may discuss a draft or a blocked delivery.
+_DRAFT_BANNER = re.compile(
+    r"\b(?:(?:AUTOMATED )?DRAFT [·|] PENDING HUMAN APPROVAL [·|] CLIENT DELIVERY BLOCKED"
+    r"|BORRADOR(?: AUTOMATIZADO)? [·|] APROBACIÓN HUMANA PENDIENTE [·|] ENTREGA AL CLIENTE BLOQUEADA)\b",
+    re.IGNORECASE,
+)
+
+
+def _draft_banner_pages(pages, *, first_page=1):
+    found = []
+    for number, page in enumerate(pages, first_page):
+        lines = [" ".join(line.split()) for line in page.splitlines() if line.strip()]
+        chrome_bands = (' '.join(lines[:3]), ' '.join(lines[-4:]))
+        if any(_DRAFT_BANNER.search(band) for band in chrome_bands):
+            found.append(number)
+    return tuple(found)
+
+
+_FINAL_COVER = {
+    "en": (
+        "HUMAN REVIEW CLIENT DELIVERY", "No Authorized",
+        ("AUTHORIZED FINAL", "AUTOMATED VERIFICATION RECORDED", "CLIENT DELIVERY AUTHORIZED"),
+    ),
+    "es-MX": (
+        "REVISIÓN HUMANA ENTREGA AL CLIENTE", "No Autorizada",
+        ("FINAL AUTORIZADO", "VERIFICACIÓN AUTOMATIZADA REGISTRADA", "ENTREGA AL CLIENTE AUTORIZADA"),
+    ),
+}
+
+
+def _cover_scores(row, locale, *, final=False):
+    """Read exactly two positioned cards; unknown is not a score of zero."""
+    unknown = _UNSCORED[locale]
+    cell = f"({_NUMERIC_SCORE}|{re.escape(unknown)})"
+    suffix = (" " + re.escape(_FINAL_COVER[locale][1])) if final else r"(?: .*)?"
+    found = re.fullmatch(cell + " " + cell + suffix, " ".join(row.split()))
+    if found is None:
+        return None
+    return tuple(None if value == unknown else int(value.split("/")[0])
+                 for value in found.groups())
+
+
+def _expected_score(text):
+    if text == "unscored":
+        return None
+    if re.fullmatch(r"100|[1-9][0-9]?|0", text):
+        return int(text)
+    raise ValueError("score must be 0 through 100 or unscored")
+
+
+def _final_cover_status(cover, locale):
+    """Recognize the known cards and read back their exact values and status line."""
+    headings = " ".join((*_LABELS[locale], _FINAL_COVER[locale][0]))
+    lines = [" ".join(line.split()) for line in cover.splitlines() if line.strip()]
+    header_rows = [i for i, line in enumerate(lines) if line == headings]
+    if len(header_rows) != 1 or header_rows[0] + 1 >= len(lines):
+        return ["final_cover_status_layout_unrecognized"]
+    banner = _FINAL_COVER[locale][2]
+    row = lines[header_rows[0] + 1]
+    issues = []
+    if _cover_scores(row, locale, final=True) is None:
+        issues.append("final_cover_status_card_values_not_verified")
+    chrome = " ".join(lines[-6:])
+    if not any(separator.join(banner) in chrome for separator in (" | ", " · ")):
+        issues.append("final_cover_authorized_footer_not_verified")
+    return issues
+
+
+def _read_pdf(path):
+    # Open once; hash and inspect exactly the same bytes, not separate reads.
+    if not path.is_file():
+        raise ValueError("invalid PDF input")
+    with path.open("rb") as source:
+        content = source.read(_MAX_PDF_BYTES + 1)
+    if len(content) > _MAX_PDF_BYTES or not content.startswith(b"%PDF-"):
+        raise ValueError("invalid PDF input")
+    return content
+
+
+def _has_expected_certificate(text, locale, run_id, commit):
+    heading, certificate, human, run, revision = _FINAL_MARKERS[locale]
+    flat = " ".join(text.split())
+    if heading not in flat or certificate not in flat:
+        return False
+    return all(re.search(r"(?<!\S)" + re.escape(label + " " + value) + r"(?=\s|$)", flat)
+               for label, value in ((human, "NO"), (run, run_id), (revision, commit)))
 
 
 def _pages(text):
@@ -24,28 +123,35 @@ def _pages(text):
     return pages
 
 
-def check_report(text, *, locale, commit, run_id, scores):
+def check_report(text, *, locale, commit, run_id, scores, authorized_final=False):
     """Report presentation faults, not independent analyzer or approval evidence."""
     pages = _pages(text)
     issues = []
-    if len(pages) < 2:
+    cover = int(authorized_final)
+    if len(pages) < cover + 2:
         return ["missing_body"]
+    if authorized_final and not _has_expected_certificate(pages[0], locale, run_id, commit):
+        issues.append("authorization_certificate_missing_or_mismatched")
+    if authorized_final:
+        issues.extend(f"page_{number}_draft_status_in_authorized_pdf"
+                      for number in _draft_banner_pages(pages[1:], first_page=2))
+        issues.extend(_final_cover_status(pages[cover], locale))
     expected = _LABELS[locale]
-    heading_line = next((i for i, line in enumerate(pages[0].splitlines())
+    heading_line = next((i for i, line in enumerate(pages[cover].splitlines())
                          if all(label in " ".join(line.split()) for label in expected)), None)
     if heading_line is None:
         issues.append("cover_labels_missing_or_wrong_language")
     else:
-        following = pages[0].splitlines()[heading_line + 1:]
+        following = pages[cover].splitlines()[heading_line + 1:]
         row = next((line for line in following if line.strip()), "")
-        actual = [int(value) for value in _SCORE.findall(row)]
-        if actual != list(scores):
+        actual = _cover_scores(row, locale, final=authorized_final)
+        if actual != tuple(scores):
             issues.append("cover_scores_differ_from_evidence")
-    if not re.search(r"\b" + re.escape(commit) + r"\b", pages[0]):
+    if not re.search(r"\b" + re.escape(commit) + r"\b", pages[cover]):
         issues.append("cover_commit_does_not_match")
     # Locate the run in report identity/front matter, not an incidental mention
     # or previously run assessment embedded in appendices.
-    identity = "\n".join(pages[1:5])
+    identity = "\n".join(pages[cover + 1:cover + 5])
     if set(_RUN.findall(identity)) != {run_id}:
         issues.append("front_matter_run_does_not_match")
 
@@ -80,36 +186,48 @@ def main():
     parser.add_argument("--spanish", type=Path, required=True)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--run-id", required=True)
-    parser.add_argument("--technical", type=int, choices=range(101), required=True)
-    parser.add_argument("--adjusted", type=int, choices=range(101), required=True)
+    parser.add_argument("--technical", type=_expected_score, required=True, metavar="0..100|unscored")
+    parser.add_argument("--adjusted", type=_expected_score, required=True, metavar="0..100|unscored")
+    parser.add_argument("--authorized-final", action="store_true")
+    parser.add_argument("--english-sha256", help="final SHA-256 from the authorized edition receipt")
+    parser.add_argument("--spanish-sha256", help="final SHA-256 from the authorized edition receipt")
     args = parser.parse_args()
     if re.fullmatch(r"[0-9a-f]{40}", args.commit) is None or not _RUN.fullmatch(args.run_id):
         parser.error("expected exact 40-digit commit and comprehensive run ID")
+    seals = (args.english_sha256, args.spanish_sha256)
+    if args.authorized_final:
+        if any(re.fullmatch(r"[0-9a-f]{64}", seal or "") is None for seal in seals) or seals[0] == seals[1]:
+            parser.error("authorized final mode requires two distinct edition seals from the release receipt")
+    elif any(seal is not None for seal in seals):
+        parser.error("edition seals require --authorized-final")
     failures = False
-    for locale, path in (("en", args.english), ("es-MX", args.spanish)):
+    for locale, path, seal in (("en", args.english, seals[0]), ("es-MX", args.spanish, seals[1])):
         try:
-            if not path.is_file() or path.stat().st_size > _MAX_PDF_BYTES:
-                raise ValueError("invalid PDF input")
-            with path.open("rb") as source:
-                if source.read(5) != b"%PDF-":
-                    raise ValueError("invalid PDF input")
+            content = _read_pdf(path)
+            if seal is not None and sha256(content).hexdigest() != seal:
+                print(f"{locale}: final PDF does not match the authorized seal", file=sys.stderr)
+                failures = True
+                continue
             result = subprocess.run(
-                ["pdftotext", "-layout", str(path.resolve()), "-"], check=True,
-                capture_output=True, encoding="utf-8", timeout=30,
+                ["pdftotext", "-layout", "-", "-"], input=content, check=True,
+                capture_output=True, timeout=30,
             )
+            layout = result.stdout.decode("utf-8")
         except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
             print(f"{locale}: PDF extraction unavailable", file=sys.stderr)
             return 2
-        issues = check_report(result.stdout, locale=locale, commit=args.commit,
-                              run_id=args.run_id, scores=(args.technical, args.adjusted))
+        issues = check_report(layout, locale=locale, commit=args.commit,
+                              run_id=args.run_id, scores=(args.technical, args.adjusted),
+                              authorized_final=args.authorized_final)
         print(f"{locale}: " + (", ".join(issues) if issues else "presentation checks passed"))
         failures |= bool(issues)
         try:
+            cover_page = str(2 if args.authorized_final else 1)
             inventory = subprocess.run(
-                ["pdffonts", "-f", "1", "-l", "1", str(path.resolve())], check=True,
-                capture_output=True, encoding="utf-8", timeout=15,
+                ["pdffonts", "-f", cover_page, "-l", cover_page, "-"], input=content,
+                check=True, capture_output=True, timeout=15,
             )
-            warning = cover_font_warning(inventory.stdout)
+            warning = cover_font_warning(inventory.stdout.decode("utf-8"))
         except (OSError, UnicodeError, subprocess.SubprocessError):
             warning = "cover font embedding not measured"
         if warning:
