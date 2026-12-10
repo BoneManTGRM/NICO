@@ -51,11 +51,13 @@ def owned_ci_route(event_type: str, event: dict, repository: str, ref: str, head
         if not head or event.get("after") != head or event.get("ref") != ref:
             raise ValueError("Unverified push checkout")
         if ref == NATIVE_REPORT_BRANCH:
-            # Independent first publication of the report candidate. Do not
-            # extend the exception to PRs, updates, forks, or force pushes.
-            if (event.get("created") is not True or event.get("before") != "0" * 40
+            # The GitHub ref exists, but its creation did not start NICO CI.
+            # Permit one exact fast-forward to qualify the report candidate;
+            # PRs, unrelated parents, forced updates and deletes stay excluded.
+            if (event.get("before") != "fb844827fe09c4015fd5a26d8c3e4c59478b0318"
+                    or event.get("created") is not False
                     or event.get("forced") is not False or event.get("deleted") is not False):
-                raise ValueError("Unverified initial native report branch push")
+                raise ValueError("Unverified native report CI start")
             return True
         if ref == MAIN_REF:
             return touches_requester_release(event, head, repository, ref)
