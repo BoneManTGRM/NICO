@@ -76,8 +76,15 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
             raise _Ineligible()
         return
     if locale == "en":
+        # The native and ordinary renderer revisions use different English
+        # headings for the same exact source digest. Reject either ambiguity
+        # or absence, then verify the digest value in the bounded table row.
+        sources = ("Approved source PDF SHA-256", "Source PDF SHA-256")
+        if sum(lines.count(source_label) for source_label in sources) != 1:
+            raise _Ineligible()
+        source_heading = next(source_label for source_label in sources if source_label in lines)
         labels = ("Review mode", "Human reviewed", "Authorizer", "Authorizer role",
-                  "Run", "Repository", "Commit", "Approved source PDF SHA-256")
+                  "Run", "Repository", "Commit", source_heading)
         mode = "AUTOMATED TECHNICAL ASSESSMENT"
     else:
         labels = ("Modo de revisión", "Revisión humana", "Autorizado por", "Función de quien autoriza",
