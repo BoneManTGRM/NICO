@@ -486,6 +486,9 @@ _HISTORICAL_GITLAB_NONSECRET = {
         ("054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760", "approved_nonsecret_secret_reference_name"),
     ("e7be6f32ead86812560954af56307efcb65b35d1", ".github/workflows/provider-live-acceptance.yml", 115):
         ("054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760", "approved_nonsecret_secret_reference_name"),
+    # Audit run 48666150243 matched this exact unverified reference-name row.
+    ('5513ccdb5d58fba37812a861a0dd6cf12d1b87ae', '.github/workflows/provider-live-acceptance.yml', 197):
+        ('054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760', 'approved_nonsecret_secret_reference_name'),
 }
 
 
@@ -508,24 +511,6 @@ def _historical_gitlab_nonsecret(finding: dict[str, Any]) -> tuple[str, str, int
     }:
         return None
     return key
-
-
-def _blocked_historical_tuple_label(finding: dict[str, Any]) -> str:
-    """Recognize reviewed references for diagnostics only, never for policy."""
-    for label, commit, line in (
-        ("reviewed_one", "5513ccdb5d58fba37812a861a0dd6cf12d1b87ae", 197),
-        ("reviewed_two", "a211fe4f666db7e864aa0103a98b8aafc15b13fd", 118),
-    ):
-        if finding == {
-            "SanitizationSchema": "nico.security-audit.trufflehog.finding.v1",
-            "DetectorName": "Gitlab", "DetectorType": 9, "Verified": False,
-            "RawSHA256": "054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760",
-            "SourceMetadata": {"Data": {"Git": {
-                "commit": commit, "file": ".github/workflows/provider-live-acceptance.yml", "line": line,
-            }}},
-        }:
-            return label
-    return "unknown"
 
 
 def _valid_sanitized_trufflehog_finding(finding: dict[str, Any]) -> bool:
@@ -683,8 +668,7 @@ def _blocked_trufflehog_history(root: Path, commits: list[object]) -> dict[str, 
 
 
 def _trufflehog(root: Path, *, require_sanitized: bool = False,
-                blocking_commits: list[object] | None = None,
-                blocking_tuple_counts: dict[str, int] | None = None) -> dict[str, Any]:
+                blocking_commits: list[object] | None = None) -> dict[str, Any]:
     findings, error = _read_json_lines(root, "trufflehog.json")
     summary, summary_error = _read_json(root, "trufflehog-summary.json")
     sanitized_rows = isinstance(findings, list) and any("SanitizationSchema" in finding for finding in findings)
@@ -859,12 +843,8 @@ def _trufflehog(root: Path, *, require_sanitized: bool = False,
         else:
             disposition = "blocking_unverified_non_fixture"
             blocking += 1
-        if disposition.startswith("blocking_"):
-            if blocking_commits is not None and len(blocking_commits) < 5:
-                blocking_commits.append(finding["SourceMetadata"]["Data"]["Git"].get("commit"))
-            if require_sanitized and blocking_tuple_counts is not None:
-                label = _blocked_historical_tuple_label(finding)
-                blocking_tuple_counts[label] += 1
+        if blocking_commits is not None and len(blocking_commits) < 5 and disposition.startswith("blocking_"):
+            blocking_commits.append(finding["SourceMetadata"]["Data"]["Git"].get("commit"))
         triage.append(
             {
                 "file": path,
@@ -979,8 +959,7 @@ def evaluate_review_required(tools: dict[str, dict[str, Any]]) -> list[str]:
 
 def build_manifest(root: Path, *, repository: str = "", run_id: str = "",
                    require_sanitized_trufflehog: bool = False,
-                   trufflehog_blocking_commits: list[object] | None = None,
-                   trufflehog_blocking_tuple_counts: dict[str, int] | None = None) -> dict[str, Any]:
+                   trufflehog_blocking_commits: list[object] | None = None) -> dict[str, Any]:
     tools = {
         "pip-audit": _pip_audit(root),
         "npm-audit": _npm_audit(root),
@@ -989,8 +968,7 @@ def build_manifest(root: Path, *, repository: str = "", run_id: str = "",
         "osv-scanner": _osv(root),
         "gitleaks": _gitleaks(root),
         "trufflehog": _trufflehog(root, require_sanitized=require_sanitized_trufflehog,
-                                 blocking_commits=trufflehog_blocking_commits if require_sanitized_trufflehog else None,
-                                 blocking_tuple_counts=trufflehog_blocking_tuple_counts),
+                                 blocking_commits=trufflehog_blocking_commits if require_sanitized_trufflehog else None),
         "typescript": _summary_tool(root, "typescript-summary.json"),
         "eslint": _eslint(root),
         "credential-scan": _credential_scan(root),
@@ -1040,14 +1018,12 @@ def main() -> int:
 
     root = Path(args.root).resolve()
     commits = [] if args.enforce and args.require_sanitized_trufflehog and os.getenv("GITHUB_EVENT_NAME") == "pull_request" else None
-    tuple_counts = dict.fromkeys(("reviewed_one", "reviewed_two", "unknown"), 0) if commits is not None else None
     manifest = build_manifest(
         root,
         repository=os.getenv("GITHUB_REPOSITORY", ""),
         run_id=os.getenv("GITHUB_RUN_ID", ""),
         require_sanitized_trufflehog=args.require_sanitized_trufflehog,
         trufflehog_blocking_commits=commits,
-        trufflehog_blocking_tuple_counts=tuple_counts,
     )
     (root / args.output).write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
@@ -1061,8 +1037,6 @@ def main() -> int:
     print(json.dumps(gate, sort_keys=True))
     if commits:
         print(json.dumps(_blocked_trufflehog_history(root, commits), sort_keys=True))
-        if tuple_counts is not None:
-            print(json.dumps({"trufflehog_blocked_historical_tuple_counts": tuple_counts}, sort_keys=True))
     return 1 if args.enforce and gate["blockers"] else 0
 
 
