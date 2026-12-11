@@ -23,6 +23,7 @@ type ComprehensiveProjection = {
   delivery_status?: string;
   error_code?: string;
   failure_code?: string;
+  final_renderer_retry_status?: "available" | "exhausted";
   technical_reason?: string;
   failure_reason?: string;
   blocked_reason?: string;
@@ -261,7 +262,7 @@ export default function ComprehensiveRecoveryPanel({
   }
 
   async function resumeExactRun() {
-    if (!apiUrl || !targetRunId || !recoverable(run)) return;
+    if (!apiUrl || !targetRunId || !recoverable(run) || run?.final_renderer_retry_status === "exhausted") return;
     setLoading(true);
     setError("");
     try {
@@ -353,11 +354,16 @@ export default function ComprehensiveRecoveryPanel({
           {loading ? copy.working : copy.reload}
         </button>
         <div />
-        <button type="button" onClick={() => void resumeExactRun()} disabled={loading || !recoverable(run)}>
+        <button type="button" onClick={() => void resumeExactRun()} disabled={loading || !recoverable(run) || run?.final_renderer_retry_status === "exhausted"}>
           {copy.resume}
         </button>
       </div>
 
+      {run?.final_renderer_retry_status === "exhausted" ? <p className={styles.helper} role="status">
+        {spanish
+          ? "No quedan reintentos del renderizador para esta versión. La evaluación y sus evidencias siguen guardadas."
+          : "No renderer retries remain on this version. The assessment and its evidence are still saved."}
+      </p> : null}
       <p className={styles.helper}>{copy.helper}</p>
       {recoverable(run) && stage === "dependency_security_static_analysis" ?
         <PrivateCheckoutRecovery key={targetRunId} runId={targetRunId} spanish={spanish} returnPath={returnPath} /> : null}

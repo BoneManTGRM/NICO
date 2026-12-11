@@ -194,6 +194,27 @@ def is_recoverable_final_artifact_failure(record: Mapping[str, Any]) -> bool:
     )
 
 
+def _automatic_recovery_budget_available(
+    record: Mapping[str, Any], *, source_failed_stage: str,
+) -> bool:
+    return _automatic_recovery_attempt_count(
+        record, source_failed_stage=source_failed_stage,
+    ) < _MAX_AUTOMATIC_RECOVERY_ATTEMPTS_PER_SOURCE_STAGE
+
+
+def final_renderer_retry_status(record: Mapping[str, Any]) -> str | None:
+    """Project only the existing retry budget for exact terminal renderer failures."""
+    if not is_recoverable_final_artifact_failure(record):
+        return None
+    source = _current_failed_stage(record)
+    if source != _FINAL_REPORT_STAGE or not any(
+        reason in {"final_report_execution_timeout", "final_report_publication_deadline_exceeded"}
+        for reason in _recovery_reason_candidates(record)
+    ):
+        return None
+    return "available" if _automatic_recovery_budget_available(record, source_failed_stage=source) else "exhausted"
+
+
 def rewind_blocked_run_for_final_artifact_recovery(
     record: dict[str, Any],
     *,
@@ -222,13 +243,7 @@ def rewind_blocked_run_for_final_artifact_recovery(
 
     source_failed_stage = _current_failed_stage(record)
     recovery_stage = final_artifact_recovery_stage(record)
-    if (
-        _automatic_recovery_attempt_count(
-            record,
-            source_failed_stage=source_failed_stage,
-        )
-        >= _MAX_AUTOMATIC_RECOVERY_ATTEMPTS_PER_SOURCE_STAGE
-    ):
+    if not _automatic_recovery_budget_available(record, source_failed_stage=source_failed_stage):
         return record
 
     failed_checks = sorted(final_artifact_failed_checks(record))
