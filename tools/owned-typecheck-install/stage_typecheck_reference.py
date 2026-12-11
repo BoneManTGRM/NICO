@@ -16,6 +16,7 @@ OVERLAYS = frozenset({
     "apps/web/app/api/release/route.ts",
     "apps/web/app/AssessmentFailureEvidencePanel.tsx",
     "apps/web/app/AssessmentMarkdownCopyBridge.tsx",
+    "apps/web/app/AssessmentReviewPdfDownload.tsx",
     "apps/web/app/assessment/AssessmentPage.tsx",
     "apps/web/app/assessment/AssessmentWorkspace.tsx",
     "apps/web/app/assessment/assessmentCopy.ts",
