@@ -1,7 +1,7 @@
 "use client";
 
 import {useEffect, useMemo, useRef, useState} from "react";
-import type {MouseEvent as ReactMouseEvent} from "react";
+import type {ChangeEvent, MouseEvent as ReactMouseEvent} from "react";
 import {downloadPendingReviewPdf} from "../AssessmentReviewPdfDownload";
 import {downloadBlob} from "./downloadBlob";
 import styles from "./assessment.module.css";
@@ -388,7 +388,9 @@ export default function AssessmentWorkspace({locale = "en"}: {locale?: Locale}) 
     setHumanEvidence, setEngagementFieldValue, setEngagementFieldState, setError,
     run, retry, startNew,
   } = controller;
-  const {copied, setCopied, artifactAction, setArtifactAction, requestedReportLanguage, reportLocaleError} = useReportActionState(locale);
+  const {copied, setCopied, artifactAction, setArtifactAction, requestedReportLanguage: defaultReportLanguage, reportLocaleError} = useReportActionState(locale);
+  const [reportLanguageChoice, setReportLanguageChoice] = useState<{runId: string; language: ReportLanguage} | null>(null);
+  const [reportLanguageNotice, setReportLanguageNotice] = useState<{runId: string; message: string} | null>(null);
   const {issueRef, runIssueRef} = useIssueFocus(issue);
   const {hasExactRun, ambiguousIntakeOutcome} = runBoundaryView(protectedRunId, result, issue);
 
@@ -510,6 +512,18 @@ export default function AssessmentWorkspace({locale = "en"}: {locale?: Locale}) 
   const {technicalValue, adjustedValue, technicalLabel, adjustedLabel, maturityStatus} = deriveScoreView();
   const {immutableCommit, scannerStatus, markdownAvailable, pdfAvailable, reportReady, reportStatus, internalReview, packagePresentation, reviewStatus, clientReadyStatus, internalReviewHref, preflightIssue, runIssue, showStatePanel, scannerReviewNotice} = deriveReadbackView(stageId);
   const {stageHistoryLabel, artifactStatus, terminalView} = deriveCopyView();
+  const reportRunId = result?.run_id === protectedRunId && /^comprun_[0-9a-f]{32}$/.test(protectedRunId)
+    ? protectedRunId : "";
+  // Keep the selector and its override away from the existing PDF canary,
+  // including a configured diagnostic target with preparation turned off.
+  const showReportLanguagePicker = hydrated && reportReady && !running && Boolean(reportRunId)
+    && new URLSearchParams(window.location.search).get("run_id")?.trim() === reportRunId
+    && (phase === "review_required" || phase === "complete")
+    && process.env.NEXT_PUBLIC_NICO_REVIEW_PDF_PREPARATION !== "true"
+    && process.env.NEXT_PUBLIC_NICO_REVIEW_PDF_CANARY_RUN_ID !== reportRunId;
+  const scopedReportLanguage = showReportLanguagePicker && reportLanguageChoice?.runId === reportRunId
+    ? reportLanguageChoice.language : undefined;
+  const requestedReportLanguage = scopedReportLanguage ?? defaultReportLanguage;
   const executivePresentation = localizedExecutivePresentation(assessment?.executive_summary, copy, locale);
   const {acceptedPdfIdentity, acceptedPdfSha256, exactApprovedPdfAvailable, approvedLocaleMismatch} = acceptedPdfView(result, internalReview.approvalCompleted, pdfAvailable, requestedReportLanguage);
 
@@ -630,6 +644,34 @@ export default function AssessmentWorkspace({locale = "en"}: {locale?: Locale}) 
     >{internalReview.operatorApprovalCompleted || internalReview.approvalCompleted ? copy.openReviewRecord : copy.openInternalReview}</a>;
   }
 
+  function chooseReportLanguage(event: ChangeEvent<HTMLSelectElement>): void {
+    const select = event.currentTarget;
+    const language = select.value;
+    if ((language !== "en" && language !== "es-MX") || language === requestedReportLanguage) return;
+    const actions = select.closest('[data-assessment-report-actions="true"]');
+    const selectedRunId = new URLSearchParams(window.location.search).get("run_id")?.trim();
+    if (!showReportLanguagePicker || !actions || actions.getAttribute("data-run-id") !== reportRunId || selectedRunId !== reportRunId) {
+      select.value = requestedReportLanguage;
+      setReportLanguageNotice({runId: reportRunId, message: locale === "es-MX"
+        ? "No se pudo confirmar la evaluación activa. Se conserva el idioma anterior."
+        : "The active assessment could not be confirmed. The previous language is unchanged."});
+      return;
+    }
+    if (artifactAction || actions.querySelector(
+      '[data-assessment-pdf-kind][aria-busy="true"], [data-nico-markdown-action-status][aria-busy="true"]',
+    )) {
+      select.value = requestedReportLanguage;
+      setReportLanguageNotice({runId: reportRunId, message: locale === "es-MX"
+        ? "Espera a que termine la acción del informe antes de cambiar el idioma."
+        : "Wait for the current report action to finish before changing the language."});
+      return;
+    }
+    // This is a selection for this report only. Do not update the location,
+    // global locale preferences, or apply it to the next assessment.
+    setReportLanguageChoice({runId: reportRunId, language});
+    setReportLanguageNotice(null);
+  }
+
   function renderReportActions() {
     const requestedLanguageLabel = reportLanguageLabel(requestedReportLanguage, copy);
     const acceptedLanguageLabel = acceptedPdfIdentity
@@ -653,7 +695,17 @@ export default function AssessmentWorkspace({locale = "en"}: {locale?: Locale}) 
       data-commit-sha={immutableCommit}
       data-canonical-truth-sha256={String(report?.canonical_truth_sha256 || "")}
       data-requested-report-language={requestedReportLanguage}
+      data-run-report-language={scopedReportLanguage}
     >
+      {showReportLanguagePicker ? <label>
+        <span>{locale === "es-MX" ? "Idioma del informe" : "Report language"} </span>
+        <select value={requestedReportLanguage} onChange={chooseReportLanguage} disabled={artifactAction !== null}>
+          <option value="en">{copy.languageEnglish}</option>
+          <option value="es-MX">{copy.languageMexicanSpanish}</option>
+        </select>
+      </label> : null}
+      {showReportLanguagePicker && reportLanguageNotice?.runId === reportRunId
+        ? <span role="alert">{reportLanguageNotice.message}</span> : null}
       <button
         type="button"
         data-assessment-markdown-kind={exactApprovedPdfAvailable && !approvedLocaleMismatch ? "accepted-source-rendering" : "localized-draft-pending-approval"}
