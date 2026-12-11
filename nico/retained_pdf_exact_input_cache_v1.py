@@ -61,6 +61,7 @@ class _PendingPdf:
             "X-NICO-Delivery-Status": "blocked_pending_human_approval",
             "X-NICO-Client-Delivery-Allowed": "false",
             "X-NICO-Localized-Artifact-Requires-New-Approval": "false",
+            "X-NICO-Artifact-Finality": "automated_draft",
         }
         if self.repository is not None:
             headers.update({

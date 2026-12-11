@@ -40,7 +40,9 @@ def test_comprehensive_recovery_reuses_exact_run_and_bounded_continue() -> None:
     assert "Preserved evidence was not converted into a passing result" in source
     assert "X-NICO-Admin-Token" not in source
     assert "No operator token is required for this bounded Comprehensive recovery" in source
-    assert 'disabled={loading || !recoverable(run)}' in source
+    exhausted = 'run?.final_renderer_retry_status === "exhausted"'
+    assert f'disabled={{loading || !recoverable(run) || {exhausted}}}' in source
+    assert f'if (!apiUrl || !targetRunId || !recoverable(run) || {exhausted}) return;' in source
 
 
 def test_comprehensive_recovery_surfaces_exact_artifact_integrity_block() -> None:
