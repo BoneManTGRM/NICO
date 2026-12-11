@@ -671,7 +671,8 @@ def _public_git_profile(
             source_bytes = 0
             size_excluded: list[str] = []
             limit_excluded: list[str] = []
-            for path in sorted(sizes):
+            from nico.full_assessment_complexity_evidence import _is_source_path
+            for path in sorted(sizes, key=lambda value: (not _is_source_path(value), value)):
                 if not source_policy._eligible(path) or path in symlink_paths:
                     continue
                 if sizes[path] > source_policy.MAX_SOURCE_FILE_BYTES:
@@ -699,22 +700,43 @@ def _public_git_profile(
                     content = stream.read(sizes[path])
                     if len(content) != sizes[path] or stream.read(1) != b'\n':
                         break
+                    # A matching batch header alone is not byte evidence.
+                    # Reject this member before crediting source or LFS facts;
+                    # consume the rest of the bounded batch normally.
+                    record = raw_input_record(content)
+                    if record['blob_sha'] != blob_ids[path]:
+                        continue
                     text = content.decode('utf-8', errors='replace')
                     pointer = source_policy.lfs_pointer_entry(path, text)
                     if pointer is not None:
                         lfs_entries.append(pointer)
                     else:
                         files[path] = text
-                        record = raw_input_record(content)
-                        if record['blob_sha'] == blob_ids[path]:
-                            raw_records[path] = record
+                        raw_records[path] = record
                 unavailable_paths = sorted(selected - set(files))
                 unavailable = [f'Exact public Git snapshot file {path} could not be read.' for path in unavailable_paths]
 
             unavailable_paths = sorted(set(unavailable_paths) | symlink_paths | {row["path"] for row in submodules})
             paths = sorted(inventory_paths)
+            ci_complexity = None
+            test_members = ()
+            # Add a separately bounded test cohort without opening an extra
+            # checkout or changing production-complexity eligibility.
+            if (repository.casefold() == "bonemantgrm/nico" and inventory_complete
+                    and expected_tree_sha and actual_tree == expected_tree_sha.lower()):
+                from nico.first_party_ci_python_measurement_v1 import collect_first_party_ci_complexity
+                ci_complexity, test_members = collect_first_party_ci_complexity(
+                    git_dir, repository=f"https://github.com/{repository}", verified_commit=actual_commit,
+                    verified_tree=actual_tree, env=environment,
+                )
             return {
                 "files": files,
+                "first_party_ci_complexity": ci_complexity,
+                "_ci_complexity_members": test_members,
+                "_observed_regular_source_paths": sorted(
+                    path for path in sizes if path not in symlink_paths
+                    and path.lower().endswith(tuple(source_policy.SOURCE_SUFFIXES))
+                ),
                 "raw_input_records": raw_records,
                 "raw_input_selected_paths": ordered,
                 "tree_paths": paths,
@@ -735,7 +757,7 @@ def _public_git_profile(
                     "per_file_byte_limit": max(MAX_FILE_BYTES, source_policy.MAX_SOURCE_FILE_BYTES),
                     "source_total_byte_limit": source_policy.MAX_TOTAL_SOURCE_BYTES,
                     "source_file_limit": source_policy.MAX_SOURCE_FILES,
-                    "selection_method": "Bounded priority metadata and sorted exact-revision source blobs within the existing full-source file and byte budgets."},
+                    "selection_method": "Bounded priority metadata and exact-revision source blobs, complexity-eligible files first and paths sorted within each group, within the existing full-source file and byte budgets."},
                 "tree_sha": actual_tree,
                 "tree_truncated": False,
                 "tree_collection_succeeded": inventory_complete,
@@ -1235,6 +1257,61 @@ def collect_snapshot_repository_evidence(
     # its candidate inventory exists. Do not spend a second capture budget here.
     measured = collect_complexity_evidence(files)
     coverage = profile_coverage(profile, measured)
+    ci_complexity = profile.get("first_party_ci_complexity")
+    if repository.casefold() == "bonemantgrm/nico":
+        coverage["combined_source_complexity_coverage"] = {"status": "evidence_unavailable"}
+    if (isinstance(ci_complexity, dict) and ci_complexity.get("commit_sha") == snapshot_sha
+            and tree_sha and ci_complexity.get("tree_sha") == tree_sha):
+        coverage["first_party_ci_complexity"] = ci_complexity
+        if ci_complexity.get("status") in {"complete", "partial"} and coverage.get("inventory_complete") is True:
+            from nico.combined_source_complexity_coverage_v1 import _digest, combined_complexity_coverage
+            exact = {"run_id": run_id, "repository": repository,
+                     "snapshot_commit_sha": snapshot_sha, "snapshot_tree_sha": tree_sha}
+            try:
+                observed = profile["_observed_regular_source_paths"]
+                test_members = tuple((path.decode("utf-8"), oid.decode("ascii"))
+                                     for path, oid in profile["_ci_complexity_members"])
+                test_count = ci_complexity["analyzed_files"]
+                if (type(test_count) is not int or len(test_members) != test_count
+                        or ci_complexity.get("method") != "python_ast"):
+                    raise ValueError("ci_complexity_membership_unverified")
+                eligible_digest = ci_complexity.get("eligible_inventory_sha256")
+                measurement_digest = ci_complexity.get("measurement_sha256")
+                if not all(type(item) is str and re.fullmatch(r"[0-9a-f]{64}", item)
+                           for item in (eligible_digest, measurement_digest)):
+                    raise ValueError("ci_complexity_receipt_unverified")
+                measured_membership = hashlib.sha256(bytes.fromhex(eligible_digest))
+                for path, oid in test_members:
+                    measured_membership.update(path.encode("utf-8") + b"\0" + oid.encode("ascii") + b"\0")
+                if measured_membership.hexdigest() != ci_complexity.get("analyzed_membership_sha256"):
+                    raise ValueError("ci_complexity_membership_unverified")
+                production_members = tuple((path, profile["raw_input_records"][path]["blob_sha"])
+                                           for path in coverage["analyzed_source_paths"])
+                combined = combined_complexity_coverage(
+                    binding=exact,
+                    inventory={**exact, "inventory_complete": True,
+                               "observed_supported_files": coverage["observed_source_files"],
+                               "observed_paths_sha256": _digest(sorted(observed))},
+                    observed_paths=observed,
+                    production_evidence={**exact, "role": "production_complexity",
+                                         "analyzed_files": coverage["analyzed_source_files"],
+                                         "analyzed_members_sha256": _digest(sorted(production_members))},
+                    production_analyzed_members=production_members,
+                    test_evidence={**exact, "role": "first_party_ci_test_complexity",
+                                   "method": "python_ast_complexity", "tests_executed": False,
+                                   "analyzed_files": test_count,
+                                   "analyzed_members_sha256": _digest(sorted(test_members))},
+                    test_analyzed_members=test_members,
+                )
+                combined["test_measurement_sha256"] = ci_complexity["measurement_sha256"]
+                combined["test_eligible_inventory_sha256"] = ci_complexity["eligible_inventory_sha256"]
+                combined.pop("evidence_sha256")
+                combined["evidence_sha256"] = _digest(combined)
+                coverage["combined_source_complexity_coverage"] = combined
+            except (KeyError, ValueError, TypeError, UnicodeError):
+                # An optional second population can never erase the already
+                # qualified production coverage or masquerade as zero work.
+                coverage["combined_source_complexity_coverage"] = {"status": "evidence_unavailable"}
     bundle["file_evidence"]["profile_coverage"] = coverage
     complexity = {
         **measured, "profile_coverage": coverage, "evidence_id": complexity_id, "run_id": run_id, "repository": repository,

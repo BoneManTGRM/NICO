@@ -117,6 +117,7 @@ def test_historical_frontend_overlay_members_are_exact_pinned_source():
     actual = {file.relative_to(overlay).as_posix() for file in overlay.rglob('*') if file.is_file()}
     assert actual == stage.OVERLAYS == {
         'apps/web/app/AssessmentFailureEvidencePanel.tsx',
+        'apps/web/app/AssessmentMarkdownCopyBridge.tsx',
         'apps/web/app/api/deployment/route.ts',
         'apps/web/app/api/nico/assessment/[...path]/route.ts',
         'apps/web/app/api/nico/diagnostics/comprehensive-runtime/route.ts',

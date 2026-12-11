@@ -380,15 +380,54 @@ _SOURCE_COPY_ES = {
     "Known file paths in configured priority order, then sorted eligible paths, within unchanged file and byte limits.": "Rutas conocidas en el orden de prioridad configurado y después rutas elegibles ordenadas, dentro de los límites existentes de archivos y bytes.",
     "Bounded API priority paths followed by sorted eligible paths; exact-SHA archive sources in sorted path order within existing archive file and byte limits. Overlapping paths are counted once.": "Rutas prioritarias de la API acotada seguidas de rutas elegibles ordenadas; código del archivo del SHA exacto en orden de ruta dentro de sus límites existentes de archivos y bytes. Cada ruta coincidente se cuenta una vez.",
     "Observed source components": "Componentes observados en el código",
+    "Python architecture source sample": "Muestra de código Python para arquitectura",
+    "Python source files observed in the sample": "Archivos de código Python observados en la muestra",
+    "Sampled Python files parsed": "Archivos Python de la muestra analizados sintácticamente",
+    "Sampled Python files not parsed": "Archivos Python de la muestra no analizados sintácticamente",
+    "Static Python import observations": "Observaciones estáticas de importaciones de Python",
+    "Repository inventory proven complete by this sample": "La muestra demuestra un inventario completo del repositorio",
+    "Import targets resolved by this sample": "Destinos de importación resueltos por la muestra",
+    "Architecture grade computed from this sample": "Puntuación de arquitectura calculada con la muestra",
     "Source interactions and potential boundaries": "Interacciones del código y límites potenciales",
     "Declared infrastructure": "Infraestructura declarada",
     "Source": "Fuente", "Kind": "Tipo", "Language": "Lenguaje",
     "Operation": "Operación", "Target": "Destino", "Potential boundary": "Límite potencial", "Line": "Línea",
     "Declaration": "Declaración", "Runtime verified": "Ejecución verificada",
     "Bounded profile coverage": "Cobertura del perfil acotado", "Measure": "Medida", "Value": "Valor",
+    "Complexity analyzed across observed supported source": "Complejidad analizada en todo el código compatible observado",
+    "Production-scope files analyzed for complexity": "Archivos del ámbito de producción analizados por complejidad",
+    "First-party CI test files analyzed for complexity": "Archivos de pruebas de CI propios analizados por complejidad",
+    "Combined distinct files analyzed for complexity": "Archivos distintos analizados por complejidad en ambos ámbitos",
+    "Observed supported files not analyzed for complexity": "Archivos compatibles observados sin análisis de complejidad",
+    "Combined observed-source complexity coverage (%)": "Cobertura combinada de complejidad del código observado (%)",
+    "Combined complexity evidence unavailable": "Evidencia combinada de complejidad no disponible",
+    "CI tests executed by this measurement": "Pruebas de CI ejecutadas por esta medición",
+    "Changes production-complexity scoring": "Modifica la puntuación de complejidad de producción",
+    "Original NICO reference files analyzed": "Archivos de referencia originales de NICO analizados",
+    "Original NICO reference coverage (%)": "Cobertura de la referencia original de NICO (%)",
+    "99% target met on original NICO reference": "Se alcanzó la meta del 99 % en la referencia original de NICO",
+    "99% target met on current observed source": "Se alcanzó la meta del 99 % en el código observado actual",
+    "Analyzed files added outside the original reference": "Archivos analizados añadidos fuera de la referencia original",
+    "Original NICO reference comparison unavailable": "Comparación con la referencia original de NICO no disponible",
+    "First-party CI Python syntax (not a test run)": "Sintaxis de Python en CI propio (sin ejecutar pruebas)",
+    "Regular tracked Python files matching the CI pattern": "Archivos regulares de Python versionados que coinciden con el patrón de CI",
+    "Files examined for syntax": "Archivos examinados para verificar la sintaxis",
+    "Files parsed successfully": "Archivos analizados sintácticamente",
+    "Files the Python parser could not parse": "Archivos que el analizador de Python no pudo procesar",
+    "Files outside the per-file limit": "Archivos que superan el límite por archivo",
+    "Files outside the collection budget": "Archivos fuera del presupuesto de recopilación",
+    "Files unavailable or not reached": "Archivos no disponibles o no examinados",
+    "Full CI syntax population examined": "Se examinó toda la población de sintaxis de CI",
+    "CI syntax evidence unavailable": "No hay evidencia de sintaxis de CI disponible",
+    "Included in production complexity coverage": "Incluido en la cobertura de complejidad de producción",
     "Inventory complete": "Inventario completo", "Observed source files": "Archivos de código observados",
     "Eligible source files": "Archivos de código elegibles", "Sampled eligible source files": "Archivos elegibles muestreados",
     "Analyzed source files": "Archivos de código analizados", "Excluded source files": "Archivos de código excluidos",
+    "Unsampled eligible with size limit recorded": "Elegibles sin muestrear con límite de tamaño registrado",
+    "Unsampled eligible with unavailable source recorded": "Elegibles sin muestrear con código no disponible registrado",
+    "Unsampled eligible with archive budget limit recorded": "Elegibles sin muestrear con límite del archivo registrado",
+    "Unsampled eligible with Git acquisition limit recorded": "Elegibles sin muestrear con límite de adquisición Git registrado",
+    "Unsampled eligible without a retained reason": "Elegibles sin muestrear sin motivo conservado",
     "Unsampled eligible source files": "Archivos elegibles sin muestrear", "Unavailable profile files": "Archivos del perfil no disponibles",
     "Whole supported-source coverage (%)": "Cobertura de todo el código de lenguajes admitidos (%)",
     "File limit": "Límite de archivos", "Per-file byte limit": "Límite de bytes por archivo",
@@ -499,9 +538,118 @@ def _source_tables(stage: dict[str, Any]) -> list[dict[str, Any]]:
             ["Eligible-source coverage fraction", source_coverage_fraction(coverage, "eligible_source_files")],
             ["Observed supported-source coverage fraction", source_coverage_fraction(coverage, "observed_source_files")],
         ])
+        # Legacy retained reports have no disposition contract. Once present,
+        # reject inconsistent evidence rather than silently dropping these rows
+        # from either language's copy of the report.
+        if "unsampled_eligible_dispositions" in coverage:
+            dispositions = coverage["unsampled_eligible_dispositions"]
+            english = [
+                ("Unsampled eligible with size limit recorded", "size_limit_recorded"),
+                ("Unsampled eligible with unavailable source recorded", "unavailability_recorded"),
+                ("Unsampled eligible with archive budget limit recorded", "archive_limit_recorded"),
+                ("Unsampled eligible with Git acquisition limit recorded", "exact_git_limit_recorded"),
+                ("Unsampled eligible without a retained reason", "reason_not_retained"),
+            ]
+            keys = {key for _label, key in english}
+            if not isinstance(dispositions, dict) or dispositions.keys() != keys:
+                raise ValueError("profile_unsampled_disposition_schema_mismatch")
+            values = [dispositions[key] for _label, key in english]
+            observed, eligible, sampled, analyzed, unsampled, excluded = (
+                coverage.get(key) for key in (
+                    "observed_source_files", "eligible_source_files", "sampled_eligible_source_files",
+                    "analyzed_source_files", "unsampled_eligible_source_files", "complexity_excluded_source_files",
+                )
+            )
+            if not all(type(value) is int and value >= 0 for value in
+                       (*values, observed, eligible, sampled, analyzed, unsampled, excluded)):
+                raise ValueError("profile_unsampled_disposition_count_invalid")
+            if not (analyzed <= sampled <= eligible <= observed
+                    and eligible - sampled == unsampled == sum(values)
+                    and observed - eligible == excluded):
+                raise ValueError("profile_unsampled_disposition_count_mismatch")
+            tables[-1]["rows"].extend([[label, value] for (label, _key), value in zip(english, values)])
         archive_limits = (coverage.get("collection_limits") or {}).get("exact_sha_archive") or {}
         if archive_limits:
             tables[-1]["rows"].append(["Archive total byte limit", archive_limits.get("total_byte_limit")])
+        ci_syntax = coverage.get("first_party_ci_syntax")
+        if isinstance(ci_syntax, dict):
+            metric = ci_syntax.get("python_syntax_measurement")
+            labels = (
+                ("Regular tracked Python files matching the CI pattern", "eligible_files"),
+                ("Files examined for syntax", "syntax_examined_files"),
+                ("Files parsed successfully", "syntax_parsed_files"),
+                ("Files the Python parser could not parse", "syntax_not_parsed_files"),
+                ("Files outside the per-file limit", "size_limit_skips"),
+                ("Files outside the collection budget", "budget_skips"),
+                ("Files unavailable or not reached", "unavailable_or_not_reached_files"),
+            )
+            title = "First-party CI Python syntax (not a test run)"
+            ci_rows = [["CI syntax evidence unavailable", True]]
+            if ci_syntax.get("status") == "eligible_population_verified" and isinstance(metric, dict):
+                values = [metric.get(key) for _label, key in labels]
+                if all(type(value) is int and value >= 0 for value in values):
+                    eligible, examined, parsed, unparsed, large, capped, unavailable = values
+                    if (type(ci_syntax.get("eligible_files")) is int
+                            and ci_syntax["eligible_files"] == eligible
+                            and examined == parsed + unparsed
+                            and eligible == examined + large + capped + unavailable
+                            and metric.get("complete") is (eligible > 0 and examined == eligible)
+                            and ci_syntax.get("analysis_observed") is (examined > 0)
+                            and metric.get("tests_executed") is False
+                            and metric.get("counts_toward_production_complexity") is False):
+                        ci_rows = [[label, value] for (label, _key), value in zip(labels, values)]
+                        ci_rows.extend([["Full CI syntax population examined", eligible > 0 and examined == eligible],
+                                        ["Included in production complexity coverage", False]])
+            tables.append({"title": title, "columns": ["Measure", "Value"], "rows": ci_rows})
+        combined = coverage.get("combined_source_complexity_coverage")
+        if isinstance(combined, dict):
+            from nico.combined_source_complexity_coverage_v1 import _digest
+            title = "Complexity analyzed across observed supported source"
+            rows = [["Combined complexity evidence unavailable", True]]
+            keys = ("observed_supported_files", "production_complexity_files",
+                    "first_party_ci_test_complexity_files", "combined_analyzed_files", "combined_unanalyzed_files")
+            counts = [combined.get(key) for key in keys]
+            if (combined.get("artifact_schema") == "nico.combined-source-complexity-coverage.v1"
+                    and all(type(value) is int and value >= 0 for value in counts)
+                    and combined.get("tests_executed") is False
+                    and combined.get("affects_production_score") is False):
+                total, production, tests, analyzed, missing = counts
+                if (total == coverage.get("observed_source_files") and production == coverage.get("analyzed_source_files")
+                        and total > 0 and analyzed == production + tests and total == analyzed + missing
+                        and combined.get("combined_percent") == round(100 * analyzed / total, 2)
+                        and combined.get("meets_99_percent") is (100 * analyzed >= 99 * total)
+                        and combined.get("evidence_sha256") == _digest(
+                            {key: value for key, value in combined.items() if key != "evidence_sha256"})):
+                    rows = [
+                        ["Production-scope files analyzed for complexity", production],
+                        ["First-party CI test files analyzed for complexity", tests],
+                        ["Combined distinct files analyzed for complexity", f"{analyzed} / {total}"],
+                        ["Observed supported files not analyzed for complexity", missing],
+                        ["Combined observed-source complexity coverage (%)", combined["combined_percent"]],
+                        ["99% target met on current observed source", 100 * analyzed >= 99 * total],
+                        ["CI tests executed by this measurement", False],
+                        ["Changes production-complexity scoring", False],
+                    ]
+                    original = combined.get("original_nico_cohort")
+                    if isinstance(original, dict):
+                        base = original.get("baseline_supported_files")
+                        old_analyzed = original.get("original_paths_analyzed")
+                        outside = original.get("analyzed_current_paths_outside_original_cohort")
+                        if (type(base) is int and base == 3087
+                                and type(old_analyzed) is int and 0 <= old_analyzed <= base
+                                and type(outside) is int and outside >= 0
+                                and analyzed == old_analyzed + outside
+                                and original.get("original_percent") == round(100 * old_analyzed / base, 2)
+                                and original.get("original_meets_99_percent") is (100 * old_analyzed >= 99 * base)):
+                            rows.extend([
+                                ["Original NICO reference files analyzed", f"{old_analyzed} / {base}"],
+                                ["Original NICO reference coverage (%)", original["original_percent"]],
+                                ["99% target met on original NICO reference", 100 * old_analyzed >= 99 * base],
+                                ["Analyzed files added outside the original reference", outside],
+                            ])
+                        else:
+                            rows.append(["Original NICO reference comparison unavailable", True])
+            tables.append({"title": title, "columns": ["Measure", "Value"], "rows": rows})
         for title, key in [("Unavailable source paths", "unavailable_paths"), ("Unanalyzed sampled source paths", "sampled_unanalyzed_source_paths")]:
             if coverage.get(key):
                 tables.append({"title": title, "columns": ["Source"], "rows": [[path] for path in coverage[key]]})

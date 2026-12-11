@@ -575,6 +575,61 @@ def _truth_records(canonical: Mapping[str, Any], identity_field: str) -> tuple[A
     return tuple(sorted(output))
 
 
+def _additional_count_evidence(canonical: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Compare the new bound count receipts without legacy or locale text changes."""
+    import json
+
+    stage_facts: set[tuple[str, str, str]] = set()
+    stages = canonical.get("stage_summaries")
+    if isinstance(stages, list):
+        for stage in stages:
+            if not isinstance(stage, Mapping):
+                continue
+            coverage = stage.get("profile_coverage")
+            if not isinstance(coverage, Mapping):
+                continue
+            for field in ("unsampled_eligible_dispositions", "first_party_ci_syntax",
+                          "first_party_ci_complexity", "combined_source_complexity_coverage"):
+                if field in coverage:
+                    value = coverage[field]
+                    if not isinstance(value, dict):
+                        raise ValueError("localized_additional_coverage_invalid")
+                    if (field == "combined_source_complexity_coverage"
+                            and value.get("artifact_schema") == "nico.combined-source-complexity-coverage.v1"):
+                        identity = canonical.get("identity")
+                        if not isinstance(identity, Mapping) or any(
+                            not identity.get(key) or identity[key] != value.get(receipt_key)
+                            for key, receipt_key in (("repository", "repository"), ("run_id", "run_id"),
+                                                     ("commit_sha", "snapshot_commit_sha"))
+                        ):
+                            raise ValueError("localized_combined_coverage_identity_mismatch")
+                    if field == "unsampled_eligible_dispositions":
+                        dimensions = ("observed_source_files", "eligible_source_files",
+                                      "sampled_eligible_source_files", "analyzed_source_files",
+                                      "unsampled_eligible_source_files", "complexity_excluded_source_files")
+                        counts = {key: coverage.get(key) for key in dimensions}
+                        if not all(type(item) is int and item >= 0 for item in counts.values()):
+                            raise ValueError("localized_additional_coverage_invalid")
+                        value = {"dispositions": value, "counts": counts,
+                                 "inventory_complete": coverage.get("inventory_complete")}
+                    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                    stage_facts.add((str(stage.get("stage_id") or ""), field, payload))
+    facts = canonical.get("review_candidate_register_coverage")
+    assessment = canonical.get("assessment")
+    mirrored = (assessment.get("review_candidate_register_coverage")
+                if isinstance(assessment, Mapping) else None)
+    # Legacy neither records this fact nor participates in its parity check.
+    # When both canonical surfaces record a value, they must agree.
+    if facts is not None and mirrored is not None and facts != mirrored:
+        raise ValueError("localized_candidate_register_coverage_conflicts")
+    retained = facts if facts is not None else mirrored
+    if retained is not None and not isinstance(retained, dict):
+        raise ValueError("localized_candidate_register_coverage_invalid")
+    return (tuple(sorted(stage_facts)),
+            json.dumps(retained, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            if retained is not None else None)
+
+
 @report_delivery_phase("truth_parity_projection")
 def _assessment_truth_projection(canonical: Mapping[str, Any]) -> dict[str, Any]:
     identity = (
@@ -643,6 +698,7 @@ def _assessment_truth_projection(canonical: Mapping[str, Any]) -> dict[str, Any]
             )
         ),
         "candidates": _truth_records(canonical, "candidate_id"),
+        "additional_count_evidence": _additional_count_evidence(canonical),
         "findings": _truth_records(canonical, "finding_id"),
         "sections": tuple(
             (
@@ -652,6 +708,19 @@ def _assessment_truth_projection(canonical: Mapping[str, Any]) -> dict[str, Any]
             )
             for item in assessment.get("sections") or []
             if isinstance(item, Mapping)
+        ),
+        "architecture_python_sample": tuple(
+            (
+                str(stage.get("stage_id") or ""),
+                str(observation.get("observation_sha256") or ""),
+                dict(observation["python_sample_receipt"]),
+                tuple(table for table in stage.get("structured_tables") or []
+                      if isinstance(table, Mapping) and table.get("title") == "Python architecture source sample"),
+            )
+            for stage in canonical.get("stage_summaries") or []
+            if isinstance(stage, Mapping)
+            and isinstance((observation := stage.get("source_observation")), Mapping)
+            and isinstance(observation.get("python_sample_receipt"), Mapping)
         ),
         "stage_ids": tuple(
             str(item.get("stage_id") or "")

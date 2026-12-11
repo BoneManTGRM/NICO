@@ -43,7 +43,7 @@ nico-api = "nico.api_runner:main"
 include = ["nico*"]
 
 [tool.setuptools.package-data]
-nico = ["semgrep_rules_v1.yml"]
+nico = ["semgrep_rules_v1.yml", "report_evidence_data/nico-2eb666e7-supported-paths.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

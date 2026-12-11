@@ -71,6 +71,24 @@ def profile_coverage(profile: Mapping[str, Any], measured: Mapping[str, Any]) ->
     complete = (profile.get("tree_collection_succeeded") is True
                 and profile.get("tree_truncated") is False)
     unavailable = sorted(set(profile.get("unavailable_paths") or []))
+    unsampled = eligible - sampled
+    # Each observed eligible file belongs to one retained disposition. Missing
+    # provenance stays unattributed; a file cap alone does not prove the cause.
+    size_limited = unsampled & set(profile.get("size_excluded_paths") or [])
+    availability_limited = (unsampled - size_limited) & set(unavailable)
+    archive = profile.get("archive_source_profile")
+    archive_limit_paths = archive.get("source_limit_excluded_paths") if isinstance(archive, Mapping) else None
+    archive_limit_recorded = (unsampled - size_limited - availability_limited) & (
+        {path for path in archive_limit_paths if isinstance(path, str)}
+        if isinstance(archive_limit_paths, list) else set()
+    )
+    public_git = profile.get("source_profile")
+    git_limit_paths = public_git.get("limit_excluded_paths") if isinstance(public_git, Mapping) else None
+    git_limit_recorded = (unsampled - size_limited - availability_limited - archive_limit_recorded) & (
+        {path for path in git_limit_paths if isinstance(path, str)}
+        if isinstance(git_limit_paths, list) else set()
+    )
+    unattributed = unsampled - size_limited - availability_limited - archive_limit_recorded - git_limit_recorded
     limits = profile.get("profile_limits") or {}
     result = {
         "version": "nico.repository_profile_coverage.v1",
@@ -88,7 +106,14 @@ def profile_coverage(profile: Mapping[str, Any], measured: Mapping[str, Any]) ->
         "sampled_eligible_source_files": len(sampled_eligible),
         "analyzed_source_files": analyzed,
         "analyzed_source_paths": sorted(analyzed_paths),
-        "unsampled_eligible_source_files": len(eligible - sampled),
+        "unsampled_eligible_source_files": len(unsampled),
+        "unsampled_eligible_dispositions": {
+            "size_limit_recorded": len(size_limited),
+            "unavailability_recorded": len(availability_limited),
+            "archive_limit_recorded": len(archive_limit_recorded),
+            "exact_git_limit_recorded": len(git_limit_recorded),
+            "reason_not_retained": len(unattributed),
+        },
         "sampled_unanalyzed_source_paths": sorted(sampled_eligible - analyzed_paths),
         "complexity_excluded_source_files": len(source - eligible),
         "complexity_excluded_paths": sorted(source - eligible),
