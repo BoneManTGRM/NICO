@@ -69,7 +69,7 @@ def test_owned_proof_checks_both_exact_private_reads(status, change_headers, cha
 def test_owned_download_proof_checks_certificate_identity_and_native_language(defect):
     from io import BytesIO
     from reportlab.pdfgen.canvas import Canvas
-    from nico.comprehensive_authorized_report_v1 import build_authorized_report_pdf
+    from nico.comprehensive_authorized_report_v1 import AUTOMATED_AUTHORIZER_ROLE, build_authorized_report_pdf
     from scripts.qualify_owned_requester_native import _verify_native_pdf
 
     source = BytesIO()
@@ -94,7 +94,7 @@ def test_owned_download_proof_checks_certificate_identity_and_native_language(de
     commit = FIXTURES["mixed"].commit
     content = build_authorized_report_pdf(source.getvalue(),
         identity={"run_id": run, "repository": FORM["repository"], "commit_sha": commit},
-        delivery_authorization={"authorizer_identity": "NICO", "authorizer_role": "Automated assessment"},
+        delivery_authorization={"authorizer_identity": "NICO", "authorizer_role": AUTOMATED_AUTHORIZER_ROLE},
         source_pdf_sha256=sha256(source.getvalue()).hexdigest(),
         authorization_mode="human" if defect == "human" else "automated", report_language="en")
     if defect == "none":
