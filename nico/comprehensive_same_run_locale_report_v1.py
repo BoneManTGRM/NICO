@@ -1212,6 +1212,7 @@ def _frozen_source_pdf_response(
         "X-NICO-PDF-SHA256": actual_pdf_sha256,
         "X-NICO-Artifact-SHA256": actual_pdf_sha256,
         "X-NICO-Frozen-Source-Artifact": "true",
+        "X-NICO-Artifact-Finality": "approved_final" if accepted_binding else "automated_draft",
         "X-NICO-Assessment-Rerun": "false",
         "X-NICO-Approval-Status": str(source_lifecycle["approval_status"]),
         "X-NICO-Delivery-Status": str(source_lifecycle["delivery_status"]),

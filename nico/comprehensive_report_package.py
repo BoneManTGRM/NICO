@@ -447,7 +447,8 @@ def _source_cell(value: Any, *, spanish: bool) -> str:
 
 def _source_tables(stage: dict[str, Any]) -> list[dict[str, Any]]:
     from nico.report_source_coverage_display_v1 import source_coverage_fraction, source_coverage_percentage
-    tables = deepcopy(stage.get("structured_tables") or [])
+    # Existing table rows are read-only for presentation; only the container is extended.
+    tables = list(stage.get("structured_tables") or [])
     observations = stage.get("source_risk_observation_summary")
     if isinstance(observations, dict) and observations:
         tables.append({"title": "Source-risk observations", "columns": ["Measure", "Value"],
@@ -521,25 +522,32 @@ def _source_presentation_stages(stages: Any) -> list[dict[str, Any]]:
     """
     result: list[dict[str, Any]] = []
     indices: dict[str, int] = {}
+    table_counts: list[int] = []
     for stage in stages:
-        if not isinstance(stage, dict) or not _source_tables(stage):
+        if not isinstance(stage, dict):
+            continue
+        table_count = len(_source_tables(stage))
+        if not table_count:
             continue
         observation = stage.get("source_observation") or {}
         digest = str(observation.get("observation_sha256") or "")
         if digest and digest in indices:
             index = indices[digest]
-            if len(_source_tables(stage)) > len(_source_tables(result[index])):
+            if table_count > table_counts[index]:
                 result[index] = stage
+                table_counts[index] = table_count
             continue
         if digest:
             indices[digest] = len(result)
         result.append(stage)
+        table_counts.append(table_count)
     # A coverage-only repository stage can repeat the architecture profile without
     # carrying its observation digest. Deduplicate the complete retained profile,
     # including paths and limits, rather than a heading or displayed row subset.
     # Prefer attaching it to the source observation regardless of stage order.
     coverage_owner: dict[str, int] = {}
-    projected = deepcopy(result)
+    # Only top-level coverage keys are removed; preserve canonical nested evidence.
+    projected = [dict(stage) for stage in result]
     for index, stage in enumerate(projected):
         coverage = stage.get("profile_coverage")
         if not isinstance(coverage, dict) or not coverage:

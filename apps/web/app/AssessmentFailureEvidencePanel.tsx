@@ -218,6 +218,9 @@ export default function AssessmentFailureEvidencePanel() {
   const artifactIntegrityFailure = failure.code === ARTIFACT_INTEGRITY_CODE
     || failedStage?.step === ARTIFACT_INTEGRITY_STAGE;
 
+  const rendererTimedOut = failure.code === "final_report_publication_deadline_exceeded"
+    || failure.code === "final_report_execution_timeout";
+
   const copy = spanish ? {
     eyebrow: "EVIDENCIA DEL FALLO",
     title: "La evaluación se detuvo",
@@ -296,7 +299,11 @@ export default function AssessmentFailureEvidencePanel() {
       <div>
         <p className="eyebrow">{copy.eyebrow}</p>
         <h2>{copy.title}</h2>
-        <p className="nico-failure-evidence__summary">{copy.summary}</p>
+        <p className="nico-failure-evidence__summary">{rendererTimedOut
+          ? (spanish
+            ? "Se agotó el tiempo para generar el informe final. La evidencia previa sigue guardada para revisión; esto no confirma la cobertura de los analizadores ni produce un PDF."
+            : "Final report generation timed out. Earlier evidence is still saved for review; this does not verify scanner coverage or produce a PDF.")
+          : copy.summary}</p>
       </div>
       <span className="status red">{copy.blocked}</span>
     </div>

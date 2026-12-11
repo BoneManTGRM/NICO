@@ -1462,6 +1462,11 @@ class ComprehensiveApiController:
             },
         }
         if terminal:
+            from nico.comprehensive_blocked_run_recovery_v1 import final_renderer_retry_status
+
+            retry_status = final_renderer_retry_status(canonical_record)
+            if retry_status is not None:
+                response["final_renderer_retry_status"] = retry_status
             if report:
                 from nico.complete_assessment_gate_v1 import scanner_execution_summary
                 response["scanner_execution_summary"] = scanner_execution_summary(
