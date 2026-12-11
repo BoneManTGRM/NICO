@@ -53,7 +53,7 @@ def owned_ci_route(event_type: str, event: dict, repository: str, ref: str, head
         if ref == NATIVE_REPORT_BRANCH:
             # Permit one exact fast-forward from the checked report candidate;
             # PRs, unrelated parents, forced updates and deletes stay excluded.
-            if (event.get("before") != "62ffbe2ddc6de7b38dedee2d72f9dd56b81c70b7"
+            if (event.get("before") != "95678697c922609574aee55ed2ceeeea92201420"
                     or event.get("created") is not False
                     or event.get("forced") is not False or event.get("deleted") is not False):
                 raise ValueError("Unverified native report CI start")

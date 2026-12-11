@@ -42,9 +42,15 @@ async def _read(client, method, path, *, payload=None, language=None, limit=32_7
             data.extend(chunk)
         if language:
             return bytes(data)
-        value = json.loads(data)
+        try:
+            value = json.loads(data)
+        except (ValueError, RecursionError) as exc:
+            # An invalid internal receipt is not a decision about eligibility.
+            # Leave this run unconfirmed so a later sweep can retry it without
+            # preventing other candidates on this page from being processed.
+            raise RuntimeError("issuer_receipt_unavailable") from exc
         if not isinstance(value, dict):
-            raise _Ineligible()
+            raise RuntimeError("issuer_receipt_unavailable")
         return value
 
 
@@ -84,12 +90,14 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
             raise _Ineligible()
         source_heading = next(source_label for source_label in sources if source_label in lines)
         labels = ("Review mode", "Human reviewed", "Authorizer", "Authorizer role",
-                  "Run", "Repository", "Commit", source_heading)
+                  "Authorized at", "Run", "Repository", "Commit", source_heading)
         mode = "AUTOMATED TECHNICAL ASSESSMENT"
+        role = "Automated technical assessment and delivery system"
     else:
         labels = ("Modo de revisión", "Revisión humana", "Autorizado por", "Función de quien autoriza",
-                  "Ejecución", "Repositorio", "Revisión de código", "SHA-256 del PDF de origen")
+                  "Fecha de autorización", "Ejecución", "Repositorio", "Revisión de código", "SHA-256 del PDF de origen")
         mode = "EVALUACIÓN TÉCNICA AUTOMATIZADA"
+        role = "Sistema automatizado de evaluación técnica y entrega"
     if any(lines.count(label) != 1 for label in labels):
         raise _Ineligible()
     positions = [lines.index(label) for label in labels]
@@ -105,7 +113,7 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
     if (not re.fullmatch(r"[0-9a-f]{64}", source)
             or source_pdf_sha256 is not None and source != source_pdf_sha256):
         raise _Ineligible()
-    for index, expected in ((0, mode), (1, "NO"), (2, "NICO"), (4, run_id), (5, repository), (6, commit_sha)):
+    for index, expected in ((0, mode), (1, "NO"), (2, "NICO"), (3, role), (5, run_id), (6, repository), (7, commit_sha)):
         value = " ".join(lines[positions[index] + 1:positions[index + 1]])
         if value != expected:
             raise _Ineligible()

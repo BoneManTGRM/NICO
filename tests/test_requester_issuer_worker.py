@@ -86,6 +86,9 @@ def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, mo
                                                  content=request.content)
                 if mode == "tamper" and request.url.path.endswith("/read-en"):
                     return httpx.Response(200, headers=upstream.headers, content=upstream.content[:-1] + b"X")
+                if mode == "bad-receipt" and request.url.path.endswith("/prepare"):
+                    assert upstream.status_code == 200
+                    return httpx.Response(200, content=b"{", headers={"Content-Type": "application/json"})
                 if mode == "draft" and request.url.path.endswith("/prepare"):
                     prepared = upstream.json()
                     prepared["editions"]["en"] = {"size": len(draft), "sha256": sha256(draft).hexdigest()}
@@ -112,6 +115,11 @@ def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, mo
                     assert await tick() == {"activated": 0, "blocked": 1, "next_after": None}
                     assert not store.available_locales(bound)
                     assert url + "activate" not in attempts
+                mode = "bad-receipt"
+                before_activation = attempts.count(url + "activate")
+                assert await tick() == {"activated": 0, "blocked": 0, "next_after": None, "unconfirmed": 1}
+                assert attempts.count(url + "activate") == before_activation
+                assert not store.available_locales(bound)
                 mode = "withdraw"
                 try:
                     result = await tick()
@@ -172,12 +180,13 @@ def test_issuer_cursor_excludes_legacy_and_invalid_namespace_before_limit(tmp_pa
 
 @pytest.mark.parametrize("locale", ["en", "es-MX"])
 def test_independent_certificate_check_requires_exact_label_values(locale):
-    from nico.comprehensive_authorized_report_v1 import _certificate_pdf
+    from nico.comprehensive_authorized_report_v1 import AUTOMATED_AUTHORIZER_ROLE, _certificate_pdf
 
     expected = {"locale": locale, "run_id": "comprun_5251" + "a" * 28,
                 "repository": "Example/Repo", "commit_sha": "d" * 40}
     raw = _certificate_pdf(run_id=expected["run_id"], repository=expected["repository"],
-                           commit_sha=expected["commit_sha"], authorizer="NICO", authorizer_role="Issuer",
+                           commit_sha=expected["commit_sha"], authorizer="NICO",
+                           authorizer_role=AUTOMATED_AUTHORIZER_ROLE,
                            authorized_at="fixture", authorization_reason="fixture",
                            source_pdf_sha256="5" * 64, authorization_mode="automated", report_language=locale)
     from io import BytesIO
@@ -188,6 +197,14 @@ def test_independent_certificate_check_requires_exact_label_values(locale):
     assert ("se limitan a las comprobaciones descritas" if locale == "es-MX"
             else "limited to the checks described") in certificate
     worker._verify_certificate(raw, **expected)
+    wrong_role = _certificate_pdf(
+        run_id=expected["run_id"], repository=expected["repository"], commit_sha=expected["commit_sha"],
+        authorizer="NICO", authorizer_role="Human specialist", authorized_at="fixture",
+        authorization_reason="fixture", source_pdf_sha256="5" * 64, authorization_mode="automated",
+        report_language=locale,
+    )
+    with pytest.raises(ValueError):
+        worker._verify_certificate(wrong_role, **expected)
     for changed in ({"repository": "Example/Re"}, {"run_id": expected["run_id"][:-1]},
                     {"commit_sha": expected["commit_sha"][:-1]}, {"locale": "en" if locale == "es-MX" else "es-MX"}):
         with pytest.raises(ValueError):
