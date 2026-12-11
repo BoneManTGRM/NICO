@@ -6,6 +6,7 @@
   "git": {
     "deploymentEnabled": {
       "main": true,
+      "release/ordinary-pdf-cache-reprobe": false,
       "release/ordinary-self-serve": false,
       "release/ordinary-render-recovery": false,
       "release/comprehensive-coverage": false,

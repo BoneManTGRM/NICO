@@ -1189,7 +1189,7 @@ class ComprehensiveApiController:
 
         def consume(row: Any, restore: Any) -> Any:
             store = getattr(self._service, "_store", None)
-            prepared = prepare_retained_pdf(
+            probe_args = dict(
                 namespace=(self._retained_pdf_cache_namespace,
                            getattr(store, "_retained_artifact_namespace", None)),
                 row=row,
@@ -1197,9 +1197,16 @@ class ComprehensiveApiController:
                 report_language=report_language,
                 builder=builder,
             )
+            prepared = prepare_retained_pdf(**probe_args)
             if prepared.cached is not None:
                 return prepared, None
             computation.acquire()
+            # Another owner may have filled the cache after our first miss.
+            # Recheck the captured snapshot before decoding or building it.
+            if prepared.metadata is not None:
+                checked = prepare_retained_pdf(**probe_args)
+                if checked.cached is not None and checked.key[:4] == prepared.key:
+                    return checked, None
             record = restore()
             # Check decoder-side mutation while the captured row is still here.
             # The compressed payload and SQL connection do not escape this callback.
