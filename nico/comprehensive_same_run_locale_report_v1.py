@@ -653,6 +653,19 @@ def _assessment_truth_projection(canonical: Mapping[str, Any]) -> dict[str, Any]
             for item in assessment.get("sections") or []
             if isinstance(item, Mapping)
         ),
+        "architecture_python_sample": tuple(
+            (
+                str(stage.get("stage_id") or ""),
+                str(observation.get("observation_sha256") or ""),
+                dict(observation["python_sample_receipt"]),
+                tuple(table for table in stage.get("structured_tables") or []
+                      if isinstance(table, Mapping) and table.get("title") == "Python architecture source sample"),
+            )
+            for stage in canonical.get("stage_summaries") or []
+            if isinstance(stage, Mapping)
+            and isinstance((observation := stage.get("source_observation")), Mapping)
+            and isinstance(observation.get("python_sample_receipt"), Mapping)
+        ),
         "stage_ids": tuple(
             str(item.get("stage_id") or "")
             for item in canonical.get("stage_summaries") or []

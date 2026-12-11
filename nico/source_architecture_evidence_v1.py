@@ -54,6 +54,26 @@ def _javascript_call_site(cleaned: str, start: int, opening: int) -> bool:
     return depth == 0 and not after.startswith(("{", ":", "=>"))
 
 
+def _python_sample_receipt(inventory, components, interactions) -> dict[str, Any]:
+    """Account for the Python text sample, not the full repository or runtime."""
+    inputs = {row["path"] for row in inventory if row["path"].lower().endswith(".py")}
+    parsed = {row["path"] for row in components if row["language"] == "python"}
+    if not parsed <= inputs:
+        raise ValueError("python_sample_membership_unverified")
+    # Several aliases on one line can produce several observations.
+    import_rows = sum(row["kind"] == "import" and row["source"] in parsed for row in interactions)
+    return {
+        "scope": "observed_python_text_sample",
+        "python_files_observed": len(inputs),
+        "python_files_parsed": len(parsed),
+        "python_files_unparsed": len(inputs - parsed),
+        "python_import_observations": import_rows,
+        "target_resolution_verified": False,
+        "repository_inventory_complete": False,
+        "architecture_grade_computed": False,
+    }
+
+
 def analyze_source_architecture(
     files: Mapping[str, str], *, run_id: str, repository: str,
     commit_sha: str, snapshot_id: str,
@@ -194,6 +214,7 @@ def analyze_source_architecture(
         "collection_scope": "observed_source_text_sample",
         "runtime_topology_verified": False,
         "input_inventory": inventory, "components": components,
+        "python_sample_receipt": _python_sample_receipt(inventory, components, interactions),
         "interactions": sorted(interactions, key=lambda item: (item["source"], item["evidence"]["line"], item["kind"], item["target"])),
         "declared_infrastructure": infrastructure,
         "dependency_declarations": dependencies,
@@ -289,6 +310,15 @@ def verified_observation(repository_evidence: Mapping[str, Any], context: Mappin
                         return None
                 elif not isinstance(item.get("names"), list) or any(not isinstance(name, str) for name in item["names"]):
                     return None
+        if "python_sample_receipt" in observation:
+            supplied = observation["python_sample_receipt"]
+            expected_receipt = _python_sample_receipt(
+                observation["input_inventory"], observation["components"], observation["interactions"],
+            )
+            # Compare canonical JSON rather than Python equality (0 is not false).
+            if (not isinstance(supplied, Mapping) or set(supplied) != set(expected_receipt)
+                    or _digest(supplied) != _digest(expected_receipt)):
+                return None
     except (KeyError, TypeError, ValueError):
         return None
     return copy.deepcopy(dict(observation))
@@ -296,7 +326,7 @@ def verified_observation(repository_evidence: Mapping[str, Any], context: Mappin
 
 def structured_tables(observation: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Renderer-neutral facts; complete observation remains alongside these tables."""
-    return [
+    tables = [
         {"title": "Observed source components", "columns": ["Source", "Kind", "Language"],
          "rows": [[row["path"], row["kind"], row["language"]] for row in observation["components"]]},
         {"title": "Source interactions and potential boundaries", "columns": ["Source", "Operation", "Target", "Potential boundary", "Line"],
@@ -304,3 +334,19 @@ def structured_tables(observation: Mapping[str, Any]) -> list[dict[str, Any]]:
         {"title": "Declared infrastructure", "columns": ["Source", "Declaration", "Runtime verified"],
          "rows": [[row["path"], row["kind"], False] for row in observation["declared_infrastructure"]]},
     ]
+    sample = observation.get("python_sample_receipt")
+    if isinstance(sample, Mapping):
+        tables.append({
+            "title": "Python architecture source sample",
+            "columns": ["Measure", "Value"],
+            "rows": [
+                ["Python source files observed in the sample", sample["python_files_observed"]],
+                ["Sampled Python files parsed", sample["python_files_parsed"]],
+                ["Sampled Python files not parsed", sample["python_files_unparsed"]],
+                ["Static Python import observations", sample["python_import_observations"]],
+                ["Repository inventory proven complete by this sample", False],
+                ["Import targets resolved by this sample", False],
+                ["Architecture grade computed from this sample", False],
+            ],
+        })
+    return tables

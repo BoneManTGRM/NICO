@@ -51,7 +51,7 @@ def owned_ci_route(event_type: str, event: dict, repository: str, ref: str, head
             raise ValueError("Unverified push checkout")
         if ref == MAIN_REF:
             return touches_requester_release(event, head, repository, ref)
-        if ref == "refs/heads/release/ordinary-render-recovery":
+        if ref in {"refs/heads/release/ordinary-render-recovery", "refs/heads/release/ordinary-architecture-evidence"}:
             return True
         return ref.startswith("refs/heads/") and ref.removeprefix("refs/heads/") in OWNED_BRANCHES
     if event_type != "workflow_dispatch":
