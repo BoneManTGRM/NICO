@@ -70,6 +70,7 @@ function setup({source=commit, canonicalTruth=truth, overrides={}, language='en'
     AbortSignal,AbortController,DOMException,Uint8Array,Element,HTMLButtonElement,Error,
     crypto:webcrypto,result:{run_id:run},report:{canonical_truth_sha256:canonicalTruth},
     immutableCommit:source,requestedReportLanguage:language,pdfAvailable:true,reportReady:true,
+    scopedReportLanguage:undefined,
     artifactAction:null,approvedLocaleMismatch:mismatch,locale:'en',
     exactApprovedPdfAvailable:false,acceptedPdfIdentity:null,markdownAvailable:true,
     copied:false,artifactStatus:'',workspaceStyles:{reportActionBar:'fixture'},
