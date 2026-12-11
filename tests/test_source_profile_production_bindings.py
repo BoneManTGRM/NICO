@@ -1,6 +1,7 @@
 """Real collector composition with the installed archive and AST extensions."""
 from __future__ import annotations
 
+import hashlib
 import io
 import zipfile
 
@@ -20,20 +21,40 @@ def zip_bytes(files):
     return stream.getvalue()
 
 
-def installed_profile(monkeypatch, files, *, missing=()):
+class CommitBoundSnapshotClient(fixture.SnapshotClient):
+    def get_json(self, url, params=None):
+        payload, error = super().get_json(url, params)
+        if "/git/trees/" in url and payload is not None:
+            for entry in payload["tree"]:
+                raw = self.files[entry["path"]].encode("utf-8")
+                entry["sha"] = hashlib.sha1(
+                    f"blob {len(raw)}\0".encode("ascii") + raw,
+                    usedforsecurity=False,
+                ).hexdigest()
+        return payload, error
+
+
+def installed_profile(monkeypatch, files, *, tree_files=None, missing=()):
     monkeypatch.setattr(snapshot, "_profile", snapshot._profile)
     archive.install_full_source_archive_profile_v1()
     monkeypatch.setattr(archive, "_download_archive", lambda *args: zip_bytes(files))
     context, captured = fixture.identities()
     return snapshot.collect_snapshot_repository_evidence(
         context, captured, store=fixture.Store(),
-        client=fixture.SnapshotClient(fixture.FILES, truncated=True, missing=missing),
+        client=CommitBoundSnapshotClient(
+            fixture.FILES if tree_files is None else tree_files,
+            truncated=True,
+            missing=missing,
+        ),
     )
 
 
-def test_archive_extends_truncated_inventory_without_losing_run_or_coverage(monkeypatch):
-    files = {**fixture.FILES, "additional.py": "def f():\n    return 1\n"}
-    repository, complexity = installed_profile(monkeypatch, files, missing=("app.py",))
+def test_archive_recovers_tree_bound_files_without_claiming_complete_inventory(monkeypatch):
+    tree_files = {**fixture.FILES, "additional.py": "def f():\n    return 1\n"}
+    repository, complexity = installed_profile(
+        monkeypatch, dict(tree_files), tree_files=tree_files,
+        missing=("app.py", "additional.py"),
+    )
     coverage = complexity["profile_coverage"]
     assert "additional.py" in coverage["analyzed_source_paths"]
     assert "app.py" in coverage["analyzed_source_paths"]
@@ -44,6 +65,22 @@ def test_archive_extends_truncated_inventory_without_losing_run_or_coverage(monk
     assert coverage["per_file_byte_limit"] == archive.MAX_SOURCE_FILE_BYTES
     assert coverage["collection_limits"]["bounded_api"]["file_limit"] == 90
     assert repository["architecture_evidence"]["source_observation"]["commit_sha"] == fixture.SHA
+
+
+def test_archive_does_not_count_unbound_or_same_size_wrong_blob(monkeypatch):
+    files = {
+        **fixture.FILES,
+        "app.py": fixture.FILES["app.py"].replace("def work", "def fork", 1),
+        "unbound.py": "def extra():\n    return 2\n",
+    }
+    assert files["app.py"] != fixture.FILES["app.py"]
+    assert len(files["app.py"].encode("utf-8")) == len(fixture.FILES["app.py"].encode("utf-8"))
+    _, complexity = installed_profile(monkeypatch, files, missing=("app.py",))
+    coverage = complexity["profile_coverage"]
+    assert "app.py" not in coverage["analyzed_source_paths"]
+    assert "app.py" in coverage["unavailable_paths"]
+    assert "unbound.py" not in coverage["analyzed_source_paths"]
+    assert coverage["inventory_complete"] is False
 
 
 def test_archive_order_keeps_same_bounded_sample_and_names_exclusions(monkeypatch):
