@@ -9,7 +9,9 @@ from nico.canonical_complexity_union_v1 import (
     _PRODUCTION_METHODS,
 )
 from nico.exact_source_python_measurement_v1 import CapturedBlob, _digest, _identifier
-from nico.repository_profile_coverage_v1 import successful_coverage_paths
+from nico.repository_profile_coverage_v1 import (
+    PROTECTED_COMPILER_KEY, successful_coverage_paths, verify_protected_compiler_profile,
+)
 
 
 def assemble_production_measurements(
@@ -45,6 +47,10 @@ def assemble_production_measurements(
     paths = sorted(successful_coverage_paths(measured, set(paths)))
     if set(paths) != set(observed_inputs) or paths != profile.get("analyzed_source_paths"):
         raise ValueError("same_stage_analyzer_observation_required")
+    # The profile hash retained by the stage also carries compiler provenance.
+    verify_protected_compiler_profile(profile, required=True)
+    if profile.get(PROTECTED_COMPILER_KEY) != measured.get(PROTECTED_COMPILER_KEY):
+        raise ValueError("same_stage_protected_compiler_proof_mismatch")
     observations = []
     for path in paths:
         member = members.get(path)

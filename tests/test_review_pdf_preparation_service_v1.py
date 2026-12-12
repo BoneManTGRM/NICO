@@ -187,7 +187,7 @@ def test_subprocess_cleanup_and_database_environment(monkeypatch):
     terminate = Mock(return_value=True)
     monkeypatch.setattr(worker_module, 'terminate_process', terminate)
     state = {}
-    result = worker_module.run_worker({}, identity(), stop=Event(), heartbeat=Mock(), state=state, max_seconds=10)
+    result = worker_module.run_worker({'reports': {'json': {}}}, identity(), stop=Event(), heartbeat=Mock(), state=state, max_seconds=10)
     assert result == artifact()
     assert state['physical_worker_exit_confirmed']
     assert not paths[0].exists()
@@ -235,7 +235,7 @@ def test_worker_cleanup_on_cancel_lease_error_and_builder_exit(monkeypatch, prob
         stop.set()
     state = {}
     with pytest.raises((RuntimeError, PreparationConflict)):
-        worker_module.run_worker({}, identity(), stop=stop, heartbeat=heartbeat, state=state, max_seconds=1)
+        worker_module.run_worker({'reports': {'json': {}}}, identity(), stop=stop, heartbeat=heartbeat, state=state, max_seconds=1)
     terminated.assert_called_once()
     assert not paths[0].exists()
     assert state['physical_worker_exit_confirmed'] is True
@@ -307,7 +307,7 @@ def test_cleanup_exception_never_confirms_exit(monkeypatch):
     monkeypatch.setattr(worker_module, 'terminate_process', Mock(side_effect=OSError('synthetic kill failure')))
     state = {'physical_worker_exit_confirmed': True}
     with pytest.raises(OSError):
-        worker_module.run_worker({}, identity(), stop=Event(), heartbeat=Mock(), state=state, max_seconds=1)
+        worker_module.run_worker({'reports': {'json': {}}}, identity(), stop=Event(), heartbeat=Mock(), state=state, max_seconds=1)
     assert state['physical_worker_exit_confirmed'] is False
 
 
@@ -344,7 +344,7 @@ def test_worker_wall_deadline_terminates_before_result(monkeypatch):
     monkeypatch.setattr(worker_module.subprocess, 'Popen', spawn)
     state = {}
     with pytest.raises(RuntimeError, match='cancelled_or_expired'):
-        worker_module.run_worker({}, identity(), stop=Event(), heartbeat=Mock(), state=state, max_seconds=1)
+        worker_module.run_worker({'reports': {'json': {}}}, identity(), stop=Event(), heartbeat=Mock(), state=state, max_seconds=1)
     terminated.assert_called_once()
     assert state['physical_worker_exit_confirmed'] is True
 
@@ -366,5 +366,5 @@ def test_worker_reports_child_verification_without_publishing_ready(monkeypatch)
     monkeypatch.setattr(worker_module.subprocess, 'Popen', spawn)
     monkeypatch.setattr(worker_module, 'terminate_process', Mock(return_value=True))
     heartbeat = Mock()
-    worker_module.run_worker({}, identity(), stop=Event(), heartbeat=heartbeat, state={}, max_seconds=10)
+    worker_module.run_worker({'reports': {'json': {}}}, identity(), stop=Event(), heartbeat=heartbeat, state={}, max_seconds=10)
     heartbeat.assert_called_once_with(phase='verifying')

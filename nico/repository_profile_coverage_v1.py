@@ -2,10 +2,29 @@
 from __future__ import annotations
 
 import ast
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from nico.full_assessment_complexity_evidence import SOURCE_SUFFIXES, _is_source_path
 from nico.hosted_assessment import MAX_FILE_BYTES, MAX_TEXT_FILES
+
+
+PROTECTED_COMPILER_KEY = "protected_typescript_compiler_v1"
+_JS_TS = (".js", ".jsx", ".ts", ".tsx")
+
+
+def verify_protected_compiler_profile(profile: Mapping[str, Any], *, required: bool = False) -> None:
+    paths = profile["analyzed_source_paths"]
+    count = sum(path.lower().endswith(_JS_TS) for path in paths)
+    if PROTECTED_COMPILER_KEY not in profile:
+        if required and count:
+            raise ValueError("profile_protected_compiler_proof_missing")
+        return
+    receipt = profile[PROTECTED_COMPILER_KEY]
+    expected = {"schema": PROTECTED_COMPILER_KEY, "origin": "nico_runtime_global_typescript",
+                "version": "6.0.3", "analyzed_files": count}
+    if (not count or type(receipt) is not dict or type(receipt.get("analyzed_files")) is not int
+            or receipt != expected):
+        raise ValueError("profile_protected_compiler_proof_invalid")
 
 
 def successful_coverage_paths(measured: Mapping[str, Any], analyzed: set[str]) -> set[str]:
@@ -40,7 +59,10 @@ def source_coverage_metrics(coverage: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
-def profile_coverage(profile: Mapping[str, Any], measured: Mapping[str, Any]) -> dict[str, Any]:
+def profile_coverage(
+    profile: Mapping[str, Any], measured: Mapping[str, Any], *,
+    _same_call_python_parse: Callable[[str, str], bool] | None = None,
+) -> dict[str, Any]:
     paths = {str(path) for path in profile.get("tree_paths", [])}
     files = profile.get("files") or {}
     sampled = set(files)
@@ -60,6 +82,8 @@ def profile_coverage(profile: Mapping[str, Any], measured: Mapping[str, Any]) ->
     named_parser_notes: list[str] = []
     for path in sorted(sampled_eligible):
         if path.lower().endswith(".py"):
+            if _same_call_python_parse is not None and _same_call_python_parse(path, files[path]):
+                continue
             try:
                 ast.parse(files[path])
             except (SyntaxError, RecursionError, ValueError, OverflowError):
@@ -140,5 +164,8 @@ def profile_coverage(profile: Mapping[str, Any], measured: Mapping[str, Any]) ->
         ),
         "absence_of_findings_proven": False,
     }
+    if PROTECTED_COMPILER_KEY in measured:
+        result[PROTECTED_COMPILER_KEY] = measured[PROTECTED_COMPILER_KEY]
+        verify_protected_compiler_profile(result)
     result["coverage_metrics"] = source_coverage_metrics(result)
     return result

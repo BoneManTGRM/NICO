@@ -4,6 +4,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
+import subprocess
+import tempfile
 from types import SimpleNamespace
 from urllib.parse import unquote
 
@@ -42,6 +45,11 @@ class Store:
         pass
 
 
+def _git_blob_sha(text):
+    raw = text.encode("utf-8")
+    return hashlib.sha1(b"blob " + str(len(raw)).encode("ascii") + b"\0" + raw).hexdigest()
+
+
 class SnapshotClient:
     access_mode = "authenticated_read_only"
     credential_used = True
@@ -59,7 +67,7 @@ class SnapshotClient:
         path = url.split("/repos/owner/repository", 1)[-1]
         if path.startswith("/git/trees/"):
             return {"sha": "b" * 40, "truncated": self.truncated,
-                    "tree": [{"type": "blob", "mode": "100644", "sha": "d" * 40, "path": p, "size": len(t.encode())}
+                    "tree": [{"type": "blob", "mode": "100644", "sha": _git_blob_sha(t), "path": p, "size": len(t.encode())}
                              for p, t in self.files.items()]}, None
         if path == "/contents":
             return [{"name": p} for p in self.files], None
@@ -109,13 +117,28 @@ def collect(kind, monkeypatch, tmp_path, files=None, *, truncated=False, missing
             context, snapshot, store=store,
             client=SnapshotClient(files, truncated=truncated, missing=missing))
     else:
+        checkout = tmp_path / tempfile.mkdtemp(prefix="hosted-checkout-", dir=tmp_path)
         for path, value in files.items():
-            target = tmp_path / path
+            target = checkout / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(value, encoding="utf-8")
+        def git(*arguments):
+            return subprocess.check_output(
+                ["git", "-C", str(checkout), "-c", "core.hooksPath=/dev/null",
+                 "-c", "commit.gpgsign=false", "-c", "user.name=NICO fixture",
+                 "-c", "user.email=nico-fixture@example.invalid", *arguments],
+                text=True, env={**os.environ, "GIT_AUTHOR_DATE": "2026-09-08T10:00:00Z",
+                                "GIT_COMMITTER_DATE": "2026-09-08T10:00:00Z"},
+            ).strip()
+
+        git("init", "-q")
+        git("add", "--", ".")
+        git("commit", "-qm", "Pinned hosted fixture")
+        revision = git("rev-parse", "HEAD")
+        context["commit_sha"] = snapshot["commit_sha"] = revision
         snapshot["provider"] = "gitlab"
         monkeypatch.setattr(hosted_collector, "checkout_hosted_provider_snapshot",
-                            lambda *args, **kwargs: (tmp_path, SHA, []))
+                            lambda *args, **kwargs: (checkout, revision, []))
         monkeypatch.setattr(hosted_collector, "_load_collection", lambda *args: {})
         envelope = SimpleNamespace(collection_limitations=(), ci_runs=(), ci_jobs=(),
                                    deployments=(), change_requests=(), exact_source_locators=(),
@@ -139,7 +162,8 @@ def test_actual_collectors_and_providers_use_source_bound_observations(kind, mon
     observation = repository["architecture_evidence"]["source_observation"]
     assert observation["run_id"] == context["run_id"]
     assert observation["snapshot_id"] == "snapshot_test"
-    assert observation["commit_sha"] == SHA
+    actual_commit = context["prior_stage_results"]["immutable_repository_snapshot"]["snapshot"]["commit_sha"]
+    assert observation["commit_sha"] == actual_commit
     assert observation["repository"] == context["repository"]
     assert observation["runtime_topology_verified"] is False
     assert any(row["kind"] == "http_call" for row in observation["interactions"])
@@ -171,7 +195,8 @@ def test_nested_source_keeps_exact_observation_identity(kind, monkeypatch, tmp_p
     observation = repository["architecture_evidence"]["source_observation"]
     assert observation["run_id"] == context["run_id"]
     assert observation["snapshot_id"] == "snapshot_test"
-    assert observation["commit_sha"] == SHA
+    actual_commit = context["prior_stage_results"]["immutable_repository_snapshot"]["snapshot"]["commit_sha"]
+    assert observation["commit_sha"] == actual_commit
     assert observation["repository"] == context["repository"]
     assert any(row["observed_text_sha256"] == hashlib.sha256(source.encode()).hexdigest()
                for row in observation["input_inventory"])

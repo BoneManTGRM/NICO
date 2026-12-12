@@ -91,6 +91,11 @@ def _read_projection(record, stages, stage, trusted_scope):
             or any(type(gap) is not list for gap in gaps)
             or not _valid_gaps(tuple(map(tuple, gaps)), denominator - numerator)):
         raise ValueError("ordinary_coverage_committed_counts_mismatch")
+    # Previously retained coverage profiles did not preserve an origin marker.
+    # Validate any new marker against its digest-bound compiler population.
+    from nico.repository_profile_coverage_v1 import verify_protected_compiler_profile
+
+    verify_protected_compiler_profile(profile)
     alone = source_coverage_fraction(profile, "observed_source_files")
     alone_percent = source_coverage_percentage(profile, "observed_source_files", "whole_repository_coverage_percent")
     if type(alone_percent) not in (int, float):

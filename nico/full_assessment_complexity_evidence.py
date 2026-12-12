@@ -117,26 +117,29 @@ class _FunctionComplexityVisitor(ast.NodeVisitor):
         self.current_nesting -= 1
 
 
+def _collect_python_import(node: ast.AST, imports: set[str], internal: set[str]) -> None:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            name = str(alias.name or "")
+            if name:
+                imports.add(name)
+                if name.startswith(("nico", "apps")):
+                    internal.add(name)
+    elif isinstance(node, ast.ImportFrom):
+        module = str(node.module or "")
+        name = "." * int(node.level or 0) + module
+        if name:
+            imports.add(name)
+        if int(node.level or 0) > 0 or module.startswith(("nico", "apps")):
+            internal.add(name or ".")
+
+
 def _python_imports(tree: ast.AST) -> tuple[set[str], set[str]]:
     imports: set[str] = set()
     internal: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                name = str(alias.name or "")
-                if name:
-                    imports.add(name)
-                    if name.startswith(("nico", "apps")):
-                        internal.add(name)
-        elif isinstance(node, ast.ImportFrom):
-            module = str(node.module or "")
-            name = "." * int(node.level or 0) + module
-            if name:
-                imports.add(name)
-            if int(node.level or 0) > 0 or module.startswith(("nico", "apps")):
-                internal.add(name or ".")
+        _collect_python_import(node, imports, internal)
     return imports, internal
-
 
 
 def _residual_function_loc(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[int, int]:
@@ -183,7 +186,13 @@ def _analyze_python(path: str, text: str) -> dict[str, Any]:
 
     functions: list[dict[str, Any]] = []
     classes = 0
+    imports: set[str] = set()
+    internal_imports: set[str] = set()
+    # Collect imports from the same walk used to enumerate functions/classes.
     for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            _collect_python_import(node, imports, internal_imports)
+            continue
         if isinstance(node, ast.ClassDef):
             classes += 1
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -209,7 +218,6 @@ def _analyze_python(path: str, text: str) -> dict[str, Any]:
             }
         )
 
-    imports, internal_imports = _python_imports(tree)
     source_loc = sum(1 for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#"))
     return {
         "status": "analyzed",

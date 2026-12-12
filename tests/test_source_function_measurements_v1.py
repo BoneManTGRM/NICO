@@ -226,13 +226,15 @@ def test_empty_scope_is_not_whole_source_zero():
 @pytest.mark.parametrize('population', ['missing', 'contradictory', 'boolean_count'])
 def test_actual_collector_population_gaps_are_unavailable(monkeypatch, population):
     analysis = {'path': 'src/one.ts', 'status': 'analyzed', 'language': 'javascript-typescript',
-                'method': 'typescript_compiler_ast', 'declared_function_count': 1}
+                'method': 'typescript_compiler_ast', 'declared_function_count': 1,
+                'parser_diagnostic_count': 0}
     if population != 'missing':
         analysis['functions'] = []
     if population == 'boolean_count':
         analysis['declared_function_count'] = False
     monkeypatch.setattr(collector, '_run_typescript_ast', lambda files: {
-        'status': 'complete', 'parser_version': 'fixture', 'analyses': [analysis]})
+        'status': 'complete', 'parser': 'typescript_compiler_api', 'parser_version': '6.0.3',
+        'parse_failures': [], 'analyses': [analysis]})
     result = collector._build_complexity({'src/one.ts': 'function one() { return 1; }'})
     assert result['status'] == 'attached'
     assert result[KEY]['status'] == 'unavailable'

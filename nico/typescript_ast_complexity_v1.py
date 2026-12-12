@@ -472,6 +472,45 @@ def _complexity_architecture_payload(context: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _measured_complexity_payload(context, javascript_analyses, record_analyzed_input):
+    source_files = context["source_files"]
+    analyses = context["analyses"]
+    ast_result = context["ast_result"]
+    from nico.source_function_measurements_v1 import KEY, build_optional_measurements
+    # Keep recovery rows in the per-file contract as partial, not missing.
+    # The calibrated lexical collector also emits module residuals with a
+    # distinct method. Keep those review metrics above, but pass only their
+    # unsupported file provenance to the function measurement contract.
+    measurement_analyses = [
+        {key: item[key] for key in ("path", "language", "method", "status")}
+        if item.get("method") == "function_level_lexical_v2" else item
+        for item in analyses
+    ]
+    measurement_analyses.extend(item for item in javascript_analyses if _typescript_ast_row_has_diagnostics(item))
+    measurements = build_optional_measurements(source_files, measurement_analyses, ast_result)
+    from nico.source_function_collection_v1 import KEY_COLLECTION, collect_contract
+    result = {**_complexity_summary_payload(context), **_complexity_architecture_payload(context), KEY: measurements}
+    if isinstance(measurements, dict) and measurements.get('status') != 'unavailable':
+        try:
+            result[KEY_COLLECTION] = collect_contract(source_files, measurement_analyses, ast_result, measurements)
+        except ValueError:
+            # Optional conformance proof cannot change legacy observations/acceptance.
+            pass
+    if record_analyzed_input is not None:
+        from nico.repository_profile_coverage_v1 import PROTECTED_COMPILER_KEY, successful_coverage_paths
+
+        if result["typescript_ast_files_analyzed"]:
+            result[PROTECTED_COMPILER_KEY] = {
+                "schema": PROTECTED_COMPILER_KEY,
+                "origin": ast_result["compiler_origin"],
+                "version": ast_result["parser_version"],
+                "analyzed_files": result["typescript_ast_files_analyzed"],
+            }
+        for path in sorted(successful_coverage_paths(result, set(result["analyzed_source_paths"]))):
+            record_analyzed_input(path, hashlib.sha256(source_files[path].encode("utf-8")).hexdigest())
+    return result
+
+
 def _build_complexity(
     files: dict[str, str], *,
     record_analyzed_input: Callable[[str, str], None] | None = None,
@@ -529,32 +568,7 @@ def _build_complexity(
         "analyzed_count": len(analyses),
         "high_complexity": sum(value >= 11 for value in complexities),
     }
-    from nico.source_function_measurements_v1 import KEY, build_optional_measurements
-    # Keep recovery rows in the per-file contract as partial, not missing.
-    # The calibrated lexical collector also emits module residuals with a
-    # distinct method. Keep those review metrics above, but pass only their
-    # unsupported file provenance to the function measurement contract.
-    measurement_analyses = [
-        {key: item[key] for key in ("path", "language", "method", "status")}
-        if item.get("method") == "function_level_lexical_v2" else item
-        for item in analyses
-    ]
-    measurement_analyses.extend(item for item in javascript_analyses if _typescript_ast_row_has_diagnostics(item))
-    measurements = build_optional_measurements(source_files, measurement_analyses, ast_result)
-    from nico.source_function_collection_v1 import KEY_COLLECTION, collect_contract
-    result = {**_complexity_summary_payload(context), **_complexity_architecture_payload(context), KEY: measurements}
-    if isinstance(measurements, dict) and measurements.get('status') != 'unavailable':
-        try:
-            result[KEY_COLLECTION] = collect_contract(source_files, measurement_analyses, ast_result, measurements)
-        except ValueError:
-            # Optional conformance proof cannot change legacy observations/acceptance.
-            pass
-    if record_analyzed_input is not None:
-        from nico.repository_profile_coverage_v1 import successful_coverage_paths
-
-        for path in sorted(successful_coverage_paths(result, set(result["analyzed_source_paths"]))):
-            record_analyzed_input(path, hashlib.sha256(source_files[path].encode("utf-8")).hexdigest())
-    return result
+    return _measured_complexity_payload(context, javascript_analyses, record_analyzed_input)
 
 
 def install_typescript_ast_complexity_v1() -> dict[str, Any]:

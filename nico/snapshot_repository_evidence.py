@@ -1397,6 +1397,7 @@ def _collect_snapshot_repository_evidence(
     }
     if stage_capture is None:
         measured = collect_complexity_evidence(complexity_files)
+        coverage = profile_coverage(profile, measured)
     else:
         analyzed_inputs: dict[str, str] = {}
 
@@ -1408,7 +1409,21 @@ def _collect_snapshot_repository_evidence(
                 analyzed_inputs[path] = content_sha256
 
         measured = collect_complexity_evidence(complexity_files, record_analyzed_input=observe_analyzed)
-    coverage = profile_coverage(profile, measured)
+
+        def same_call_python_parse(path: str, text: str) -> bool:
+            digest = analyzed_inputs.get(path)
+            if not digest or type(text) is not str or complexity_files.get(path) != text:
+                return False
+            return hashlib.sha256(text.encode("utf-8", errors="strict")).hexdigest() == digest
+
+        # Only the trusted in-process observer from this exact analysis call
+        # can avoid a second Python parse. Persisted paths never confer trust.
+        coverage = profile_coverage(
+            profile, measured, _same_call_python_parse=(
+                same_call_python_parse
+                if measured.get("analyzer_version") == "nico.typescript_ast_complexity.v1" else None
+            ),
+        )
     if stage_capture is not None:
         from nico.ordinary_coverage_collector_v1 import build_stage_measurement
 

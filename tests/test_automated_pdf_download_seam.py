@@ -149,7 +149,10 @@ def test_automated_certificate_rejects_inconsistent_retained_language(boundary, 
     ("es-MX", "Revisión humana NO", "NICO autoriza la entrega"),
 ])
 def test_native_requester_certificate_names_its_own_issuer(locale, disclosure, purpose):
+    from nico.v2_dark_branded_cover import apply_dark_branded_cover
+
     record, _ = _fixture(locale)
+    record["reports"] = apply_dark_branded_cover(record["reports"])
     prepared = delivery._prepare_automated_delivery_pdf(
         record, expected_artifact_identity=review_artifact_identity(record),
         authorized_at=TIMESTAMP, native_requester=True,
