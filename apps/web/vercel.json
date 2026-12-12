@@ -13,7 +13,8 @@
       "release/ordinary-render-recovery": false,
       "release/comprehensive-coverage": false,
       "fix/atlas-nico-report-evidence-20261122": false,
-      "fix/atlas-nico-owned-typescript-release-20261127": false
+      "fix/atlas-nico-owned-typescript-release-20261127": false,
+      "release/ordinary-requester-pdf-status": false
     }
   }
 }
