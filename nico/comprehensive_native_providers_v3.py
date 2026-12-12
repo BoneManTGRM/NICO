@@ -288,7 +288,12 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
     )
 
     architecture = sections.get("architecture_debt") or {}
-    architecture_score = architecture.get("presented_score")
+    provenance = architecture.get("score_input_provenance") or {}
+    architecture_score = provenance.get("accepted_score")
+    if (provenance.get("status") != "scored" or type(architecture_score) is not int
+            or not 0 <= architecture_score <= 100 or architecture_score != architecture.get("presented_score")
+            or architecture.get("exclude_from_maturity") is True):
+        architecture_score = None
     ci_score, ci_evidence, ci_findings, ci_contract = _immutable_ci_score(
         workflow,
         str(context.get("commit_sha") or ""),
@@ -300,7 +305,8 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
         velocity_contract,
     ) = _immutable_delivery_score(
         architecture_score,
-        ci_score,
+        ci_score if (ci_contract["exact_configuration_match"]
+                     and ci_contract["score_inputs"]["workflow_files_present"]) else None,
         activity,
         workflow,
     )
@@ -331,8 +337,6 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
         velocity_findings,
     )
     velocity_section["score_contract"] = velocity_contract
-    if velocity_score is None:
-        velocity_section.update(source_score=None, score_value=None, score_status="NOT_SCORED")
 
     updated_sections: list[dict[str, Any]] = []
     for section in assessment.get("sections") or []:

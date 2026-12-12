@@ -9,6 +9,8 @@ import re
 from pathlib import PurePosixPath
 from typing import Any, Mapping
 
+from nico import architecture_reviewed_source_readiness_v1 as reviewed_readiness
+
 VERSION = "nico.source_architecture_observation.v1"
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _HASH = re.compile(r"^[0-9a-f]{64}$")
@@ -57,6 +59,7 @@ def _javascript_call_site(cleaned: str, start: int, opening: int) -> bool:
 def analyze_source_architecture(
     files: Mapping[str, str], *, run_id: str, repository: str,
     commit_sha: str, snapshot_id: str,
+    reviewed_tree_sha: str = "", raw_blob_inventory: object = None,
 ) -> dict[str, Any]:
     if not run_id or not repository or not snapshot_id or not _SHA.fullmatch(commit_sha):
         raise ValueError("source_architecture_identity_required")
@@ -206,6 +209,11 @@ def analyze_source_architecture(
             "The sampled source text is hashed after decoding; these hashes do not assert retention of original repository file bytes.",
         ],
     }
+    readiness = reviewed_readiness.from_collected_tree(
+        repository, commit_sha, reviewed_tree_sha, raw_blob_inventory,
+    )
+    if readiness is not None:
+        observation[reviewed_readiness.KEY] = readiness
     observation["observation_sha256"] = _digest(observation)
     return observation
 
@@ -244,6 +252,15 @@ def verified_observation(repository_evidence: Mapping[str, Any], context: Mappin
     try:
         if observation.get("observation_sha256") != _digest(observation):
             return None
+        if reviewed_readiness.KEY in observation:
+            snapshot_tree = snapshot.get("tree_sha")
+            ready = observation[reviewed_readiness.KEY]
+            expected_ready = reviewed_readiness.expected_receipt(
+                expected["repository"], expected["commit_sha"], snapshot_tree,
+            )
+            if (expected_ready is None or repository_evidence.get("snapshot_tree_sha") != snapshot_tree
+                    or not isinstance(ready, dict) or ready != expected_ready):
+                return None
         inventory = {}
         for item in observation["input_inventory"]:
             if not isinstance(item, Mapping):

@@ -18,6 +18,7 @@ from nico.comprehensive_same_run_locale_report_v1 import _assemble_target, _vali
 from .bilingual_seal import RetainedEdition
 from .download_binding import DownloadUnavailable, Principal
 from .issuer_policy import IssuerPolicy, bound_native_policy, current_native_policy, native_issuer_origin
+from .issuer_worker import _verify_certificate
 from .pilot_receipt import require_fixture_mode
 from .prefill_http import _read_form
 from .run_identity import is_requester_run_id
@@ -25,6 +26,7 @@ from .sealed_readback import SealedPdf
 
 _PRIVATE = {"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"}
 _LANGUAGES = ("en", "es-MX")
+_COVERAGE_MARKER = "verified_source_coverage_presentation_v1"
 
 
 class _Issuance(BaseModel):
@@ -58,7 +60,32 @@ class _Revocation(BaseModel):
     revision: Annotated[int, Field(gt=0, lt=2**31)]
 
 
-def _sealed_pair(record, payload, *, pilot=False):
+def _localized_coverage_anchor(localized, request, authority):
+    from nico.generated_coverage_pdf_boundary_v1 import CoveragePageRange, _validated_range
+
+    composed = authority.composed_ranges.get(request.locale)
+    finalized = authority.finalized_source_ranges.get(request.locale)
+    if (type(composed) is not CoveragePageRange or type(finalized) is not CoveragePageRange
+            or localized["json"].get("report_language") != request.locale
+            or type(localized.get("pdf_page_count")) is not int):
+        raise ValueError("ordinary_coverage_localized_result_missing")
+    # The actual assembler return is the sole alternate source. If a final
+    # locale wrapper moved pages after Phase17, re-check those returned bytes,
+    # not a second renderer invocation or an intermediate package.
+    if finalized.artifact_sha256 != localized.get("pdf_sha256"):
+        from base64 import b64decode
+
+        pdf = b64decode(localized["pdf_base64"], validate=True)
+        if sha256(pdf).hexdigest() != localized.get("pdf_sha256"):
+            raise ValueError("ordinary_coverage_localized_artifact_digest_mismatch")
+        finalized = _validated_range(pdf, request, expected_count=localized["pdf_page_count"])
+    if (composed.projection_sha256 != finalized.projection_sha256
+            or not 2 <= finalized.first_page <= localized["pdf_page_count"]):
+        raise ValueError("ordinary_coverage_localized_result_changed")
+    return finalized
+
+
+def _sealed_pair(record, payload, *, pilot=False, coverage_proof_out=None):
     source = record["identity"]["report_language"]
     if source not in _LANGUAGES:
         raise ValueError("invalid_report_language")
@@ -68,12 +95,33 @@ def _sealed_pair(record, payload, *, pilot=False):
     source_id = _validate_status_canonical_identity(
         {**record["identity"], "reports": package}, package["json"],
     )["report_id"]
-    localized = _assemble_target(package["json"], other)
+    from .ordinary_issuer_coverage_proof_v1 import protected_coverage
+    coverage = protected_coverage(record)
+    marked = coverage is not None
+    if marked:
+        if pilot or type(coverage_proof_out) is not list or coverage_proof_out:
+            raise ValueError("ordinary_coverage_private_prepare_required")
+        from nico.generated_coverage_render_scope_v1 import generated_coverage_authority
+
+        original = coverage.primary
+        with generated_coverage_authority(coverage.request.generated_export) as authority:
+            localized = _assemble_target(package["json"], other)
+            alternate = _localized_coverage_anchor(localized, coverage.for_locale(other), authority)
+    else:
+        localized = _assemble_target(package["json"], other)
     # The locale renderer returns a package built from canonical JSON. Carry
     # the validated source report ID when the outer envelope omits that field.
     localized.setdefault("report_id", source_id)
     if localized["report_id"] != source_id:
         raise ValueError("localized_report_identity_mismatch")
+    if not pilot:
+        source_canonical, target_canonical = package["json"], localized["json"]
+        if marked or _COVERAGE_MARKER in target_canonical:
+            from nico.source_table_export_binding import _encoded
+
+            if (not marked or _COVERAGE_MARKER not in source_canonical or _COVERAGE_MARKER not in target_canonical
+                    or _encoded(source_canonical[_COVERAGE_MARKER]) != _encoded(target_canonical[_COVERAGE_MARKER])):
+                raise ValueError("ordinary_coverage_localized_projection_mismatch")
     # The source and the projection have different package hashes. Keep the
     # original immutable and run the same preapproval gates on the translated edition.
     context = _context(record, {
@@ -91,9 +139,30 @@ def _sealed_pair(record, payload, *, pilot=False):
         prepared = _prepare_automated_delivery_pdf(
             edition, expected_artifact_identity=identity, native_requester=True, pilot=pilot,
         )
+        if marked and prepared.authorization.get("source_pdf_sha256") != (
+            original.artifact_sha256 if language == source else alternate.artifact_sha256
+        ):
+            raise ValueError("ordinary_coverage_sealed_source_changed")
         content = prepared.pdf_bytes
-        pair.append(RetainedEdition(language, SealedPdf(sha256(content).hexdigest(), len(content)), content))
-    return tuple(pair)
+        source_digest = identity["artifact_digests"]["pdf"]["sha256"]
+        if (prepared.authorization["source_pdf_sha256"] != source_digest
+                or sha256(content).hexdigest() == source_digest):
+            raise ValueError("requester_report_source_mismatch")
+        # Match the printed source seal to the exact edition authorized by the
+        # renderer, before retaining either private PDF.
+        _verify_certificate(content, locale=language, run_id=record["identity"]["run_id"],
+                            repository=record["identity"]["repository"],
+                            commit_sha=record["identity"]["commit_sha"], pilot=pilot,
+                            source_pdf_sha256=source_digest)
+        pair.append(RetainedEdition(language, SealedPdf(sha256(content).hexdigest(), len(content)),
+                                    content, source_digest))
+    if pair[0].binding.sha256_hex == pair[1].binding.sha256_hex:
+        raise ValueError("requester_report_editions_not_distinct")
+    retained = tuple(pair)
+    if marked:
+        from .ordinary_issuer_coverage_proof_v1 import build_ordinary_prepared_coverage_proof
+        coverage_proof_out.append(build_ordinary_prepared_coverage_proof(record, coverage, alternate, retained))
+    return retained
 
 
 def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRouter:
@@ -141,11 +210,16 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
         payload = form.model_dump()
         assert_expected_review_artifact_identity(record, form.expected_artifact_identity)
         ordinary.require_automated_delivery_authorization(record, payload)
+        from .ordinary_issuer_coverage_proof_v1 import ordinary_coverage_proof_required
+        marked = ordinary_coverage_proof_required(record)
+        if marked and pilot:
+            raise DownloadUnavailable()
         if operation.startswith("read-"):
             locale = operation.removeprefix("read-")
             if locale not in _LANGUAGES:
                 raise DownloadUnavailable()
-            edition = store.read_prepared(record=record, recipient=recipient, policy=form.policy_scope, locale=locale)
+            edition = store.read_prepared(record=record, recipient=recipient, policy=form.policy_scope,
+                                          locale=locale)
             return Response(edition.content, media_type="application/pdf",
                             headers={**_PRIVATE, "Content-Language": locale, "X-Content-Type-Options": "nosniff"})
         if operation == "activate":
@@ -159,8 +233,14 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
         if previous:
             seals = {ed.locale: {"sha256": ed.binding.sha256_hex, "size": ed.binding.size} for ed in previous}
         else:
-            seals = store.prepare_pair(record=record, recipient=recipient, editions=_sealed_pair(record, payload, pilot=pilot),
-                                       policy=form.policy_scope)
+            coverage_proof = []
+            private_prepare = {"coverage_proof_out": coverage_proof} if marked else {}
+            editions = _sealed_pair(record, payload, pilot=pilot, **private_prepare)
+            if marked and len(coverage_proof) != 1:
+                raise DownloadUnavailable()
+            proof_arg = {"coverage_proof": coverage_proof[0]} if marked else {}
+            seals = store.prepare_pair(record=record, recipient=recipient, editions=editions,
+                                       policy=form.policy_scope, **proof_arg)
         return {"editions": seals, "human_reviewed": False}
 
     @router.post("/candidates")

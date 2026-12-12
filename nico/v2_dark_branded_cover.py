@@ -6,6 +6,7 @@ import io
 from copy import deepcopy
 from typing import Any, Mapping
 
+from nico.canonical_section_status_v1 import scored_control_counts as _scored_control_count
 from nico.comprehensive_client_ready_projection_v1 import (
     EN_BOUNDARY,
     ES_BOUNDARY,
@@ -65,28 +66,6 @@ def _executive_posture(canonical: Mapping[str, Any], technical: str, adjusted: s
         "The evidence-bound package retains repository health, exact-location findings, architecture evidence, "
         "a roadmap framework, and structured exports for human review; it is not approval or client-delivery authorization."
     )
-
-
-def _scored_control_count(assessment: Mapping[str, Any]) -> tuple[int, int] | None:
-    sections = assessment.get("sections")
-    if not isinstance(sections, list) or not sections:
-        return None
-    ids: set[str] = set()
-    scored = 0
-    for section in sections:
-        if not isinstance(section, Mapping):
-            return None
-        control = section.get("id")
-        if not isinstance(control, str) or not control.strip() or control in ids:
-            return None
-        ids.add(control)
-        value = section.get("presented_score", section.get("score"))
-        if value is None:
-            continue
-        if type(value) not in (int, float) or not 0 <= value <= 100:
-            return None
-        scored += 1
-    return scored, len(ids)
 
 
 def _fit_line(value: str, font: str, size: float, width: float) -> str:

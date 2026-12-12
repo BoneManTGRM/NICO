@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 
 import requests
 
 import nico.hosted_assessment as hosted
 import nico.snapshot_repository_evidence as snapshot_evidence
 from nico.assessment_block_messages import install_assessment_block_messages
+
+
+_ReadValue = TypeVar("_ReadValue")
 
 
 def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -67,9 +71,9 @@ def _bounded_get_json(self: Any, url: str, params: dict[str, Any] | None = None)
 
 def _serial_fetch(
     ordered: list[str],
-    fetcher: Callable[[str], tuple[str | None, str | None]],
-) -> dict[str, tuple[str | None, str | None]]:
-    results: dict[str, tuple[str | None, str | None]] = {}
+    fetcher: Callable[[str], tuple[_ReadValue | None, str | None]],
+) -> dict[str, tuple[_ReadValue | None, str | None]]:
+    results: dict[str, tuple[_ReadValue | None, str | None]] = {}
     for path in ordered:
         try:
             results[path] = fetcher(path)
@@ -80,13 +84,13 @@ def _serial_fetch(
 
 def _parallel_fetch(
     paths: list[str],
-    fetcher: Callable[[str], tuple[str | None, str | None]],
-) -> dict[str, tuple[str | None, str | None]]:
+    fetcher: Callable[[str], tuple[_ReadValue | None, str | None]],
+) -> dict[str, tuple[_ReadValue | None, str | None]]:
     ordered = list(dict.fromkeys(str(path) for path in paths if str(path)))
     if not ordered:
         return {}
     workers = max(1, min(GITHUB_FILE_FETCH_WORKERS, len(ordered)))
-    results: dict[str, tuple[str | None, str | None]] = {}
+    results: dict[str, tuple[_ReadValue | None, str | None]] = {}
     try:
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="nico-github-file") as executor:
             future_paths = {executor.submit(fetcher, path): path for path in ordered}
@@ -166,21 +170,79 @@ def _bounded_workflows(client: Any, repo: str) -> tuple[dict[str, str], list[str
     return workflows, unavailable
 
 
-def _snapshot_text_file(client: Any, repository: str, path: str, ref: str) -> tuple[str | None, str | None]:
+def _snapshot_inventory(tree: list[Any]) -> tuple[dict[str, dict[str, Any]], bool]:
+    """Validate provider tree rows before using them as original-byte identities."""
+    modes = {"blob": {"100644", "100755", "120000"}, "tree": {"040000"}, "commit": {"160000"}}
+    entries: dict[str, dict[str, Any]] = {}
+    seen: set[str] = set()
+    valid = True
+    for item in tree:
+        path = item.get("path") if isinstance(item, dict) else None
+        if (not isinstance(path, str) or "\0" in path
+                or any(part in {"", ".", ".."} for part in path.split("/"))):
+            valid = False
+            continue
+        kind, mode, sha = item.get("type"), item.get("mode"), item.get("sha")
+        size = item.get("size")
+        if (not isinstance(kind, str) or not isinstance(mode, str) or mode not in modes.get(kind, ())
+                or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha)
+                or (kind == "blob" and (type(size) is not int or size < 0)) or path in seen):
+            valid = False
+            entries.pop(path, None)
+        else:
+            entries[path] = {"type": kind, "mode": mode, "sha": sha}
+            if kind == "blob":
+                entries[path]["size"] = size
+        seen.add(path)
+    return entries, valid
+
+
+def _verified_snapshot_content(
+    value: Any, path: str, entry: dict[str, Any],
+) -> tuple[bytes, dict[str, Any]] | None:
+    """Use captured Git blob identity to check the existing Contents API bytes."""
+    from nico.snapshot_execution_inputs import matches_tree, raw_input_record
+
+    size = entry.get("size")
+    if (entry.get("type") != "blob" or entry.get("mode") not in {"100644", "100755"}
+            or type(size) is not int or not 0 <= size <= hosted.MAX_FILE_BYTES
+            or not isinstance(value, dict) or value.get("type") != "file"
+            or value.get("encoding", "base64") != "base64"
+            or value.get("path", path) != path or value.get("sha", entry.get("sha")) != entry.get("sha")
+            or type(value.get("size")) is not int or value["size"] != size):
+        return None
+    encoded = value.get("content")
+    encoded_size = 4 * ((size + 2) // 3)
+    # Bound the encoded input before stripping normal wrapping. Never allocate
+    # or hash an unbounded payload from inconsistent size metadata.
+    if not isinstance(encoded, str) or len(encoded) > 2 * encoded_size + 2:
+        return None
+    compact = "".join(encoded.split())
+    if len(compact) != encoded_size:
+        return None
+    try:
+        raw = base64.b64decode(compact, validate=True)
+    except ValueError:
+        return None
+    if len(raw) != size:
+        return None
+    record = raw_input_record(raw)
+    return (raw, record) if matches_tree(record, entry) else None
+
+
+def _snapshot_verified_file(
+    client: Any, repository: str, path: str, ref: str, entry: dict[str, Any],
+) -> tuple[tuple[bytes, dict[str, Any]] | None, str | None]:
     value, error = snapshot_evidence._contents(client, repository, path, ref)
     if error:
         return None, error
-    if not isinstance(value, dict) or value.get("type") != "file":
-        return None, f"{path} is not a file at the captured commit."
-    if int(value.get("size") or 0) > hosted.MAX_FILE_BYTES:
-        return None, f"{path} exceeds the hosted text-inspection limit."
-    try:
-        return base64.b64decode(value.get("content") or "").decode("utf-8", errors="replace"), None
-    except Exception:
-        return None, f"{path} could not be decoded at the captured commit."
+    verified = _verified_snapshot_content(value, path, entry)
+    return verified, None if verified is not None else "captured_blob_unverified"
 
 
 def _bounded_snapshot_profile(client: Any, repository: str, snapshot: dict[str, Any]) -> dict[str, Any]:
+    from nico.full_source_archive_profile_v1 import lfs_pointer_entry
+
     commit_sha = str(snapshot.get("commit_sha") or "")
     tree_ref = str(snapshot.get("tree_sha") or commit_sha)
     tree_value, tree_error = snapshot_evidence._get_json(
@@ -198,43 +260,77 @@ def _bounded_snapshot_profile(client: Any, repository: str, snapshot: dict[str, 
     if root_error:
         unavailable.append(snapshot_evidence._safe_note("Captured-commit root listing", root_error))
 
-    blobs = [item for item in tree if isinstance(item, dict) and item.get("type") == "blob" and item.get("path")]
-    sizes = {str(item["path"]): int(item.get("size") or 0) for item in blobs}
+    entries, inventory_valid = _snapshot_inventory(tree)
+    tree_sha = tree_value.get("sha") if isinstance(tree_value, dict) else None
+    tree_truncated = isinstance(tree_value, dict) and tree_value.get("truncated") is True
+    exact_tree = (tree_error is None and isinstance(tree_sha, str)
+                  and re.fullmatch(r"[0-9a-f]{40}", tree_sha) is not None
+                  and re.fullmatch(r"[0-9a-f]{40}", commit_sha) is not None
+                  and tree_sha == snapshot.get("tree_sha"))
+    collected = bool(exact_tree and tree and inventory_valid
+                     and type(tree_value.get("truncated")) is bool)
+    complete_inventory = collected and not tree_truncated
+    if tree and not collected:
+        unavailable.append("Captured-commit Git tree metadata was incomplete or could not be verified.")
+
+    regular = {path: item for path, item in entries.items()
+               if item["type"] == "blob" and item["mode"] in {"100644", "100755"}}
+    symlinks = sorted(path for path, item in entries.items() if item["mode"] == "120000")
+    submodules = [{"path": path, "commit_sha": item["sha"]} for path, item in entries.items()
+                  if item["type"] == "commit"]
+    # Preserve the bounded collector's metadata priority and existing file cap.
+    sizes = {path: item["size"] for path, item in entries.items() if item["type"] == "blob"}
     candidates = [path for path in hosted.KNOWN_FILE_PATHS if path in sizes]
     candidates.extend(path for path in sizes if path not in candidates and hosted.should_fetch_path(path, sizes[path]))
-    selected = candidates[: hosted.MAX_TEXT_FILES]
-    fetched = _parallel_fetch(selected, lambda path: _snapshot_text_file(client, repository, path, commit_sha))
+    selected = candidates[: hosted.MAX_TEXT_FILES] if collected else []
+    read_selected = [path for path in selected if path in regular and sizes[path] <= hosted.MAX_FILE_BYTES]
+    fetched = _parallel_fetch(
+        read_selected, lambda path: _snapshot_verified_file(client, repository, path, commit_sha, regular[path])
+    )
     files: dict[str, str] = {}
-    for path in selected:
-        text, error = fetched.get(path, (None, "Captured-commit collection did not return a result."))
-        if text is not None:
-            files[path] = text
-        elif path in hosted.KNOWN_FILE_PATHS:
-            unavailable.append(snapshot_evidence._safe_note(f"Captured-commit file {path}", error))
+    records: dict[str, dict[str, Any]] = {}
+    pointers: list[dict[str, Any]] = []
+    unavailable_paths = set(symlinks) | {item["path"] for item in submodules}
+    unavailable_paths.update(set(selected) - set(read_selected))
+    for path in read_selected:
+        value, error = fetched.pop(path, (None, "Captured-commit collection did not return a result."))
+        if value is None:
+            unavailable_paths.add(path)
+            if path in hosted.KNOWN_FILE_PATHS:
+                unavailable.append(snapshot_evidence._safe_note(f"Captured-commit file {path}", error))
+            continue
+        raw, record = value
+        text = raw.decode("utf-8", errors="replace")
+        pointer = lfs_pointer_entry(path, text)
+        if pointer is not None:
+            pointers.append(pointer)
+            unavailable_paths.add(path)
+            continue
+        files[path] = text
+        if complete_inventory:
+            records[path] = record
     budget = collection_budget_status(client)
     if budget["budget_exhausted"]:
         unavailable.append("Captured-commit collection reached its bounded runtime; remaining files are unavailable for this run.")
     return {
         "files": files,
+        "raw_input_records": records,
+        "raw_input_selected_paths": sorted(set(selected)),
+        "raw_blob_inventory": regular if complete_inventory else {},
+        # Non-file Git links remain in the explicit exclusions, not in the
+        # file list that drives the existing workflow Contents fallback.
         "tree_paths": list(sizes),
         "root_items": root_items,
         "unavailable": sorted(set(unavailable)),
+        "unavailable_paths": sorted(unavailable_paths),
+        "submodule_entries": submodules,
+        "symlink_paths_not_followed": symlinks,
+        "lfs_pointer_entries": pointers,
+        "size_excluded_paths": sorted(path for path, item in regular.items() if item["size"] > hosted.MAX_FILE_BYTES),
         "collection_budget": budget,
-        "tree_sha": (
-            str(tree_value.get("sha") or "").strip().lower()
-            if isinstance(tree_value, dict)
-            else ""
-        ),
-        "tree_truncated": (
-            bool(tree_value.get("truncated"))
-            if isinstance(tree_value, dict)
-            else False
-        ),
-        "tree_collection_succeeded": (
-            tree_error is None
-            and isinstance(tree_value, dict)
-            and isinstance(tree_value.get("tree"), list)
-        ),
+        "tree_sha": tree_sha if exact_tree else "",
+        "tree_truncated": tree_truncated,
+        "tree_collection_succeeded": collected,
     }
 
 

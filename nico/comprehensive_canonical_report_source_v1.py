@@ -317,6 +317,8 @@ def build_canonical_report_source(context: Mapping[str, Any]) -> dict[str, Any]:
     canonical = reconcile_report_coverage(canonical)
     from nico.comprehensive_score_assurance_ledger_v45 import bind_source_security_assurance
     canonical = bind_source_security_assurance(canonical)
+    from nico.generated_coverage_render_scope_v1 import attach_generated_coverage
+    attach_generated_coverage(canonical)
     # Bind the brief after the verified run-specific scanner inventory is available.
     # Resolve the installed summary renderer rather than retaining an early import.
     canonical["assessment"]["executive_summary"] = _decision_summary(
@@ -330,10 +332,10 @@ def build_canonical_report_source(context: Mapping[str, Any]) -> dict[str, Any]:
     semantic_content_gate = install_comprehensive_report_semantic_content_gate_v66()
 
     truth_sha = _canonical_hash(canonical)
-    report_id = (
-        "comprehensive_report_"
-        + _canonical_hash({"identity": identity, "stages": ordered, "roadmap": canonical["roadmap"], "roadmap_truth": canonical["roadmap_truth"], "release_provenance": assessment.get("nico_release_provenance")})[:20]
-    )
+    report_identity_inputs = {"identity": identity, "stages": ordered, "roadmap": canonical["roadmap"], "roadmap_truth": canonical["roadmap_truth"], "release_provenance": assessment.get("nico_release_provenance")}
+    if "verified_source_coverage_presentation_v1" in canonical:
+        report_identity_inputs["verified_source_coverage_presentation_v1"] = canonical["verified_source_coverage_presentation_v1"]
+    report_id = "comprehensive_report_" + _canonical_hash(report_identity_inputs)[:20]
     package = {
         "service_id": _SERVICE_ID,
         "report_id": report_id,

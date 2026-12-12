@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import asdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from threading import Event, Thread
 import hashlib
 import io
@@ -16,7 +16,7 @@ import tempfile
 import time
 
 from nico.review_pdf_preparation_deadline_v1 import DeadlineGuard
-from nico.review_pdf_artifact_policy_v1 import artifact_mode, validate_headers, SOURCE
+from nico.review_pdf_artifact_policy_v1 import artifact_mode, validate_headers, LOCALIZED, SOURCE
 
 from nico.comprehensive_final_report_process_worker_v1 import (
     _atomic_json, terminate_process, _PROCESS_GROUP_ATTR,
@@ -70,7 +70,94 @@ def validate_result(result, identity, *, parse_pdf=True):
     return pdf, digest
 
 
-def child_build(context, *, verifying=None):
+_MAX_COVERAGE_FRAME = 4096
+
+
+def _check_worker_coverage(status, identity, projection):
+    from nico.generated_coverage_export_binding_v1 import GeneratedCoverageExport, _KEY
+    from nico.source_table_export_binding import _encoded
+
+    canonical = status["reports"]["json"]
+    if projection is None:
+        if identity.artifact_mode == LOCALIZED and _KEY in canonical:
+            raise ValueError("review_pdf_private_coverage_handoff_required")
+        return
+    if type(projection) is not GeneratedCoverageExport:
+        raise ValueError("review_pdf_private_coverage_handoff_invalid")
+    payload = projection.payload()
+    scope = payload["binding"]
+    if (identity.artifact_mode != LOCALIZED
+            or any(scope.get(key) != getattr(identity, key)
+                   for key in ("run_id", "repository", "commit_sha", "customer_id", "project_id"))
+            or status["reports"].get("canonical_truth_sha256") != identity.canonical_truth_sha256
+            or status["reports"].get("pdf_sha256") != identity.source_artifact_sha256
+            or _encoded(canonical.get(_KEY)) != _encoded(payload)):
+        raise ValueError("review_pdf_private_coverage_handoff_mismatch")
+
+
+@contextmanager
+def _coverage_child_arguments(status, identity, projection):
+    """Hand an already restored, exact projection only to our own child.
+
+    The inherited pipe, not a self-hash or JSON in the spool, is the authority
+    channel. No capability is persisted or inherited by another process.
+    """
+    _check_worker_coverage(status, identity, projection)
+    if projection is None:
+        yield [], {}
+        return
+    if os.name != "posix":
+        raise ValueError("review_pdf_private_coverage_channel_unavailable")
+    from nico.source_table_export_binding import _encoded
+
+    frame = _encoded({"job_id": identity.job_id, "projection": projection.payload()})
+    reader, writer = os.pipe()
+    try:
+        try:
+            if len(frame) > min(_MAX_COVERAGE_FRAME, os.fpathconf(writer, "PC_PIPE_BUF")):
+                raise ValueError("review_pdf_private_coverage_frame_too_large")
+            if os.write(writer, frame) != len(frame):
+                raise ValueError("review_pdf_private_coverage_frame_short_write")
+        finally:
+            os.close(writer)
+        yield [str(reader)], {"pass_fds": (reader,)}
+    finally:
+        os.close(reader)
+
+
+def _read_worker_projection(fd, status, identity):
+    """Decode only the anonymous descriptor explicitly inherited from parent."""
+    import stat
+    from nico.generated_coverage_export_binding_v1 import GeneratedCoverageExport, _BINDING, _KEY
+    from nico.source_table_export_binding import _encoded
+
+    if fd < 3 or not stat.S_ISFIFO(os.fstat(fd).st_mode):
+        raise ValueError("review_pdf_private_coverage_channel_invalid")
+    with os.fdopen(fd, "rb") as channel:
+        data = channel.read(_MAX_COVERAGE_FRAME + 1)
+    if not 0 < len(data) <= _MAX_COVERAGE_FRAME:
+        raise ValueError("review_pdf_private_coverage_frame_size_invalid")
+    frame = json.loads(data)
+    if type(frame) is not dict or set(frame) != {"job_id", "projection"} or frame["job_id"] != identity.job_id:
+        raise ValueError("review_pdf_private_coverage_frame_mismatch")
+    payload = frame["projection"]
+    if (type(payload) is not dict or payload.get("schema") != _KEY
+            or type(payload.get("binding")) is not dict or set(payload["binding"]) != set(_BINDING)
+            or type(payload.get("rows")) is not list or len(payload["rows"]) != 7
+            or any(type(row) is not list or len(row) != 2 or type(row[0]) is not str
+                   or type(row[1]) not in (str, int, float) for row in payload["rows"])):
+        raise ValueError("review_pdf_private_coverage_payload_invalid")
+    projection = GeneratedCoverageExport(
+        tuple(payload["binding"][name] for name in _BINDING),
+        tuple(tuple(row) for row in payload["rows"]),
+    )
+    if _encoded(projection.payload()) != _encoded(payload):
+        raise ValueError("review_pdf_private_coverage_payload_changed")
+    _check_worker_coverage(status, identity, projection)
+    return projection
+
+
+def child_build(context, *, verifying=None, _coverage_fd=None):
     import sqlite3
     import psycopg
     import socket
@@ -86,19 +173,47 @@ def child_build(context, *, verifying=None):
     mode = artifact_mode(context['status'], context['language'])
     if mode != context['identity']['artifact_mode']:
         raise ValueError('review_pdf_worker_artifact_mode_changed')
-    response = build_same_run_locale_pdf_response(context['status'], context['language'])
+    from nico.review_pdf_preparation_jobs_v1 import PreparationIdentity
+    identity = PreparationIdentity(**context['identity'])
+    if identity.language != context['language']:
+        raise ValueError("review_pdf_private_coverage_locale_mismatch")
+    projection = (None if _coverage_fd is None
+                  else _read_worker_projection(_coverage_fd, context['status'], identity))
+    _check_worker_coverage(context['status'], identity, projection)
+    if projection is None:
+        scope = nullcontext()
+    else:
+        from nico.generated_coverage_render_scope_v1 import generated_coverage_authority
+        scope = generated_coverage_authority(projection)
+    with scope as authority:
+        response = build_same_run_locale_pdf_response(context['status'], context['language'])
+        if projection is not None:
+            original = authority.finalized_source_ranges.get(identity.language)
+            if original is None:
+                raise ValueError("review_pdf_private_coverage_renderer_not_bound")
+            # Reuse exact already-verified bytes; recheck only a changed wrapper output.
+            if hashlib.sha256(response.body).hexdigest() != original.artifact_sha256:
+                from nico.generated_coverage_pdf_boundary_v1 import CoveragePageRequest, _validated_range
+                from nico.generated_coverage_render_scope_v1 import _exact_profile
+
+                canonical = context['status']["reports"]["json"]
+                profile = _exact_profile(canonical, projection.payload()).profile
+                checked = _validated_range(
+                    response.body, CoveragePageRequest(projection, profile, identity.language),
+                )
+                if checked.projection_sha256 != original.projection_sha256:
+                    raise ValueError("review_pdf_private_coverage_artifact_changed")
     response.headers['x-nico-review-pdf-artifact-mode'] = mode
     if mode == SOURCE and 'x-nico-localized-artifact-approval-invalidated' not in response.headers:
         response.headers['x-nico-localized-artifact-approval-invalidated'] = 'false'
     if verifying is not None:
         verifying()
     from pypdf import PdfReader
-    from nico.review_pdf_preparation_jobs_v1 import PreparationIdentity
     pages = len(PdfReader(io.BytesIO(response.body), strict=True).pages)
     result = {'pdf_base64': base64.b64encode(response.body).decode('ascii'),
               'headers': dict(response.headers), 'identity': context['identity'],
               'validated_page_count': pages}
-    validate_result(result, PreparationIdentity(**context['identity']))
+    validate_result(result, identity)
     if _CONNECTION_ATTEMPTS:
         raise RuntimeError('review_pdf_child_connection_attempted')
     return result
@@ -123,7 +238,7 @@ def _owned_directory(guard, state):
             Thread(target=cleanup, daemon=True, name='nico-review-private-file-cleanup').start()
 
 
-def run_worker(status, identity, *, stop, heartbeat, state, max_seconds):
+def run_worker(status, identity, *, stop, heartbeat, state, max_seconds, verified_coverage=None):
     if not 0 < max_seconds <= 900:
         raise ValueError('review_pdf_worker_budget_invalid')
     env = {k: v for k, v in os.environ.items() if not (
@@ -143,9 +258,10 @@ def run_worker(status, identity, *, stop, heartbeat, state, max_seconds):
             if stop.is_set():
                 raise RuntimeError('review_pdf_cancelled')
             state['physical_worker_exit_confirmed'] = False
-            process = subprocess.Popen([sys.executable, '-m', __name__, str(root)],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                env=env, close_fds=True, start_new_session=os.name == 'posix')
+            with _coverage_child_arguments(status, identity, verified_coverage) as (extra, pass_fd):
+                process = subprocess.Popen([sys.executable, '-m', __name__, str(root), *extra],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    env=env, close_fds=True, start_new_session=os.name == 'posix', **pass_fd)
             if os.name == 'posix':
                 setattr(process, _PROCESS_GROUP_ATTR, process.pid)
             last_heartbeat = 0.
@@ -179,6 +295,10 @@ def run_worker(status, identity, *, stop, heartbeat, state, max_seconds):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) not in (2, 3):
+        raise SystemExit("invalid private review worker arguments")
     root = Path(sys.argv[1])
+    inherited_coverage_fd = int(sys.argv[2]) if len(sys.argv) == 3 else None
     _atomic_json(root / 'output.json', child_build(json.loads((root / 'input.json').read_text()),
-        verifying=lambda: _atomic_json(root / 'phase.json', {'phase': 'verifying'})))
+        verifying=lambda: _atomic_json(root / 'phase.json', {'phase': 'verifying'}),
+        _coverage_fd=inherited_coverage_fd))

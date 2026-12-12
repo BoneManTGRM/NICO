@@ -8,6 +8,19 @@ from nico.full_assessment_complexity_evidence import SOURCE_SUFFIXES, _is_source
 from nico.hosted_assessment import MAX_FILE_BYTES, MAX_TEXT_FILES
 
 
+def successful_coverage_paths(measured: Mapping[str, Any], analyzed: set[str]) -> set[str]:
+    """A lexical observation is useful for review but does not prove a compiler ran."""
+    javascript = {path for path in analyzed if path.lower().endswith((".js", ".jsx", ".ts", ".tsx"))}
+    paths = measured.get("typescript_ast_analyzed_paths", [])
+    count = measured.get("typescript_ast_files_analyzed", 0)
+    if (not isinstance(paths, list) or any(type(path) is not str for path in paths)
+            or type(count) is not int or count != len(paths) or count != len(set(paths))
+            or not set(paths) <= javascript
+            or (paths and measured.get("typescript_ast_status") != "complete")):
+        raise ValueError("profile_compiler_membership_invalid")
+    return (analyzed - javascript) | set(paths)
+
+
 def source_coverage_metrics(coverage: Mapping[str, Any]) -> dict[str, Any]:
     """Name the two existing populations without changing their calculation."""
     result = {}
@@ -38,23 +51,25 @@ def profile_coverage(profile: Mapping[str, Any], measured: Mapping[str, Any]) ->
     source = {path for path in paths - non_files if path.lower().endswith(SOURCE_SUFFIXES)}
     eligible = {path for path in source if _is_source_path(path)}
     sampled_eligible = sampled & eligible
-    analyzed = int(measured.get("files_analyzed") or 0)
-    if analyzed < 0 or analyzed > len(sampled_eligible):
+    analyzed = measured.get("files_analyzed")
+    if type(analyzed) is not int or analyzed < 0 or analyzed > len(sampled_eligible):
         raise ValueError("profile_analyzed_exceeds_sample")
-    # Confirm member identities, not only the numerical inequality. This mirrors
-    # the existing analyzer's Python parse rejection; JS/TS remains lexical.
+    # Keep the observed population intact, even for paths the collector
+    # could not analyze. Legacy Python profiles can lack a path list.
     analyzed_paths = set(sampled_eligible)
     named_parser_notes: list[str] = []
     for path in sorted(sampled_eligible):
         if path.lower().endswith(".py"):
             try:
                 ast.parse(files[path])
-            except (SyntaxError, ValueError):
+            except (SyntaxError, RecursionError, ValueError, OverflowError):
                 analyzed_paths.discard(path)
                 named_parser_notes.append(f"{path}: Python parsing failed; excluded from complexity measurements.")
     reported_paths = measured.get("analyzed_source_paths")
-    if reported_paths is not None:
-        if not isinstance(reported_paths, list) or len(set(reported_paths)) != len(reported_paths):
+    if "analyzed_source_paths" in measured:
+        if (not isinstance(reported_paths, list)
+                or any(type(path) is not str for path in reported_paths)
+                or len(set(reported_paths)) != len(reported_paths)):
             raise ValueError("profile_analysis_membership_invalid")
         reported = set(reported_paths)
         if not reported <= analyzed_paths:
@@ -63,11 +78,16 @@ def profile_coverage(profile: Mapping[str, Any], measured: Mapping[str, Any]) ->
         # parse. Use the actual analyzer's membership, never credit a lexical
         # substitute that did not execute.
         analyzed_paths = reported
+    elif measured.get("analyzer_version") or any(not path.lower().endswith(".py") for path in sampled_eligible):
+        raise ValueError("profile_analysis_membership_missing")
     if analyzed != len(analyzed_paths):
         raise ValueError("profile_analyzed_membership_mismatch")
     for row in measured.get("top_coupled_files") or []:
         if not isinstance(row, Mapping) or row.get("path") not in analyzed_paths:
             raise ValueError("profile_analysis_path_outside_sample")
+    # Leave skipped, failed and lexical-only files in the original inventory.
+    analyzed_paths = successful_coverage_paths(measured, analyzed_paths)
+    analyzed = len(analyzed_paths)
     complete = (profile.get("tree_collection_succeeded") is True
                 and profile.get("tree_truncated") is False)
     unavailable = sorted(set(profile.get("unavailable_paths") or []))
@@ -108,6 +128,9 @@ def profile_coverage(profile: Mapping[str, Any], measured: Mapping[str, Any]) ->
         ),
         "whole_repository_coverage_percent": (
             round(100 * analyzed / len(source), 2) if complete and source else None
+        ),
+        "supported_source_meets_99_percent": (
+            100 * analyzed >= 99 * len(source) if complete and source else None
         ),
         "whole_repository_percentage_scope": "Observed supported-language source inventory, including complexity-excluded files; not all repository files or all languages.",
         "qualification": (

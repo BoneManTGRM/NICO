@@ -121,6 +121,18 @@ def execute_child(input_path: Path, output_path: Path, *, bootstrap: str) -> int
         context = _load_json(input_path)
         if not isinstance(context, dict):
             raise TypeError("isolated_final_report_context_must_be_object")
+        coverage_claim = None
+        if "private_ordinary_coverage_claim" in context:
+            if (bootstrap != DEFAULT_BOOTSTRAP
+                    or set(context) != {"private_ordinary_coverage_claim", "executor_context"}
+                    or type(context["executor_context"]) is not dict):
+                raise ValueError("isolated_final_report_coverage_input_invalid")
+            coverage_claim = context["private_ordinary_coverage_claim"]
+            context = context["executor_context"]
+        stages = context.get("prior_stage_results") or {}
+        coverage_stage = stages.get("repository_and_delivery_evidence") or {}
+        if ("ordinary_verified_coverage_commit_v1" in coverage_stage) != (coverage_claim is not None):
+            raise ValueError("isolated_final_report_coverage_claim_required")
         app = _bootstrap_app(bootstrap)
         from nico.comprehensive_production_capabilities import (
             build_production_capability_executors,
@@ -131,7 +143,19 @@ def execute_child(input_path: Path, output_path: Path, *, bootstrap: str) -> int
         )
         if not callable(executor):
             raise RuntimeError("isolated_final_report_provider_unavailable")
-        result = executor(dict(context))
+        private_coverage = {}
+        if coverage_claim is None:
+            result = executor(dict(context))
+        else:
+            from nico.ordinary_isolated_coverage_bridge_v1 import (
+                child_coverage_receipt,
+                isolated_coverage_authority,
+            )
+            with isolated_coverage_authority(app, coverage_claim, context) as coverage:
+                result = executor(dict(context))
+                private_coverage["private_ordinary_coverage_receipt"] = child_coverage_receipt(
+                    coverage, result, coverage_claim, context,
+                )
         _atomic_json(
             output_path,
             {
@@ -140,6 +164,7 @@ def execute_child(input_path: Path, output_path: Path, *, bootstrap: str) -> int
                 "worker_schema": VERSION,
                 "bootstrap": bootstrap,
                 "pid": os.getpid(),
+                **private_coverage,
             },
         )
         return 0
@@ -231,6 +256,8 @@ def run_isolated_final_report(
     state: MutableMapping[str, Any],
     bootstrap: str = DEFAULT_BOOTSTRAP,
     max_render_seconds: float | None = None,
+    private_coverage_claim: dict[str, Any] | None = None,
+    private_coverage_receipt: list | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Execute the production final-report provider in a killable child process.
 
@@ -255,6 +282,11 @@ def run_isolated_final_report(
 
     if os.getenv(_CHILD_ENV) == "1":
         raise RuntimeError("isolated_final_report_recursive_spawn_blocked")
+    if ((private_coverage_claim is None) != (private_coverage_receipt is None)
+            or private_coverage_claim is not None and (
+                bootstrap != DEFAULT_BOOTSTRAP or type(private_coverage_receipt) is not list
+                or private_coverage_receipt)):
+        raise ValueError("isolated_final_report_coverage_output_binding_invalid")
 
     started = time.perf_counter()
     local_deadline = _render_deadline_state(
@@ -270,7 +302,13 @@ def run_isolated_final_report(
         root = Path(directory)
         input_path = root / "context.json"
         output_path = root / "result.json"
-        _atomic_json(input_path, dict(context))
+        worker_input = dict(context)
+        if private_coverage_claim is not None:
+            worker_input = {
+                "private_ordinary_coverage_claim": private_coverage_claim,
+                "executor_context": worker_input,
+            }
+        _atomic_json(input_path, worker_input)
         env = dict(os.environ)
         env[_CHILD_ENV] = "1"
         command = [
@@ -411,6 +449,14 @@ def run_isolated_final_report(
                     + ":"
                     + state["worker_error"]
                 )
+            if private_coverage_receipt is not None:
+                if (return_code != 0 or payload.get("pid") != process.pid
+                        or payload.get("bootstrap") != bootstrap or payload.get("worker_schema") != VERSION
+                        or "private_ordinary_coverage_receipt" not in payload):
+                    raise IsolatedFinalReportWorkerError("isolated_final_report_coverage_receipt_unbound")
+                private_coverage_receipt.append(payload["private_ordinary_coverage_receipt"])
+            elif "private_ordinary_coverage_receipt" in payload:
+                raise IsolatedFinalReportWorkerError("isolated_final_report_coverage_receipt_unexpected")
             elapsed = round(time.perf_counter() - started, 3)
             return payload.get("value"), {
                 "artifact_schema": VERSION,

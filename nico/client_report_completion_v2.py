@@ -422,11 +422,18 @@ def finalize_client_report_package(package: Mapping[str, Any]) -> dict[str, Any]
             # Match sanitize(compose(...)): resolve the outer callable before
             # composition can rebind installed renderer/sanitizer aliases.
             sanitize_pdf = sanitize_client_pdf_status
+            from nico.generated_coverage_render_scope_v1 import (
+                coverage_composition_arguments,
+                retain_coverage_composer_receipt,
+            )
+            coverage_receipt = []
             with report_delivery_failure_scope("pdf_compose"):
                 pdf = compose_compact_client_pdf(
                     base_pdf, register_pdf, gate_pdf, review_pdf=review_pdf,
                     ci_boundary_pdf=ci_boundary_pdf, human_evidence_pdf=human_evidence_pdf,
+                    **coverage_composition_arguments(canonical, spanish=spanish, receipt=coverage_receipt),
                 )
+            retain_coverage_composer_receipt(coverage_receipt)
             with report_delivery_failure_scope("pdf_sanitize"):
                 pdf = sanitize_pdf(pdf, spanish=spanish)
         with report_delivery_phase_scope("finalize_validation"):

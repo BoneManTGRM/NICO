@@ -10,7 +10,7 @@ from pathlib import Path
 
 REPOSITORY = "BoneManTGRM/NICO"
 MAIN_REF = "refs/heads/main"
-OWNED_BRANCHES = {"release/ordinary-self-serve", "qualification/owned-requester-evidence"}
+OWNED_BRANCHES = {"release/ordinary-self-serve", "qualification/owned-requester-evidence", "release/ordinary-verified-report"}
 REQUESTER_PATHS = (
     "apps/web/app/requester/*", "apps/web/app/es/requester/*", "apps/web/app/assessment/*",
     "apps/web/app/es/assessment/*", "nico/self_serve_candidate/*", "nico/assessment_cpp_*",

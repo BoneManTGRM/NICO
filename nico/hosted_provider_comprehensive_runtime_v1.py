@@ -23,7 +23,7 @@ from nico import snapshot_scanner_worker as snapshot_worker
 from nico.admin_security import require_admin_write
 from nico.comprehensive_production_capabilities import PROVIDER_STATE_KEY
 from nico.exact_commit_binding import expected_commit_sha
-from nico.full_assessment_complexity_evidence import SOURCE_SUFFIXES, collect_complexity_evidence
+from nico.full_assessment_complexity_evidence import SOURCE_SUFFIXES
 from nico.hosted_assessment import (
     KNOWN_FILE_PATHS,
     MAX_FILE_BYTES,
@@ -845,17 +845,142 @@ def checkout_hosted_provider_snapshot(
     return repo_path, actual, []
 
 
+def _pinned_checkout_profile(repo_path: Path, commit_sha: str, git_env: Mapping[str, str]) -> dict[str, Any]:
+    """Use tracked Git objects, not mutable checkout files, for hosted evidence."""
+    from io import BytesIO
+    from time import monotonic
+
+    from nico.full_source_archive_profile_v1 import _eligible, lfs_pointer_entry
+    from nico.snapshot_repository_evidence import _bounded_git_bytes
+
+    empty = {
+        "files": {}, "tree_paths": [], "root_items": [], "unavailable_paths": [],
+        "symlink_paths_not_followed": [], "lfs_pointer_entries": [], "size_excluded_paths": [],
+        "tree_collection_succeeded": False, "tree_truncated": False, "submodule_entries": [],
+    }
+    unavailable_tree = "Exact provider Git inventory could not be verified."
+    if not _SHA_RE.fullmatch(commit_sha) or len(commit_sha) not in (40, 64):
+        return {**empty, "unavailable": [unavailable_tree]}
+    deadline = monotonic() + 20
+    env = {**git_env, "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1"}
+    try:
+        tree = _git_run(
+            ["git", "--no-replace-objects", "rev-parse", "--verify", f"{commit_sha}^{{tree}}"],
+            cwd=repo_path, env=env, timeout=5,
+        )
+        tree_sha = tree.stdout.strip()
+        if tree.returncode != 0 or len(tree_sha) != len(commit_sha) or not _SHA_RE.fullmatch(tree_sha):
+            raise ValueError("invalid_provider_git_tree")
+        listing = _bounded_git_bytes(
+            repo_path, env, ("ls-tree", "-r", "-z", "-l", tree_sha),
+            limit=8 * 1024 * 1024, deadline=deadline, local_tree_only=True,
+        )
+        if listing and not listing.endswith(b"\x00"):
+            raise ValueError("incomplete_provider_git_tree")
+        paths: set[str] = set()
+        entries: dict[str, tuple[str, int]] = {}
+        symlinks, unavailable = [], []
+        submodules: list[dict[str, str]] = []
+        for row in listing[:-1].split(b"\x00") if listing else ():
+            fields, raw_path = row.split(b"\t", 1)
+            mode, kind, raw_oid, raw_size = fields.split()
+            path = raw_path.decode("utf-8", errors="strict")
+            oid = raw_oid.decode("ascii")
+            if not path or path in paths or len(oid) != len(commit_sha) or not _SHA_RE.fullmatch(oid):
+                raise ValueError("invalid_provider_git_entry")
+            paths.add(path)
+            if mode == b"160000" and kind == b"commit":
+                submodules.append({"path": path, "commit_sha": oid})
+                unavailable.append(path)
+                continue
+            if kind != b"blob" or mode not in (b"100644", b"100755", b"120000") or not raw_size.isdigit():
+                raise ValueError("invalid_provider_git_blob")
+            if mode == b"120000":
+                symlinks.append(path)
+                unavailable.append(path)
+                continue
+            entries[path] = (oid, int(raw_size))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {**empty, "unavailable": [unavailable_tree]}
+
+    sizes = {path: size for path, (_, size) in entries.items()}
+    candidates = [path for path in KNOWN_FILE_PATHS if path in sizes and sizes[path] <= MAX_FILE_BYTES]
+    candidates.extend(
+        path for path in sorted(sizes.keys() - set(candidates))
+        if sizes[path] <= MAX_FILE_BYTES and (should_fetch_path(path, sizes[path]) or _eligible(path))
+    )
+    selected = candidates[:MAX_TEXT_FILES]
+    files: dict[str, str] = {}
+    lfs_entries: list[dict[str, Any]] = []
+    if selected:
+        try:
+            stream = BytesIO(_bounded_git_bytes(
+                repo_path, env, ("cat-file", "--batch"),
+                limit=sum(sizes[path] + 128 for path in selected), deadline=deadline,
+                data=b"".join(entries[path][0].encode("ascii") + b"\n" for path in selected),
+                local_cat_file_only=True,
+            ))
+            algorithm = "sha1" if len(commit_sha) == 40 else "sha256"
+            for path in selected:
+                oid, size = entries[path]
+                oid_bytes = oid.encode("ascii")
+                frame = stream.readline()
+                if frame == oid_bytes + b" missing\n":
+                    unavailable.append(path)
+                    continue
+                if frame != oid_bytes + b" blob " + str(size).encode("ascii") + b"\n":
+                    raise ValueError("invalid_provider_git_frame")
+                raw = stream.read(size)
+                if len(raw) != size or stream.read(1) != b"\n":
+                    raise ValueError("incomplete_provider_git_frame")
+                object_header = b"blob " + str(size).encode("ascii") + b"\0"
+                if hashlib.new(algorithm, object_header + raw).hexdigest() != oid:
+                    unavailable.append(path)
+                    continue
+                try:
+                    text = raw.decode("utf-8", errors="strict" if path.lower().endswith(SOURCE_SUFFIXES) else "replace")
+                except UnicodeDecodeError:
+                    unavailable.append(path)
+                    continue
+                pointer = lfs_pointer_entry(path, text)
+                if pointer is not None:
+                    lfs_entries.append(pointer)
+                    unavailable.append(path)
+                    continue
+                files[path] = text
+            if stream.read(1):
+                raise ValueError("extra_provider_git_output")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            files.clear()
+            lfs_entries.clear()
+            unavailable.extend(selected)
+
+    return {
+        **empty, "files": files, "tree_paths": sorted(paths),
+        "root_items": sorted({path.split("/", 1)[0] for path in paths}),
+        "unavailable": (["Some exact provider Git inputs were unavailable or not regular readable blobs."]
+                        if unavailable else []),
+        "unavailable_paths": sorted(set(unavailable)),
+        "symlink_paths_not_followed": sorted(symlinks), "lfs_pointer_entries": lfs_entries,
+        "size_excluded_paths": sorted(path for path, size in sizes.items() if size > MAX_FILE_BYTES),
+        "tree_collection_succeeded": True, "observed_git_tree_sha": tree_sha,
+        "submodule_entries": sorted(submodules, key=lambda item: item["path"]),
+    }
+
+
 def _profile_checkout(repo_path: Path) -> dict[str, Any]:
     # Enumerate before any dependency preparation. Preserve the existing read
     # limits and make incomplete traversal/stat/read observations explicit.
     import os
-    from nico.full_source_archive_profile_v1 import _eligible
+    from nico.full_source_archive_profile_v1 import _eligible, lfs_pointer_entry
 
     tree_paths: list[str] = []
     sizes: dict[str, int] = {}
     root_items: set[str] = set()
     unavailable: list[str] = []
     unavailable_paths: list[str] = []
+    symlinks: list[str] = []
+    lfs_entries: list[dict[str, Any]] = []
     inventory_errors: list[str] = []
 
     def walk_error(error: OSError) -> None:
@@ -876,6 +1001,7 @@ def _profile_checkout(repo_path: Path) -> dict[str, Any]:
                 relative = item.relative_to(repo_path).as_posix()
                 tree_paths.append(relative)
                 root_items.add(relative.split("/", 1)[0])
+                symlinks.append(relative)
                 unavailable_paths.append(relative)
                 unavailable.append(f"Exact provider snapshot symlink {relative} was not dereferenced.")
         for name in sorted(names):
@@ -886,6 +1012,7 @@ def _profile_checkout(repo_path: Path) -> dict[str, Any]:
             tree_paths.append(relative)
             root_items.add(relative.split("/", 1)[0])
             if item.is_symlink():
+                symlinks.append(relative)
                 unavailable_paths.append(relative)
                 unavailable.append(f"Exact provider snapshot symlink {relative} was not dereferenced.")
                 continue
@@ -894,26 +1021,27 @@ def _profile_checkout(repo_path: Path) -> dict[str, Any]:
             except OSError:
                 unavailable_paths.append(relative)
                 unavailable.append(f"Exact provider snapshot file {relative} size was unavailable.")
-    candidates = [path for path in KNOWN_FILE_PATHS if path in sizes]
+    candidates = [path for path in KNOWN_FILE_PATHS if path in sizes and sizes[path] <= MAX_FILE_BYTES]
     candidates.extend(
-        path for path in sorted(sizes)
-        if path not in candidates and (
-            should_fetch_path(path, sizes[path])
-            or (_eligible(path) and sizes[path] <= MAX_FILE_BYTES)
-        )
+        path for path in sorted(sizes.keys() - set(candidates))
+        if sizes[path] <= MAX_FILE_BYTES and (should_fetch_path(path, sizes[path]) or _eligible(path))
     )
     files: dict[str, str] = {}
     for path in candidates[:MAX_TEXT_FILES]:
-        if sizes.get(path, 0) > MAX_FILE_BYTES:
-            continue
         try:
             # Bound bytes at the actual read, including a concurrently changed
             # file. Never credit a truncated file as the full observed input.
             with (repo_path / path).open("rb") as handle:
                 raw = handle.read(MAX_FILE_BYTES + 1)
-            if len(raw) > MAX_FILE_BYTES:
+            if len(raw) != sizes[path] or len(raw) > MAX_FILE_BYTES:
                 raise ValueError("file_size_changed")
-            files[path] = raw.decode("utf-8", errors="replace")
+            text = raw.decode("utf-8", errors="strict" if path.lower().endswith(SOURCE_SUFFIXES) else "replace")
+            pointer = lfs_pointer_entry(path, text)
+            if pointer is not None:
+                lfs_entries.append(pointer)
+                unavailable_paths.append(path)
+                continue
+            files[path] = text
         except (OSError, ValueError):
             unavailable_paths.append(path)
             unavailable.append(f"Exact provider snapshot file {path} could not be read within the profile limits.")
@@ -922,6 +1050,7 @@ def _profile_checkout(repo_path: Path) -> dict[str, Any]:
     return {
         "files": files, "tree_paths": sorted(tree_paths), "root_items": sorted(root_items),
         "unavailable": sorted(set(unavailable)), "unavailable_paths": sorted(set(unavailable_paths)),
+        "symlink_paths_not_followed": sorted(symlinks), "lfs_pointer_entries": lfs_entries,
         "size_excluded_paths": sorted(path for path, size in sizes.items() if size > MAX_FILE_BYTES),
         "tree_collection_succeeded": not inventory_errors, "tree_truncated": False,
     }
@@ -1291,7 +1420,9 @@ def collect_hosted_provider_repository_evidence(
                 "client_delivery_allowed": False,
             }
             return unavailable, {**unavailable, "evidence_id": complexity_id}
-        profile = _profile_checkout(repo_path)
+        # The provider manifest fingerprint is not a Git tree. Keep it intact
+        # and acquire the exact Git tree and blobs from the verified checkout.
+        profile = _pinned_checkout_profile(repo_path, actual_sha, scanner_base.clean_env(root))
 
     files = profile["files"]
     paths = profile["tree_paths"]
@@ -1438,9 +1569,14 @@ def collect_hosted_provider_repository_evidence(
     bundle["architecture_evidence"]["source_observation"] = analyze_source_architecture(
         files, run_id=run_id, repository=repository, commit_sha=snapshot_sha, snapshot_id=snapshot_id,
     )
+    # The production bootstrap can install the compiler after this module
+    # was imported. Resolve the installed collector at the point of use.
+    from nico.full_assessment_complexity_evidence import collect_complexity_evidence
     measured = collect_complexity_evidence(files)
     coverage = profile_coverage(profile, measured)
     bundle["file_evidence"]["profile_coverage"] = coverage
+    if profile.get("observed_git_tree_sha"):
+        bundle["file_evidence"]["observed_git_tree_sha"] = profile["observed_git_tree_sha"]
     complexity = {
         **measured,
         "profile_coverage": coverage,
@@ -1459,6 +1595,12 @@ def collect_hosted_provider_repository_evidence(
         "client_delivery_allowed": False,
         "guardrail": "Complexity measurements cover only readable sampled source files from the exact provider revision.",
     }
+    # Bind the optional contracts while the original run and revision envelope
+    # is still available, as in the GitHub snapshot collector.
+    from nico.source_function_measurements_v1 import bind_measurements
+    from nico.source_function_collection_v1 import bind_collection
+    bind_measurements(complexity)
+    bind_collection(complexity)
     _persist_evidence(bundle, active_store, "provider-snapshot-repository-evidence.json")
     _persist_evidence(complexity, active_store, "provider-snapshot-complexity-evidence.json")
     return bundle, complexity

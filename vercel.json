@@ -6,6 +6,7 @@
       "release/ordinary-report-locale-followup": false,
       "release/ordinary-safari-save-followup": false,
       "release/ordinary-self-serve": false,
+      "release/ordinary-verified-report": false,
       "release/ordinary-render-recovery": false,
       "release/comprehensive-coverage": false,
       "fix/atlas-nico-report-evidence-20261122": false,

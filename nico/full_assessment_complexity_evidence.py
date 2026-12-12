@@ -5,6 +5,7 @@ import hashlib
 import math
 import re
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from statistics import mean, median
 from typing import Any
 
@@ -407,8 +408,17 @@ def _analyze_cpp(path: str, text: str) -> dict[str, Any]:
                 "language": "c-cpp", "method": "lizard_token_function_analysis"} for item in measured.function_list]}
 
 
-def collect_complexity_evidence(files: dict[str, str]) -> dict[str, Any]:
-    """Measure bounded source complexity from the authorized repository sample."""
+def collect_complexity_evidence(
+    files: dict[str, str],
+    *,
+    record_analyzed_input: Callable[[str, str], None] | None = None,
+) -> dict[str, Any]:
+    """Measure bounded source complexity from the authorized repository sample.
+
+    The optional stage-local observer receives only the path and digest of the
+    actual UTF-8 analyzer input, never source bytes. The caller must separately
+    match the digest to validated Git bytes from this run before using it.
+    """
 
     source_files = {path: text for path, text in files.items() if _is_source_path(path)}
     analyses: list[dict[str, Any]] = []
@@ -418,10 +428,14 @@ def collect_complexity_evidence(files: dict[str, str]) -> dict[str, Any]:
             analysis = _analyze_cpp(path, text)
         else:
             analysis = _analyze_python(path, text) if path.lower().endswith(".py") else _analyze_javascript(path, text)
-        if analysis.get("status") == "parse_failed":
+        if analysis.get("status") != "analyzed" or analysis.get("path") != path:
             parse_notes.append(str(analysis.get("note") or f"Could not parse {path}."))
             continue
         analyses.append(analysis)
+        if record_analyzed_input is not None and (
+                path.lower().endswith(".py") and analysis.get("method") == "python_ast"
+                or path.lower().endswith(CPP_SOURCE_SUFFIXES) and analysis.get("method") == "lizard_token_function_analysis"):
+            record_analyzed_input(path, hashlib.sha256(text.encode("utf-8")).hexdigest())
 
     functions = [item for analysis in analyses for item in analysis.get("functions") or [] if isinstance(item, dict)]
     complexities = [int(item.get("cyclomatic_complexity") or 0) for item in functions]

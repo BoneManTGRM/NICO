@@ -222,7 +222,8 @@ class OrdinaryRequesterHandoff:
                 # The worker may enter before record_accepted updates the form
                 # receipt. The report store independently requires an accepted run.
                 current_session = partial(self._run_session, continuation_key or key, require_accepted=False)
-                verify_continuation = partial(self.reports.can_continue, current_session=current_session)
+                authorize = getattr(self.reports, "_continuation_authority", self.reports.can_continue)
+                verify_continuation = partial(authorize, current_session=current_session)
             actual = self._accept(request, run_id=record["run_id"], authority=Standing(**target["standing"]),
                                   source_commit=target["commit"], intake=replace(intake, repository=target["repository"]),
                                   verify_continuation=verify_continuation)

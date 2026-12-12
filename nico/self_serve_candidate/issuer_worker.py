@@ -48,19 +48,39 @@ async def _read(client, method, path, *, payload=None, language=None, limit=32_7
         return value
 
 
-def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilot=False):
-    if not content.startswith(b"%PDF-"):
+def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilot=False,
+                        source_pdf_sha256=None, coverage_page=None):
+    if locale not in _LOCALES or not content.startswith(b"%PDF-"):
         raise _Ineligible()
     from pypdf.errors import PyPdfError
     try:
         pages = PdfReader(BytesIO(content), strict=True).pages
         if pilot and len(pages) != 1:
             raise _Ineligible()
+        if coverage_page is not None:
+            from nico.generated_coverage_pdf_boundary_v1 import verify_retained_page
+            request, final = coverage_page
+            if pilot or request.locale != locale or final.locale != locale:
+                raise _Ineligible()
+            verify_retained_page(pages, request, final)
+        # Coverage evidence does not substitute for the authorized cover.
+        if source_pdf_sha256 is not None and not pilot:
+            from nico.comprehensive_authorized_report_v1 import requester_final_banner
+            cover = [line.strip() for line in pages[1].extract_text().splitlines() if line.strip()]
+            cards = (["HUMAN REVIEW", "No", "CLIENT DELIVERY", "Authorized"] if locale == "en" else
+                     ["REVISIÓN HUMANA", "No", "ENTREGA AL CLIENTE", "Autorizada"])
+            if (cover.count(cards[0]) != 1 or cover.count(cards[2]) != 1 or commit_sha not in cover
+                    or cover.count(requester_final_banner(locale)) != 1
+                    or cover[cover.index(cards[0]):cover.index(cards[0]) + len(cards)] != cards):
+                raise _Ineligible()
         first_page = pages[0]
         lines = [part.strip() for part in first_page.extract_text().splitlines() if part.strip()]
     except (PyPdfError, IndexError, KeyError, ValueError) as exc:
         raise _Ineligible() from exc
     if pilot:
+        if (source_pdf_sha256 is not None
+                and (not lines or lines[-1] != source_pdf_sha256)):
+            raise _Ineligible()
         labels = (("Human reviewed", "Issuer", "Run", "Repository", "Commit", "Fixture PDF SHA-256")
                   if locale == "en" else
                   ("Revisión humana", "Emisor", "Ejecución", "Repositorio", "Revisión de código",
@@ -79,10 +99,27 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
         labels = ("Modo de revisión", "Revisión humana", "Autorizado por", "Función de quien autoriza",
                   "Ejecución", "Repositorio", "Revisión de código", "SHA-256 del PDF de origen")
         mode = "EVALUACIÓN TÉCNICA AUTOMATIZADA"
+    status = (["Report status", "AUTHORIZED FINAL", "Client delivery", "AUTHORIZED"] if locale == "en"
+              else ["Estado del informe", "FINAL AUTORIZADO", "Entrega al cliente", "AUTORIZADA"])
+    if lines.count(status[0]) != 1 or lines.count(status[2]) != 1:
+        raise _Ineligible()
+    start = lines.index(status[0])
+    if lines[start:start + len(status)] != status:
+        raise _Ineligible()
     if any(lines.count(label) != 1 for label in labels):
         raise _Ineligible()
     positions = [lines.index(label) for label in labels]
     if positions != sorted(positions):
+        raise _Ineligible()
+    reason_heading = "Authorization reason" if locale == "en" else "Motivo de la autorización"
+    if lines.count(reason_heading) != 1:
+        raise _Ineligible()
+    end = lines.index(reason_heading)
+    if end <= positions[-1] + 1:
+        raise _Ineligible()
+    source = " ".join(lines[positions[-1] + 1:end])
+    if (not re.fullmatch(r"[0-9a-f]{64}", source)
+            or source_pdf_sha256 is not None and source != source_pdf_sha256):
         raise _Ineligible()
     for index, expected in ((0, mode), (1, "NO"), (2, "NICO"), (4, run_id), (5, repository), (6, commit_sha)):
         value = " ".join(lines[positions[index] + 1:positions[index + 1]])

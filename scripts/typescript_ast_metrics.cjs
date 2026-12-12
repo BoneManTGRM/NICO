@@ -4,7 +4,15 @@
 const fs = require("fs");
 const path = require("path");
 
-function loadTypeScript() {
+function loadTypeScript(protectedCompiler) {
+  if (protectedCompiler) {
+    try {
+      const compiler = require("/usr/local/lib/node_modules/typescript/lib/typescript.js");
+      return compiler.version === "6.0.3" ? compiler : null;
+    } catch {
+      return null;
+    }
+  }
   const candidates = [
     process.env.NICO_TYPESCRIPT_MODULE,
     path.resolve(process.cwd(), "apps/web/node_modules/typescript/lib/typescript.js"),
@@ -221,7 +229,8 @@ function stronglyConnectedComponents(graph) {
 }
 
 function main() {
-  const ts = loadTypeScript();
+  const protectedCompiler = process.argv[2] === "--protected-compiler";
+  const ts = loadTypeScript(protectedCompiler);
   if (!ts) {
     process.stdout.write(JSON.stringify({
       status: "unavailable",
@@ -301,6 +310,7 @@ function main() {
     status: "complete",
     parser: "typescript_compiler_api",
     parser_version: String(ts.version || "unknown"),
+    ...(protectedCompiler ? { compiler_origin: "nico_runtime_global_typescript" } : {}),
     analyses,
     parse_failures: parseFailures,
     import_graph: {

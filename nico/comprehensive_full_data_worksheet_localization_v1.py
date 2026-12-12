@@ -260,7 +260,7 @@ def _assert_spanish_full_data_parity(
 
     return {
         "proof_kind": "full_comprehensive",
-        "scored_control_count": len(sections),
+        "scored_control_count": finish._scored_control_count(canonical),
         "scanner_execution_count": len(scanners),
         "candidate_count": candidates,
         "exact_source_finding_count": len(findings),

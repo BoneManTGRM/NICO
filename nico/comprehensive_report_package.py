@@ -91,6 +91,7 @@ _CHAPTERS = (
 )
 
 _IGNORED_DETAIL_KEYS = {
+    "ordinary_verified_coverage_commit_v1", "ordinary_verified_final_coverage_v1",
     "stage_id",
     "status",
     "message",
@@ -432,6 +433,10 @@ def _source_cell(value: Any, *, spanish: bool) -> str:
         return ("Sí" if value else "No") if spanish else ("Yes" if value else "No")
     text = str(value)
     if spanish:
+        from nico.generated_coverage_render_scope_v1 import localized_coverage_label_es
+        generated_label = localized_coverage_label_es(text)
+        if generated_label is not None:
+            return generated_label
         from nico.architecture_policy_conformance_v1 import COPY_ES as POLICY_ES
         if text in POLICY_ES:
             return POLICY_ES[text]
@@ -499,6 +504,8 @@ def _source_tables(stage: dict[str, Any]) -> list[dict[str, Any]]:
             ["Eligible-source coverage fraction", source_coverage_fraction(coverage, "eligible_source_files")],
             ["Observed supported-source coverage fraction", source_coverage_fraction(coverage, "observed_source_files")],
         ])
+        from nico.generated_coverage_render_scope_v1 import generated_coverage_table_rows
+        tables[-1]["rows"] = generated_coverage_table_rows(stage, tables[-1]["rows"])
         archive_limits = (coverage.get("collection_limits") or {}).get("exact_sha_archive") or {}
         if archive_limits:
             tables[-1]["rows"].append(["Archive total byte limit", archive_limits.get("total_byte_limit")])
@@ -616,8 +623,9 @@ def _source_pdf_tables(stage: dict[str, Any], *, spanish: bool, width: float, ro
         1 for table in stage.get("structured_tables") or []
         if isinstance(table, dict) and table.get("columns") and isinstance(table.get("rows"), list)
     )
+    from nico.generated_coverage_render_scope_v1 import generated_body_pdf_rows
     for table_index, table in enumerate(_source_tables(stage)):
-        rows = table["rows"]
+        rows = (table["rows"] if table_index < structured_count else generated_body_pdf_rows(table))
         total_rows = len(rows)
         columns = table["columns"]
         summary = source_table_summary(table) if table_index < structured_count else None
@@ -863,7 +871,9 @@ def _markdown(
         "",
         f"## {localized('Technical Scorecard')}",
     ]
-    from nico.report_score_explanation import score_explanation
+    from nico.report_score_explanation import (
+        UNSCORED_CONTROLS_TITLE, score_explanation, unscored_control_notes,
+    )
     lines += [f"**{localized('Technical-to-adjusted score explanation')}**",
               *[f"- {markdown_literal_markup(line, len(line))}"
                 for line in score_explanation(assessment, localized)], ""]
@@ -884,6 +894,10 @@ def _markdown(
             )
     else:
         lines.append(f"- {localized('Canonical scorecard unavailable; see the evidence limitations below.')}")
+    control_notes = unscored_control_notes(assessment, localized)
+    if control_notes:
+        lines += ["", f"**{localized(UNSCORED_CONTROLS_TITLE)}**",
+                  *[f"- {markdown_literal_markup(line, len(line))}" for line in control_notes]]
 
     lines += ["", f"## {localized('Priority Constraints and Risks')}"]
     lines.extend(f"- {localized(item)}" for item in constraints)
@@ -1444,7 +1458,9 @@ def _pdf(
               p(localized("Canonical Technical Scorecard"), h1)]
     # SimpleDocTemplate's frame reserves six points of padding at each side.
     story.append(_scorecard_pdf_table(sections, width=doc.width - 12, localized=localized))
-    from nico.report_score_explanation import score_explanation
+    from nico.report_score_explanation import (
+        UNSCORED_CONTROLS_TITLE, score_explanation, unscored_control_notes,
+    )
     from nico.comprehensive_engagement_metadata_v1 import reportlab_literal_markup
     # Move a page-sized explanation as a unit; KeepTogether releases oversized
     # content for normal paragraph splitting rather than shrinking or truncating.
@@ -1453,6 +1469,12 @@ def _pdf(
         *[Paragraph(reportlab_literal_markup(line, len(line)), body)
           for line in score_explanation(assessment, localized)],
     ]))
+    control_notes = unscored_control_notes(assessment, localized)
+    if control_notes:
+        story.append(KeepTogether([
+            p(localized(UNSCORED_CONTROLS_TITLE), h2),
+            *[Paragraph(reportlab_literal_markup(line, len(line)), body) for line in control_notes],
+        ]))
     story.append(scorecard_end)
 
     for item in sections:

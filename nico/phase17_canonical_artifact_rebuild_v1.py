@@ -623,14 +623,17 @@ def rebuild_client_artifacts(package: Mapping[str, Any]) -> dict[str, Any]:
     """
 
     from nico import client_report_completion_v2 as completion
-    from nico.source_table_export_binding import (
-        capture_source_table_evidence,
-        validate_source_table_evidence,
+    from nico.source_table_export_binding import capture_source_table_evidence
+    from nico.generated_coverage_render_scope_v1 import (
+        begin_generated_coverage_render,
+        end_generated_coverage_render,
+        validate_rendered_generated_coverage,
     )
     from nico.comprehensive_spanish_final_report_runtime_cache_v94 import (
         release_comprehensive_spanish_render_input_cache_v94,
     )
 
+    coverage_scope = begin_generated_coverage_render(package.get("json") or {})
     try:
         source_tables = capture_source_table_evidence(package.get("json") or {})
         prepared = _prepare_client_artifact_package(package)
@@ -672,9 +675,10 @@ def rebuild_client_artifacts(package: Mapping[str, Any]) -> dict[str, Any]:
             finalized["canonical_truth_sha256"] = canonical_sha256(
                 final_canonical
             )
-        validate_source_table_evidence(source_tables, finalized)
+        validate_rendered_generated_coverage(source_tables, finalized)
         return finalized
     finally:
+        end_generated_coverage_render(coverage_scope)
         # Render-input cache entries retain the entire canonical tree and its localized
         # projection. Final-report execution is serialized, so those heavyweight objects
         # are attempt-scoped and can be released on both success and failure. The bounded

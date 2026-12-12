@@ -62,11 +62,16 @@ class RequesterContinuation:
         self._record_pinned_start = record_pinned_start
 
     def continue_run(self, run_id, payload, *, browser_projection):
-        if self._can_continue(run_id):
+        admission = self._can_continue(run_id)
+        if admission:
             if self._record_pinned_start:
                 # Count starts after the distributed lock and authorization check.
                 logging.getLogger("uvicorn.error").info(
                     "NICO_REQUESTER_WORKER_START_V1 run_sha256=%s", sha256(run_id.encode("ascii")).hexdigest())
+                from nico.comprehensive_browser_continuation_dispatch_v1 import _scoped_requester_authority
+
+                with _scoped_requester_authority(run_id, admission):
+                    return self._controller.continue_run(run_id, payload, browser_projection=browser_projection)
             return self._controller.continue_run(run_id, payload, browser_projection=browser_projection)
 
 
@@ -143,8 +148,12 @@ def accept_ordinary_request(request: Request, *, run_id: str, authority: Standin
         # exclusions include the cross-worker advisory lock in PostgreSQL.
         if scope is not None:
             def still_authorized(candidate):
-                return (candidate == run_id and verify_continuation(run_id)
-                        and scope.allows_pinned_request(authority.actor_id, authority, source_commit))
+                if candidate != run_id:
+                    return False
+                admission = verify_continuation(run_id)
+                return admission if admission and scope.allows_pinned_request(
+                    authority.actor_id, authority, source_commit
+                ) else False
 
             if not scope.allows_pinned_request(authority.actor_id, authority, source_commit):
                 raise OrdinaryIntakeDenied("requester_authority_required")

@@ -4,6 +4,7 @@ import hashlib
 import json
 import threading
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Iterator, Mapping
 
 VERSION = "nico.comprehensive_browser_continuation_dispatch.v1"
@@ -49,6 +50,26 @@ def _service_store(controller: Any) -> Any:
     return getattr(service, "_store", None)
 
 
+_POSTGRES_LOCK_RUN: ContextVar[str | None] = ContextVar("nico_requester_postgres_run", default=None)
+_REQUESTER_AUTHORITY: ContextVar[Any] = ContextVar("nico_locked_requester_authority", default=None)
+
+
+@contextmanager
+def _scoped_requester_authority(run_id: str, result: Any) -> Iterator[None]:
+    from nico.self_serve_candidate.report_store import BoundRun
+
+    allowed = type(result) is BoundRun and result.run_id == run_id and _POSTGRES_LOCK_RUN.get() == run_id
+    token = _REQUESTER_AUTHORITY.set(result if allowed else None)
+    try:
+        yield
+    finally:
+        _REQUESTER_AUTHORITY.reset(token)
+
+
+def _current_requester_authority(run_id: str) -> Any:
+    return _REQUESTER_AUTHORITY.get() if _POSTGRES_LOCK_RUN.get() == run_id else None
+
+
 @contextmanager
 def _distributed_run_lock(controller: Any, run_id: str) -> Iterator[bool]:
     """Prevent the same run from publishing concurrently across Postgres workers."""
@@ -82,9 +103,11 @@ def _distributed_run_lock(controller: Any, run_id: str) -> Iterator[bool]:
         yield False
         return
 
+    lock_token = _POSTGRES_LOCK_RUN.set(run_id if acquired else None)
     try:
         yield acquired
     finally:
+        _POSTGRES_LOCK_RUN.reset(lock_token)
         if acquired:
             try:
                 cursor.execute("SELECT pg_advisory_unlock(%s)", (key,))

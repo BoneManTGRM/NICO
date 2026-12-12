@@ -54,23 +54,34 @@ class RequesterReports:
     def authorized_resume(self, request, run_id, session):
         self._authorized(run_id, session)
 
-    def can_continue(self, run_id, *, current_session, expected=None):
+    def _continuation_run(self, run_id, *, current_session, expected=None):
         try:
             # The dispatcher calls this after it holds the run lock. Revalidate
             # the in-memory GitHub session for a commissioned request at that point.
             if expected is None or self._pinned_scope is not None:
                 if current_session is None:
-                    return False
+                    return None
                 session = current_session(run_id)
                 current = self._authorized(run_id, session)
                 if current_session(run_id) != session:
-                    return False
+                    return None
             else:
                 current = self.store.bound_run(run_id, expected.principal)
         except (PermissionError, DownloadUnavailable):
-            return False
-        return ((expected is None or current == expected)
-                and not current.terminal and current.status in ("ready", "running"))
+            return None
+        if ((expected is None or current == expected)
+                and not current.terminal and current.status in ("ready", "running")):
+            return current
+        return None
+
+    def can_continue(self, run_id, *, current_session, expected=None):
+        return self._continuation_run(run_id, current_session=current_session, expected=expected) is not None
+
+    def _continuation_authority(self, run_id, *, current_session, expected=None):
+        current = self._continuation_run(run_id, current_session=current_session, expected=expected)
+        # Only the pinned branch above checks the current session's actual
+        # provider standing under lock. Preserve boolean behavior elsewhere.
+        return current if self._pinned_scope is not None else current is not None
 
     def _progress(self, request, run, current_session):
         controller = ordinary_routes._controller(request)
@@ -92,7 +103,8 @@ class RequesterReports:
             status = "completed" if run.status == "review_required" else "blocked" if run.status == "blocked" else "failed"
         elif run.status in ("ready", "running"):
             status = "queued" if run.status == "ready" else "running"
-            guard = partial(self.can_continue, current_session=current_session, expected=run)
+            authorize = self._continuation_authority if self._pinned_scope is not None else self.can_continue
+            guard = partial(authorize, current_session=current_session, expected=run)
             guarded = RequesterContinuation(controller, guard, record_pinned_start=self._pinned_scope is not None)
             ordinary_routes.dispatch_browser_continuation(guarded, run_id=run.run_id, payload={})
         else:

@@ -136,7 +136,12 @@ def _section(section_id: str, label: str, score: int | None, summary: str, evide
     findings = findings or []
     unavailable = unavailable or []
     if score is None:
-        return {"id": section_id, "label": label, "score": None, "presented_score": None, "status": "gray", "presented_status": "gray", "exclude_from_maturity": True, "summary": summary, "evidence": evidence, "findings": findings, "unavailable": unavailable}
+        section = {"id": section_id, "label": label, "score": None, "presented_score": None, "status": "gray",
+                   "presented_status": "gray", "exclude_from_maturity": True, "summary": summary,
+                   "evidence": evidence, "findings": findings, "unavailable": unavailable}
+        if section_id in {"architecture_debt", "velocity_complexity"}:
+            section.update(source_score=None, score_value=None, score_status="NOT_SCORED")
+        return section
     bounded = max(0, min(100, int(score)))
     status = "red" if bounded < 45 else "yellow" if bounded < 75 or findings or unavailable else "green"
     return {"id": section_id, "label": label, "score": bounded, "source_score": bounded, "presented_score": bounded, "status": status, "presented_status": status, "summary": summary, "evidence": evidence, "findings": findings, "unavailable": unavailable}
@@ -183,7 +188,33 @@ def repository_evidence_provider(context: dict[str, Any]) -> dict[str, Any]:
         access_mode, credential_used = snapshot_binding
         collection_context["provider_access_mode"] = access_mode
         collection_context["provider_credential_used"] = credential_used
-    repository_evidence, complexity_evidence = collect_snapshot_repository_evidence(collection_context, snapshot)
+    # The mailbox exists only inside the exact authorized detached stage.
+    # No request, stored summary, or provider access flag may enable capture.
+    from nico.ordinary_coverage_stage_commit_v1 import current_ordinary_coverage_recorder
+    from nico.ordinary_requester_capture_lease_v1 import current_ordinary_capture_claim
+
+    active_claim = current_ordinary_capture_claim()
+    record = current_ordinary_coverage_recorder() if active_claim is not None else None
+    if record is None:
+        repository_evidence, complexity_evidence = collect_snapshot_repository_evidence(
+            collection_context, snapshot,
+        )
+    else:
+        import os
+
+        from nico.ordinary_coverage_collector_v1 import OrdinaryCoverageCall
+
+        repository_evidence, complexity_evidence = collect_snapshot_repository_evidence(
+            collection_context, snapshot,
+            ordinary_coverage=OrdinaryCoverageCall(
+                lease=active_claim.lease,
+                worker_ticket_id=active_claim.worker_ticket_id,
+                canonical_claim=active_claim.canonical_claim,
+                existing_deadline=active_claim.existing_deadline,
+                record=record,
+                allow_local_overflow=(os.getenv("NICO_ORDINARY_VERIFIED_COVERAGE_LOCAL_OVERFLOW_ENABLED") == "1"),
+            ),
+        )
     if repository_evidence.get("status") != "attached":
         return _result(context, "blocked", reason="snapshot_repository_evidence_unavailable", repository_evidence=repository_evidence, complexity_evidence=complexity_evidence, unavailable_data_notes=repository_evidence.get("unavailable_data_notes") or [])
     files = repository_evidence.get("file_evidence") if isinstance(repository_evidence.get("file_evidence"), dict) else {}
@@ -345,14 +376,13 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
     if successful == 0:
         ci_findings.append("No successful workflow run was available in the bounded history window.")
         ci_score -= 12
-    measured_complexity = complexity.get("complexity_score")
-    architecture_score = int(measured_complexity) if isinstance(measured_complexity, (int, float)) else 78
+    # This provider has no calibrated architecture rubric or immutable
+    # delivery-capacity inputs. Keep the observations out of the score mean.
     architecture_findings: list[str] = []
     if str(complexity.get("risk_level") or complexity.get("risk") or "").lower() in {"high", "critical"}:
         architecture_findings.append("Complexity evidence reports concentrated high-risk hotspots.")
     commits = int(activity.get("commits_returned") or 0)
     pulls = int(activity.get("pull_requests_returned") or 0)
-    velocity_score = 84 if commits and pulls else 65
     velocity_findings = [] if commits and pulls else ["Commit or pull-request history was incomplete for delivery-process analysis."]
     sections = [
         _section("code_audit", "Code Audit", 94 - min(18, code_hits * 2), "Exact-commit sampled code signals and repository structure were reviewed.", [f"Risk pattern hits: {code_hits}.", f"Test paths in tree: {int(architecture.get('test_path_count') or 0)}."], code_findings),
@@ -360,8 +390,8 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
         _section("secrets_review", "Secrets Exposure Review", scanner_score, "Secret-scanner candidates are separated from verified material findings.", [f"Raw scanner candidates: {counts['raw']}.", f"Material findings: {counts['material']}.", f"Review-required candidates: {counts['review']}."], scanner_findings),
         _section("static_analysis", "Static Analysis", static_score, "Static analyzers were executed against the immutable snapshot and reconciled by disposition.", [f"Tools run: {', '.join(scan.get('tools_run') or [])}.", f"Failed tools: {', '.join(failed_tools) or 'none'}.", f"Timed-out tools: {', '.join(timed_out_tools) or 'none'}."], static_findings, [f"Unavailable tools: {', '.join(unavailable_tools)}."] if unavailable_tools else []),
         _section("ci_cd", "CI/CD Analysis", ci_score, "Workflow configuration and bounded operational history were reviewed separately.", [f"Workflow files: {int(workflow.get('workflow_file_count') or 0)}.", f"Successful runs: {successful}.", f"Non-success runs: {non_success}."], ci_findings),
-        _section("architecture_debt", "Architecture & Technical Debt", architecture_score, "Snapshot-bound source footprint and measured complexity evidence were evaluated.", [f"Source files: {int(architecture.get('source_file_count') or 0)}.", f"Files analyzed for complexity: {int(complexity.get('files_analyzed') or 0)}.", f"Complexity risk: {_text(complexity.get('risk_level') or complexity.get('risk') or 'unknown')}."], architecture_findings),
-        _section("velocity_complexity", "Velocity / Complexity", velocity_score, "Commit, PR, workflow, source-footprint, and complexity evidence inform work-vs-expected review.", [f"Commits returned: {commits}.", f"Pull requests returned: {pulls}."], velocity_findings),
+        _section("architecture_debt", "Architecture & Technical Debt", None, "Architecture requires verified source measurements and an approved rubric.", [f"Source files: {int(architecture.get('source_file_count') or 0)}.", f"Files analyzed for complexity: {int(complexity.get('files_analyzed') or 0)}.", f"Complexity risk: {_text(complexity.get('risk_level') or complexity.get('risk') or 'unknown')}."], architecture_findings),
+        _section("velocity_complexity", "Velocity / Complexity", None, "Delivery capacity requires an accepted Architecture score and verified CI configuration at this commit.", [f"Commits returned: {commits}.", f"Pull requests returned: {pulls}."], velocity_findings),
     ]
     scored = [int(item["presented_score"]) for item in sections if isinstance(item.get("presented_score"), int)]
     overall = round(sum(scored) / len(scored)) if scored else 0

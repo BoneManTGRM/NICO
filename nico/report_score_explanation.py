@@ -4,7 +4,15 @@ from collections.abc import Callable, Mapping
 from nico.report_scanner_outcomes import outcomes
 
 UNAVAILABLE = "Score deduction explanation unavailable: the retained score contract is missing, unsupported, or inconsistent."
+UNSCORED_CONTROLS_TITLE = "Why these controls have no score"
+_RUBRIC = "Scoring Architecture and Technical Debt requires an approved, calibrated rubric applied to verified measurements for this run and commit."
+_MISSING = "Architecture and Technical Debt remains unscored until the required measurements are verified for this run and commit and an approved rubric is applied."
+_CAPACITY = "Delivery Capacity requires an accepted Architecture score and CI workflow configuration tied to this commit. Activity counts provide context only."
 LABELS_ES = {
+    UNSCORED_CONTROLS_TITLE: "Por qué estos controles no tienen puntuación",
+    _RUBRIC: "Para calificar Arquitectura y deuda técnica se requiere una rúbrica aprobada y calibrada que se aplique a mediciones verificadas para esta ejecución y este commit.",
+    _MISSING: "Arquitectura y deuda técnica queda sin calificación hasta que se verifiquen las mediciones requeridas para esta ejecución y este commit y se aplique una rúbrica aprobada.",
+    _CAPACITY: "La capacidad de entrega requiere una calificación de arquitectura aceptada y la configuración de los flujos de CI vinculada a este commit. Los recuentos de actividad solo aportan contexto.",
     UNAVAILABLE: "Explicación de deducciones no disponible: el contrato de puntuación conservado falta, no es compatible o es inconsistente.",
     "Technical-to-adjusted score explanation": "Explicación de la puntuación técnica a la ajustada",
     "Technical score": "Puntuación técnica",
@@ -101,3 +109,58 @@ def score_explanation(assessment: Mapping, localize: Callable[[str], str] = lamb
         lines.append(f'{localize("Retained formula")}: {formula}')
     lines.append(f'{localize("Evidence-adjusted score")}: {adjusted}/100')
     return lines
+
+
+def _explicitly_unscored(section: Mapping) -> bool:
+    return (
+        section.get("score_status") in ("NOT_SCORED", "NOT SCORED", "SIN PUNTUACIÓN")
+        and "score_value" in section
+        and all(section.get(field) is None
+                for field in ("source_score", "presented_score", "score_value", "score"))
+    )
+
+
+def unscored_control_notes(
+    assessment: Mapping, localize: Callable[[str], str] = lambda s: s,
+) -> list[str]:
+    """Explain only explicitly unscored rows with the reviewed score contracts."""
+    sections = assessment.get("sections")
+    if not isinstance(sections, list):
+        return []
+    selected: dict[str, Mapping] = {}
+    for section in sections:
+        if not isinstance(section, Mapping):
+            continue
+        identifier = section.get("id")
+        if identifier not in ("architecture_debt", "velocity_complexity"):
+            continue
+        if identifier in selected:
+            return []  # Conflicting row identities are not explanatory evidence.
+        selected[identifier] = section
+    notes = []
+    architecture = selected.get("architecture_debt", {})
+    source = architecture.get("score_input_provenance")
+    architecture_unscored = (
+        _explicitly_unscored(architecture)
+        and isinstance(source, Mapping)
+        and source.get("version") == "nico.architecture-score-input.v1"
+        and source.get("status") == "not_scored"
+        and "accepted_score" in source
+        and source["accepted_score"] is None
+    )
+    if architecture_unscored:
+        reason = source.get("reason")
+        if reason == "score_rubric_unverified":
+            notes.append(localize(_RUBRIC))
+        elif reason in ("measured_score_missing", "measured_score_invalid", "score_input_identity_unproven"):
+            notes.append(localize(_MISSING))
+
+    delivery = selected.get("velocity_complexity", {})
+    contract = delivery.get("score_contract")
+    if (_explicitly_unscored(delivery)
+            and isinstance(contract, Mapping)
+            and contract.get("version") == "nico.immutable-delivery-capacity.v1"
+            and contract.get("mutable_activity_affects_technical_score") is False):
+        if architecture_unscored:
+            notes.append(localize(_CAPACITY))
+    return notes
