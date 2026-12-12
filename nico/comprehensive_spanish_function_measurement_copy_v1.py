@@ -26,6 +26,11 @@ COPY_ES = {
     # Exact authored failure reason from source_function_conformance_v1.build_conformance.
     'A verified collection contract from trusted server persistence, complete bound acquisition and measured function histograms are required.':
         'Se requiere un contrato de recopilación verificado mediante persistencia confiable del servidor, adquisición vinculada completa e histogramas de funciones medidas.',
+    'The persisted exact-source collection could not be independently verified.': 'No se pudo verificar de forma independiente la recopilación persistente del código fuente exacto.',
+    'Exact-source function measurements are missing or could not be bound to this assessment.': 'Faltan mediciones de funciones del código fuente exacto o no se pudieron vincular a esta evaluación.',
+    'Some eligible source was not acquired; repository-wide function conformance remains unavailable.': 'No se adquirió parte del código fuente elegible; la conformidad de funciones de todo el repositorio sigue sin estar disponible.',
+    'Some eligible source lacks a complete verified parser measurement; repository-wide function conformance remains unavailable.': 'Parte del código fuente elegible no tiene una medición completa y verificada del analizador sintáctico; la conformidad de funciones de todo el repositorio sigue sin estar disponible.',
+    'The exact source inventory was not complete; repository-wide function conformance remains unavailable.': 'El inventario exacto del código fuente no estaba completo; la conformidad de funciones de todo el repositorio sigue sin estar disponible.',
     'Conformance limitations': 'Limitaciones de conformidad',
     'Conformance qualification': 'Calificación de conformidad',
     LIMITS: (
