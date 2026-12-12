@@ -43,7 +43,8 @@ def seam(tmp_path, monkeypatch):
     jobs = ReviewPdfPreparationJobs(SQLiteRuntimeAdapter(tmp_path / 'existing.sqlite'))
     clock = [1000.]
     monkeypatch.setattr(jobs, '_now', lambda con: clock[0])
-    status = {'scores': [92, 88], 'findings': ['all original findings'],
+    status = {'reports': {'json': {}},
+              'scores': [92, 88], 'findings': ['all original findings'],
               'approval_status': 'pending_human_approval', 'client_delivery_allowed': False}
     source = Mock()
     source.capture.side_effect = lambda i: CapturedSource(deepcopy(status), 'fixed-source-storage')
