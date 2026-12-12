@@ -209,6 +209,16 @@ def current_ordinary_capture_claim() -> OrdinaryCaptureWorkerClaim | None:
     return None
 
 
+def remaining_ordinary_capture_seconds() -> float | None:
+    """No claim is distinct from a worker whose claim has expired."""
+    active = _ACTIVE_CLAIM.get()
+    if active is None:
+        return None
+    if active._revoked.is_set():
+        return 0.0
+    return max(0.0, active.existing_deadline - time.monotonic())
+
+
 def _claim_projection(record: Mapping) -> Mapping:
     marker = record["stage_results"][STAGE]
     scope = ("service_id", "current_stage", "status", "terminal", "revision", "integrity_sha256",

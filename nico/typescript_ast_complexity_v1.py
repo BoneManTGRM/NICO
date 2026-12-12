@@ -46,13 +46,22 @@ def _run_typescript_ast(files: dict[str, str], *, protected: bool = False) -> di
     command = ("/usr/local/bin/node", str(AST_SCRIPT), "--protected-compiler") if protected else ("node", str(AST_SCRIPT))
     process_env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"} if protected else None
     try:
+        encoded = json.dumps(payload, separators=(",", ":"))
+        timeout = AST_TIMEOUT_SECONDS
+        from nico.ordinary_requester_capture_lease_v1 import remaining_ordinary_capture_seconds
+
+        remaining = remaining_ordinary_capture_seconds()
+        if remaining is not None:
+            if remaining <= 0:
+                return {"status": "unavailable", "reason": "ordinary_capture_deadline", "analyses": []}
+            timeout = min(timeout, remaining)
         completed = subprocess.run(
             command,
-            input=json.dumps(payload, separators=(",", ":")),
+            input=encoded,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=AST_TIMEOUT_SECONDS,
+            timeout=timeout,
             check=False,
             shell=False,
             env=process_env,
@@ -191,8 +200,12 @@ def _collect_javascript_analyses(
         for path in sorted(set(javascript_files) - ast_paths):
             parse_notes.append(f"TypeScript AST output omitted {path}; no lexical substitute was used for that file.")
         return ast_analyses, parse_notes, ast_result
+    from nico.ordinary_requester_capture_lease_v1 import remaining_ordinary_capture_seconds
+
     fallback = []
     for path, text in sorted(javascript_files.items()):
+        if remaining_ordinary_capture_seconds() == 0:
+            return fallback, ["Ordinary stage deadline reached; remaining lexical review skipped."], ast_result
         row = base._analyze_javascript(path, text)
         if (row.get("status") == "analyzed" and row.get("path") == path
                 and row.get("language") == "javascript-typescript"

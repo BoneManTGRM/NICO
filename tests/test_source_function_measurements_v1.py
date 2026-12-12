@@ -293,3 +293,92 @@ def test_unavailable_attachment_cannot_smuggle_zero_aggregates():
     value['aggregate'] = {'function_count': 0}
     with pytest.raises(ValueError):
         validate_measurements(value, expected_identity=None, expected_inventory=[])
+
+
+@pytest.fixture
+def ordinary_deadline_claim(monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+
+    from nico import ordinary_requester_capture_lease_v1 as lease
+
+    clock = [100.0]
+    revoked = Event()
+    monkeypatch.setattr(lease, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    token = lease._ACTIVE_CLAIM.set(lease.OrdinaryCaptureWorkerClaim(
+        lease=None, worker_ticket_id="deadline-unit", canonical_claim={},
+        existing_deadline=102.0, _revoked=revoked,
+    ))
+    try:
+        yield clock, revoked
+    finally:
+        lease._ACTIVE_CLAIM.reset(token)
+
+
+@pytest.mark.parametrize("protected", [False, True])
+def test_ordinary_deadline_caps_both_compiler_paths(monkeypatch, ordinary_deadline_claim, protected):
+    from types import SimpleNamespace
+
+    seen = []
+
+    def process(command, **kwargs):
+        seen.append((command, kwargs["timeout"]))
+        return SimpleNamespace(stdout='{"status":"complete"}', stderr="", returncode=0)
+
+    monkeypatch.setattr(collector.subprocess, "run", process)
+    assert collector._run_typescript_ast({"src/a.ts": "const a = 1;"}, protected=protected)["status"] == "complete"
+    assert len(seen) == 1
+    assert seen[0][1] == 2.0
+    assert ("--protected-compiler" in seen[0][0]) is protected
+
+
+@pytest.mark.parametrize("end", ["elapsed", "revoked"])
+def test_ordinary_deadline_prevents_launch_after_end(monkeypatch, ordinary_deadline_claim, end):
+    clock, revoked = ordinary_deadline_claim
+    if end == "elapsed":
+        clock[0] = 102.0
+    else:
+        revoked.set()
+    monkeypatch.setattr(collector.subprocess, "run", lambda *a, **kw: pytest.fail("compiler launched after deadline"))
+    assert collector._run_typescript_ast({"src/a.ts": "const a = 1;"}) == {
+        "status": "unavailable", "reason": "ordinary_capture_deadline", "analyses": [],
+    }
+
+
+def test_ordinary_deadline_timeout_prevents_lexical_rework(monkeypatch, ordinary_deadline_claim):
+    from types import SimpleNamespace
+
+    clock, _ = ordinary_deadline_claim
+
+    def timeout(command, **kwargs):
+        clock[0] = 102.0
+        raise collector.subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(collector.subprocess, "run", timeout)
+    base = SimpleNamespace(_analyze_javascript=lambda *a: pytest.fail("lexical analysis started after timeout"))
+    rows, notes, result = collector._collect_javascript_analyses({"src/a.ts": "const a = 1;"}, base)
+    assert rows == []
+    assert "deadline reached" in notes[0]
+    assert result == {"status": "unavailable", "reason": "TimeoutExpired", "analyses": []}
+
+
+def test_ordinary_deadline_stops_between_lexical_files_without_observer(monkeypatch, ordinary_deadline_claim):
+    from types import SimpleNamespace
+
+    clock, _ = ordinary_deadline_claim
+    monkeypatch.setattr(collector, "_run_typescript_ast", lambda files: {"status": "unavailable"})
+    paths = []
+
+    def analyze(path, source):
+        paths.append(path)
+        clock[0] = 102.0
+        return {"status": "analyzed", "path": path, "language": "javascript-typescript",
+                "method": "bounded_lexical_heuristic"}
+
+    rows, notes, _ = collector._collect_javascript_analyses(
+        {"src/b.ts": "const b = 2;", "src/a.ts": "const a = 1;"},
+        SimpleNamespace(_analyze_javascript=analyze),
+    )
+    assert paths == ["src/a.ts"]
+    assert [row["path"] for row in rows] == paths
+    assert "deadline reached" in notes[0]
