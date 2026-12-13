@@ -260,6 +260,8 @@ jobs:
         if: always()
         env:
           ACCEPTANCE_PROVIDER: ${{ inputs.provider }}
+          ACCEPTANCE_REPOSITORY: ${{ inputs.repository }}
+          ACCEPTANCE_REVISION: ${{ inputs.revision }}
           ACCEPTANCE_STEP_OUTCOME: ${{ steps.acceptance.outcome }}
           EXPECTED_OUTCOME: ${{ inputs.expected_outcome }}
         run: |
@@ -273,7 +275,9 @@ jobs:
             --provider "${ACCEPTANCE_PROVIDER}" \
             --workflow-tree "$(git rev-parse HEAD^{tree})" \
             --receipt audit-results/provider-receipt.json \
-            --verify-artifact audit-results/provider-live-acceptance.json \
+            --verify-artifact audit-results/provider-live-acceptance.json --verify-requested-scope \
+            --repository "${ACCEPTANCE_REPOSITORY}" \
+            --revision "${ACCEPTANCE_REVISION}" \
             --access-mode anonymous_public \
             --expected-outcome "${EXPECTED_OUTCOME}" \
             --workflow-sha "${GITHUB_SHA}" \
@@ -346,6 +350,8 @@ jobs:
         if: always()
         env:
           ACCEPTANCE_PROVIDER: ${{ inputs.provider }}
+          ACCEPTANCE_REPOSITORY: ${{ inputs.repository }}
+          ACCEPTANCE_REVISION: ${{ inputs.revision }}
           ACCEPTANCE_STEP_OUTCOME: ${{ steps.acceptance.outcome }}
           EXPECTED_OUTCOME: ${{ inputs.expected_outcome }}
         run: |
@@ -355,7 +361,9 @@ jobs:
             --provider "${ACCEPTANCE_PROVIDER}" \
             --workflow-tree "$(git rev-parse HEAD^{tree})" \
             --receipt audit-results/provider-receipt.json \
-            --verify-artifact audit-results/provider-live-acceptance.json \
+            --verify-artifact audit-results/provider-live-acceptance.json --verify-requested-scope \
+            --repository "${ACCEPTANCE_REPOSITORY}" \
+            --revision "${ACCEPTANCE_REVISION}" \
             --access-mode authenticated_read_only \
             --expected-outcome "${EXPECTED_OUTCOME}" \
             --workflow-sha "${GITHUB_SHA}" \

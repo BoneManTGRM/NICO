@@ -1115,6 +1115,32 @@ def _configured_secrets() -> list[str]:
             if (value := _text(os.environ.get(name)))]
 
 
+def _verify_requested_scope(payload: Mapping[str, Any], *, provider: str,
+                            repository: str, revision: str) -> None:
+    """Bind manual readback to the same dispatch inputs as acquisition."""
+    if (provider not in OFFICIAL_ENDPOINTS or not repository
+            or payload.get("provider") != provider or payload.get("repository") != repository):
+        raise LiveAcceptanceError("provider_acceptance_artifact_target_mismatch")
+    pinned = payload.get("expected_revision")
+    if revision and pinned != revision:
+        raise LiveAcceptanceError("provider_acceptance_artifact_revision_mismatch")
+    runs = payload.get("runs")
+    outcome = payload.get("observed_outcome")
+    if (type(payload.get("passes_required")) is not int or payload["passes_required"] != 2
+            or type(payload.get("passes_completed")) is not int or payload["passes_completed"] != 2
+            or not isinstance(runs, list) or len(runs) != 2
+            or any(not isinstance(row, dict) or type(row.get("pass")) is not int
+                   or row["pass"] != number or row.get("outcome") != outcome
+                   for number, row in enumerate(runs, 1))):
+        raise LiveAcceptanceError("provider_acceptance_artifact_pass_mismatch")
+    # Authentication denials do not observe a revision. Do not infer one
+    # from the dispatch request or require source fields in denial rows.
+    if outcome == EXPECTED_SUCCESS and (
+            not isinstance(pinned, str) or not pinned
+            or any(row.get("provider") != provider or row.get("revision") != pinned for row in runs)):
+        raise LiveAcceptanceError("provider_acceptance_artifact_revision_mismatch")
+
+
 def verify_artifact(path: Path | bytes, *, access_mode: str, expected_outcome: str,
                     workflow_sha: str, workflow_run_id: str,
                     workflow_run_attempt: str) -> dict[str, Any]:
@@ -1173,12 +1199,11 @@ def verify_artifact(path: Path | bytes, *, access_mode: str, expected_outcome: s
 def write_receipt(payload: Mapping[str, Any], path: Path, *, provider: str,
                   workflow_tree: str, evidence: Path | bytes, release_fixture: bool) -> None:
     evidence_bytes = evidence if isinstance(evidence, bytes) else evidence.read_bytes()
-    if release_fixture:
-        # Direct callers can still pass a path. Bind the receipt to the verified JSON
-        # before hashing the same immutable bytes, even if that path has changed.
-        recorded = json.loads(evidence_bytes.decode("utf-8"))
-        if _fingerprint(recorded) != _fingerprint(payload):
-            raise LiveAcceptanceError("provider_receipt_evidence_mismatch")
+    # Bind receipt bytes to the verified JSON for all modes, including
+    # manual dispatch. Direct path callers may have seen a file replacement.
+    recorded = json.loads(evidence_bytes.decode("utf-8"))
+    if _fingerprint(recorded) != _fingerprint(payload):
+        raise LiveAcceptanceError("provider_receipt_evidence_mismatch")
     identity = payload["workflow_identity"]
     runs = payload.get("runs", [])
     if (
@@ -1271,22 +1296,28 @@ def main() -> int:
     parser.add_argument("--workflow-run-attempt", default="")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--verify-artifact", type=Path)
+    parser.add_argument("--verify-requested-scope", action="store_true")
     parser.add_argument("--release-fixture", action="store_true")
     parser.add_argument("--workflow-tree")
     parser.add_argument("--receipt", type=Path)
     args = parser.parse_args()
     if args.verify_artifact is not None:
         evidence = args.verify_artifact
-        if args.receipt and args.release_fixture:
+        if args.receipt:
             evidence = evidence.read_bytes()
         payload = verify_artifact(evidence, access_mode=args.access_mode,
                         expected_outcome=args.expected_outcome, workflow_sha=args.workflow_sha,
                         workflow_run_id=args.workflow_run_id,
                         workflow_run_attempt=args.workflow_run_attempt)
+        if args.verify_requested_scope:
+            _verify_requested_scope(payload, provider=args.provider, repository=args.repository,
+                                    revision=args.revision)
         if args.receipt:
             write_receipt(payload, args.receipt, provider=args.provider, workflow_tree=args.workflow_tree or "",
                           evidence=evidence, release_fixture=args.release_fixture)
         return 0
+    if args.verify_requested_scope:
+        parser.error("--verify-requested-scope requires --verify-artifact")
     if args.output is None or (not args.repository and not (args.release_fixture and args.provider != "github")):
         parser.error("--repository and --output are required for live proof")
     try:

@@ -5,12 +5,16 @@ import json
 import os
 import re
 import subprocess
+from tempfile import TemporaryDirectory
 from fnmatch import fnmatchcase
 from pathlib import Path
 
 REPOSITORY = "BoneManTGRM/NICO"
 MAIN_REF = "refs/heads/main"
 NATIVE_REPORT_BRANCH = "refs/heads/release/native-report-seals"
+_NATIVE_PARENT = "bbb52a9f8c9b9c0b9373f678ae51a2e5cd0edb1c"
+_NATIVE_PAYLOAD_TREE = "59e4604658168624dfe162c93b7b454f98163286"
+_NATIVE_PREVIOUS_GATE = "f001b636e6bcf65f024459720ab6322624411618"
 OWNED_BRANCHES = {"release/ordinary-self-serve", "qualification/owned-requester-evidence"}
 REQUESTER_PATHS = (
     "apps/web/app/requester/*", "apps/web/app/es/requester/*", "apps/web/app/assessment/*",
@@ -38,6 +42,23 @@ def touches_requester_release(event: dict, revision: str, repository: str, ref: 
     return any(fnmatchcase(os.fsdecode(path), pattern) for path in paths for pattern in REQUESTER_PATHS)
 
 
+def _native_reviewed_transition(head: str) -> bool:
+    """Match the exact reviewed payload without embedding this file's hash in itself."""
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        return False
+    raw = subprocess.check_output(["git", "--no-replace-objects", "cat-file", "commit", head])
+    parents = [line for line in raw.split(b"\n\n", 1)[0].splitlines() if line.startswith(b"parent ")]
+    if parents != [f"parent {_NATIVE_PARENT}".encode("ascii")]:
+        return False
+    with TemporaryDirectory(prefix="nico-native-scope-") as directory:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(directory) / "index")}
+        subprocess.run(["git", "--no-replace-objects", "read-tree", head], env=env, check=True)
+        subprocess.run(["git", "update-index", "--info-only", "--cacheinfo", "100644",
+                        _NATIVE_PREVIOUS_GATE, "scripts/requester_ci_scope.py"], env=env, check=True)
+        approval_tree = subprocess.check_output(["git", "write-tree", "--missing-ok"], env=env).decode().strip()
+    return approval_tree == _NATIVE_PAYLOAD_TREE
+
+
 def owned_ci_route(event_type: str, event: dict, repository: str, ref: str, head: str) -> bool:
     if repository != REPOSITORY:
         return False
@@ -53,9 +74,10 @@ def owned_ci_route(event_type: str, event: dict, repository: str, ref: str, head
         if ref == NATIVE_REPORT_BRANCH:
             # Permit one exact fast-forward from the checked report candidate;
             # PRs, unrelated parents, forced updates and deletes stay excluded.
-            if (event.get("before") != "7027e01bd9793e5f19b62707083fd9e3381fe17f"
+            if (event.get("before") != _NATIVE_PARENT
                     or event.get("created") is not False
-                    or event.get("forced") is not False or event.get("deleted") is not False):
+                    or event.get("forced") is not False or event.get("deleted") is not False
+                    or not _native_reviewed_transition(head)):
                 raise ValueError("Unverified native report CI start")
             return True
         if ref == MAIN_REF:
