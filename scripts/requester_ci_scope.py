@@ -12,10 +12,14 @@ from pathlib import Path
 REPOSITORY = "BoneManTGRM/NICO"
 MAIN_REF = "refs/heads/main"
 NATIVE_REPORT_BRANCH = "refs/heads/release/native-report-seals"
-_NATIVE_PARENT = "df9eb15bde0ed919d311bc9d0208c1bff5bed7b0"
-_NATIVE_PAYLOAD_TREE = "3ed646f7195d3341eded6824adeff3b7b32e92ce"
-_NATIVE_PREVIOUS_GATE = "9e1475e2c4075ea4302729d50844ec56b29b512e"
-OWNED_BRANCHES = {"release/ordinary-self-serve", "qualification/owned-requester-evidence"}
+_NATIVE_PARENT = "d0a27829e2bb805d9f8d8a68bfe99d16ba7ca84d"
+_NATIVE_PAYLOAD_TREE = "6728040e02e374f55a978ea984fa1ecd1039c1f5"
+_NATIVE_PREVIOUS_GATE = "0b44b3a34b31e522eaa0179778e676bc46f1435d"
+OWNED_BRANCHES = {
+    "release/ordinary-self-serve", "qualification/owned-requester-evidence",
+    "release/ordinary-requester-pdf-status",
+    "release/ordinary-coverage-reasons",
+}
 REQUESTER_PATHS = (
     "apps/web/app/requester/*", "apps/web/app/es/requester/*", "apps/web/app/assessment/*",
     "apps/web/app/es/assessment/*", "nico/self_serve_candidate/*", "nico/assessment_cpp_*",
@@ -82,6 +86,8 @@ def owned_ci_route(event_type: str, event: dict, repository: str, ref: str, head
             return True
         if ref == MAIN_REF:
             return touches_requester_release(event, head, repository, ref)
+        if ref == "refs/heads/release/ordinary-render-recovery":
+            return True
         return ref.startswith("refs/heads/") and ref.removeprefix("refs/heads/") in OWNED_BRANCHES
     if event_type != "workflow_dispatch":
         raise ValueError("Unexpected CI event")

@@ -208,3 +208,62 @@ def test_localized_wrong_collection_count_is_not_relabelled():
     value = _localized_draft_view(value, "es-MX")
     result = reconcile_report_coverage(value)
     assert "Limitaciones de recopilación registradas: 3." in result["stage_summaries"][1]["evidence"]
+
+
+@pytest.mark.parametrize("spanish", [False, True])
+@pytest.mark.parametrize(("analyzed", "eligible", "observed", "complete", "scope", "expected"), [
+    (0, 0, 7, True, "complete_source_inventory", ("empty", "0 / 7")),
+    (0, 0, 0, False, "observed_paths_only", ("unknown", "unknown")),
+    (0, 0, 0, True, "observed_paths_only", ("unknown", "unknown")),
+    (2, 3, None, True, "complete_source_inventory", ("2 / 3", "unknown")),
+    (0, 2, 0, True, "complete_source_inventory", ("unknown", "unknown")),
+    (3, 2, 7, True, "complete_source_inventory", ("unknown", "unknown")),
+    (None, 3, 7, True, "complete_source_inventory", ("unknown", "unknown")),
+])
+def test_source_appendix_fractions_distinguish_empty_missing_and_measured_zero(
+    spanish, analyzed, eligible, observed, complete, scope, expected,
+):
+    import csv
+    import io
+    import json
+    from nico.comprehensive_decision_grade_csv_v6 import _evidence_csv
+
+    stage = {"profile_coverage": {
+        "inventory_complete": complete, "coverage_denominator_scope": scope,
+        "analyzed_source_files": analyzed, "eligible_source_files": eligible,
+        "observed_source_files": observed,
+    }}
+    original = deepcopy(stage)
+    copy = {"empty": "No aplica" if spanish else "Not applicable",
+            "unknown": "Sin verificar" if spanish else "Not verified"}
+    labels = (("Fracción de cobertura del código elegible", "Fracción de cobertura del código compatible observado")
+              if spanish else ("Eligible-source coverage fraction", "Observed supported-source coverage fraction"))
+    markdown = _source_markdown(stage, spanish=spanish)
+    for label, value in zip(labels, expected):
+        assert f"| {label} | {copy.get(value, value)} |" in markdown
+    records = [json.loads(row["record"]) for row in csv.DictReader(io.StringIO(_evidence_csv([stage])))
+               if row["record_type"] == "source_coverage_metric"]
+    assert {r["metric"]: (r["numerator"], r["denominator"]) for r in records} == {
+        "eligible_source_analysis": (analyzed, eligible),
+        "observed_supported_source_analysis": (analyzed, observed),
+    }
+    assert stage == original
+
+
+@pytest.mark.parametrize("spanish", [False, True])
+def test_body_omits_percent_unless_population_and_math_agree(spanish):
+    from nico.comprehensive_report_package import _source_cell, _source_tables
+
+    stage = {"profile_coverage": {
+        "inventory_complete": True, "coverage_denominator_scope": "complete_source_inventory",
+        "analyzed_source_files": 1, "eligible_source_files": 2, "observed_source_files": 4,
+        "eligible_source_coverage_percent": 100.0, "whole_repository_coverage_percent": 25.0,
+    }}
+    original = deepcopy(stage)
+    by_label = dict(next(t["rows"] for t in _source_tables(stage) if t["title"] == "Bounded profile coverage"))
+    assert by_label["Eligible-source coverage fraction"] == "1 / 2"
+    assert by_label["Eligible-source analysis coverage (%)"] == "Not verified"
+    assert _source_cell(by_label["Eligible-source analysis coverage (%)"], spanish=spanish) == (
+        "Sin verificar" if spanish else "Not verified")
+    assert by_label["Whole supported-source coverage (%)"] == 25.0
+    assert stage == original

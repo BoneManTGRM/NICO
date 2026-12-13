@@ -11,9 +11,12 @@ const root = path.resolve(__dirname, '../..');
 const ts = createRequire(path.join(root, 'apps/web/package.json'))('typescript');
 const source = fs.readFileSync(path.join(root, 'apps/web/app/assessment/AssessmentWorkspace.tsx'), 'utf8');
 const parsed = ts.createSourceFile('workspace.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const declarations = [];
+const declarations = [], scopedDeclarations = [];
 function visit(node) {
   if (ts.isFunctionDeclaration(node) && node.name?.text === 'renderReportActions') declarations.push(node.getText(parsed));
+  if (ts.isFunctionDeclaration(node) && ['selectedReportRunId', 'useScopedReportActions'].includes(node.name?.text)) {
+    scopedDeclarations.push(node.getText(parsed));
+  }
   ts.forEachChild(node, visit);
 }
 visit(parsed);
@@ -38,6 +41,7 @@ test('complete rendered trees and callback identities match the pre-change rende
   const scope = {
     ...callbacks, exports: {}, workspaceStyles: {reportActionBar: 'fixture'}, immutableCommit: 'a'.repeat(40),
     reportLocaleError: '',
+    scopedReportLanguage: undefined,
     setReportLocaleError(value) { scope.reportLocaleError = value; },
     report: {canonical_truth_sha256: 'b'.repeat(64)},
     copy: {copy: 'Copy', copied: 'Copied', downloadReviewPdf: 'Review PDF', downloadApprovedPdf: 'Approved PDF', newApprovalRequired: 'Approval required'},
@@ -105,4 +109,81 @@ test('complete rendered trees and callback identities match the pre-change rende
     count++;
   }
   assert.equal(count, 30720);
+});
+
+test('the opted-in report language control belongs only to the selected exact run', () => {
+  assert.equal(scopedDeclarations.length, 2, 'Use the actual scoped selector and URL identity reader');
+  const bridgePath = path.join(root, 'apps/web/app/AssessmentMarkdownCopyBridge.tsx');
+  const bridge = ts.createSourceFile(bridgePath, fs.readFileSync(bridgePath, 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const bridgeLocale = bridge.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'activeReportLanguage');
+  assert.ok(bridgeLocale, 'Use the actual Markdown action locale resolver');
+  const fixture = ts.transpileModule([...scopedDeclarations, bridgeLocale.getText(bridge)].join('\n'), {
+    compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX},
+  }).outputText;
+  const first = 'comprun_' + 'a'.repeat(32), next = 'comprun_' + 'b'.repeat(32);
+  const forbidden = () => { throw Error('Choosing a report language must not change global preferences or start network work'); };
+  const window = {
+    location: {search: '?run_id=' + first + '&report_locale=en-US'},
+    get localStorage() {return forbidden();},
+    get history() {return forbidden();},
+    dispatchEvent: forbidden,
+    fetch: forbidden,
+  };
+  const slots = [];
+  let cursor = 0, busy = false;
+  const scope = {
+    exports: {}, window, URLSearchParams, process: {env: {}}, fetch: forbidden,
+    useReportActionState: () => ({requestedReportLanguage: 'en', artifactAction: null}),
+    useState(initial) {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = initial;
+      return [slots[i], value => {slots[i] = value;}];
+    },
+    reportLanguageForRequest: value => value,
+    spanish: () => false,
+    require(name) {
+      assert.equal(name, 'react/jsx-runtime');
+      const jsx = (type, props) => ({type, props});
+      return {jsx, jsxs: jsx};
+    },
+  };
+  vm.runInNewContext(fixture, scope);
+  const render = (id, locale = 'en') => {
+    cursor = 0;
+    return scope.useScopedReportActions({
+      locale, copy: {languageEnglish: 'English', languageMexicanSpanish: 'español de México'},
+      hydrated: true, reportReady: true, running: false, phase: 'review_required',
+      protectedRunId: id, reportedRunId: id,
+    });
+  };
+  const actions = {
+    getAttribute: name => name === 'data-run-id' ? first : name === 'data-run-report-language' ? 'es-MX' : null,
+    querySelector: () => busy ? {} : null,
+  };
+  const selectIn = state => state.renderReportLanguagePicker().props.children[0].props.children[1];
+  assert.equal(render(first).requestedReportLanguage, 'en');
+  const spanishLabel = render(first, 'es-MX').renderReportLanguagePicker().props.children[0].props.children[0];
+  assert.equal([spanishLabel.props.children].flat().join('').trim(), 'Idioma del informe');
+  const select = selectIn(render(first));
+  const selection = {value: 'es-MX', closest: () => ({querySelector: () => actions})};
+  busy = true;
+  select.props.onChange({currentTarget: selection});
+  assert.equal(selection.value, 'en');
+  assert.equal(render(first).requestedReportLanguage, 'en');
+  busy = false;
+  selection.value = 'es-MX';
+  select.props.onChange({currentTarget: selection});
+  assert.equal(render(first).scopedReportLanguage, 'es-MX');
+  assert.equal(scope.activeReportLanguage(actions), 'es-MX');
+  assert.equal(window.location.search, '?run_id=' + first + '&report_locale=en-US');
+  window.location.search = '?run_id=' + next;
+  assert.equal(render(next).scopedReportLanguage, undefined);
+  assert.equal(render(next).requestedReportLanguage, 'en');
+  assert.equal(scope.activeReportLanguage(actions), 'en');
+  window.location.search = '';
+  assert.equal(render('').renderReportLanguagePicker(), null);
+  assert.equal(render(first).renderReportLanguagePicker(), null);
+  window.location.search = '?run_id=' + first;
+  scope.process.env.NEXT_PUBLIC_NICO_REVIEW_PDF_CANARY_RUN_ID = first;
+  assert.equal(render(first).renderReportLanguagePicker(), null);
 });

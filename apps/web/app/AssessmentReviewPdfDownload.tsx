@@ -75,6 +75,7 @@ type DownloadBinding = {
   preparationJobId?: string;
   artifactMode?: ArtifactMode;
   isCurrent?: () => boolean;
+  offerManualSave?: (pdf: Blob, filename: string) => void;
 };
 
 const inFlight = new Map<string, {operation: Promise<void>; binding: DownloadBinding}>();
@@ -83,6 +84,46 @@ const pendingReviewOperations = new Map<string, AbortController>();
 const pendingReviewPromises = new Map<string, {operation: Promise<void>; isCurrent: () => boolean; controller: AbortController}>();
 const buttonOwners = new WeakMap<HTMLButtonElement, AbortController>();
 const statusOwners = new WeakMap<Element, AbortController>();
+const REVIEW_SAVE_WINDOW_MS = 30_000;
+const reviewSaveLinks = new Map<Element, {isCurrent: () => boolean; clear: () => void}>();
+
+function offerVerifiedReviewSave(
+  actions: Element,
+  pdf: Blob,
+  filename: string,
+  bindingIsCurrent: () => boolean,
+): void {
+  if (!bindingIsCurrent()) return;
+  reviewSaveLinks.get(actions)?.clear();
+  const url = URL.createObjectURL(pdf);
+  const save = document.createElement("a");
+  save.href = url;
+  save.download = filename;
+  save.setAttribute("data-nico-review-pdf-save", "true");
+  save.textContent = spanishUi() ? "Guardar PDF verificado" : "Save verified PDF";
+  const expiresAt = Date.now() + REVIEW_SAVE_WINDOW_MS;
+  const isCurrent = () => save.isConnected && Date.now() < expiresAt && bindingIsCurrent();
+  let timer: number | undefined;
+  const clear = () => {
+    if (reviewSaveLinks.get(actions)?.clear !== clear) return;
+    reviewSaveLinks.delete(actions);
+    if (timer !== undefined) window.clearTimeout(timer);
+    save.remove();
+    URL.revokeObjectURL(url);
+  };
+  reviewSaveLinks.set(actions, {isCurrent, clear});
+  save.addEventListener("click", (event: MouseEvent) => {
+    if (!isCurrent()) {
+      event.preventDefault();
+      clear();
+    } else if (!event.isTrusted) {
+      event.preventDefault();
+    }
+    // Let the native anchor handle the trusted tap without an async or synthetic click.
+  });
+  actions.appendChild(save);
+  timer = window.setTimeout(clear, REVIEW_SAVE_WINDOW_MS);
+}
 
 function showStatus(container: Element | null, message: string, failure = false): void {
   if (!container) return;
@@ -351,10 +392,12 @@ async function retrieveExactRunPdf(
   if (signal.aborted) throw signal.reason;
 
   if (binding.isCurrent && !binding.isCurrent()) throw integrityError();
-  const url = URL.createObjectURL(new Blob([bytes], {type: "application/pdf"}));
+  const pdf = new Blob([bytes], {type: "application/pdf"});
+  const url = URL.createObjectURL(pdf);
   const link = document.createElement("a");
   link.href = url;
   link.download = `nico-comprehensive-${runId}-${reportLanguage}-AUTOMATED-DRAFT-PENDING-APPROVAL.pdf`;
+  const filename = link.download;
   link.style.position = "fixed";
   link.style.left = "-9999px";
   link.setAttribute("data-nico-review-pdf-download", "true");
@@ -363,9 +406,15 @@ async function retrieveExactRunPdf(
   if (binding.isCurrent && !binding.isCurrent()) {
     link.remove(); URL.revokeObjectURL(url); throw integrityError();
   }
+  const needsManualSave = typeof navigator !== "undefined" && navigator.userActivation?.isActive !== true;
   link.click();
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  // Fetch and digest can outlast Safari's user gesture. Keep the existing attempt
+  // and offer a genuine second tap for the exact same verified bytes if needed.
+  if (needsManualSave && (!binding.isCurrent || binding.isCurrent())) {
+    binding.offerManualSave?.(pdf, filename);
+  }
 }
 
 function startExactRunDownload(
@@ -446,6 +495,10 @@ function downloadPendingReviewPdf(button: HTMLButtonElement, requiresNewApproval
   }
   const existing = pendingReviewPromises.get(key);
   if (existing?.isCurrent()) return existing.operation;
+  reviewSaveLinks.get(actions)?.clear();
+  const pageUrl = window.location.href;
+  const manualBindingIsCurrent = () => window.location.href === pageUrl
+    && pendingReviewBindingMatches(button, actions, runId, reportLanguage, binding);
   // An explicit click on a replacement binding cancels the stale retained read.
   existing?.controller.abort();
   buttonOwners.get(button)?.abort();
@@ -477,12 +530,20 @@ function downloadPendingReviewPdf(button: HTMLButtonElement, requiresNewApproval
     }
     await startExactRunDownload(runId, reportLanguage, {
       ...binding, preparationJobId, artifactMode, signal: controller.signal, isCurrent,
+      offerManualSave: (pdf, filename) => offerVerifiedReviewSave(actions, pdf, filename, manualBindingIsCurrent),
     });
     if (asynchronous) savePreparation(key, "");
   })().then(() => {
-    if (isCurrent() && !controller.signal.aborted) showStatus(actions, spanishUi()
-      ? "PDF verificado y enviado a tus descargas."
-      : "PDF verified and sent to your downloads.");
+    if (!isCurrent() || controller.signal.aborted) return;
+    if (reviewSaveLinks.get(actions)?.isCurrent()) {
+      showStatus(actions, spanishUi()
+        ? "PDF verificado. Si no se descargó, pulsa Guardar PDF verificado. Si el enlace ya no está, vuelve a elegir Descargar PDF para revisión."
+        : "PDF verified. If it didn’t download, tap Save verified PDF. If the link is gone, choose Download review PDF again.");
+    } else {
+      showStatus(actions, spanishUi()
+        ? "PDF verificado y enviado a tus descargas."
+        : "PDF verified and sent to your downloads.");
+    }
   }).catch((error: unknown) => {
     // A stale completion belongs to its original page, including its status.
     if (!isCurrent()) return;
@@ -744,7 +805,12 @@ export default function AssessmentReviewPdfDownload() {
       });
     }
     document.addEventListener("click", handleReviewPdfClick, true);
+    const clearSaveLinks = () => {
+      for (const entry of reviewSaveLinks.values()) entry.clear();
+    };
+    window.addEventListener?.("pagehide", clearSaveLinks);
     const recover = () => {
+      for (const entry of reviewSaveLinks.values()) if (!entry.isCurrent()) entry.clear();
       for (const button of Array.from(document.querySelectorAll<HTMLButtonElement>(`${REPORT_ACTIONS_SELECTOR} button`))) {
         attachLedgerDiagnostic(button);
         if (asyncPreparationEnabled() && !button.disabled && button.getAttribute("data-assessment-pdf-kind") === REVIEW_PDF_KIND) {
@@ -754,9 +820,17 @@ export default function AssessmentReviewPdfDownload() {
     };
     recover();
     const observer = typeof MutationObserver === "undefined" ? null : new MutationObserver(recover);
-    observer?.observe(document.body, {childList: true, subtree: true});
+    observer?.observe(document.body, {
+      childList: true, subtree: true, attributes: true, attributeFilter: [
+        "data-assessment-report-ready", "data-assessment-pdf-available", "data-run-id",
+        "data-commit-sha", "data-canonical-truth-sha256", "data-assessment-pdf-kind",
+        "data-report-language", "data-requested-report-language", "data-assessment-locale-reapproval-required",
+      ],
+    });
     return () => {
       observer?.disconnect();
+      window.removeEventListener?.("pagehide", clearSaveLinks);
+      clearSaveLinks();
       document.removeEventListener("click", handleReviewPdfClick, true);
       for (const controller of active.values()) controller.abort();
       active.clear();
