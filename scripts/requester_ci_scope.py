@@ -12,9 +12,9 @@ from pathlib import Path
 REPOSITORY = "BoneManTGRM/NICO"
 MAIN_REF = "refs/heads/main"
 NATIVE_REPORT_BRANCH = "refs/heads/release/native-report-seals"
-_NATIVE_PARENT = "bbb52a9f8c9b9c0b9373f678ae51a2e5cd0edb1c"
-_NATIVE_PAYLOAD_TREE = "59e4604658168624dfe162c93b7b454f98163286"
-_NATIVE_PREVIOUS_GATE = "f001b636e6bcf65f024459720ab6322624411618"
+_NATIVE_PARENT = "df9eb15bde0ed919d311bc9d0208c1bff5bed7b0"
+_NATIVE_PAYLOAD_TREE = "3ed646f7195d3341eded6824adeff3b7b32e92ce"
+_NATIVE_PREVIOUS_GATE = "9e1475e2c4075ea4302729d50844ec56b29b512e"
 OWNED_BRANCHES = {"release/ordinary-self-serve", "qualification/owned-requester-evidence"}
 REQUESTER_PATHS = (
     "apps/web/app/requester/*", "apps/web/app/es/requester/*", "apps/web/app/assessment/*",

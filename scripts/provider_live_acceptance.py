@@ -228,6 +228,7 @@ class AcceptanceCollection:
     requests_made: int
     envelope: ProviderEvidenceEnvelope
     warnings: tuple[str, ...] = ()
+    verified_source_tree: str | None = None
 
     def adapt(self) -> AdapterResult:
         return AdapterResult(self.envelope, self.warnings)
@@ -588,6 +589,7 @@ class GitHubAcceptanceClient:
         ):
             raise LiveAcceptanceError("provider_release_repository_mismatch")
         default_branch = _text(repo_payload.get("default_branch")) or "main"
+        pinned_tree = ""
         if release_fixture:
             # Only the commissioned commit is evidence; its ancestry is not.
             commit_raw, _ = self._get(f"{root}/commits/{quote(revision, safe='')}", required=True)
@@ -597,6 +599,17 @@ class GitHubAcceptanceClient:
             if (not isinstance(tree, Mapping) or tree.get("sha") != RELEASE_TREE
                     or commit_raw.get("sha") != RELEASE_REVISION):
                 raise LiveAcceptanceError("provider_release_commit_mismatch")
+            exact_revision = revision
+        elif re.fullmatch(r"[a-f0-9]{40}", revision):
+            # A pinned snapshot needs the exact commit and its root tree,
+            # not the entire history reached by the paginated commits list.
+            commit_raw, _ = self._get(f"{root}/git/commits/{revision}", required=True)
+            self.pages_fetched += 1
+            root_tree = commit_raw.get("tree") if isinstance(commit_raw, Mapping) else None
+            pinned_tree = _text(root_tree.get("sha")) if isinstance(root_tree, Mapping) else ""
+            if (not re.fullmatch(r"[a-f0-9]{40}", pinned_tree)
+                    or commit_raw.get("sha") != revision):
+                raise LiveAcceptanceError("provider_acceptance_github_commit_mismatch")
             exact_revision = revision
         else:
             commits = self._pages(
@@ -609,7 +622,7 @@ class GitHubAcceptanceClient:
             raise ProviderClientError("provider_snapshot_revision_missing")
         # The tree endpoint may echo the requested object ID. Use the root tree
         # already verified in the commit response for a commissioned release.
-        tree_object = RELEASE_TREE if release_fixture else exact_revision
+        tree_object = RELEASE_TREE if release_fixture else (pinned_tree or exact_revision)
         tree_raw, _ = self._get(
             f"{root}/git/trees/{quote(tree_object, safe='')}",
             params={"recursive": "1"},
@@ -618,6 +631,8 @@ class GitHubAcceptanceClient:
         tree_payload = dict(tree_raw if isinstance(tree_raw, Mapping) else {})
         if release_fixture and (tree_payload.get("sha") != RELEASE_TREE or tree_payload.get("truncated") is not False):
             raise LiveAcceptanceError("provider_release_tree_mismatch")
+        if pinned_tree and (tree_payload.get("sha") != pinned_tree or tree_payload.get("truncated") is not False):
+            raise LiveAcceptanceError("provider_acceptance_github_tree_mismatch")
         tree_items = [
             dict(item)
             for item in tree_payload.get("tree", ())
@@ -731,6 +746,7 @@ class GitHubAcceptanceClient:
             requests_made=self.requests_made,
             envelope=envelope,
             warnings=tuple(validate_provider_envelope(envelope)),
+            verified_source_tree=pinned_tree or None,
         )
 
 
@@ -1013,6 +1029,9 @@ def run_acceptance(*, provider: str, repository: str, revision: str, access_mode
             "request_contract": request_contract,
         })
 
+        verified_tree = getattr(collection, "verified_source_tree", None)
+        if verified_tree is not None:
+            runs[-1]["source_tree"] = verified_tree
         if native_fixture:
             native_fixture.verify_row(runs[-1])
 
@@ -1133,6 +1152,8 @@ def _verify_requested_scope(payload: Mapping[str, Any], *, provider: str,
                    or row["pass"] != number or row.get("outcome") != outcome
                    for number, row in enumerate(runs, 1))):
         raise LiveAcceptanceError("provider_acceptance_artifact_pass_mismatch")
+    if outcome == EXPECTED_SUCCESS and provider == "github" and re.fullmatch(r"[a-f0-9]{40}", revision):
+        _verified_pinned_github_identity(runs)
     # Authentication denials do not observe a revision. Do not infer one
     # from the dispatch request or require source fields in denial rows.
     if outcome == EXPECTED_SUCCESS and (
@@ -1196,6 +1217,16 @@ def verify_artifact(path: Path | bytes, *, access_mode: str, expected_outcome: s
     return payload
 
 
+def _verified_pinned_github_identity(runs: list[Mapping[str, Any]]) -> tuple[str, str]:
+    repository_id, source_tree = runs[0].get("repository_id"), runs[0].get("source_tree")
+    if (not isinstance(repository_id, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", repository_id)
+            or not isinstance(source_tree, str) or not re.fullmatch(r"[a-f0-9]{40}", source_tree)
+            or any(row.get("repository_id") != repository_id or row.get("source_tree") != source_tree
+                   for row in runs)):
+        raise LiveAcceptanceError("provider_acceptance_artifact_source_identity_mismatch")
+    return repository_id, source_tree
+
+
 def write_receipt(payload: Mapping[str, Any], path: Path, *, provider: str,
                   workflow_tree: str, evidence: Path | bytes, release_fixture: bool) -> None:
     evidence_bytes = evidence if isinstance(evidence, bytes) else evidence.read_bytes()
@@ -1245,6 +1276,15 @@ def write_receipt(payload: Mapping[str, Any], path: Path, *, provider: str,
         ):
             raise LiveAcceptanceError("provider_receipt_fixture_mismatch")
         receipt.update(repository_id=RELEASE_REPOSITORY_ID, source_commit=RELEASE_REVISION, source_tree=RELEASE_TREE)
+    elif provider == "github" and payload["observed_outcome"] == EXPECTED_SUCCESS and any(
+            "source_tree" in row for row in runs):
+        repository_id, source_tree = _verified_pinned_github_identity(runs)
+        source_commit = payload.get("expected_revision")
+        if (not isinstance(source_commit, str) or not re.fullmatch(r"[a-f0-9]{40}", source_commit)
+                or any(row.get("revision") != source_commit for row in runs)):
+            raise LiveAcceptanceError("provider_receipt_source_revision_mismatch")
+        receipt.update(repository_id=repository_id, source_commit=source_commit,
+                       source_tree=source_tree, credential_used=payload.get("credential_used"))
     path.write_text(json.dumps(receipt, sort_keys=True) + "\n", encoding="utf-8")
 
 
