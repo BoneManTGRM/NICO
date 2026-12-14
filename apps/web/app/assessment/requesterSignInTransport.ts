@@ -117,6 +117,7 @@ export async function readRequesterPrefill(
   if (data.handoff_id !== undefined || data.run_id !== undefined || data.request_run_id !== undefined) {
     if (typeof data.handoff_id !== "string" || !handle.test(data.handoff_id) ||
         (data.request_run_id !== undefined && (typeof data.request_run_id !== "string" || !runId.test(data.request_run_id))) ||
+        (data.request_run_id !== undefined && data.run_id !== undefined && data.request_run_id !== data.run_id) ||
         (data.run_id !== undefined && (typeof data.run_id !== "string" || !runId.test(data.run_id)))) {
       throw new Error("requester_prefill_unavailable");
     }
@@ -130,7 +131,7 @@ export async function readRequesterPrefill(
 }
 
 export async function acceptRequesterAssessment(
-  request: typeof fetch, handoffId: string, locale: RequesterLocale, terms: string,
+  request: typeof fetch, handoffId: string, locale: RequesterLocale, terms: string, expectedRun?: string,
 ): Promise<string | null> {
   if (!handle.test(handoffId)) throw new Error("requester_handoff_unavailable");
   const response = await request(path + "/accept", {
@@ -144,7 +145,8 @@ export async function acceptRequesterAssessment(
   if ([403, 409, 410].includes(response.status)) return null;
   if (!response.ok) throw new Error("requester_handoff_unavailable");
   const data = await response.json();
-  if (typeof data?.run_id !== "string" || !runId.test(data.run_id)) {
+  if (typeof data?.run_id !== "string" || !runId.test(data.run_id) ||
+      (expectedRun !== undefined && data.run_id !== expectedRun)) {
     throw new Error("requester_handoff_unavailable");
   }
   return data.run_id;
