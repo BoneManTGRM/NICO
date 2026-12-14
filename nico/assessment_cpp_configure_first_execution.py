@@ -11,6 +11,7 @@ import hashlib
 import re
 import time
 
+from nico.assessment_cpp_configure_first_contract import SCHEMA_V3, SCHEMA_V4, maximum_wall_seconds
 from nico.assessment_worker_receipts import canonical_bytes
 
 PROFILE = "cpp-configure-first-v2"
@@ -21,7 +22,7 @@ def execution_timeout_limit(contract):
     wall=((contract or {}).get("limits") or {}).get("wall_seconds")
     if type(wall) is not int or wall < 1:
         raise ValueError("worker_configure_first_execution_contract_invalid")
-    cap=8980 if schema == "nico.cpp-configure-first-contract.v3" else 2400
+    cap=maximum_wall_seconds(schema) - 20
     return min(cap, max(1, wall-20))
 
 
@@ -165,19 +166,22 @@ def run_configure_first(contract, source, acquisition, *, checkpoint, timeout_se
                 "sha256":reference["sha256"],"bytes":reference["retained_bytes"]}
     cfg=contract["configuration"]; caps=cfg["capabilities"]
     runtime_plan=None; runtime_interfaces=None; unit_test_data=None
-    if cfg["schema"] in {"nico.cpp-configure-first-contract.v2", "nico.cpp-configure-first-contract.v3"}:
+    if "project_option_policy" in cfg:
         from nico.assessment_cpp_cmake_policy import derive_project_options
         project_options = derive_project_options(source, targets, cfg["project_option_policy"])
         project_option_policy = cfg["project_option_policy"]
     else:
         project_options = cfg["project_options"]
         project_option_policy = "explicit-v1"
-    if cfg["schema"]=="nico.cpp-configure-first-contract.v3":
+    if cfg["schema"] == SCHEMA_V3:
         from nico.assessment_cpp_runtime_scope import (capture_runtime_interfaces,
             derive_runtime_plan_from_interfaces, acquire_unit_test_data)
         runtime_interfaces=capture_runtime_interfaces(source,targets)
         runtime_plan=derive_runtime_plan_from_interfaces(runtime_interfaces,targets,project_options,cfg["runtime_scope"])
         unit_test_data=acquire_unit_test_data(runtime_plan,execution_checkpoint)
+    elif cfg["schema"] == SCHEMA_V4:
+        from nico.assessment_cpp_ctest_sanitizer_evidence import derive_ctest_sanitizer_plan
+        runtime_plan = derive_ctest_sanitizer_plan(targets, cfg["runtime_scope"])
     result=probe_project_configuration(source,targets,contract["image_digest"],
         project_options=project_options,retain=lambda _:execution_checkpoint(),
         external_checkpoint=execution_checkpoint,
@@ -199,9 +203,13 @@ def run_configure_first(contract, source, acquisition, *, checkpoint, timeout_se
     baseline_raw = retained_baseline_bytes(result, targets, cfg, contract["image_digest"], runtime_plan=runtime_plan)
     if baseline_raw is not None:
         sink("project-baseline-evidence", baseline_raw)
-    if runtime_plan is not None:
-        from nico.assessment_cpp_runtime_scope import retained_runtime_bytes
-        runtime_raw=retained_runtime_bytes(runtime_interfaces,runtime_plan,result.get("runtime_evidence"))
+    if runtime_plan is not None and (cfg["schema"] != SCHEMA_V4 or result.get("runtime_evidence") is not None):
+        if cfg["schema"] == SCHEMA_V4:
+            from nico.assessment_cpp_ctest_sanitizer_evidence import retained_ctest_sanitizer_bytes
+            runtime_raw = retained_ctest_sanitizer_bytes(runtime_plan, result.get("runtime_evidence"))
+        else:
+            from nico.assessment_cpp_runtime_scope import retained_runtime_bytes
+            runtime_raw = retained_runtime_bytes(runtime_interfaces, runtime_plan, result.get("runtime_evidence"))
         sink("project-runtime-evidence",runtime_raw)
     native=summarize_probe(result,targets,retained)
     if runtime_plan is not None:

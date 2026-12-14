@@ -64,4 +64,7 @@ def test_pr_full_image_runs_release_standalone_control_before_project_controls()
     index = runs.index(control)
     assert index < next(i for i, run in enumerate(runs) if 'scripts.qualify_cpp_full_project_integration' in run)
     assert steps[index].get('continue-on-error', False) is False
-    assert 'if' not in steps[index]
+    dispatch = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/qualification/owned-requester-evidence'"
+    job = workflow['jobs']['owned-project-integration']
+    assert job['env']['OWNED_REQUESTER_ONLY'] == "${{ " + dispatch + " }}"
+    assert steps[index].get('if') == "env.OWNED_REQUESTER_ONLY != 'true' && env.OWNED_NATIVE_REVIEW != 'true'"

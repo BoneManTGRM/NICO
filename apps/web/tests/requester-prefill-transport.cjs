@@ -194,6 +194,19 @@ globalThis.fetch=async (url,options)=>{
   function markup(component, props) {
     return renderToStaticMarkup(createElement(component, props));
   }
+  const withheld = {...projection, available_locales: [], delivery_notice: "native_ubsan_replay_unverified"};
+  response = Response.json(withheld);
+  const safeWithheld = await (await privatePost("progress", {run_id: run})).json();
+  assert.equal(safeWithheld.delivery_notice, withheld.delivery_notice);
+  assert.equal(safeWithheld.debug, undefined);
+  assert.match(markup(panel, {runId: run, initial: safeWithheld, locale: "en"}), /isolated UBSan test replay/);
+  const esWithheld = markup(panel, {runId: run, initial: safeWithheld, locale: "es-MX"});
+  assert.match(esWithheld, /repetición aislada de las pruebas con UBSan/);
+  assert.doesNotMatch(esWithheld, /Descargar PDF|Buscando los PDF/);
+  for (const invalid of [{delivery_notice: "fixture private evidence"}, {status: "running"}, {available_locales: ["en"]}]) {
+    response = Response.json({...withheld, ...invalid});
+    assert.equal((await privatePost("progress", {run_id: run})).status, 502);
+  }
   assert.match(markup(entry, {locale: "en"}), /Self-serve assessment/);
   assert.match(markup(panel, {...completed, locale: "es-MX"}), /Descargar PDF en inglés/);
   process.env.NICO_REQUESTER_PILOT_ONLY = "1";

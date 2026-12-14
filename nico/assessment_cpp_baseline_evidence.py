@@ -6,6 +6,7 @@ import hashlib
 from xml.etree.ElementTree import ParseError
 
 from nico.assessment_worker_receipts import canonical_bytes
+from nico.assessment_cpp_configure_first_contract import RUNTIME_SCHEMAS
 from nico.assessment_cpp_collection import validate_baseline_collection, _operations
 from nico.assessment_cpp_collection_transport import validate_transport
 from nico.assessment_cpp_full_project_execution import boundary_valid
@@ -83,7 +84,7 @@ def validate_retained_baseline(raw, targets, configuration, image, native):
                  and probe["project_options"] == native["project_options"]
                  and boundary_valid(probe["boundary"], profile=configuration["baseline_execution"]["profile"]))
         runtime_plan = value["runtime_plan"]
-        if configuration.get("schema") == "nico.cpp-configure-first-contract.v3":
+        if configuration.get("schema") in RUNTIME_SCHEMAS:
             _require(isinstance(runtime_plan, dict)
                      and runtime_plan.get("total_seconds") == configuration["runtime_scope"]["total_seconds"]
                      and hashlib.sha256(canonical_bytes(runtime_plan)).hexdigest() == native["runtime_plan_sha256"])

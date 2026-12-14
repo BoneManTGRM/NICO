@@ -211,22 +211,41 @@ def verified_execution_limit(scan: dict[str, Any], commit_sha: str) -> bool:
     )
 
 
-def scanner_suite_provider(context: dict[str, Any]) -> dict[str, Any]:
+def scanner_suite_provider(context: dict[str, Any], *, app: FastAPI | None = None) -> dict[str, Any]:
     snapshot = _snapshot(context)
     if snapshot.get("status") != "attached":
         return _result(context, "blocked", reason="attached_snapshot_required")
     scan_id = _scan_id(context)
     cpp_contract = None
     if not scan_id:
-        from nico.assessment_cpp_production_selection import select_configure_first_contract
+        from nico.assessment_cpp_production_selection import requester_native_context, select_configure_first_contract
+        from nico.self_serve_candidate.native_worker_authority import NativeSessionUnavailable
+        from nico.self_serve_candidate.run_identity import is_requester_run_id
 
         # Reuse release-owned selection with this run's retained source evidence.
         # Public fields cannot choose a worker, and existing scans are never re-enqueued.
-        cpp_contract = select_configure_first_contract({
-            "status": _prior(context, "repository_and_delivery_evidence").get("status"),
-            "repository_snapshot": snapshot,
-            "repository_evidence": _repo(context),
-        })
+        def authorize_requester(source):
+            if not is_requester_run_id(context.get("run_id")):
+                return False
+            checker = getattr(app.state, "requester_native_worker_authorized", None) if app is not None else None
+            if (checker is None or source.get("commit_sha") != context.get("commit_sha")
+                    or source.get("repository") != context.get("repository")
+                    or checker.require(context["run_id"], source["repository"], source["commit_sha"],
+                                       context["customer_id"], context["project_id"]) is not True):
+                raise PermissionError("requester_native_execution_denied")
+            return True
+
+        try:
+            cpp_contract = select_configure_first_contract({
+                "status": _prior(context, "repository_and_delivery_evidence").get("status"),
+                "repository_snapshot": snapshot,
+                "repository_evidence": _repo(context),
+            }, authorize_requester=authorize_requester, requester_run=requester_native_context(context))
+        except NativeSessionUnavailable:
+            return _result(context, "running", reason="requester_sign_in_required",
+                           summary="Resume this assessment with GitHub to authorize the queued native checks.")
+        except PermissionError:
+            return _result(context, "blocked", reason="requester_native_execution_denied")
     scan = get_scan(scan_id) if scan_id else start_snapshot_scan(
         {
             "repository": context["repository"],

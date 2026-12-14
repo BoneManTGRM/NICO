@@ -3,7 +3,7 @@ from io import BytesIO
 import json
 import sqlite3
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 import pytest
 from pypdf import PdfReader
@@ -71,10 +71,27 @@ def test_inert_job_rechecks_scope_and_retains_unassessed_fixture(tmp_path, monke
     assert store.load(run_id)["integrity_sha256"] == terminal["integrity_sha256"]
     intent = {"expected_artifact_identity": review_artifact_identity(terminal), "automated_authorization_confirmed": True,
               "exact_artifact_confirmed": True, "automated_disclosure_confirmed": True}
-    ordinary.require_automated_delivery_authorization(terminal, intent)
+    with pytest.raises(HTTPException):
+        ordinary.require_automated_delivery_authorization(terminal, intent)
+    ordinary.require_automated_delivery_authorization(terminal, intent, pilot=True)
     for edition in _sealed_pair(terminal, intent, pilot=True):
         pages = PdfReader(BytesIO(edition.content)).pages
         assert len(pages) == 1 and DISCLOSURES[edition.locale] in pages[0].extract_text()
+
+    from nico.self_serve_candidate import pilot_receipt
+    original = pilot_receipt.fixture_package
+    def altered_translation(identity, created_at):
+        value = original(identity, created_at)
+        if language == "en":
+            value["json"]["stage_summaries"].append({"stage_id": "unobserved-scoring"})
+        else:
+            value["client_delivery_allowed"] = True
+        return value
+    monkeypatch.setattr(pilot_receipt, "fixture_package", altered_translation)
+    failure = ("localized_assessment_truth_parity_mismatch" if language == "en"
+               else "localized_artifact_approval_invalidation_failed")
+    with pytest.raises(ValueError, match=failure):
+        _sealed_pair(terminal, intent, pilot=True)
 
 
 def test_private_namespace_excludes_ordinary_endpoints_and_wire_issuer():

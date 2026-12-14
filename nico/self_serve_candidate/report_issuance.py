@@ -18,6 +18,7 @@ from nico.comprehensive_same_run_locale_report_v1 import _assemble_target, _vali
 from .bilingual_seal import RetainedEdition
 from .download_binding import DownloadUnavailable, Principal
 from .issuer_policy import IssuerPolicy, bound_native_policy, current_native_policy, native_issuer_origin
+from .issuer_worker import _verify_certificate
 from .pilot_receipt import require_fixture_mode
 from .prefill_http import _read_form
 from .run_identity import is_requester_run_id
@@ -68,7 +69,17 @@ def _sealed_pair(record, payload, *, pilot=False):
     source_id = _validate_status_canonical_identity(
         {**record["identity"], "reports": package}, package["json"],
     )["report_id"]
-    localized = _assemble_target(package["json"], other)
+    if pilot:
+        from nico.comprehensive_same_run_locale_report_v1 import _assessment_truth_projection, _validate_localized_package
+        from .pilot_receipt import fixture_package, require_fixture_mode
+
+        # Both pilot editions describe the same unassessed fixture. The full
+        # assessment renderer can legitimately add score and review chapters.
+        require_fixture_mode(record, package["json"], pilot=True)
+        localized = fixture_package({**record["identity"], "report_language": other}, record["created_at"])
+        _validate_localized_package(_assessment_truth_projection(package["json"]), localized)
+    else:
+        localized = _assemble_target(package["json"], other)
     # The locale renderer returns a package built from canonical JSON. Carry
     # the validated source report ID when the outer envelope omits that field.
     localized.setdefault("report_id", source_id)
@@ -83,7 +94,7 @@ def _sealed_pair(record, payload, *, pilot=False):
             "client_delivery_allowed", "updated_at", "review_history",
         ) if key in record},
     })
-    ordinary.require_automated_delivery_authorization(context, payload)
+    ordinary.require_automated_delivery_authorization(context, payload, pilot=pilot)
     pair = []
     for language, edition, identity in (
         (source, record, expected), (other, context, review_artifact_identity(context)),
@@ -92,7 +103,16 @@ def _sealed_pair(record, payload, *, pilot=False):
             edition, expected_artifact_identity=identity, native_requester=True, pilot=pilot,
         )
         content = prepared.pdf_bytes
+        source_digest = prepared.authorization["source_pdf_sha256"]
+        # Match the printed source seal to the exact edition authorized by the
+        # renderer, before retaining either private PDF.
+        _verify_certificate(content, locale=language, run_id=record["identity"]["run_id"],
+                            repository=record["identity"]["repository"],
+                            commit_sha=record["identity"]["commit_sha"], pilot=pilot,
+                            source_pdf_sha256=source_digest)
         pair.append(RetainedEdition(language, SealedPdf(sha256(content).hexdigest(), len(content)), content))
+    if pair[0].binding.sha256_hex == pair[1].binding.sha256_hex:
+        raise ValueError("requester_report_editions_not_distinct")
     return tuple(pair)
 
 
@@ -140,7 +160,7 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
             raise DownloadUnavailable()
         payload = form.model_dump()
         assert_expected_review_artifact_identity(record, form.expected_artifact_identity)
-        ordinary.require_automated_delivery_authorization(record, payload)
+        ordinary.require_automated_delivery_authorization(record, payload, pilot=pilot)
         if operation.startswith("read-"):
             locale = operation.removeprefix("read-")
             if locale not in _LANGUAGES:

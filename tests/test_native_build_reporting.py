@@ -115,12 +115,18 @@ def test_archived_source_alone_does_not_establish_native_build_input(language, u
 def test_observed_build_and_tests_survive_missing_isolated_sanitizer_replays(
     language, observed, compiler, ctest, unverified,
 ):
+    from nico.assessment_cpp_native_tests import COPY_ES, ORIGINAL_CTEST_LIMIT
+
     records = compact_scanner_records(
         {"scan_id": IDENTITY["scan_id"], "scanner_results": [_native_report_row()]}, commit_sha=REVISION,
     )
     stage = _scanner_chapter(language, UNITS, records, IDENTITY)
     assert observed in stage["summary"]
     assert compiler in stage["summary"] and ctest in stage["summary"]
+    absent = ("carece de resultados de repeticiones aisladas" if language == "es-MX"
+              else "no isolated replay outcome bound to a verified binary")
+    assert any(absent in gap for gap in stage["unavailable"])
+    assert (COPY_ES[ORIGINAL_CTEST_LIMIT] if language == "es-MX" else ORIGINAL_CTEST_LIMIT) not in stage["unavailable"]
     for sanitizer in ("ASan", "UBSan"):
         assert unverified.format(sanitizer) in stage["unavailable"]
 
@@ -306,7 +312,8 @@ def test_configure_first_keeps_ctest_separate_from_bound_and_missing_replays(fai
         commands.fail_test = "unit"
     replay = validate_evidence(proof(commands), discovery(), config(), "address")
     required = ["integration", "unit"]
-    sanitizer = {"required": required, "executed": required, "passed": required}
+    sanitizer = {"required": required, "executed": required, "passed": required, "skipped": [],
+                 "junit_sha256": "1" * 64, "ctest_exit_code": 0}
     scope = {"schema": "nico.cpp-ctest-sanitizer-summary.v1", "complete": False,
              "sanitizers": [{"kind": "address", **sanitizer, "binary_replay": replay,
                              "binary_instrumentation_verified": True},
@@ -324,8 +331,31 @@ def test_configure_first_keeps_ctest_separate_from_bound_and_missing_replays(fai
     chapter = _scanner_chapter("en", ["src/a.cpp"], [record], identity)
     assert "ASan CTest: 2/2 tests passed." in chapter["summary"]
     assert "UBSan CTest: 2/2 tests passed." in chapter["summary"]
+    assert "Results cover this configuration and its selected CTest cases." in chapter["unavailable"]
+    assert not any("LibFuzzer" in gap for gap in chapter["unavailable"])
+    spanish = _scanner_chapter("es-MX", ["src/a.cpp"], [record], identity)
+    assert "Los resultados se limitan a esta configuración y a las pruebas seleccionadas de CTest." in spanish["unavailable"]
+    assert "UBSan CTest: 2/2 pruebas aprobadas." in spanish["summary"]
     assert "Functional runtime tests" not in chapter["summary"]
     assert "Bounded fuzz" not in chapter["summary"]
     assert f"Isolated test / address / unit: native exit={7 if failed_replay else 0}" in " ".join(chapter["evidence"])
     assert "The isolated ASan test replay is unverified." not in chapter["unavailable"]
     assert "The isolated UBSan test replay is unverified." in chapter["unavailable"]
+
+
+@pytest.mark.parametrize("spanish", [False, True])
+def test_sanitizer_ctest_preserves_failures_skips_and_unknown_counts(spanish):
+    from nico.configure_first_report import _ctest_observations
+
+    case = {"required": ["library", "api"], "executed": ["library", "api"], "passed": ["api"],
+            "skipped": [], "junit_sha256": "a" * 64, "ctest_exit_code": 8, "state": "failed"}
+    failed = " ".join(_ctest_observations("UBSan", case, spanish))
+    assert "1/2" in failed and ("falla en las pruebas" if spanish else "project test failure") in failed
+    skipped = " ".join(_ctest_observations("UBSan", {**case, "executed": ["api"], "skipped": ["library"]}, spanish))
+    assert "1/2" in skipped and ("omitidas" if spanish else "skipped") in skipped
+    for change in ({"passed": ["library", "library"]}, {"required": ["other"]}, {"junit_sha256": None},
+                   {"executed": None}, {"ctest_exit_code": False}):
+        withheld = " ".join(_ctest_observations("UBSan", {**case, **change}, spanish))
+        assert ("no disponibles" if spanish else "unavailable") in withheld and "1/2" not in withheld
+    timeout = " ".join(_ctest_observations("UBSan", {**case, "state": "timed_out", "junit_sha256": None}, spanish))
+    assert ("agotó el tiempo" if spanish else "timed out") in timeout

@@ -12,16 +12,34 @@ PROFILE = "cpp-configure-first-v2"
 SCHEMA = "nico.cpp-configure-first-contract.v1"
 SCHEMA_V2 = "nico.cpp-configure-first-contract.v2"
 SCHEMA_V3 = "nico.cpp-configure-first-contract.v3"
+SCHEMA_V4 = "nico.cpp-configure-first-contract.v4"
+RUNTIME_SCHEMAS = frozenset({SCHEMA_V3, SCHEMA_V4})
 MAX_SOURCE_BYTES = 64 * 1024 * 1024
+
+def ctest_sanitizer_scope():
+    return {
+        "schema": "nico.cpp-ctest-sanitizer-scope.v1",
+        "total_seconds": 4200,
+        "sanitizers": ["address", "undefined"],
+        "sanitizer_build_seconds": 1200,
+        "sanitizer_test_seconds": 900,
+        "sanitizer_test_case_seconds": 300,
+        "parallel": 4,
+    }
+
+
+def maximum_wall_seconds(schema):
+    return {SCHEMA_V3: 9000, SCHEMA_V4: 6620}.get(schema, 2420)
+
 
 def validate_configuration(value):
     schema = value.get("schema") if isinstance(value, dict) else None
     fields = {"schema", "platform", "expected_tree_sha",
               "source_byte_limit", "baseline_execution", "capabilities"}
     fields |= ({"project_options"} if schema == SCHEMA else {"project_option_policy"})
-    if schema == SCHEMA_V3:
+    if schema in RUNTIME_SCHEMAS:
         fields.add("runtime_scope")
-    if (not isinstance(value, dict) or set(value) != fields or schema not in {SCHEMA, SCHEMA_V2, SCHEMA_V3}
+    if (not isinstance(value, dict) or set(value) != fields or schema not in {SCHEMA, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4}
             or value.get("platform") != "linux/amd64"
             or not isinstance(value.get("expected_tree_sha"), str)
             or re.fullmatch(r"[0-9a-f]{40}", value["expected_tree_sha"]) is None
@@ -67,6 +85,12 @@ def validate_configuration(value):
                 or type(runtime.get("fuzz_campaign_runs")) is not int or not 1<=runtime["fuzz_campaign_runs"]<=1024
                 or type(runtime.get("fuzz_campaign_seconds")) is not int or not 1<=runtime["fuzz_campaign_seconds"]<=900
                 or type(runtime.get("parallel")) is not int or not 1<=runtime["parallel"]<=4):
+            raise ValueError("worker_configure_first_runtime_scope_invalid")
+    if schema == SCHEMA_V4:
+        scope = value["runtime_scope"]
+        expected = ctest_sanitizer_scope()
+        if (scope != expected or any(type(scope[key]) is not type(expected_value)
+                                     for key, expected_value in expected.items())):
             raise ValueError("worker_configure_first_runtime_scope_invalid")
     capabilities=value["capabilities"]
     expected_caps={"capture_generated_context":True,"project_compiler_evidence":True,

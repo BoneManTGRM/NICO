@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -145,8 +146,28 @@ def inventory(output: Path) -> dict:
     return result
 
 
+def bounded_receipt(directory, result, identity):
+    if result.get('status') != 'AUTHENTICATED_INVENTORY' or result.get('signing_key_fingerprint') != FINGERPRINT:
+        raise ValueError('llvm_inventory_unverified')
+    if json.loads((directory / 'receipt.json').read_bytes()) != result:
+        raise ValueError('llvm_inventory_receipt_mismatch')
+    files = {'signing_key_sha256': 'upstream-key.asc', 'inrelease_sha256': 'InRelease', 'index_sha256': 'Packages.gz'}
+    hashes = {field: hashlib.sha256((directory / name).read_bytes()).hexdigest() for field, name in files.items()}
+    if any(digest != result.get(field) for field, digest in hashes.items()):
+        raise ValueError('llvm_inventory_bytes_changed')
+    return {'schema': 'nico.llvm-inventory-receipt.v1', 'identity': identity, **hashes,
+            'inventory_sha256': hashlib.sha256((directory / 'receipt.json').read_bytes()).hexdigest()}
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, default=Path('llvm-toolchain-inventory'))
-    result = inventory(parser.parse_args().output.resolve())
+    parser.add_argument('--bounded-receipt', type=Path)
+    args = parser.parse_args()
+    directory = args.output.resolve()
+    result = inventory(directory)
+    if args.bounded_receipt:
+        from nico.ci_audit_receipt import workflow_identity
+        receipt = bounded_receipt(directory, result, workflow_identity(os.environ['GITHUB_SHA']))
+        args.bounded_receipt.write_text(json.dumps(receipt, sort_keys=True) + '\n')
     print(json.dumps({'status': result['status'], 'installed': False, 'production_qualified': False}))

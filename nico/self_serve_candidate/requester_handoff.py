@@ -47,6 +47,7 @@ class _Credential:
     session: VerifiedSession
     expires_at: float
     lock: Lock = field(default_factory=Lock)
+    run_id: str | None = None
 
 
 class OrdinaryRequesterHandoff:
@@ -82,6 +83,14 @@ class OrdinaryRequesterHandoff:
             item = self._credentials.get(key)
             return item if item and self._clock() < item.expires_at else None
 
+    def native_session_key(self, run_id, actor_id):
+        with self._guard:
+            now = self._clock()
+            for key, item in reversed(self._credentials.items()):
+                if item.run_id == run_id and item.session.actor_id == actor_id and now < item.expires_at:
+                    return key
+        return None
+
     def _revoke(self, key):
         if key is not None:
             self._store.revoke_session(key)
@@ -101,7 +110,7 @@ class OrdinaryRequesterHandoff:
             if len(self._credentials) >= _MAX_ACTIVE_SESSIONS or key in self._credentials:
                 return JSONResponse({"reason": "handoff_unavailable"}, status_code=503)
             self._store.mark_session(key=key, actor_id=session.actor_id, record=record)
-            self._credentials[key] = _Credential(session, self._clock() + PREFILL_TTL_SECONDS)
+            self._credentials[key] = _Credential(session, self._clock() + PREFILL_TTL_SECONDS, run_id=record.get("run_id"))
         # A callback may queue work during admission or a progress read. Bind
         # its replacement session first, and expose it only after success.
         try:

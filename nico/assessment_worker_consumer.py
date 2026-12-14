@@ -23,7 +23,7 @@ import requests
 
 from nico.assessment_worker_auth import JOB_ID
 from nico.assessment_worker_container import run_isolated_cppcheck
-from nico.assessment_worker_jobs import JobIdentity, _digest
+from nico.assessment_worker_jobs import CPP_ARTIFACT_KEYS, MAX_JOB_WALL_SECONDS, JobIdentity, _digest
 from nico.assessment_worker_receipts import canonical_bytes, validate_contract, validate_receipt
 
 TRANSPORT_SECONDS = 12
@@ -32,10 +32,16 @@ MAX_ARTIFACT_REQUEST_BYTES = 12 * 1024 * 1024
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 
 
+class _UnclaimedRequesterJob(Exception):
+    """Authenticated backend confirmed zero attempts, no lease and this remaining budget."""
+
+
 def _transport_child(destination, transport, operation, payload):
     """Only bounded JSON results cross back; credentials/errors are never logged."""
     try:
         value = {"ok": True, "response": transport._post_inline(operation, payload)}
+    except _UnclaimedRequesterJob as pending:
+        value = {"ok": False, "unclaimed_seconds": pending.args[0]}
     except Exception as error:
         code = str(error)
         if not re.fullmatch(r"worker_[a-z_]{1,80}", code):
@@ -105,6 +111,8 @@ class WorkerTransport:
                 if time.monotonic() >= limit:
                     raise ValueError("worker_response_deadline")
                 if not result["ok"]:
+                    if operation == "claim" and "unclaimed_seconds" in result:
+                        raise _UnclaimedRequesterJob(result["unclaimed_seconds"])
                     raise ValueError(result["error"])
                 return result["response"]
             finally:
@@ -119,8 +127,7 @@ class WorkerTransport:
 
     def put_artifact(self, lease_id, key, raw):
         if (not isinstance(lease_id, str) or re.fullmatch(r"[0-9a-f]{32}", lease_id) is None
-                or key not in {"project-compilation-database", "project-generated-context", "project-compiler-evidence",
-                    "project-static-environment", "project-static-evidence", "project-static-clang-fallback", "project-runtime-evidence"}
+                or key not in CPP_ARTIFACT_KEYS
                 or not isinstance(raw, bytes) or not 1 <= len(raw) <= 64 * 1024 * 1024):
             raise ValueError("worker_artifact_request_invalid")
         compressed = gzip.compress(raw, compresslevel=9, mtime=0)
@@ -155,13 +162,18 @@ class WorkerTransport:
             "allow_redirects": False, "stream": True, "timeout": (2, 5)}
         deadline = time.monotonic() + (ARTIFACT_TRANSPORT_SECONDS if operation == "artifact" else TRANSPORT_SECONDS)
         # Lost claim/receipt response: retain exactly the same token, body and
-        # nonce for one transport retry. HTTP refusals are never retried.
+        # nonce for one lost-ack retry. Only a confirmed *unclaimed* response
+        # permits a separate request with a freshly minted job-scoped credential.
         for attempt in range(2):
             response = None
             try:
                 if time.monotonic() >= deadline:
                     raise ValueError("worker_response_deadline")
                 response = self.session.post(self.url + "/" + operation, **arguments)
+                if operation == "claim" and response.status_code == 425 and response.headers.get("Retry-After") == "5":
+                    remaining = response.headers.get("X-NICO-Unclaimed-Seconds", "")
+                    if re.fullmatch(r"[1-9][0-9]{0,4}", remaining) and int(remaining) <= MAX_JOB_WALL_SECONDS:
+                        raise _UnclaimedRequesterJob(int(remaining))
                 if response.status_code != 200:
                     raise ValueError("worker_http_rejected")
                 raw = bytearray()
@@ -278,8 +290,27 @@ def _receipt(job, result, *, acquisition=None):
     return receipt
 
 
+def _claim_after_authorization(transport):
+    deadline = None
+    while True:
+        started = time.monotonic()
+        if deadline is not None and started >= deadline:
+            raise ValueError("worker_local_deadline")
+        try:
+            return transport.post("claim", {}, **({"deadline": deadline} if deadline is not None else {}))
+        except _UnclaimedRequesterJob as pending:
+            remaining = pending.args[0]
+            if type(remaining) is not int or not 0 < remaining <= MAX_JOB_WALL_SECONDS:
+                raise ValueError("worker_claim_deadline_invalid") from None
+            # Anchor at request start so transport latency and a later server reply
+            # can never extend the first observed immutable wall deadline.
+            latest = started + remaining
+            deadline = min(deadline, latest) if deadline is not None else latest
+            time.sleep(min(5, max(0, deadline - time.monotonic())))
+
+
 def consume_one_job(transport, *, acquire, execute=run_isolated_cppcheck, configure_execute=None):
-    job = validate_claim(transport.post("claim", {}), job_id=transport.job_id,
+    job = validate_claim(_claim_after_authorization(transport), job_id=transport.job_id,
                          release_revision=transport.release_revision)
     identity = JobIdentity(**job["identity"])
     initial = time.monotonic()

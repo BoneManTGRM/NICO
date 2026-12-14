@@ -5,6 +5,7 @@ import json
 import math
 import re
 from copy import deepcopy
+from functools import partial
 from typing import Any, Mapping
 
 from fastapi import FastAPI
@@ -807,6 +808,7 @@ def install_native_comprehensive_providers(app: FastAPI) -> dict[str, legacy.Pro
     existing = getattr(app.state, PROVIDER_STATE_KEY, None)
     providers = dict(existing) if isinstance(existing, dict) else {}
     providers.update(native_comprehensive_providers())
+    providers["scanner_suite"] = partial(legacy.scanner_suite_provider, app=app)
     setattr(app.state, PROVIDER_STATE_KEY, providers)
     status = dict(getattr(app.state, "nico_native_comprehensive_provider_status", {}) or {})
     status.update(

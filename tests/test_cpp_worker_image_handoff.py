@@ -100,3 +100,23 @@ def test_existing_handoff_is_never_overwritten(inputs):
     with pytest.raises(FileExistsError): package(inputs)
     assert (output / 'retained').read_bytes() == b'immutable'
     assert inputs[-1] == []
+
+
+def test_public_native_control_receipt_verifies_image_and_redacts_build_logs(tmp_path, inputs):
+    from scripts.verify_cpp_boundary_receipt import build
+    proof, metadata = inputs[:2]
+    proof["evidence_sha256"] = digest(proof)
+    marker = "private diagnostic text"
+    image = metadata[0]["Id"]
+    (tmp_path / "cppcheck-worker-control.json").write_text(json.dumps(proof))
+    (tmp_path / "cppcheck-image-id.txt").write_text(image)
+    (tmp_path / "cppcheck-image-metadata.json").write_text(json.dumps([dict(metadata[0], Config={"Env":[marker]})]))
+    for name in ("cppcheck-build-toolchain.txt", "cppcheck-build-resources.txt"):
+        (tmp_path / name).write_text(marker)
+    for name, count in (("cppcheck-tool-bytes.sha256", 3), ("cppcheck-sanitizer-runtime.sha256", 2)):
+        (tmp_path / name).write_text("".join("c"*64 + "  /fixture/" + str(n) + "\n" for n in range(count)))
+    result = build(tmp_path, {"commit": proof["source_sha"]})
+    assert result["evidence_sha256"] == proof["evidence_sha256"] and marker not in json.dumps(result)
+    (tmp_path / "cppcheck-image-id.txt").write_text("sha256:" + "d"*64)
+    with pytest.raises(ValueError, match="identity mismatch"):
+        build(tmp_path, {"commit": proof["source_sha"]})

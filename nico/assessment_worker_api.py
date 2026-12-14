@@ -28,7 +28,7 @@ def _unique_object(pairs):
     return result
 
 
-def _invoke(operation, authority, body):
+def _invoke(operation, authority, body, requester_authorized=None):
     if not isinstance(STORE.adapter, PostgresAdapter):
         raise HTTPException(503, "worker_durable_storage_unavailable")
     jobs = WorkerJobs(STORE.adapter)
@@ -43,7 +43,8 @@ def _invoke(operation, authority, body):
     if operation == "claim":
         if body:
             raise ValueError("worker_request_invalid")
-        result = jobs.claim(identity, authority.worker_id, claim_nonce=authority.nonce_sha256)
+        result = jobs.claim(identity, authority.worker_id, claim_nonce=authority.nonce_sha256,
+                            requester_authorized=requester_authorized)
         if result is None:
             raise JobConflict("worker_job_not_claimable")
     else:
@@ -84,6 +85,7 @@ async def _endpoint(request: Request, job_id: str, operation: str):
 
 
 async def _authenticated_request(request, job_id, operation, token):
+    from nico.self_serve_candidate.native_worker_authority import NativeSessionUnavailable
     try:
         authority = await run_in_threadpool(verify_worker_token, token, job_id)
     except ValueError:
@@ -108,7 +110,11 @@ async def _authenticated_request(request, job_id, operation, token):
                           parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite_json")))
         if not isinstance(body, dict):
             raise ValueError("worker_request_invalid")
-        return await run_in_threadpool(_invoke, operation, authority, body)
+        checker = getattr(request.app.state, "requester_native_worker_authorized", None)
+        return await run_in_threadpool(_invoke, operation, authority, body, checker)
+    except NativeSessionUnavailable as pending:
+        raise HTTPException(425, "worker_requester_session_pending", headers={
+            "Retry-After": "5", "X-NICO-Unclaimed-Seconds": str(pending.args[0])}) from None
     except JobConflict:
         raise HTTPException(409, "worker_job_conflict") from None
     except (ValueError, TypeError, RecursionError):

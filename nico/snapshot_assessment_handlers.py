@@ -166,9 +166,10 @@ def _snapshot_scanner_handler(context: dict[str, Any], outputs: dict[str, Any]) 
             },
         }
 
-    from nico.assessment_cpp_production_selection import select_configure_first_contract
+    from nico.assessment_cpp_production_selection import requester_native_context, select_configure_first_contract
     repo_step = outputs.get("repo_evidence") if isinstance(outputs.get("repo_evidence"), dict) else {}
-    cpp_contract = select_configure_first_contract(repo_step)
+    # Private requester jobs must enter through the mounted requester authority.
+    cpp_contract = None if requester_native_context(context) else select_configure_first_contract(repo_step)
     scan = start_snapshot_scan(
         {
             "repository": context["repository"],
