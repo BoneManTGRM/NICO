@@ -305,6 +305,8 @@ jobs:
             --workflow-run-id "${GITHUB_RUN_ID}" \
             --workflow-run-attempt "${GITHUB_RUN_ATTEMPT}" \
             --output audit-results/provider-live-acceptance.json > /dev/null 2>&1
+          digest=$(sha256sum audit-results/provider-live-acceptance.json)
+          echo "evidence_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
 
       - name: Report safe anonymous failure category
         if: steps.acceptance.outcome == 'failure'
@@ -347,6 +349,7 @@ jobs:
           ACCEPTANCE_REPOSITORY: ${{ inputs.repository }}
           ACCEPTANCE_REVISION: ${{ inputs.revision }}
           ACCEPTANCE_STEP_OUTCOME: ${{ steps.acceptance.outcome }}
+          COLLECTED_SHA256: ${{ steps.acceptance.outputs.evidence_sha256 }}
           EXPECTED_OUTCOME: ${{ inputs.expected_outcome }}
         run: |
           set -euo pipefail
@@ -355,6 +358,7 @@ jobs:
           unset NICO_BITBUCKET_CLOUD_TOKEN BITBUCKET_TOKEN
           unset NICO_AZURE_DEVOPS_TOKEN AZURE_DEVOPS_TOKEN AZURE_DEVOPS_EXT_PAT SYSTEM_ACCESSTOKEN
           test "${ACCEPTANCE_STEP_OUTCOME}" = success
+          [[ "$COLLECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python scripts/provider_live_acceptance.py \
             --workflow-tree "$(git rev-parse HEAD^{tree})" \
@@ -363,7 +367,7 @@ jobs:
             --expected-workflow-sha "${EXPECTED_WORKFLOW_SHA}" \
             --expected-workflow-tree "${EXPECTED_WORKFLOW_TREE}" \
             --provider "${ACCEPTANCE_PROVIDER}" \
-            --receipt audit-results/provider-receipt.json \
+            --receipt audit-results/provider-receipt.pending \
             --verify-artifact audit-results/provider-live-acceptance.json --verify-requested-scope \
             --repository "${ACCEPTANCE_REPOSITORY}" \
             --revision "${ACCEPTANCE_REVISION}" \
@@ -372,6 +376,8 @@ jobs:
             --workflow-sha "${GITHUB_SHA}" \
             --workflow-run-id "${GITHUB_RUN_ID}" \
             --workflow-run-attempt "${GITHUB_RUN_ATTEMPT}"
+          test "$(jq -er .evidence_sha256 audit-results/provider-receipt.pending)" = "$COLLECTED_SHA256"
+          mv audit-results/provider-receipt.pending audit-results/provider-receipt.json
 
       - name: Retain verified anonymous receipt
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -444,6 +450,8 @@ jobs:
             --workflow-run-id "${GITHUB_RUN_ID}" \
             --workflow-run-attempt "${GITHUB_RUN_ATTEMPT}" \
             --output audit-results/provider-live-acceptance.json > /dev/null 2>&1
+          digest=$(sha256sum audit-results/provider-live-acceptance.json)
+          echo "evidence_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
 
       - name: Require safe authenticated evidence
         if: always()
@@ -452,10 +460,12 @@ jobs:
           ACCEPTANCE_REPOSITORY: ${{ inputs.repository }}
           ACCEPTANCE_REVISION: ${{ inputs.revision }}
           ACCEPTANCE_STEP_OUTCOME: ${{ steps.acceptance.outcome }}
+          COLLECTED_SHA256: ${{ steps.acceptance.outputs.evidence_sha256 }}
           EXPECTED_OUTCOME: ${{ inputs.expected_outcome }}
         run: |
           set -euo pipefail
           test "${ACCEPTANCE_STEP_OUTCOME}" = success
+          [[ "$COLLECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python scripts/provider_live_acceptance.py \
             --workflow-tree "$(git rev-parse HEAD^{tree})" \
@@ -464,7 +474,7 @@ jobs:
             --expected-workflow-sha "${EXPECTED_WORKFLOW_SHA}" \
             --expected-workflow-tree "${EXPECTED_WORKFLOW_TREE}" \
             --provider "${ACCEPTANCE_PROVIDER}" \
-            --receipt audit-results/provider-receipt.json \
+            --receipt audit-results/provider-receipt.pending \
             --verify-artifact audit-results/provider-live-acceptance.json --verify-requested-scope \
             --repository "${ACCEPTANCE_REPOSITORY}" \
             --revision "${ACCEPTANCE_REVISION}" \
@@ -473,6 +483,8 @@ jobs:
             --workflow-sha "${GITHUB_SHA}" \
             --workflow-run-id "${GITHUB_RUN_ID}" \
             --workflow-run-attempt "${GITHUB_RUN_ATTEMPT}"
+          test "$(jq -er .evidence_sha256 audit-results/provider-receipt.pending)" = "$COLLECTED_SHA256"
+          mv audit-results/provider-receipt.pending audit-results/provider-receipt.json
 
       - name: Retain verified read-only receipt
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

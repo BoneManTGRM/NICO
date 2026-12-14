@@ -77,8 +77,20 @@ def _configured_handoff(app, store):
     app_id = os.getenv("NICO_REQUESTER_GITHUB_APP_ID", "")
     if not re.fullmatch(r"[1-9][0-9]{0,18}", app_id):
         raise ValueError("invalid_requester_app_id")
+    pilot_scope = getattr(app.state, "requester_pilot_scope", None)
+    pinned_scope = pinned_request_scope(app)
 
     def resolve(session, intake, *, reserved_commit=None):
+        # A one-commit admission can name a public commit off the default
+        # branch. Resolve only that object, including before the SQL reservation.
+        # The handoff checks the returned installation, repository and commit
+        # against this same delegation again after the provider read.
+        if pinned_scope is not None and pilot_scope is None:
+            if (not pinned_scope.commit_sha or session.actor_id != pinned_scope.recipient_actor_id
+                    or current_native_policy(pilot=True) != pinned_scope
+                    or (reserved_commit is not None and reserved_commit != pinned_scope.commit_sha)):
+                return None
+            reserved_commit = pinned_scope.commit_sha
         with httpx.Client(trust_env=False) as client:
             return resolve_target(client, session, app_id=int(app_id), repository=intake.repository,
                                   reserved_commit=reserved_commit)
@@ -117,7 +129,6 @@ def _configured_handoff(app, store):
 
     secret = os.environ["NICO_REQUESTER_GITHUB_CLIENT_SECRET"].encode("ascii")
     key = hmac.digest(secret, b"nico ordinary requester run identity v1", "sha256")
-    pilot_scope = getattr(app.state, "requester_pilot_scope", None)
     try:
         reports = configured_reports(app, _configured_factory(app), pilot_scope=pilot_scope)
     except Exception:
@@ -127,7 +138,7 @@ def _configured_handoff(app, store):
     return OrdinaryRequesterHandoff(
         resolve_target=resolve, recheck_target=recheck, accept=accept_ordinary_request,
         clock=monotonic, key=key, store=store, reports=reports,
-        pilot_scope=pilot_scope, pinned_scope=pinned_request_scope(app),
+        pilot_scope=pilot_scope, pinned_scope=pinned_scope,
     )
 
 
