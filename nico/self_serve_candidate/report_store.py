@@ -42,7 +42,7 @@ _SELECT_GRANT = """SELECT state, authority_json, seals_json FROM nico_self_serve
                    WHERE run_id=? AND revision=?"""
 _PREPARE = """INSERT INTO nico_self_serve_report_grants
               (run_id, revision, state, authority_json, seals_json) VALUES (?,?,'prepared',?,?)"""
-_ACTIVATE = """UPDATE nico_self_serve_report_grants SET state='active'
+_ACTIVATE = """UPDATE nico_self_serve_report_grants SET state='active', seals_json=?
                WHERE run_id=? AND revision=? AND state='prepared'"""
 _REVOKE = """UPDATE nico_self_serve_report_grants SET state='revoked' WHERE run_id=? AND revision=?"""
 
@@ -218,7 +218,8 @@ class RequesterReportStore:
         seals = json.loads(row[2])
         if set(seals) != set(LOCALES):
             raise DownloadUnavailable()
-        return row[0], {lang: SealedPdf(seal["sha256"], seal["size"]) for lang, seal in seals.items()}
+        sources = {lang: seal["source_pdf_sha256"] for lang, seal in seals.items() if "source_pdf_sha256" in seal}
+        return row[0], {lang: SealedPdf(seal["sha256"], seal["size"]) for lang, seal in seals.items()}, sources
 
     def _retained(self, cur, run, locale, seal):
         content = read_edition(cur, dialect=self.dialect, run_id=run.run_id, revision=run.revision,
@@ -259,21 +260,37 @@ class RequesterReportStore:
                 authority = asdict(run)
                 if policy is not None:
                     authority["issuer"] = self._native_issuer
+                # Keep both approved draft digests through preparation retries.
+                # Only the final seals go to the caller.
+                retained = seals
+                if render is not None:
+                    sources = {e.locale: e.source_pdf_sha256 for e in editions}
+                    if (any(not isinstance(v, str) or not re.fullmatch("[0-9a-f]{64}", v)
+                            for v in sources.values()) or len(set(sources.values())) != 2):
+                        raise DownloadUnavailable()
+                    retained = {lang: {**seal, "source_pdf_sha256": sources[lang]}
+                                for lang, seal in seals.items()}
                 cur.execute(_PREPARE.replace("?", self.p),
-                            (run.run_id, run.revision, json.dumps(authority), json.dumps(seals)))
+                            (run.run_id, run.revision, json.dumps(authority), json.dumps(retained)))
             return seals
 
-    def activate_pair(self, *, record, recipient, expected, policy=None, authorize=None):
+    def activate_pair(self, *, record, recipient, expected, policy=None, authorize=None, printed_sources=None):
         with self._transaction(write=True) as cur:
             run = self._issuer_run(cur, record, recipient, policy)
             grant = self._grant(cur, run, lock=True, expected_issuer=self._native_issuer if policy is not None else "legacy")
-            if grant is None or grant[1] != expected:
+            # Historical grants predate draft digests. Their locked final
+            # seals and issuer checks continue to govern access.
+            if grant is None or grant[1] != expected or (grant[2] and grant[2] != printed_sources):
                 raise DownloadUnavailable()
             for locale, seal in expected.items():
                 self._retained(cur, run, locale, seal)
             if policy is not None and (authorize is None or authorize() is not True):
                 raise DownloadUnavailable()
-            cur.execute(_ACTIVATE.replace("?", self.p), (run.run_id, run.revision))
+            # The physical receipt, expiry and cleanup paths all match the
+            # exact final-only seal map. Consume draft pins atomically after
+            # checking both certificates against the locked prepared grant.
+            seals = {lang: {"sha256": seal.sha256_hex, "size": seal.size} for lang, seal in grant[1].items()}
+            cur.execute(_ACTIVATE.replace("?", self.p), (json.dumps(seals), run.run_id, run.revision))
 
     def read_prepared(self, *, record, recipient, policy, locale):
         with self._transaction(write=True) as cur:
