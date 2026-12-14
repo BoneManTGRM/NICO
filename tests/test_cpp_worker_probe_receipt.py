@@ -114,7 +114,21 @@ def test_owned_review_runs_both_native_checks_and_releases_only_receipts():
     jobs = workflow["jobs"]
     boundary = jobs["boundary"]
     control = jobs["native-static-control"]
-    assert "if" not in boundary and "if" not in control
+    # Normal qualification still runs; only explicit retained-image promotion is separate.
+    promotion = events["workflow_dispatch"]["inputs"]["promote_retained_image"]
+    assert promotion["type"] == "boolean" and promotion["default"] is False
+    qualification_guard = (
+        "github.event_name != 'workflow_dispatch' || inputs.promote_retained_image != true"
+    )
+    assert boundary["if"] == control["if"] == qualification_guard
+    publisher = jobs["promote-retained-image"]
+    assert publisher["if"] == (
+        "github.event_name == 'workflow_dispatch' && inputs.promote_retained_image == true"
+        " && github.repository == 'BoneManTGRM/NICO'"
+        " && github.ref == 'refs/heads/release/native-report-seals'"
+        " && github.ref_protected == true && github.run_attempt == 1"
+    )
+    assert publisher["environment"] == "nico-native-image-promotion"
     for job, expected in ((boundary, "cpp-worker-boundary-receipt.json"),
                           (control, "cppcheck-native-control-receipt.json")):
         uploads = [s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
