@@ -18,6 +18,7 @@ from nico.comprehensive_same_run_locale_report_v1 import _assemble_target, _vali
 from .bilingual_seal import RetainedEdition
 from .download_binding import DownloadUnavailable, Principal
 from .issuer_policy import IssuerPolicy, bound_native_policy, current_native_policy, native_issuer_origin
+from .issuer_worker import _verify_certificate
 from .pilot_receipt import require_fixture_mode
 from .prefill_http import _read_form
 from .run_identity import is_requester_run_id
@@ -102,7 +103,16 @@ def _sealed_pair(record, payload, *, pilot=False):
             edition, expected_artifact_identity=identity, native_requester=True, pilot=pilot,
         )
         content = prepared.pdf_bytes
+        source_digest = prepared.authorization["source_pdf_sha256"]
+        # Match the printed source seal to the exact edition authorized by the
+        # renderer, before retaining either private PDF.
+        _verify_certificate(content, locale=language, run_id=record["identity"]["run_id"],
+                            repository=record["identity"]["repository"],
+                            commit_sha=record["identity"]["commit_sha"], pilot=pilot,
+                            source_pdf_sha256=source_digest)
         pair.append(RetainedEdition(language, SealedPdf(sha256(content).hexdigest(), len(content)), content))
+    if pair[0].binding.sha256_hex == pair[1].binding.sha256_hex:
+        raise ValueError("requester_report_editions_not_distinct")
     return tuple(pair)
 
 

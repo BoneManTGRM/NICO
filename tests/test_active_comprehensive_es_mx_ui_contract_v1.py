@@ -196,13 +196,16 @@ def test_markdown_copy_uses_same_run_locale_projection_and_locale_keyed_cache() 
     assert "JSON.stringify([runId, commitSha, reportLanguage])" in bridge
     assert "cache.current.get(key)" in bridge
     assert "otherKey !== key && !other.promise" in bridge
-    assert "activeReportLanguage() === entry.reportLanguage" in bridge
+    assert "activeReportLanguage(actions) === entry.reportLanguage" in bridge
     assert "visibleRunId(actions) === entry.runId" in bridge
     assert "visibleCommitSha(actions) === entry.commitSha" in bridge
     assert "markdownHref(entry.runId, entry.reportLanguage)" in bridge
     assert "payload.report?.markdown" in bridge
     assert "markdown_report_language_mismatch" in bridge
-    assert "const reportLanguage = activeReportLanguage();" in bridge
+    assert "const reportLanguage = activeReportLanguage(actions);" in bridge
+    assert 'getAttribute("data-run-report-language")' in bridge
+    assert 'get("run_id")?.trim() === boundRunId' in bridge
+    assert 'return reportLanguageForRequest(spanish() ? "es-MX" : "en")' in bridge
     assert "REPORT_LOCALE_CHANGE_EVENT" not in bridge
     assert 'data-commit-sha={immutableCommit}' in workspace
 
@@ -241,7 +244,9 @@ def test_accepted_source_and_cross_locale_draft_actions_remain_distinct() -> Non
     assert "responseLanguage !== acceptedPdfIdentity?.reportLanguage" in workspace
     actions = source("apps/web/app/assessment/useReportActionState.ts")
     assert 'from "./useReportActionState"' in workspace
-    assert "requestedReportLanguage, reportLocaleError} = useReportActionState(locale)" in workspace
+    assert "const actionState = useReportActionState(locale);" in workspace
+    assert "requestedReportLanguage: defaultReportLanguage" in workspace
+    assert "const requestedReportLanguage = scopedReportLanguage ?? defaultReportLanguage;" in workspace
     assert "setRequestedReportLanguage(reportLanguageForRequest(locale))" in actions
     assert "window.addEventListener(REPORT_LOCALE_CHANGE_EVENT, syncRequestedReportLanguage)" in actions
     assert "window.removeEventListener(REPORT_LOCALE_CHANGE_EVENT, syncRequestedReportLanguage)" in actions

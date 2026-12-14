@@ -30,7 +30,14 @@ function spanish(): boolean {
     || document.documentElement.lang.toLowerCase().startsWith("es");
 }
 
-function activeReportLanguage(): ReportLanguage {
+function activeReportLanguage(actions: Element | null = null): ReportLanguage {
+  const scopedLanguage = actions?.getAttribute("data-run-report-language");
+  const boundRunId = actions?.getAttribute("data-run-id");
+  if ((scopedLanguage === "en" || scopedLanguage === "es-MX")
+    && boundRunId && /^comprun_[0-9a-f]{32}$/.test(boundRunId)
+    && new URLSearchParams(window.location.search).get("run_id")?.trim() === boundRunId) {
+    return scopedLanguage;
+  }
   return reportLanguageForRequest(spanish() ? "es-MX" : "en");
 }
 
@@ -182,7 +189,7 @@ export default function AssessmentMarkdownCopyBridge() {
       const runId = visibleRunId(actions);
       if (!runId) return null;
       const commitSha = visibleCommitSha(actions);
-      const reportLanguage = activeReportLanguage();
+      const reportLanguage = activeReportLanguage(actions);
       const key = JSON.stringify([runId, commitSha, reportLanguage]);
       // Keep all pending identities, but do not retain completed report bodies
       // after switching away. A->B->A must reuse A even while it is slow.
@@ -202,7 +209,7 @@ export default function AssessmentMarkdownCopyBridge() {
         && actions.getAttribute("data-assessment-report-ready") === "true"
         && visibleRunId(actions) === entry.runId
         && visibleCommitSha(actions) === entry.commitSha
-        && activeReportLanguage() === entry.reportLanguage;
+        && activeReportLanguage(actions) === entry.reportLanguage;
     }
 
     async function handleCopyMarkdownClick(event: MouseEvent): Promise<void> {

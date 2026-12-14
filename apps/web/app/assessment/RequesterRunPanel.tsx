@@ -8,7 +8,7 @@ import type {RequesterLocale, RequesterProgress} from "./requesterSignInTranspor
 
 const copy = {
   en: {
-    waiting: "The assessment is complete. Checking for approved PDFs.",
+    waiting: "Processing is complete. At the last check, no approved PDFs were available for download. Use “Refresh progress” to check again without restarting the assessment.",
     withheld: "Both automated PDFs are withheld.",
     notice: {
       native_checks_unverified: "NICO could not verify passing compiler, CTest, ASan, UBSan, and isolated replay evidence for this commit and assessment.",
@@ -29,7 +29,7 @@ const copy = {
     authError: "Could not open GitHub. Try again.",
   },
   "es-MX": {
-    waiting: "La evaluación ha terminado. Buscando los PDF aprobados.",
+    waiting: "El procesamiento terminó. En la última consulta, no había PDF aprobados disponibles para descargar. Usa “Actualizar progreso” para volver a consultar sin reiniciar la evaluación.",
     withheld: "Los dos PDF automatizados están retenidos.",
     notice: {
       native_checks_unverified: "NICO no pudo confirmar para esta revisión y evaluación que la compilación, las pruebas de CTest con y sin ASan y UBSan, y las repeticiones aisladas se completaran correctamente.",
@@ -89,6 +89,20 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
   useEffect(() => {
     let active = true;
     let timer: number | undefined;
+    // Allow time for asynchronous issuance without polling a withheld pair forever.
+    // A manual refresh starts a new window, as does returning to the page.
+    let remainingReads = 10;
+    function scheduleRead(current: RequesterProgress) {
+      const delay = nextRead(current);
+      if (!delay) return;
+      if (!pilotOnly && current.status === "completed" && current.available_locales.length === 0) {
+        if (remainingReads === 0) return;
+        remainingReads -= 1;
+      } else {
+        remainingReads = 10;
+      }
+      timer = window.setTimeout(refresh, delay);
+    }
     function cancelRead() {
       window.clearTimeout(timer);
       progressRead.current?.abort();
@@ -103,8 +117,7 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
         if (!active || controller.signal.aborted) return;
         setProgress(current);
         setReadState("ready");
-        const delay = nextRead(current);
-        if (delay) timer = window.setTimeout(refresh, delay);
+        scheduleRead(current);
       } catch (failure) {
         if (!active || controller.signal.aborted) return;
         if (failure instanceof RequesterReadDenied) operation.current?.abort();
@@ -118,6 +131,7 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
         setProgress(undefined);
         setReadState("loading");
       } else {
+        remainingReads = 10;
         void refresh();
       }
     }
@@ -125,8 +139,7 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
       if (event.persisted) onVisibility();
     }
     if (initial && revision === 0) {
-      const delay = nextRead(initial);
-      if (delay) timer = window.setTimeout(refresh, delay);
+      scheduleRead(initial);
     } else {
       void refresh();
     }
@@ -138,7 +151,7 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pageshow", onPageShow);
     };
-  }, [runId, initial, revision]);
+  }, [runId, initial, revision, pilotOnly]);
 
   async function save(language: RequesterLocale) {
     if (operation.current) return;
@@ -194,11 +207,11 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
 
   return <section aria-label={labels.title}>
     <h3>{labels.title}</h3>
+    <div role="status">{progress?.status === "completed" && !progress.available_locales.length ?
+      <p>{!pilotOnly && progress.delivery_notice ? `${labels.withheld} ${labels.notice[progress.delivery_notice]}` : labels.waiting}</p> : null}</div>
     {progress ? <>
       <p>{labels[progress.status]}{!pilotOnly && <> · {labels.stages} {progress.completed_stages}/{progress.total_stages}</>}</p>
       {!pilotOnly && progress.total_stages > 0 ? <progress aria-label={labels.stages} max={progress.total_stages} value={progress.completed_stages} /> : null}
-      {progress.status === "completed" && !progress.available_locales.length ?
-        <p>{!pilotOnly && progress.delivery_notice ? `${labels.withheld} ${labels.notice[progress.delivery_notice]}` : labels.waiting}</p> : null}
       {progress.available_locales.length ? <div>
         <p>{labels.review}</p>
         {progress.available_locales.map(language =>

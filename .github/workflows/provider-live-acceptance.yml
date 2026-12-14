@@ -256,10 +256,44 @@ jobs:
             --workflow-run-attempt "${GITHUB_RUN_ATTEMPT}" \
             --output audit-results/provider-live-acceptance.json > /dev/null 2>&1
 
+      - name: Report safe anonymous failure category
+        if: steps.acceptance.outcome == 'failure'
+        run: |
+          python - <<'PYTHON'
+          import json
+          from pathlib import Path
+
+          known = {
+              "provider_acceptance_github_commit_mismatch": "commit identity mismatch",
+              "provider_acceptance_github_tree_mismatch": "tree identity mismatch or incomplete tree",
+              "provider_pagination_limit_exceeded": "pagination limit exceeded",
+              "provider_acceptance_pagination_incomplete": "incomplete provider inventory",
+              "provider_acceptance_anonymous_credential_resolved": "unexpected credential configuration",
+              "provider_acceptance_anonymous_request_contract_failed": "anonymous request policy failed",
+          }
+          summary = "unclassified acquisition failure"
+          try:
+              path = Path("audit-results/provider-live-acceptance.json")
+              if path.stat().st_size <= 16384:
+                  data = json.loads(path.read_text(encoding="utf-8"))
+                  if isinstance(data, dict) and data.get("status") == "failed":
+                      code = data.get("error_code")
+                      if isinstance(code, str):
+                          summary = known.get(code, summary)
+                      status = data.get("http_status")
+                      if type(status) is int and 100 <= status <= 599:
+                          summary += f" (HTTP {status})"
+          except (OSError, ValueError):
+              summary = "no readable failure record"
+          print(f"Anonymous provider proof: {summary}")
+          PYTHON
+
       - name: Require safe anonymous evidence
         if: always()
         env:
           ACCEPTANCE_PROVIDER: ${{ inputs.provider }}
+          ACCEPTANCE_REPOSITORY: ${{ inputs.repository }}
+          ACCEPTANCE_REVISION: ${{ inputs.revision }}
           ACCEPTANCE_STEP_OUTCOME: ${{ steps.acceptance.outcome }}
           EXPECTED_OUTCOME: ${{ inputs.expected_outcome }}
         run: |
@@ -273,7 +307,9 @@ jobs:
             --provider "${ACCEPTANCE_PROVIDER}" \
             --workflow-tree "$(git rev-parse HEAD^{tree})" \
             --receipt audit-results/provider-receipt.json \
-            --verify-artifact audit-results/provider-live-acceptance.json \
+            --verify-artifact audit-results/provider-live-acceptance.json --verify-requested-scope \
+            --repository "${ACCEPTANCE_REPOSITORY}" \
+            --revision "${ACCEPTANCE_REVISION}" \
             --access-mode anonymous_public \
             --expected-outcome "${EXPECTED_OUTCOME}" \
             --workflow-sha "${GITHUB_SHA}" \
@@ -346,6 +382,8 @@ jobs:
         if: always()
         env:
           ACCEPTANCE_PROVIDER: ${{ inputs.provider }}
+          ACCEPTANCE_REPOSITORY: ${{ inputs.repository }}
+          ACCEPTANCE_REVISION: ${{ inputs.revision }}
           ACCEPTANCE_STEP_OUTCOME: ${{ steps.acceptance.outcome }}
           EXPECTED_OUTCOME: ${{ inputs.expected_outcome }}
         run: |
@@ -355,7 +393,9 @@ jobs:
             --provider "${ACCEPTANCE_PROVIDER}" \
             --workflow-tree "$(git rev-parse HEAD^{tree})" \
             --receipt audit-results/provider-receipt.json \
-            --verify-artifact audit-results/provider-live-acceptance.json \
+            --verify-artifact audit-results/provider-live-acceptance.json --verify-requested-scope \
+            --repository "${ACCEPTANCE_REPOSITORY}" \
+            --revision "${ACCEPTANCE_REVISION}" \
             --access-mode authenticated_read_only \
             --expected-outcome "${EXPECTED_OUTCOME}" \
             --workflow-sha "${GITHUB_SHA}" \

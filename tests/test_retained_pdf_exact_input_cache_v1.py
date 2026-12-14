@@ -88,6 +88,8 @@ def test_repeat_exact_retained_pdf_reuses_completed_validation_without_mutable_r
     assert second is not first
     assert first.body == second.body == expected
     assert dict(second.headers) == expected_headers
+    assert expected_headers['x-nico-artifact-finality'] == 'automated_draft'
+    assert second.headers['x-nico-artifact-finality'] == 'automated_draft'
     assert second.headers['x-nico-client-delivery-allowed'] == 'false'
     assert len(calls) == 1, 'unchanged completed validation should be reused on the repeat'
     assert hashlib.sha256(database.read_bytes()).hexdigest() == before

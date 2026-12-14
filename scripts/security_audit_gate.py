@@ -486,6 +486,9 @@ _HISTORICAL_GITLAB_NONSECRET = {
         ("054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760", "approved_nonsecret_secret_reference_name"),
     ("e7be6f32ead86812560954af56307efcb65b35d1", ".github/workflows/provider-live-acceptance.yml", 115):
         ("054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760", "approved_nonsecret_secret_reference_name"),
+    # Audit run 48666150243 matched this exact unverified reference-name row.
+    ('5513ccdb5d58fba37812a861a0dd6cf12d1b87ae', '.github/workflows/provider-live-acceptance.yml', 197):
+        ('054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760', 'approved_nonsecret_secret_reference_name'),
 }
 
 

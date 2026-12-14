@@ -1,5 +1,6 @@
 """Describe native build inputs and sanitizer replay in the Comprehensive report."""
 import re
+from hashlib import sha256
 from collections.abc import Mapping
 
 from nico.assessment_cpp_full_project_report import SUPPORTED_PROFILES, enrich_scanner_stage
@@ -7,6 +8,8 @@ from nico.full_assessment_complexity_evidence import CPP_SOURCE_SUFFIXES
 from nico.node_scanner_applicability_v1 import valid_input_inventory
 from nico.scanner_applicability_v1 import _repository_signals, cppcheck_receipt_matches_report
 
+
+_EMPTY_DATABASE_SHA256 = sha256(b"").hexdigest()
 
 def _mapping(value):
     return value if isinstance(value, Mapping) else {}
@@ -58,8 +61,9 @@ def _bound_build(canonical, row, *, allow_baseline_only=False):
 
 def _observed_build(row):
     build = row["cpp_build_evidence"]
+    database = build.get("compilation_database_sha256")
     if (_mapping(row.get("cppcheck_source_coverage")).get("repository_build_executed") is not True
-            or not _digest(build.get("compilation_database_sha256"))):
+            or not _digest(database) or database == _EMPTY_DATABASE_SHA256):
         return False
     if build["profile"] == "cpp-configure-first-v2":
         count = build.get("configured_invocations")
@@ -78,6 +82,53 @@ def _observed_build(row):
     return (bool(compiled) and bool(configured) and compiled <= configured
             and compiled == _names(build.get("compiled_translation_units"))
             and _digest(compiler.get("native_evidence_sha256")))
+
+
+def _failed_full_project_stage(row):
+    """Classify only a uniquely bound, explicitly attempted baseline stage."""
+    build = row["cpp_build_evidence"]
+    if (build["profile"] == "cpp-configure-first-v2" or build.get("build_completed") is not False
+            or build.get("project_build_system_executed") is not True
+            or _mapping(row.get("cppcheck_source_coverage")).get("repository_build_executed") is not False):
+        return None
+    stages = {}
+    for candidate in build.get("stages") or []:
+        item = _mapping(candidate)
+        key = item.get("id")
+        if key not in ("baseline-configure", "baseline-build"):
+            continue
+        if key in stages:
+            return None
+        stages[key] = item
+    configure = stages.get("baseline-configure", {})
+    compile_stage = stages.get("baseline-build", {})
+    if configure.get("attempted") is not True:
+        return None
+    configure_status = configure.get("status")
+    configure_code = configure.get("exit_code")
+    if (configure_status in ("failed", "timed_out") and type(configure_code) is int
+            and (configure_status != "failed" or configure_code != 0)
+            and compile_stage.get("attempted") is False
+            and compile_stage.get("status") == "not_attempted" and compile_stage.get("exit_code") is None):
+        return "configure", configure_status
+    if (configure_status != "completed" or type(configure_code) is not int or configure_code != 0
+            or compile_stage.get("attempted") is not True):
+        return None
+    status, code = compile_stage.get("status"), compile_stage.get("exit_code")
+    if status in ("failed", "timed_out") and type(code) is int and (status != "failed" or code != 0):
+        return "build", status
+    return None
+
+
+def _failed_build_copy(outcome, spanish):
+    phase, state = outcome
+    if spanish:
+        phase_text = "configuración base" if phase == "configure" else "compilación base"
+        state_text = "falló" if state == "failed" else "excedió el tiempo límite"
+        return f"La {phase_text} de C/C++ {state_text}. No se verificó que la compilación se completara."
+    phase_text = "configuration" if phase == "configure" else "build"
+    state_text = "failed" if state == "failed" else "timed out"
+    return f"C/C++ baseline {phase_text} {state_text}. Build completion was not verified."
 
 
 def _names(values):
@@ -204,6 +255,15 @@ def describe_native_build(canonical, stage):
     spanish = _is_spanish(canonical)
     bound_projects = [row for row in projects if _bound_build(canonical, row, allow_baseline_only=True)]
     if len(bound_projects) != 1 or not _observed_build(bound_projects[0]):
+        failed = (
+            _failed_full_project_stage(bound_projects[0])
+            if len(bound_projects) == 1 and _bound_build(canonical, bound_projects[0])
+            else None
+        )
+        if failed is not None:
+            line = _failed_build_copy(failed, spanish)
+            return {**stage, "summary": f"{stage['summary']} {line}", "status": "review_required",
+                    "unavailable": [*stage["unavailable"], line]}
         summary = ("No se ha verificado si esta evaluación incluye entradas de compilación nativa."
                    if spanish else "Native build input is unverified for this assessment.")
         if projects and not bound_projects:

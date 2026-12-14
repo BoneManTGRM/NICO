@@ -47,9 +47,10 @@ assert 'Mediciones de funciones no disponibles' in text
 assert 'conformidad de complejidad de funciones: no disponible' in text
 assert 'La velocidad de entrega no está establecida.' in text
 assert 'marginales separados' in text and 'sin inferencia conjunta' in text
-assert 'Se requiere un contrato de recopilación verificado' in text
+assert 'No se pudo verificar de forma independiente la recopilación persistente del código fuente exacto.' in text
 for leak in ('Function measurements','function complexity conformance:', 'Conformance limitations',
              'Conformance qualification', 'A verified collection contract','A verificada',
+             'The persisted exact-source collection could not be independently verified.',
              'Delivery velocity is not established'):
  assert leak not in text,leak
 assert 'CC<=20' in text and 'nesting<=4' in text
