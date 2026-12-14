@@ -67,18 +67,27 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
             # Check the actual localized cards after finalization. A correct
             # certificate alone cannot establish the values in the report.
             from nico.comprehensive_authorized_report_v1 import _cover_text_at_positions
+            from nico.v2_dark_branded_cover import _fit_line
             from .native_finality import native_page_labels
 
             # A retry may find a pair prepared before the current finalizer.
             # Never change sealed bytes or expose contradictory delivery states.
-            summary_seen = native_summary is None
+            summary_count = 0
             for page in pages[2:]:
                 text = page.extract_text()
                 if native_page_labels({line.strip() for line in text.splitlines()}, locale):
                     raise _Ineligible()
-                if native_summary and native_summary in " ".join(text.split()):
-                    summary_seen = True
-            if not summary_seen:
+                if native_summary:
+                    # Count whole summaries, including a wrapped final number.
+                    # A count of 10 must never corroborate a retained count of 1.
+                    normalized = " ".join(text.split())
+                    count = len(re.findall(
+                        r"C/C\+\+ \| (?:Units with new object files|Unidades con archivo objeto nuevo):", normalized,
+                    ))
+                    if count and not re.search(re.escape(native_summary) + r"(?=\s|$)", normalized):
+                        raise _Ineligible()
+                    summary_count += count
+            if native_summary and summary_count != 1:
                 raise _Ineligible()
             technical, adjusted = native_scores
             cover = _cover_text_at_positions(pages[1])
@@ -87,6 +96,11 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
                 (52, 625): f"{technical}/100",
                 (186.25, 649): "EVIDENCE-ADJUSTED" if locale == "en" else "AJUSTE POR EVIDENCIA",
                 (186.25, 625): f"{adjusted}/100",
+                (320.5, 649): "HUMAN REVIEW" if locale == "en" else "REVISIÓN HUMANA",
+                (320.5, 625): "No",
+                (454.75, 649): "CLIENT DELIVERY" if locale == "en" else "ENTREGA AL CLIENTE",
+                (454.75, 625): "Authorized" if locale == "en" else "Autorizada",
+                (55, 559): _fit_line(repository, "Helvetica-Bold", 11, 502),
                 (55, 546): commit_sha,
             }
             if any(cover.get(position) != [value] for position, value in expected.items()):
@@ -108,7 +122,7 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
             prefix.extend((label, value))
         if (lines[:-1] != prefix + [labels[-1]] or not re.fullmatch("[0-9a-f]{64}", lines[-1])):
             raise _Ineligible()
-        return
+        return lines[-1]
     if locale == "en":
         # The native and ordinary renderer revisions use different English
         # headings for the same exact source digest. Reject either ambiguity
@@ -145,6 +159,7 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
         value = " ".join(lines[positions[index] + 1:positions[index + 1]])
         if value != expected:
             raise _Ineligible()
+    return source
 
 
 async def _process(client, policy, candidate, *, pilot=False):

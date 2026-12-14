@@ -513,6 +513,7 @@ class ComprehensiveRunService:
         projection = self._store.load_browser_projection(run_id)
         from nico.complete_assessment_gate_v1 import SCANNER_SUMMARY_POLICY
         from nico.comprehensive_api_controller import SECTION_ASSURANCE_POLICY
+        from nico.comprehensive_scanner_inventory_v1 import needs_cpp_binding_refresh
 
         summary = (projection or {}).get("scanner_execution_summary")
         summary_is_current = isinstance(summary, dict) and summary.get("evaluation_policy") == SCANNER_SUMMARY_POLICY
@@ -522,7 +523,8 @@ class ComprehensiveRunService:
             projection
             and projection.get("terminal") is True
             and projection.get("reports")
-            and not (summary_is_current and assurance_is_current)
+            and (not (summary_is_current and assurance_is_current)
+                 or needs_cpp_binding_refresh(projection.get("scanner_evidence_binding")))
         ):
             # Legacy terminal projections are valid historical transport data.
             # Refresh only that derived row, once, from the validated exact run.

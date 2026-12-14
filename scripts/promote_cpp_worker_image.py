@@ -181,11 +181,14 @@ def publish_image(directory, expected_sha256, recipe, output, *, registry_token,
                 and ref.startswith(prefix) and _sha(ref[len(prefix):])}
             if len(matches) != 1:
                 raise ValueError('image_promotion_manifest_unresolved')
-            result['image_manifest'] = matches.pop()
-            checkpoint()
-            _receipt(receipt_path, result)
         except (Exception, KeyboardInterrupt):
             # Raw Docker errors may contain credentials. Retain only the phase;
             # a CLI timeout does not roll back the daemon or registry operation.
             _receipt(receipt_path, result)
+            return result
+    # Both release controllers treat a resolved manifest as success. Finalize
+    # only after private cleanup, and propagate deadline or durability errors.
+    checkpoint()
+    result['image_manifest'] = matches.pop()
+    _receipt(receipt_path, result)
     return result

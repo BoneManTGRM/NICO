@@ -688,6 +688,7 @@ class GitHubAcceptanceClient:
             if (not isinstance(path, str) or not path or path in paths
                     or any(part in ("", ".", "..") for part in path.split("/"))
                     or not isinstance(object_id, str) or not re.fullmatch(r"[a-f0-9]{40}", object_id)
+                    or object_id == "0" * 40
                     or object_type not in ("blob", "commit", "tree")):
                 raise LiveAcceptanceError("provider_acceptance_github_tree_incomplete")
             paths.add(path)

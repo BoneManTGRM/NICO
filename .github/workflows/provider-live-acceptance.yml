@@ -171,6 +171,7 @@ jobs:
         if: matrix.provider == 'github'
         env:
           NICO_CI_GITHUB_RELEASE_COMMISSION: *github_commission
+          NICO_COLLECTED_EVIDENCE_SHA256: ${{ steps.github-acceptance.outputs.evidence_sha256 }}
         run: |
           unset NICO_GITHUB_TOKEN GITHUB_TOKEN GH_TOKEN
           python -I scripts/verify_commissioned_nico_github_provider.py verify > /dev/null

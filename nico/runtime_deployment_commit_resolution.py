@@ -187,11 +187,7 @@ def _install_durable_explicit_sha_intake() -> dict[str, Any]:
                 )
                 canonical_started = True
             except routes.ComprehensiveRunConflict:
-                response = routes._matching_public_intake_response(
-                    request,
-                    payload=prepared,
-                    expected_commit_sha_value=requested_sha,
-                )
+                response = routes._matching_started_intake(request, reservation, observed_commit=requested_sha)
                 if response is None:
                     raise
                 canonical_started = True

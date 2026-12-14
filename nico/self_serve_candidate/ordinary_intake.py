@@ -121,9 +121,7 @@ def accept_ordinary_request(request: Request, *, run_id: str, authority: Standin
     if reservation["status"] == "acquiring":
         # The run can commit just before a worker loses its reservation receipt.
         # Recover it behind fresh requester authorization, using ordinary identity checks.
-        recovered = ordinary._matching_public_intake_response(
-            internal, payload=reservation["payload"], expected_commit_sha_value=source_commit,
-        )
+        recovered = ordinary._matching_started_intake(internal, reservation, observed_commit=source_commit)
         if recovered is None:
             raise OrdinaryIntakePending("requester_intake_pending")
         service.reconcile_public_intake_accepted(

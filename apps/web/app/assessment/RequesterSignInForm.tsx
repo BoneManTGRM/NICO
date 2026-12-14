@@ -133,7 +133,7 @@ export default function RequesterSignInForm({locale, terms, handoffEnabled = fal
           rememberRun(locatorKey, requestRun);
           setReturnRun(requestRun);
         }
-        const accepted = await acceptRequesterAssessment(fetch, handoffId, locale, terms);
+        const accepted = await acceptRequesterAssessment(fetch, handoffId, locale, terms, requestRun);
         if (accepted) {
           rememberRun(locatorKey, accepted);
           setRunId(accepted);

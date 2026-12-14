@@ -653,11 +653,9 @@ class ComprehensiveRunStore:
                 (str(run_id), str(lease_id), "acquiring"),
             )
             existing = cursor.fetchone()
-            terminal_payload = _public_intake_payload_json(
-                _terminal_public_intake_payload(
-                    _decode_json_object_payload(existing[0]) if existing is not None else {}
-                )
-            )
+            payload = _decode_json_object_payload(existing[0]) if existing is not None else {}
+            terminal_payload = _public_intake_payload_json(_terminal_public_intake_payload(payload))
+            pin = str(payload.get("expected_commit_sha") or "").lower()
             cursor.execute(
                 f"""
                 UPDATE nico_comprehensive_intake_reservations
@@ -665,6 +663,15 @@ class ComprehensiveRunStore:
                     failure_code = {p}, failure_retryable = {p}, updated_at = {p},
                     payload = {p}
                 WHERE run_id = {p} AND lease_id = {p} AND status = {p}
+                  -- A committed start can lose its acknowledgement before the
+                  -- controller returns. Preserve the reservation for recovery.
+                  AND NOT EXISTS (
+                      SELECT 1 FROM nico_comprehensive_runs AS r
+                      WHERE r.run_id = nico_comprehensive_intake_reservations.run_id
+                        AND r.evidence_ledger_id = {p} AND r.repository = {p}
+                        AND r.customer_id = {p} AND r.project_id = {p}
+                        AND ({p} = '' OR r.commit_sha = {p})
+                  )
                 """,
                 (
                     "failed",
@@ -677,6 +684,12 @@ class ComprehensiveRunStore:
                     str(run_id),
                     str(lease_id),
                     "acquiring",
+                    payload.get("evidence_ledger_id"),
+                    payload.get("repository"),
+                    payload.get("customer_id"),
+                    payload.get("project_id"),
+                    pin,
+                    pin,
                 ),
             )
             changed = int(cursor.rowcount or 0) == 1

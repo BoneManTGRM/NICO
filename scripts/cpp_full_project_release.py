@@ -46,9 +46,11 @@ def identity(mode):
 
 def publish(directory, recipe, output, *, command=_command):
     revision, anchor = identity('publish')
-    manifest = json.loads(_read(Path(directory) / 'handoff.json', 65536))
+    raw = _read(Path(directory) / 'handoff.json', 65536)
+    manifest = json.loads(raw)
     if (not isinstance(manifest, dict) or manifest.get('source_sha') != revision
-            or manifest.get('schema') != 'nico.qualified-image-handoff.v3'):
+            or manifest.get('schema') != 'nico.qualified-image-handoff.v3'
+            or hashlib.sha256(raw).hexdigest() != anchor):
         raise ValueError('image_release_source_mismatch')
     qualification = _qualification()
     for key in ('qualification_run_id', 'qualification_run_attempt', 'source_tree_sha', 'qualification_workflow_ref'):
@@ -144,14 +146,17 @@ def verify(publication, output, *, command=_command, registry_probe=anonymous_re
                 return command(args, **kwargs)
             provision_image(receipt['image_config_id'], reference, REPOSITORY, root, checkpoint,
                 command=recorded_command, registry_token=token)
-            result.update(state='published_and_retrieved', image_pull_verified=True,
-                anonymous_pull_verified=token is None, failure_stage=None)
-            _receipt(output / 'verification.json', result)
+            result['failure_stage'] = 'cleanup'
+        result['failure_stage'] = 'finalize'
+        checkpoint()
+        verified = dict(result, state='published_and_retrieved', image_pull_verified=True,
+            anonymous_pull_verified=token is None, failure_stage=None)
+        _receipt(output / 'verification.json', verified)
     except (Exception, KeyboardInterrupt) as error:
         result['error_code'] = str(error) if str(error) in SAFE_ERRORS else 'image_release_failed'
         _receipt(output / 'verification.json', result)
         raise
-    return result
+    return verified
 
 
 def main():

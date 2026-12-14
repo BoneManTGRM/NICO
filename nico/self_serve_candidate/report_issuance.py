@@ -142,16 +142,24 @@ def _sealed_pair(record, payload, *, pilot=False):
             "client_delivery_allowed", "updated_at", "review_history",
         ) if key in record},
     })
-    ordinary.require_automated_delivery_authorization(context, payload, pilot=pilot)
+    localized_identity = review_artifact_identity(context)
+    if localized_identity["artifact_digests"]["pdf"] == expected["artifact_digests"]["pdf"]:
+        raise ValueError("requester_report_sources_not_distinct")
+    ordinary.require_automated_delivery_authorization(
+        context, {**payload, "expected_artifact_identity": localized_identity}, pilot=pilot,
+    )
     pair = []
     for language, edition, identity in (
-        (source, record, expected), (other, context, review_artifact_identity(context)),
+        (source, record, expected), (other, context, localized_identity),
     ):
         prepared = _prepare_automated_delivery_pdf(
             edition, expected_artifact_identity=identity, native_requester=True, pilot=pilot,
         )
         content = prepared.pdf_bytes
-        source_digest = prepared.authorization["source_pdf_sha256"]
+        source_digest = identity["artifact_digests"]["pdf"]["sha256"]
+        if (prepared.authorization["source_pdf_sha256"] != source_digest
+                or prepared.authorization["source_report_artifact_digest"] != identity["report_artifact_digest"]):
+            raise ValueError("requester_report_source_mismatch")
         # Match the printed source seal to the exact edition authorized by the
         # renderer, before retaining either private PDF.
         _verify_certificate(content, locale=language, run_id=record["identity"]["run_id"],
@@ -160,7 +168,8 @@ def _sealed_pair(record, payload, *, pilot=False):
                             source_pdf_sha256=source_digest, native_scores=scores,
                             native_summary=native_output_summary(package["json"], spanish=language == "es-MX")
                             if scores is not None else None)
-        pair.append(RetainedEdition(language, SealedPdf(sha256(content).hexdigest(), len(content)), content))
+        pair.append(RetainedEdition(language, SealedPdf(sha256(content).hexdigest(), len(content)),
+                                    content, source_pdf_sha256=source_digest))
     if pair[0].binding.sha256_hex == pair[1].binding.sha256_hex:
         raise ValueError("requester_report_editions_not_distinct")
     return tuple(pair)
@@ -209,7 +218,7 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
         if actor != form.recipient_actor_id:
             raise DownloadUnavailable()
         payload = form.model_dump()
-        assert_expected_review_artifact_identity(record, form.expected_artifact_identity)
+        identity = assert_expected_review_artifact_identity(record, form.expected_artifact_identity)
         ordinary.require_automated_delivery_authorization(record, payload, pilot=pilot)
         if operation.startswith("read-"):
             locale = operation.removeprefix("read-")
@@ -222,25 +231,31 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
             if set(form.editions) != set(_LANGUAGES):
                 raise DownloadUnavailable()
             expected = {lang: SealedPdf(seal.sha256, seal.size) for lang, seal in form.editions.items()}
-            if not pilot:
-                from nico.report_preview_labels_v1 import native_output_summary
+            from nico.report_preview_labels_v1 import native_output_summary
 
-                canonical = report_package_from_record(record)["json"]
-                scores = _native_cover_scores(record, canonical)
-                if scores is not None:
-                    _native_edition_evidence(canonical)
-                    # A retry can reuse a pair prepared by an earlier release.
-                    # Verify its actual bytes before locking for activation,
-                    # which independently rechecks both exact seals.
-                    pair = store.prepared_pair(record=record, recipient=recipient, policy=form.policy_scope)
-                    if {item.locale: item.binding for item in pair} != expected:
-                        raise DownloadUnavailable()
-                    for item in pair:
-                        _verify_certificate(item.content, locale=item.locale, run_id=run_id,
-                                            repository=record["identity"]["repository"],
-                                            commit_sha=record["identity"]["commit_sha"], native_scores=scores,
-                                            native_summary=native_output_summary(canonical, spanish=item.locale == "es-MX"))
+            canonical = report_package_from_record(record)["json"]
+            scores = None if pilot else _native_cover_scores(record, canonical)
+            if scores is not None:
+                _native_edition_evidence(canonical)
+            # Resume from the sealed bytes. The original PDF is independently
+            # bound by the inspected revision. The translated source must be
+            # distinct even if two different certificates were attached.
+            pair = store.prepared_pair(record=record, recipient=recipient, policy=form.policy_scope)
+            if {item.locale: item.binding for item in pair} != expected:
+                raise DownloadUnavailable()
+            sources = {}
+            for item in pair:
+                sources[item.locale] = _verify_certificate(
+                    item.content, locale=item.locale, run_id=run_id, pilot=pilot,
+                    repository=record["identity"]["repository"], commit_sha=record["identity"]["commit_sha"],
+                    native_scores=scores, native_summary=native_output_summary(canonical, spanish=item.locale == "es-MX")
+                    if scores is not None else None,
+                )
+            if (sources[record["identity"]["report_language"]] != identity["artifact_digests"]["pdf"]["sha256"]
+                    or sources["en"] == sources["es-MX"]):
+                raise DownloadUnavailable()
             store.activate_pair(record=record, recipient=recipient, expected=expected, policy=form.policy_scope,
+                                printed_sources=sources,
                                 authorize=lambda: bound_native_policy(request, form.policy_scope))
             return {"state": "active", "human_reviewed": False}
         def render():

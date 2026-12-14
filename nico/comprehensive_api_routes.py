@@ -1152,10 +1152,10 @@ def _accepted_public_intake_response(
     return existing or _public_intake_reservation_projection(request, reservation)
 
 
-def _recover_started_intake(request: Request, reservation: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Finish a reclaimed lease if the original holder already persisted the run."""
-    if reservation.get("lease_owner") is not True or int(reservation.get("attempt_count") or 0) < 2:
-        return None
+def _matching_started_intake(
+    request: Request, reservation: Mapping[str, Any], *, observed_commit: str = "",
+) -> dict[str, Any] | None:
+    """Validate the reservation's original pin and ledger on either recovery path."""
     payload = reservation["payload"]
     existing = _matching_public_intake_response(
         request, payload=payload, expected_commit_sha_value=payload.get("expected_commit_sha") or "",
@@ -1165,10 +1165,23 @@ def _recover_started_intake(request: Request, reservation: Mapping[str, Any]) ->
     run_id = reservation["run_id"]
     commit = existing.get("commit_sha")
     service = _service(_controller(request))
-    if (existing.get("run_id") != run_id or not commit or not payload.get("evidence_ledger_id")
+    if (existing.get("run_id") != run_id or not commit or (observed_commit and commit != observed_commit)
+            or not payload.get("evidence_ledger_id")
             or existing.get("evidence_ledger_id") != payload["evidence_ledger_id"]
             or service.load_read_only(run_id).get("repository_provider") != payload.get("provider")):
         raise ComprehensiveRunConflict("public_intake_idempotency_conflict")
+    return existing
+
+
+def _recover_started_intake(request: Request, reservation: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Finish a reclaimed lease if the original holder already persisted the run."""
+    if reservation.get("lease_owner") is not True or int(reservation.get("attempt_count") or 0) < 2:
+        return None
+    existing = _matching_started_intake(request, reservation)
+    if existing is None:
+        return None
+    service = _service(_controller(request))
+    run_id, commit = reservation["run_id"], existing["commit_sha"]
     if not service.complete_public_intake(run_id=run_id, lease_id=reservation["lease_id"], commit_sha=commit):
         completed = service.load_public_intake(run_id)
         if (not completed or completed["status"] != "accepted" or completed["accepted_commit_sha"] != commit
@@ -1263,11 +1276,7 @@ def _execute_public_intake_reservation(
                 }
             )
         except ComprehensiveRunConflict:
-            response = _matching_public_intake_response(
-                request,
-                payload=payload,
-                expected_commit_sha_value=commit_sha,
-            )
+            response = _matching_started_intake(request, reservation, observed_commit=commit_sha)
             if response is None:
                 raise
         canonical_started = True
@@ -1336,13 +1345,11 @@ def _reconcile_public_intake_after_run_recovery(
     reservation = service.load_public_intake(run_id)
     if not reservation or reservation.get("status") != "acquiring":
         return
-    payload = dict(reservation.get("payload") or {})
-    if _matching_public_intake_response(
-        request,
-        payload=payload,
-        expected_commit_sha_value=str(response.get("commit_sha") or ""),
-    ) is None:
+    existing = _matching_started_intake(request, reservation)
+    if existing is None:
         return
+    if existing["commit_sha"] != response.get("commit_sha") or existing["run_id"] != run_id:
+        raise ComprehensiveRunConflict("public_intake_idempotency_conflict")
     service.reconcile_public_intake_accepted(
         run_id=run_id,
         request_sha256=str(reservation.get("request_sha256") or ""),

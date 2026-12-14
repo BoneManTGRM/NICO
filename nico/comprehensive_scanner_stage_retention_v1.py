@@ -31,11 +31,38 @@ def wrap_scanner_suite_provider(provider):
 
         from nico import comprehensive_native_providers as native
 
+        # Recovery can return a completed parent before the first stage save.
+        # Read the provider's exact selection without mutating the prior stages.
+        scanner = result.get("scanner") if isinstance(result.get("scanner"), Mapping) else {}
+        prior_id = native._scan_id(context)
+        scan_id = _text(result.get("scan_id") or scanner.get("scan_id") or prior_id)
+        if (not scan_id or (prior_id and scan_id != prior_id)
+                or scanner.get("scan_id", scan_id) != scan_id):
+            raise ValueError("scanner_stage_identity_mismatch")
+        snapshot_id = native._snapshot(context).get("snapshot_id")
+        commit = _text(context.get("commit_sha")).casefold()
+        if not prior_id:
+            stages = dict(context.get("prior_stage_results") or {})
+            stages["dependency_security_static_analysis"] = result
+            context = {**context, "prior_stage_results": stages}
         scan = native._scan(context)
-        records = compact_scanner_records(
-            scan if isinstance(scan, Mapping) else {},
-            commit_sha=_text(context.get("commit_sha")).casefold(),
-        )
+        if (not isinstance(scan, Mapping) or scan.get("scan_id") != scan_id
+                or scan.get("snapshot_match") is not True or scan.get("actual_commit_sha") != commit
+                or scan.get("snapshot_commit_sha", commit) != commit
+                or (snapshot_id and scan.get("snapshot_id") != snapshot_id)
+                or any(scan.get(key) != context.get(key) for key in ("run_id", "customer_id", "project_id", "repository")
+                       if snapshot_id or key in scan)):
+            raise ValueError("scanner_stage_identity_mismatch")
+        # A missing scan can echo the selected ID. Only the verified size
+        # limit permits a terminal stage without retained scanner rows.
+        limited = native.verified_execution_limit(scan, commit)
+        status = scan.get("status", scanner.get("status") if not snapshot_id else None)
+        if (status != scanner.get("status", status) or (status != "complete" and not limited)
+                or (limited and scan["execution_limit"] != scanner.get("execution_limit"))):
+            raise ValueError("scanner_stage_result_unavailable")
+        records = compact_scanner_records(scan, commit_sha=commit)
+        if not records and not limited:
+            raise ValueError("scanner_stage_records_unavailable")
         output = dict(result)
         output["scanner_execution_records"] = records
         output["scanner_artifact_retention"] = {

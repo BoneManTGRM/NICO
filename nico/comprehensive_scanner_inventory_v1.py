@@ -110,10 +110,58 @@ def _scanner_name(record: Mapping[str, Any]) -> str | None:
     return name if isinstance(name, str) and name in KNOWN_SCANNERS else None
 
 
+def _cppcheck_execution_verified(record: Mapping[str, Any]) -> bool:
+    """Historical worker rows can include Clang coverage in the Cppcheck totals."""
+    from nico.assessment_worker_receipts import canonical_bytes
+
+    worker = _mapping(record.get("worker_provenance"))
+    artifacts = _mapping(worker.get("native_artifacts"))
+    projection = _mapping(worker.get("canonical_projection"))
+    coverage = _mapping(record.get("cppcheck_source_coverage"))
+    required = _number(coverage.get("required_context_count"))
+    static_digest = _digest(projection.get("static_native_sha256"))
+    receipt_digest = _digest(worker.get("receipt_sha256"))
+    return (
+        record.get("status") == "completed"
+        and all(record.get(key) is True for key in (
+            "completed", "verified_complete", "verified_for_this_report", "current_run", "exact_commit_match",
+            "execution_observed_for_this_report", "output_capture_complete", "returncode_valid",
+            "applicable", "raw_artifact_capture_complete", "raw_artifact_retention_complete", "canonical_findings_projected",
+        ))
+        and record.get("timed_out") is False and record.get("output_truncated") is False
+        and receipt_digest is not None and record.get("raw_artifact_sha256") == receipt_digest
+        and isinstance(record.get("findings"), list) and _number(record.get("finding_count")) == len(record["findings"])
+        and projection.get("finding_population_sha256") == _hash_bytes(canonical_bytes(record["findings"]))
+        and "project-static-clang-fallback" not in artifacts and "clang_fallback" not in coverage
+        and static_digest is not None and _mapping(artifacts.get("project-static-evidence")).get("sha256") == static_digest
+        and coverage.get("all_repository_configurations_analyzed") is True
+        and required is not None and required > 0 and _number(coverage.get("analyzed_context_count")) == required
+        and _digest(coverage.get("required_contexts_sha256")) is not None
+        and coverage["required_contexts_sha256"] == coverage.get("analyzed_contexts_sha256")
+    )
+
+
 def _scanner_metadata(record: Mapping[str, Any], *, scan: Mapping[str, Any], commit: str) -> dict[str, Any]:
     bindings = [record[key] for key in ("commit_sha", "snapshot_commit_sha", "target_commit_sha") if key in record]
     source_matches = bool(bindings) and all(isinstance(value, str) and value.lower() == commit for value in bindings)
-    source_matches = source_matches and all(record.get(key) == scan.get(key) for key in ("run_id", "scan_id", "customer_id", "project_id", "repository") if key in record)
+    binding = {key: scan.get(key) for key in ("run_id", "scan_id", "customer_id", "project_id", "repository")}
+    if _scanner_name(record) == "cppcheck" and "cpp_worker_child" in scan:
+        # get_scan validates the parent/job/child link. The artifact itself
+        # remains bound to the child that published the worker receipt.
+        child = _mapping(scan["cpp_worker_child"])
+        identity = _mapping(child.get("identity"))
+        provenance = _mapping(record.get("worker_provenance"))
+        binding["scan_id"] = identity.get("scan_id")
+        source_matches = source_matches and (
+            child.get("parent_scan_id") == scan.get("scan_id")
+            and bool(binding["scan_id"]) and binding["scan_id"] != scan.get("scan_id")
+            and identity.get("revision") == commit and identity.get("repository_id") == binding["repository"]
+            and all(identity.get(key) == binding[key] for key in ("run_id", "customer_id", "project_id"))
+            and all(record.get(key) == value for key, value in binding.items())
+            and provenance.get("identity") == identity and provenance.get("job_id") == child.get("worker_job_id")
+        )
+    else:
+        source_matches = source_matches and all(record[key] == value for key, value in binding.items() if key in record)
     version_line = record.get("scanner_tool_version")
     version_line = version_line if isinstance(version_line, str) and len(version_line) <= 500 else ""
     version = _VERSION.search(version_line)
@@ -124,9 +172,12 @@ def _scanner_metadata(record: Mapping[str, Any], *, scan: Mapping[str, Any], com
     observed = observed if type(observed) is bool else None
     if state in {"unavailable", "not_applicable", "blocked"} and type(record.get("exit_code", record.get("returncode"))) is not int:
         observed = False
-    raw = _raw_metadata(record, binding={**{key: scan.get(key) for key in ("run_id", "scan_id", "customer_id", "project_id", "repository")}, "commit_sha": commit, "scanner_name": _scanner_name(record)}) if source_matches else {"availability": "source_mismatch"}
+    raw = _raw_metadata(record, binding={**binding, "commit_sha": commit, "scanner_name": _scanner_name(record)}) if source_matches else {"availability": "source_mismatch"}
     return {
         "scanner_name": _scanner_name(record),
+        **({"cppcheck_execution_verified": source_matches and raw.get("availability") == "verified"
+            and _cppcheck_execution_verified(record)}
+           if _scanner_name(record) == "cppcheck" else {}),
         "execution_status": state if state in _STATES else "unknown",
         "exit_code": record.get("exit_code", record.get("returncode")) if type(record.get("exit_code", record.get("returncode"))) is int else None,
         "source_identity_verified": source_matches,
@@ -297,6 +348,21 @@ def _inventory(request: Request, run_id: str) -> JSONResponse:
     return inventory_for_record(record, run_id=run_id, include_operator_diagnostics=True)
 
 
+def needs_cpp_binding_refresh(binding: Any) -> bool:
+    """Older status projections omitted the child digest even on composed scans."""
+    binding = _mapping(binding)
+    if "cppcheck" in _mapping(binding.get("scanner_artifact_sha256s")):
+        return False
+    stages = _mapping(binding.get("stage_results"))
+    for name in ("dependency_security_static_analysis", "deep_scanner_triage"):
+        stage = _mapping(stages.get(name))
+        for source in (stage, _mapping(stage.get("scanner")), _mapping(stage.get("scanner_triage"))):
+            scan_id = source.get("scan_id")
+            if isinstance(scan_id, str) and scan_id.startswith("scan_snapshot_cpp_"):
+                return True
+    return False
+
+
 def scanner_evidence_binding(record: Mapping[str, Any], canonical: Mapping[str, Any]) -> dict[str, Any]:
     """Retain only the identity and expected artifact hashes in the small projection."""
     from nico.complete_assessment_gate_v1 import REQUIRED_TOOLS
@@ -311,9 +377,11 @@ def scanner_evidence_binding(record: Mapping[str, Any], canonical: Mapping[str, 
         if stage.get('scan_id'):
             selected[name]['scan_id'] = stage['scan_id']
     records = canonical.get("requested_scanner_records") or _mapping(canonical.get("assessment")).get("requested_scanner_records") or []
-    hashes = {}
+    # An explicit null records a missing receipt, without repeatedly rebuilding
+    # the projection or allowing execution credit for a failed child.
+    hashes = {"cppcheck": None} if needs_cpp_binding_refresh({"stage_results": selected}) else {}
     for item in records:
-        if isinstance(item, Mapping) and item.get("scanner_name") in REQUIRED_TOOLS:
+        if isinstance(item, Mapping) and item.get("scanner_name") in (*REQUIRED_TOOLS, "cppcheck"):
             hashes[item["scanner_name"]] = _digest(item.get("raw_artifact_sha256") or _mapping(item.get("raw_artifact")).get("sha256"))
     return {"identity": {key: identity.get(key) for key in ("run_id", "customer_id", "project_id", "repository", "commit_sha")},
             "revision": record.get("revision"), "stage_results": selected,
@@ -361,6 +429,8 @@ def verify_status_scanner_evidence(response: Mapping[str, Any]) -> dict[str, Any
             and item.get('returncode_valid') is not False and item.get('applicable') is not False
             and item.get('source_checkout_verified') is not False
         )
+        if name == "cppcheck" and item.get("execution_status") != "not_applicable":
+            state_valid = state_valid and item.get("cppcheck_execution_verified") is True
         if state_valid and item.get("source_identity_verified") is True and raw.get("availability") == "verified" and expected.get(name) and expected[name] == raw.get("sha256"):
             valid.add(name)
         else:
@@ -370,14 +440,25 @@ def verify_status_scanner_evidence(response: Mapping[str, Any]) -> dict[str, Any
         failures.append("scanner_population_invalid")
     summary = dict(result["scanner_execution_summary"])
     states = {item['scanner_name']: item.get('execution_status') for item in records}
-    completed = [name for name in summary.get("completed_tools", []) if name in valid and states.get(name) != 'not_applicable']
-    not_applicable = [name for name in summary.get("not_applicable_tools", []) if name in valid and states.get(name) == 'not_applicable']
+    # Cppcheck has a separate execution contract. A retained observation
+    # must never add to or subtract from the nine-tool execution population.
+    completed = [name for name in REQUIRED_TOOLS if name in summary.get("completed_tools", [])
+                 and name in valid and states.get(name) != 'not_applicable']
+    not_applicable = [name for name in REQUIRED_TOOLS if name in summary.get("not_applicable_tools", [])
+                      and name in valid and states.get(name) == 'not_applicable']
     incomplete = [name for name in REQUIRED_TOOLS if name not in completed and name not in not_applicable]
     execution_required_count = len(REQUIRED_TOOLS) - len(not_applicable)
     # Execution retention cannot establish or erase positive source applicability.
     applicable = [name for name in REQUIRED_TOOLS if name in summary.get('applicable_tools', [])
         and name not in not_applicable]
     unproven = [name for name in REQUIRED_TOOLS if name not in applicable and name not in not_applicable]
+    if "required_tools" in summary:
+        summary["required_tools"] = list(REQUIRED_TOOLS)
+    status = summary.get("status")
+    if status not in ("complete", "partial"):
+        status = "unknown"
+    elif incomplete or failures or not completed:
+        status = "partial"
     summary.update(completed_count=len(completed), completed_tools=completed,
                    retained_ci_tools=[item['scanner_name'] for item in records
                        if item['scanner_name'] in completed and item.get('coverage_basis') == 'authenticated_retained_typescript_ci'],
@@ -385,8 +466,8 @@ def verify_status_scanner_evidence(response: Mapping[str, Any]) -> dict[str, Any
                    execution_required_count=execution_required_count,
                    applicable_count=len(applicable), applicable_tools=applicable,
                    applicability_unproven_count=len(unproven), applicability_unproven_tools=unproven,
-                   percent=round(100 * len(completed) / execution_required_count) if execution_required_count else None,
-                   status="partial" if incomplete or failures else "complete",
+                   percent=round(100 * len(completed) / execution_required_count) if status != "unknown" and execution_required_count else None,
+                   status=status,
                    verification_scope="current_source_run_bound_retained_bytes")
     result["scanner_execution_summary"] = summary
     result["scanner_evidence_verification"] = {

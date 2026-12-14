@@ -89,10 +89,14 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
   const [busy, setBusy] = useState(false);
   const pendingPdf = useRef<{language: RequesterLocale; controller: AbortController}>();
   const progressRead = useRef<AbortController>();
-  useEffect(() => () => {
-    pendingPdf.current?.controller.abort();
-    pendingPdf.current = undefined;
-  }, []);
+  useEffect(() => {
+    setBusy(false);
+    setDownloadAuth(undefined);
+    return () => {
+      pendingPdf.current?.controller.abort();
+      pendingPdf.current = undefined;
+    };
+  }, [runId, pilotOnly]);
 
   useEffect(() => {
     let active = true;
@@ -103,7 +107,7 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
     function scheduleRead(current: RequesterProgress) {
       const delay = nextRead(current);
       if (!delay) return;
-      if (!pilotOnly && current.status === "completed" && current.available_locales.length === 0) {
+      if (!pilotOnly && current.status === "completed" && current.available_locales.length < 2) {
         if (remainingReads === 0) return;
         remainingReads -= 1;
       } else {
@@ -126,6 +130,7 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
         // A newer successful read can withdraw one edition while its bytes are buffered.
         const pending = pendingPdf.current;
         if (pending && !current.available_locales.includes(pending.language)) pending.controller.abort();
+        setDownloadAuth(undefined);
         setProgress(current);
         setReadState("ready");
         scheduleRead(current);
@@ -139,6 +144,7 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
     function onVisibility() {
       if (document.visibilityState === "hidden") {
         cancelRead();
+        pendingPdf.current?.controller.abort();
         setProgress(undefined);
         setReadState("loading");
       } else {
@@ -173,9 +179,9 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
     try {
       const result = await readRequesterPdf(fetch, runId, language, controller.signal);
       if (controller.signal.aborted) return;
-      // Polling stops when both editions are available. Check again after
-      // buffering, before granting the browser a local URL for these bytes.
-      const current = await readRequesterProgress(fetch, runId, controller.signal);
+      // A new revision can make the same language available again. Confirm
+      // the exact buffered bytes against the current grant before saving.
+      const current = await readRequesterProgress(fetch, runId, controller.signal, {locale: language, blob: result.blob});
       if (current.status !== "completed" || !current.available_locales.includes(language)) {
         throw new RequesterReadDenied("requester_pdf_unavailable");
       }

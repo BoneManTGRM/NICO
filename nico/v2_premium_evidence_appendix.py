@@ -67,7 +67,7 @@ def _appendix_markdown(canonical: Mapping[str, Any], *, spanish: bool) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
-def _append_pdf_page(pdf: bytes, canonical: Mapping[str, Any], *, spanish: bool) -> bytes:
+def _append_pdf_page(pdf: bytes, appendix: str) -> tuple[bytes, int]:
     from pypdf import PdfReader, PdfWriter
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import letter
@@ -75,7 +75,6 @@ def _append_pdf_page(pdf: bytes, canonical: Mapping[str, Any], *, spanish: bool)
     from reportlab.lib.units import inch
     from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
 
-    appendix = _appendix_markdown(canonical, spanish=spanish)
     buffer = io.BytesIO()
     styles = getSampleStyleSheet()
     heading = ParagraphStyle(
@@ -126,7 +125,7 @@ def _append_pdf_page(pdf: bytes, canonical: Mapping[str, Any], *, spanish: bool)
         writer.add_page(page)
     output = io.BytesIO()
     writer.write(output)
-    return output.getvalue()
+    return output.getvalue(), len(writer.pages)
 
 
 def rebuild_premium_client_artifacts_with_appendix(package: Mapping[str, Any]) -> dict[str, Any]:
@@ -155,8 +154,9 @@ def rebuild_premium_client_artifacts_with_appendix(package: Mapping[str, Any]) -
     pdf = base64.b64decode(str(result.get("pdf_base64") or ""))
     if not pdf.startswith(b"%PDF"):
         raise ValueError("premium evidence appendix requires a valid PDF")
-    pdf = _append_pdf_page(pdf, canonical, spanish=spanish)
-    page_count = int(result.get("pdf_page_count") or 0) + 1
+    # Use the same projection for all formats. A long scanner population
+    # can occupy multiple physical appendix pages in either language.
+    pdf, page_count = _append_pdf_page(pdf, appendix)
 
     phase17 = deepcopy(dict(result.get("phase17_artifact_rebuild") or {}))
     phase17.update({
