@@ -41,6 +41,7 @@ from nico.provider_neutral_contract import (
     ProviderIdentity,
     ProviderKind,
     SnapshotIdentity,
+    normalize_provider,
     validate_provider_envelope,
 )
 from nico.provider_payload_adapters import AdapterResult
@@ -240,6 +241,48 @@ RELEASE_REPOSITORY = "BoneManTGRM/tgrm-sim-demo"
 RELEASE_REPOSITORY_ID = "1078926550"
 RELEASE_REVISION = "45844ea26825512419e3133745bb7011ec44352c"
 RELEASE_TREE = "3241a77a9afdd123c2dad28762e2ea1b55fb6bca"
+
+
+@dataclass(frozen=True)
+class GitHubDispatch:
+    """Expected coordinates supplied by the operator, independent of provider responses."""
+    repository: str
+    repository_id: str
+    revision: str
+    source_tree: str
+    workflow_sha: str
+    workflow_tree: str
+    access_mode: str
+    expected_outcome: str
+
+    def __post_init__(self) -> None:
+        if (not re.fullmatch(r"[1-9][0-9]{0,19}", self.repository_id)
+                or not all(re.fullmatch(r"[a-f0-9]{40}", value) for value in (
+                    self.revision, self.source_tree, self.workflow_sha, self.workflow_tree))
+                or self.access_mode not in (ANONYMOUS_PUBLIC, AUTHENTICATED_READ_ONLY)
+                or self.expected_outcome not in (EXPECTED_SUCCESS, EXPECTED_SUCCESS_OR_AUTHENTICATION_REQUIRED)):
+            raise LiveAcceptanceError("provider_acceptance_github_dispatch_invalid")
+
+    @classmethod
+    def from_cli(cls, args: argparse.Namespace) -> GitHubDispatch | None:
+        if args.provider != "github" or args.release_fixture or args.expected_outcome == EXPECTED_AUTHENTICATION_REQUIRED:
+            return None
+        # Keep local, non-workflow observation distinct from a manual proof.
+        if not any((args.workflow_sha, args.workflow_tree, args.workflow_run_id, args.workflow_run_attempt,
+                    args.expected_repository_id, args.expected_source_tree, args.expected_workflow_sha,
+                    args.expected_workflow_tree, args.verify_artifact, args.receipt)):
+            return None
+        if (args.workflow_sha != args.expected_workflow_sha or args.workflow_tree != args.expected_workflow_tree
+                or not all(re.fullmatch(r"[1-9][0-9]{0,19}", value) for value in (
+                    args.workflow_run_id, args.workflow_run_attempt))
+                or args.passes != 2):
+            raise LiveAcceptanceError("provider_acceptance_github_dispatch_invalid")
+        return cls(args.repository, args.expected_repository_id, args.revision, args.expected_source_tree,
+                   args.expected_workflow_sha, args.expected_workflow_tree, args.access_mode, args.expected_outcome)
+
+    @property
+    def digest(self) -> str:
+        return _fingerprint(asdict(self))[7:]
 
 
 # The existing GitHub release fixture has a fixed public root tree. The other
@@ -571,8 +614,8 @@ class GitHubAcceptanceClient:
             current_url, current_params = next_url, {}
         raise ProviderClientError("provider_pagination_limit_exceeded")
 
-    def collect(self, repository_id: str, *, revision: str = "",
-                release_fixture: bool = False) -> AcceptanceCollection:
+    def collect(self, repository_id: str, *, revision: str = "", release_fixture: bool = False,
+                dispatch: GitHubDispatch | None = None, denial_only: bool = False) -> AcceptanceCollection:
         if release_fixture and (repository_id != RELEASE_REPOSITORY or revision != RELEASE_REVISION):
             raise LiveAcceptanceError("provider_release_fixture_not_commissioned")
         if not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", repository_id):
@@ -582,6 +625,8 @@ class GitHubAcceptanceClient:
         owner, repo = repository_id.split("/")
         root = f"{self.base_url}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
         repo_raw, _ = self._get(root, required=True)
+        if denial_only:
+            raise LiveAcceptanceError("provider_acceptance_expected_authentication_required_but_succeeded")
         repo_payload = dict(repo_raw if isinstance(repo_raw, Mapping) else {})
         if release_fixture and (
             str(repo_payload.get("id")) != RELEASE_REPOSITORY_ID
@@ -590,6 +635,7 @@ class GitHubAcceptanceClient:
         ):
             raise LiveAcceptanceError("provider_release_repository_mismatch")
         if (type(repo_payload.get("id")) is not int or repo_payload["id"] <= 0
+                or (dispatch and str(repo_payload["id"]) != dispatch.repository_id)
                 or not isinstance(repo_payload.get("full_name"), str)
                 or repo_payload["full_name"].lower() != repository_id.lower()
                 or (not self.credential_used and repo_payload.get("private") is not False)):
@@ -615,6 +661,8 @@ class GitHubAcceptanceClient:
                 or not isinstance(tree_object, str) or not re.fullmatch(r"[a-f0-9]{40}", tree_object)
                 or (revision and exact_revision != revision)):
             raise LiveAcceptanceError("provider_acceptance_github_commit_mismatch")
+        if dispatch and tree_object != dispatch.source_tree:
+            raise LiveAcceptanceError("provider_acceptance_github_tree_mismatch")
         tree_raw, _ = self._get(
             f"{root}/git/trees/{quote(tree_object, safe='')}",
             params={"recursive": "1"},
@@ -900,7 +948,13 @@ def run_acceptance(*, provider: str, repository: str, revision: str, access_mode
                    expected_outcome: str = EXPECTED_SUCCESS, passes: int = 2,
                    workflow_sha: str = "", workflow_run_id: str = "",
                    workflow_run_attempt: str = "", release_fixture: bool = False,
-                   workflow_tree: str = "") -> dict[str, Any]:
+                   workflow_tree: str = "", dispatch: GitHubDispatch | None = None) -> dict[str, Any]:
+    if dispatch and (
+        release_fixture or provider != "github" or passes != 2 or repository != dispatch.repository
+        or revision != dispatch.revision or workflow_sha != dispatch.workflow_sha or workflow_tree != dispatch.workflow_tree
+        or access_mode != dispatch.access_mode or expected_outcome != dispatch.expected_outcome
+    ):
+        raise LiveAcceptanceError("provider_acceptance_github_dispatch_mismatch")
     native_fixture = None
     if release_fixture and provider != "github":
         native_fixture = ProviderReleaseFixture.commissioned(provider, workflow_tree)
@@ -947,6 +1001,10 @@ def run_acceptance(*, provider: str, repository: str, revision: str, access_mode
                 raise LiveAcceptanceError("provider_acceptance_expected_authentication_required_but_succeeded")
             if release_fixture and provider == "github":
                 collection = handle.collector.collect(native_repository, revision=pinned_revision, release_fixture=True)
+            elif provider == "github" and expected_outcome == EXPECTED_AUTHENTICATION_REQUIRED:
+                collection = handle.collector.collect(native_repository, revision=pinned_revision, denial_only=True)
+            elif dispatch:
+                collection = handle.collector.collect(native_repository, revision=pinned_revision, dispatch=dispatch)
             else:
                 collection = handle.collector.collect(native_repository, revision=pinned_revision)
         except ProviderClientError as exc:
@@ -1121,6 +1179,11 @@ def run_acceptance(*, provider: str, repository: str, revision: str, access_mode
         "human_review_required": True, "human_approval_proven": False,
         "client_delivery_allowed": False, "assessment_snapshot_approved": False,
     }
+    if workflow_tree:
+        result["workflow_tree"] = workflow_tree
+    if dispatch:
+        result["github_dispatch_sha256"] = dispatch.digest
+        _verify_requested_scope(result, provider=provider, repository=repository, revision=revision, dispatch=dispatch)
     if native_fixture:
         result["release_commission_sha256"] = _fingerprint(asdict(native_fixture))[7:]
     elif release_fixture:
@@ -1135,7 +1198,7 @@ def _configured_secrets() -> list[str]:
 
 
 def _verify_requested_scope(payload: Mapping[str, Any], *, provider: str,
-                            repository: str, revision: str) -> None:
+                            repository: str, revision: str, dispatch: GitHubDispatch | None = None) -> None:
     """Bind manual readback to the same dispatch inputs as acquisition."""
     if (provider not in OFFICIAL_ENDPOINTS or not repository
             or payload.get("provider") != provider or payload.get("repository") != repository):
@@ -1152,19 +1215,25 @@ def _verify_requested_scope(payload: Mapping[str, Any], *, provider: str,
                    or row["pass"] != number or row.get("outcome") != outcome
                    for number, row in enumerate(runs, 1))):
         raise LiveAcceptanceError("provider_acceptance_artifact_pass_mismatch")
+    if dispatch and (payload.get("github_dispatch_sha256") != dispatch.digest
+                     or payload.get("workflow_tree") != dispatch.workflow_tree):
+        raise LiveAcceptanceError("provider_acceptance_github_dispatch_mismatch")
     if outcome == EXPECTED_SUCCESS and provider == "github":
-        _verified_pinned_github_identity(runs, payload)
+        repository_id, source_tree = _verified_pinned_github_identity(runs, payload)
+        if dispatch and (repository_id != dispatch.repository_id or source_tree != dispatch.source_tree):
+            raise LiveAcceptanceError("provider_acceptance_artifact_source_identity_mismatch")
     # Authentication denials do not observe a revision. Do not infer one
     # from the dispatch request or require source fields in denial rows.
+    canonical_provider = normalize_provider(provider).value
     if outcome == EXPECTED_SUCCESS and (
             not isinstance(pinned, str) or not pinned
-            or any(row.get("provider") != provider or row.get("revision") != pinned for row in runs)):
+            or any(row.get("provider") != canonical_provider or row.get("revision") != pinned for row in runs)):
         raise LiveAcceptanceError("provider_acceptance_artifact_revision_mismatch")
 
 
 def verify_artifact(path: Path | bytes, *, access_mode: str, expected_outcome: str,
                     workflow_sha: str, workflow_run_id: str,
-                    workflow_run_attempt: str) -> dict[str, Any]:
+                    workflow_run_attempt: str, workflow_tree: str = "") -> dict[str, Any]:
     payload = json.loads(path.decode("utf-8") if isinstance(path, bytes) else path.read_text(encoding="utf-8"))
     if payload.get("artifact_schema") != ARTIFACT_SCHEMA or payload.get("status") != "passed":
         raise LiveAcceptanceError("provider_acceptance_artifact_not_passing")
@@ -1182,7 +1251,8 @@ def verify_artifact(path: Path | bytes, *, access_mode: str, expected_outcome: s
         raise LiveAcceptanceError("provider_acceptance_artifact_observed_outcome_mismatch")
     identity = {"sha": _text(workflow_sha), "run_id": _text(workflow_run_id),
                 "run_attempt": _text(workflow_run_attempt)}
-    if payload.get("workflow_identity") != identity or not all(identity.values()):
+    if (payload.get("workflow_identity") != identity or not all(identity.values())
+            or (workflow_tree and payload.get("workflow_tree") != workflow_tree)):
         raise LiveAcceptanceError("provider_acceptance_artifact_workflow_identity_mismatch")
     if payload.get("human_review_required") is not True:
         raise LiveAcceptanceError("provider_acceptance_human_review_boundary_missing")
@@ -1233,6 +1303,13 @@ def _verified_pinned_github_identity(runs: list[Mapping[str, Any]], payload: Map
             or payload.get("credential_used") is not (access == AUTHENTICATED_READ_ONLY)):
         raise LiveAcceptanceError("provider_acceptance_artifact_source_identity_mismatch")
     for row in runs:
+        audit = row.get("request_contract")
+        if (not isinstance(audit, dict) or audit.get("approved_hosts") != [_official_host("github")]
+                or type(audit.get("request_count")) is not int or audit["request_count"] < 3
+                or type(row.get("requests_made")) is not int or row["requests_made"] != audit["request_count"]
+                or audit.get("authorization_header_observed") is not payload["credential_used"]
+                or audit.get("cookie_header_observed") is not False or audit.get("secret_query_observed") is not False):
+            raise LiveAcceptanceError("provider_receipt_request_contract_invalid")
         count = row.get("source_object_count")
         if (row.get("provider") != "github" or row.get("revision") != revision
                 or row.get("access_mode") != access or row.get("credential_used") is not payload["credential_used"]
@@ -1259,6 +1336,7 @@ def write_receipt(payload: Mapping[str, Any], path: Path, *, provider: str,
     if (
         provider not in OFFICIAL_ENDPOINTS or payload.get("provider") != provider
         or not re.fullmatch(r"[a-f0-9]{40}", workflow_tree)
+        or ("workflow_tree" in payload and payload["workflow_tree"] != workflow_tree)
         or not re.fullmatch(r"[a-f0-9]{40}", identity["sha"])
         or not all(re.fullmatch(r"[1-9][0-9]{0,19}", identity[k]) for k in ("run_id", "run_attempt"))
         or payload.get("passes_required") != 2 or payload.get("passes_completed") != 2
@@ -1299,6 +1377,16 @@ def write_receipt(payload: Mapping[str, Any], path: Path, *, provider: str,
         repository_id, source_tree = _verified_pinned_github_identity(runs, payload)
         receipt.update(repository_id=repository_id, source_commit=payload["expected_revision"],
                        source_tree=source_tree, credential_used=payload["credential_used"])
+        if "github_dispatch_sha256" in payload:
+            observed = GitHubDispatch(payload["repository"], repository_id, payload["expected_revision"],
+                                      source_tree, identity["sha"], workflow_tree, payload["access_mode"],
+                                      payload["expected_outcome"])
+            if payload.get("workflow_tree") != workflow_tree or payload["github_dispatch_sha256"] != observed.digest:
+                raise LiveAcceptanceError("provider_acceptance_github_dispatch_mismatch")
+            receipt["github_dispatch_sha256"] = observed.digest
+            for key in ("source_fingerprint", "source_inventory_fingerprint", "exact_source_inventory_fingerprint",
+                        "source_object_count", "exact_source_locator_count"):
+                receipt[key] = runs[0][key]
     path.write_text(json.dumps(receipt, sort_keys=True) + "\n", encoding="utf-8")
 
 
@@ -1338,6 +1426,10 @@ def main() -> int:
     parser.add_argument("--provider", choices=tuple(OFFICIAL_ENDPOINTS), default="github")
     parser.add_argument("--repository", default="")
     parser.add_argument("--revision", default="")
+    parser.add_argument("--expected-repository-id", default="")
+    parser.add_argument("--expected-source-tree", default="")
+    parser.add_argument("--expected-workflow-sha", default="")
+    parser.add_argument("--expected-workflow-tree", default="")
     parser.add_argument("--access-mode", choices=(AUTO, ANONYMOUS_PUBLIC, AUTHENTICATED_READ_ONLY),
                         default=ANONYMOUS_PUBLIC)
     parser.add_argument("--expected-outcome",
@@ -1356,16 +1448,17 @@ def main() -> int:
     parser.add_argument("--receipt", type=Path)
     args = parser.parse_args()
     if args.verify_artifact is not None:
+        dispatch = GitHubDispatch.from_cli(args)
         evidence = args.verify_artifact
         if args.receipt:
             evidence = evidence.read_bytes()
         payload = verify_artifact(evidence, access_mode=args.access_mode,
                         expected_outcome=args.expected_outcome, workflow_sha=args.workflow_sha,
                         workflow_run_id=args.workflow_run_id,
-                        workflow_run_attempt=args.workflow_run_attempt)
-        if args.verify_requested_scope:
+                        workflow_run_attempt=args.workflow_run_attempt, workflow_tree=args.workflow_tree or "")
+        if args.verify_requested_scope or dispatch:
             _verify_requested_scope(payload, provider=args.provider, repository=args.repository,
-                                    revision=args.revision)
+                                    revision=args.revision, dispatch=dispatch)
         if args.receipt:
             write_receipt(payload, args.receipt, provider=args.provider, workflow_tree=args.workflow_tree or "",
                           evidence=evidence, release_fixture=args.release_fixture)
@@ -1381,7 +1474,7 @@ def main() -> int:
             passes=args.passes, workflow_sha=args.workflow_sha,
             workflow_run_id=args.workflow_run_id,
             workflow_run_attempt=args.workflow_run_attempt, release_fixture=args.release_fixture,
-            workflow_tree=args.workflow_tree or "")
+            workflow_tree=args.workflow_tree or "", dispatch=GitHubDispatch.from_cli(args))
     except Exception as exc:
         result, exit_code = _failed_payload(args, exc), 1
     else:

@@ -67,7 +67,13 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
             # Check the actual localized cards after finalization. A correct
             # certificate alone cannot establish the values in the report.
             from nico.comprehensive_authorized_report_v1 import _cover_text_at_positions
+            from .native_finality import native_page_labels
 
+            # A retry may find a pair prepared before the current finalizer.
+            # Never change sealed bytes or expose contradictory delivery states.
+            for page in pages[2:]:
+                if native_page_labels({line.strip() for line in page.extract_text().splitlines()}, locale):
+                    raise _Ineligible()
             technical, adjusted = native_scores
             cover = _cover_text_at_positions(pages[1])
             expected = {

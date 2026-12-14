@@ -1,19 +1,23 @@
 """Only new requester issuance requires the currently qualified worker."""
 from dataclasses import asdict
-from unittest.mock import Mock
+import json
 
 import pytest
 
 from nico import native_automated_issuance as issuance
-from nico.assessment_worker_jobs import JobIdentity, WorkerJobs, _digest
-from nico.storage import PostgresAdapter, STORE
+from nico.assessment_worker_jobs import JobIdentity, WORKFLOW, _digest
+from nico.storage import STORE
+from tests.test_requester_native_enqueue import rows
 from tests.test_native_automated_issuance import _native_row
 from tests.test_requester_worker_release import RELEASE, TREE, selected, settings
 
 
 @pytest.mark.parametrize("fault", [None, "legacy", "deployment", "qualification", "receipt",
-                                   "provisioned_image", "tree", "population"])
-def test_new_requester_issuance_rechecks_worker_release(monkeypatch, fault):
+                                   "provisioned_image", "tree", "population", "scan_status", "snapshot_match",
+                                   "run_id", "repository", "customer_id", "project_id", "snapshot_commit_sha",
+                                   "scan_id", "scan_status_sql", "scan_tenant_sql", "job_status_sql",
+                                   "record_status", "record_verified", "record_scope"])
+def test_new_requester_issuance_rechecks_worker_release(rows, monkeypatch, fault):
     plan = selected()
     config = plan["configuration"]
     release = config.pop("worker_release") if fault == "legacy" else config["worker_release"]
@@ -46,11 +50,34 @@ def test_new_requester_issuance_rechecks_worker_release(monkeypatch, fault):
         provision["population_sha256"] = "d"*64
     job = dict(status="completed", receipt_sha256=row["raw_artifact_sha256"],
                native_artifacts=provenance["native_artifacts"], contract=plan)
-    adapter = Mock(spec=PostgresAdapter)
-    adapter.get.return_value = dict(worker_job_id=identity.job_id, actual_commit_sha=identity.revision,
-                                    receipt_sha256=job["receipt_sha256"], scanner_results=[row])
+    adapter, connection = rows
+    job.update(job_id=identity.job_id, identity=asdict(identity), workflow=WORKFLOW)
+    original = dict(row)
+    scan = dict(worker_job_id=identity.job_id, actual_commit_sha=identity.revision, status="complete",
+                snapshot_match=True, snapshot_commit_sha=identity.revision, run_id=identity.run_id,
+                scan_id=identity.scan_id, repository=identity.repository_id, customer_id=identity.customer_id,
+                project_id=identity.project_id, receipt_sha256=job["receipt_sha256"], scanner_results=[original])
+    if fault == "scan_status":
+        scan["status"] = "cancelled"
+    elif fault == "snapshot_match":
+        scan["snapshot_match"] = False
+    elif fault in {"run_id", "repository", "customer_id", "project_id", "snapshot_commit_sha", "scan_id"}:
+        scan[fault] = "other"
+    elif fault == "record_status":
+        original["status"] = "failed"
+    elif fault == "record_verified":
+        original["verified_for_this_report"] = False
+    elif fault == "record_scope":
+        original["project_id"] = "other"
+    with connection:
+        connection.execute("INSERT INTO client_jobs(job_id,customer_id,project_id,status,payload,created_at,updated_at) "
+                           "VALUES(?,?,?,?,?,10,10)", (identity.job_id, identity.customer_id, identity.project_id,
+                           "cancelled" if fault == "job_status_sql" else "completed", json.dumps(job)))
+        connection.execute("INSERT INTO scanner_runs(scan_id,customer_id,project_id,status,payload,created_at,updated_at) "
+                           "VALUES(?,?,?,?,?,10,10)", (identity.scan_id, identity.customer_id,
+                           "other" if fault == "scan_tenant_sql" else identity.project_id,
+                           "cancelled" if fault == "scan_status_sql" else "complete", json.dumps(scan)))
     monkeypatch.setattr(STORE, "adapter", adapter)
-    monkeypatch.setattr(WorkerJobs, "get", lambda jobs, source: job if source == identity else None)
     monkeypatch.setattr(issuance, "_retained_bytes_verified", lambda *args: True)
     assert issuance._confirmed_worker_result(row, TREE) is (fault is None)
 

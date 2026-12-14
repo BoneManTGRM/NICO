@@ -1,0 +1,148 @@
+name: C++ Full Project Clean Retrieval
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Approved NICO main commit
+        type: string
+        required: true
+      expected_tree:
+        description: Approved NICO tree
+        type: string
+        required: true
+      qualification_run_id:
+        description: Successful full benchmark run at that exact commit
+        type: string
+        required: true
+      qualification_artifact_id:
+        description: Immutable Actions handoff artifact ID
+        type: string
+        required: true
+      qualification_artifact_sha256:
+        description: SHA-256 of the retained ZIP, 64 lowercase hex digits
+        type: string
+        required: true
+      handoff_sha256:
+        description: SHA-256 of handoff.json for the approved GHCR handoff tag
+        type: string
+        required: true
+      publication_run_id:
+        description: Successful publication run on the same main commit
+        type: string
+        required: true
+      publication_artifact_id:
+        description: Immutable Actions publication receipt artifact ID
+        type: string
+        required: true
+      publication_artifact_sha256:
+        description: SHA-256 of the publication ZIP, 64 lowercase hex digits
+        type: string
+        required: true
+      publication_sha256:
+        description: SHA-256 of publication.json, 64 lowercase hex digits
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpp-full-project-image-retrieval
+  cancel-in-progress: false
+
+env:
+  NICO_IMAGE_SOURCE_SHA: ${{ inputs.expected_sha }}
+  NICO_IMAGE_SOURCE_TREE_SHA: ${{ inputs.expected_tree }}
+  NICO_IMAGE_QUALIFICATION_RUN_ID: ${{ inputs.qualification_run_id }}
+  NICO_IMAGE_QUALIFICATION_ARTIFACT_ID: ${{ inputs.qualification_artifact_id }}
+  NICO_IMAGE_QUALIFICATION_ARTIFACT_SHA256: ${{ inputs.qualification_artifact_sha256 }}
+  NICO_IMAGE_HANDOFF_SHA256: ${{ inputs.handoff_sha256 }}
+  NICO_IMAGE_PUBLICATION_RUN_ID: ${{ inputs.publication_run_id }}
+  NICO_IMAGE_PUBLICATION_ARTIFACT_ID: ${{ inputs.publication_artifact_id }}
+  NICO_IMAGE_PUBLICATION_ARTIFACT_SHA256: ${{ inputs.publication_artifact_sha256 }}
+  NICO_IMAGE_PUBLICATION_SHA256: ${{ inputs.publication_sha256 }}
+
+jobs:
+  verify-image:
+    if: >-
+      github.repository == 'BoneManTGRM/NICO' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+      - name: Authenticate the original qualification and the distinct publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -I scripts/cpp_publication_gate.py verify-image
+          gh api --hostname github.com "repos/BoneManTGRM/NICO/actions/artifacts/$NICO_IMAGE_QUALIFICATION_ARTIFACT_ID/zip" > "$RUNNER_TEMP/full-project.zip"
+          gh api --hostname github.com "repos/BoneManTGRM/NICO/actions/artifacts/$NICO_IMAGE_PUBLICATION_ARTIFACT_ID/zip" > "$RUNNER_TEMP/publication.zip"
+      - name: Rehash both archives and match the publication to the original image and recipe
+        run: python -I scripts/cpp_publication_gate.py verify-downloads
+      - name: Install existing controller dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Verify digest retrieval on a separate clean daemon
+        env:
+          NICO_IMAGE_RELEASE_MODE: verify
+          NICO_IMAGE_PULL_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          retrieval_root=$(mktemp -d "$RUNNER_TEMP/nico-image-retrieval.XXXXXX")
+          printf '{}\n' > "$retrieval_root/daemon.json"
+          sudo --non-interactive systemctl stop docker.service docker.socket
+          cleanup() {
+            if [ -f "$retrieval_root/daemon.pid" ]; then
+              sudo --non-interactive kill -TERM "$(sudo --non-interactive cat "$retrieval_root/daemon.pid")" || true
+            fi
+          }
+          trap cleanup EXIT
+          sudo --non-interactive env -i PATH="$PATH" dockerd \
+            --config-file "$retrieval_root/daemon.json" \
+            --data-root "$retrieval_root/data" \
+            --exec-root "$retrieval_root/exec" \
+            --pidfile "$retrieval_root/daemon.pid" \
+            --host unix:///var/run/docker.sock \
+            --bridge none --iptables=false --ip6tables=false --ip-forward=false --ip-masq=false \
+            > "$retrieval_root/daemon.log" 2>&1 &
+          for attempt in $(seq 1 30); do
+            if docker --host unix:///var/run/docker.sock info > /dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+          actual_root=$(docker --host unix:///var/run/docker.sock info --format '{{.DockerRootDir}}')
+          test "$actual_root" = "$retrieval_root/data"
+          python -m scripts.cpp_full_project_release
+      - name: Retain clean retrieval outcome and anonymous access probe
+        id: retrieval-upload
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: cpp-image-retrieval-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: image-retrieval/verification.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Distinguish the protected receipt digest from the Actions archive
+        env:
+          ARCHIVE_ID: ${{ steps.retrieval-upload.outputs.artifact-id }}
+          ARCHIVE_DIGEST: ${{ steps.retrieval-upload.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          test -n "$ARCHIVE_ID" && test -n "$ARCHIVE_DIGEST" || exit 1
+          receipt=$(sha256sum image-retrieval/verification.json)
+          printf 'Qualification %s, publication %s, retrieval %s. Artifact %s, ZIP digest %s. verification.json SHA-256 %s (including final LF). Activation pending.\n' \
+            "$NICO_IMAGE_QUALIFICATION_RUN_ID" "$NICO_IMAGE_PUBLICATION_RUN_ID" "$GITHUB_RUN_ID" \
+            "$ARCHIVE_ID" "$ARCHIVE_DIGEST" "${receipt%% *}" >> "$GITHUB_STEP_SUMMARY"

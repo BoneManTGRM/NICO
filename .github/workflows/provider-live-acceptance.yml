@@ -57,7 +57,23 @@ on:
         required: true
         type: string
       revision:
-        description: Optional immutable revision; empty pins the first observed revision
+        description: Immutable revision (40-character commit required for GitHub success)
+        required: false
+        type: string
+      expected_repository_id:
+        description: Numeric repository ID (required for GitHub success)
+        required: false
+        type: string
+      expected_source_tree:
+        description: Source root tree SHA (required for GitHub success)
+        required: false
+        type: string
+      expected_workflow_sha:
+        description: Approved NICO commit SHA (required for GitHub success)
+        required: false
+        type: string
+      expected_workflow_tree:
+        description: Approved NICO checkout tree SHA (required for GitHub success)
         required: false
         type: string
       access_mode:
@@ -209,6 +225,10 @@ jobs:
     timeout-minutes: 90
     environment: provider-live-acceptance
     env:
+      EXPECTED_REPOSITORY_ID: ${{ inputs.expected_repository_id }}
+      EXPECTED_SOURCE_TREE: ${{ inputs.expected_source_tree }}
+      EXPECTED_WORKFLOW_SHA: ${{ inputs.expected_workflow_sha }}
+      EXPECTED_WORKFLOW_TREE: ${{ inputs.expected_workflow_tree }}
       NICO_GITLAB_URL: ${{ vars.NICO_GITLAB_URL }}
       NICO_BITBUCKET_CLOUD_URL: ${{ vars.NICO_BITBUCKET_CLOUD_URL }}
       NICO_AZURE_DEVOPS_URL: ${{ vars.NICO_AZURE_DEVOPS_URL }}
@@ -244,7 +264,13 @@ jobs:
           unset NICO_GITLAB_TOKEN GITLAB_TOKEN
           unset NICO_BITBUCKET_CLOUD_TOKEN BITBUCKET_TOKEN
           unset NICO_AZURE_DEVOPS_TOKEN AZURE_DEVOPS_TOKEN AZURE_DEVOPS_EXT_PAT SYSTEM_ACCESSTOKEN
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python scripts/provider_live_acceptance.py \
+            --workflow-tree "$(git rev-parse HEAD^{tree})" \
+            --expected-repository-id "${EXPECTED_REPOSITORY_ID}" \
+            --expected-source-tree "${EXPECTED_SOURCE_TREE}" \
+            --expected-workflow-sha "${EXPECTED_WORKFLOW_SHA}" \
+            --expected-workflow-tree "${EXPECTED_WORKFLOW_TREE}" \
             --provider "${ACCEPTANCE_PROVIDER}" \
             --repository "${ACCEPTANCE_REPOSITORY}" \
             --revision "${ACCEPTANCE_REVISION}" \
@@ -264,6 +290,8 @@ jobs:
           from pathlib import Path
 
           known = {
+              "provider_acceptance_github_dispatch_invalid": "missing or mismatched GitHub source or workflow inputs",
+              "provider_acceptance_github_repository_mismatch": "repository identity mismatch",
               "provider_acceptance_github_commit_mismatch": "commit identity mismatch",
               "provider_acceptance_github_tree_mismatch": "tree identity mismatch or incomplete tree",
               "provider_pagination_limit_exceeded": "pagination limit exceeded",
@@ -303,9 +331,14 @@ jobs:
           unset NICO_BITBUCKET_CLOUD_TOKEN BITBUCKET_TOKEN
           unset NICO_AZURE_DEVOPS_TOKEN AZURE_DEVOPS_TOKEN AZURE_DEVOPS_EXT_PAT SYSTEM_ACCESSTOKEN
           test "${ACCEPTANCE_STEP_OUTCOME}" = success
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python scripts/provider_live_acceptance.py \
-            --provider "${ACCEPTANCE_PROVIDER}" \
             --workflow-tree "$(git rev-parse HEAD^{tree})" \
+            --expected-repository-id "${EXPECTED_REPOSITORY_ID}" \
+            --expected-source-tree "${EXPECTED_SOURCE_TREE}" \
+            --expected-workflow-sha "${EXPECTED_WORKFLOW_SHA}" \
+            --expected-workflow-tree "${EXPECTED_WORKFLOW_TREE}" \
+            --provider "${ACCEPTANCE_PROVIDER}" \
             --receipt audit-results/provider-receipt.json \
             --verify-artifact audit-results/provider-live-acceptance.json --verify-requested-scope \
             --repository "${ACCEPTANCE_REPOSITORY}" \
@@ -331,6 +364,10 @@ jobs:
     timeout-minutes: 90
     environment: provider-live-acceptance
     env:
+      EXPECTED_REPOSITORY_ID: ${{ inputs.expected_repository_id }}
+      EXPECTED_SOURCE_TREE: ${{ inputs.expected_source_tree }}
+      EXPECTED_WORKFLOW_SHA: ${{ inputs.expected_workflow_sha }}
+      EXPECTED_WORKFLOW_TREE: ${{ inputs.expected_workflow_tree }}
       NICO_GITHUB_TOKEN: ${{ secrets.NICO_GITHUB_TOKEN }}
       NICO_GITLAB_URL: ${{ vars.NICO_GITLAB_URL }}
       NICO_GITLAB_TOKEN: ${{ secrets.NICO_GITLAB_TOKEN }}
@@ -366,7 +403,13 @@ jobs:
           ACCEPTANCE_OUTCOME: ${{ inputs.expected_outcome }}
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python scripts/provider_live_acceptance.py \
+            --workflow-tree "$(git rev-parse HEAD^{tree})" \
+            --expected-repository-id "${EXPECTED_REPOSITORY_ID}" \
+            --expected-source-tree "${EXPECTED_SOURCE_TREE}" \
+            --expected-workflow-sha "${EXPECTED_WORKFLOW_SHA}" \
+            --expected-workflow-tree "${EXPECTED_WORKFLOW_TREE}" \
             --provider "${ACCEPTANCE_PROVIDER}" \
             --repository "${ACCEPTANCE_REPOSITORY}" \
             --revision "${ACCEPTANCE_REVISION}" \
@@ -389,9 +432,14 @@ jobs:
         run: |
           set -euo pipefail
           test "${ACCEPTANCE_STEP_OUTCOME}" = success
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python scripts/provider_live_acceptance.py \
-            --provider "${ACCEPTANCE_PROVIDER}" \
             --workflow-tree "$(git rev-parse HEAD^{tree})" \
+            --expected-repository-id "${EXPECTED_REPOSITORY_ID}" \
+            --expected-source-tree "${EXPECTED_SOURCE_TREE}" \
+            --expected-workflow-sha "${EXPECTED_WORKFLOW_SHA}" \
+            --expected-workflow-tree "${EXPECTED_WORKFLOW_TREE}" \
+            --provider "${ACCEPTANCE_PROVIDER}" \
             --receipt audit-results/provider-receipt.json \
             --verify-artifact audit-results/provider-live-acceptance.json --verify-requested-scope \
             --repository "${ACCEPTANCE_REPOSITORY}" \

@@ -32,8 +32,8 @@ def test_score_input_validity_and_unknown_propagation(monkeypatch, provider, val
     assert provenance['evidence_id'] == 'complexity-test'
     assert provenance['snapshot_commit_sha'] == context['commit_sha']
     assert provenance['fallback_used'] is False
-    if provider is not v2:
-        assert sections['velocity_complexity']['presented_score'] is None
+    assert sections['velocity_complexity']['exclude_from_maturity'] is True
+    assert sections['velocity_complexity']['presented_score'] is None
     assert json.dumps(evidence, sort_keys=True) == json.dumps(before, sort_keys=True)
     assert result['client_delivery_allowed'] is False
 
@@ -135,3 +135,26 @@ def test_unscored_values_remain_absent_from_rendered_scorecards(monkeypatch):
         assert 'NOT SCORED' in ' '.join(surface.split()), surface
         assert '78/100' not in surface and '87/100' not in surface
     assert _context()['commit_sha'] in text
+
+
+def test_unsupported_display_value_cannot_become_a_delivery_input(monkeypatch):
+    context = _context()
+    monkeypatch.setattr(legacy, '_repo', lambda _: _repo())
+    monkeypatch.setattr(legacy, '_scan', lambda _: _scan())
+    monkeypatch.setattr(legacy, '_complexity', lambda _: {})
+    baseline = v2.canonical_scoring_provider(context)
+    architecture = next(s for s in baseline['assessment']['sections'] if s['id'] == 'architecture_debt')
+    architecture.update(presented_score=0, score=0)
+    monkeypatch.setattr(v2, 'canonical_scoring_provider', lambda _: baseline)
+    assessment = v3.canonical_scoring_provider(context)['assessment']
+    sections = {section['id']: section for section in assessment['sections']}
+    assert sections['ci_cd']['score'] is not None
+    for key in ('velocity_complexity', 'architecture_debt'):
+        assert sections[key]['score'] is sections[key]['presented_score'] is None
+    assert assessment['score_contract']['scored_population']['scored_section_count'] == 5
+
+
+@pytest.mark.parametrize('invalid', [False, True, -1, 101, math.inf, math.nan, '78', 10**400])
+def test_delivery_rejects_malformed_inputs(invalid):
+    assert v3._immutable_delivery_score(invalid, 100, {}, {})[0] is None
+    assert v3._immutable_delivery_score(100, invalid, {}, {})[0] is None

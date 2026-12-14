@@ -143,7 +143,11 @@ def run(job_id, backend, reference):
             configuration = job['contract'].get('configuration', {})
             if configuration.get('schema') == SCHEMA_V4:
                 release = configuration.get('worker_release', {})
-                if (release.get('source_sha') != revision or release.get('image_manifest') != reference
+                # The workflow reads this tree from the checked-out NICO
+                # commit. expected_tree_sha belongs to the assessed source.
+                tree = os.environ.get('NICO_WORKER_RELEASE_TREE_SHA', '')
+                if (release.get('source_sha') != revision or not tree or release.get('source_tree_sha') != tree
+                        or release.get('image_manifest') != reference
                         or release.get('image_config_id') != job['contract']['image_digest']):
                     raise ValueError('worker_image_release_mismatch')
             image = provision_image(job['contract']['image_digest'], reference, repository, root, checkpoint,

@@ -1,6 +1,8 @@
 """Inert requester selection and worker provenance checks, without a provider, registry or dispatch."""
 from copy import deepcopy
 from dataclasses import asdict, replace
+from hashlib import sha256
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -78,21 +80,25 @@ def test_selection_freezes_release_binding_and_hides_values_from_readiness():
     assert readiness["selection_settings_valid"] and not readiness["native_run_success_inferred"]
     assert REFERENCE not in str(readiness) and RELEASE not in str(readiness)
     contract = selected()
+    assert contract["configuration"]["expected_tree_sha"] == TREE
     assert contract["configuration"]["worker_release"] == {
+        "source_tree_sha": "7" * 40, "retrieval_sha256": values["NICO_CPP_CONFIGURE_FIRST_RETRIEVAL_SHA256"],
         "source_sha": RELEASE, "image_manifest": REFERENCE, "image_config_id": contract["image_digest"],
         "qualification_run_id": 12345, "qualification_artifact_sha256": "e" * 64,
     }
     assert validate_contract(contract) == contract
     for key, value in (("image_config_id", "sha256:" + "b" * 64), ("image_manifest", "latest"),
                        ("qualification_run_id", True), ("qualification_artifact_sha256", "bad"),
-                       ("source_sha", "main"), ("unsupported", "value")):
+                       ("source_sha", "main"), ("source_tree_sha", "invalid"),
+                       ("retrieval_sha256", True), ("unsupported", "value")):
         broken = deepcopy(contract)
         broken["configuration"]["worker_release"][key] = value
         with pytest.raises(ValueError):
             validate_contract(broken)
 
 
-@pytest.mark.parametrize("fault", [None, "other_manifest", "other_release", "absent_binding"])
+@pytest.mark.parametrize("fault", [None, "other_manifest", "other_release", "absent_binding",
+                                   "assessed_tree", "missing_release_tree"])
 def test_launcher_checks_pinned_manifest_before_pull_or_source(monkeypatch, tmp_path, fault):
     from nico import assessment_worker_launch as launch, assessment_worker_source as source
 
@@ -101,6 +107,10 @@ def test_launcher_checks_pinned_manifest_before_pull_or_source(monkeypatch, tmp_
         contract["configuration"].pop("worker_release", None)
     reference = OTHER_REFERENCE if fault == "other_manifest" else REFERENCE
     revision = "e" * 40 if fault == "other_release" else RELEASE
+    if fault == "missing_release_tree":
+        monkeypatch.delenv("NICO_WORKER_RELEASE_TREE_SHA", raising=False)
+    else:
+        monkeypatch.setenv("NICO_WORKER_RELEASE_TREE_SHA", TREE if fault == "assessed_tree" else "7" * 40)
     monkeypatch.setattr(launch, "actions_identity", lambda: ("BoneManTGRM/NICO", revision))
     monkeypatch.setattr(launch, "consume_one_job",
                         lambda transport, acquire: acquire({"contract": contract}, tmp_path, lambda: None))
@@ -187,3 +197,111 @@ def test_release_drift_between_selection_and_enqueue_fails_before_worker_creatio
     monkeypatch.setattr("nico.github_actions_proof_auth_v1.expected_release_sha", lambda: "f" * 40)
     with pytest.raises(ValueError, match="worker_image_release_mismatch"):
         prepare_snapshot_scan({"provider_access_mode": "anonymous_public", "provider_credential_used": False}, plan)
+
+
+def _repin(values, **changes):
+    # A matching file checksum alone cannot resolve contradictory identities.
+    data = json.loads(values["NICO_CPP_CONFIGURE_FIRST_RETRIEVAL_JSON"])
+    for name, value in changes.items():
+        if value is None:
+            data.pop(name)
+        else:
+            data[name] = value
+    raw = json.dumps(data, sort_keys=True, separators=(",", ":")) + "\n"
+    values["NICO_CPP_CONFIGURE_FIRST_RETRIEVAL_JSON"] = raw
+    values["NICO_CPP_CONFIGURE_FIRST_RETRIEVAL_SHA256"] = sha256(raw.encode()).hexdigest()
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("source_tree_sha", None), ("source_tree_sha", TREE),
+    ("source_sha", "e" * 40), ("controller_source_sha", "f" * 40),
+    ("publication_run_id", 12345), ("publication_run_id", 0), ("publication_run_id", True),
+    ("retrieval_run_id", None), ("retrieval_run_id", 12345), ("retrieval_run_id", 12),
+    ("retrieval_run_id", 0), ("retrieval_run_id", True), ("retrieval_run_id", []),
+    ("qualification_artifact_id", None), ("qualification_artifact_id", "56"), ("qualification_artifact_id", 0),
+    ("publication_artifact_id", None), ("publication_artifact_id", 56), ("publication_artifact_id", 0),
+    ("publication_artifact_id", True), ("publication_artifact_id", "57"),
+    ("publication_artifact_sha256", None), ("publication_artifact_sha256", "D" * 64),
+    ("publication_sha256", None), ("publication_sha256", "a" * 63), ("publication_sha256", 1),
+    ("qualification_workflow_ref", None),
+    ("qualification_workflow_ref", "BoneManTGRM/NICO/.github/workflows/cpp-full-project-publication.yml@refs/heads/main"),
+    ("qualification_workflow_ref", "BoneManTGRM/NICO/.github/workflows/cpp-full-project-retrieval.yml@refs/heads/main"),
+    ("workflow_ref", "BoneManTGRM/NICO/.github/workflows/cpp-full-project-retrieval.yml@refs/heads/main"),
+    ("retrieval_workflow_ref", None),
+    ("retrieval_workflow_ref", "BoneManTGRM/NICO/.github/workflows/cpp-full-project-publication.yml@refs/heads/main"),
+    ("retrieval_workflow_ref", "BoneManTGRM/NICO/.github/workflows/cpp-worker-image-retrieval.yml@refs/heads/main"),
+    *((stage + "_run_attempt", attempt) for stage in ("qualification", "publication", "retrieval")
+      for attempt in (None, True, 1.0, "1", 2)),
+])
+def test_retrieval_checksum_cannot_replace_release_or_qualification_identities(name, value):
+    values = settings()
+    _repin(values, **{name: value})
+    readiness = configure_first_readiness(environ=values, release_revision=RELEASE)
+    assert not readiness["selection_settings_valid"]
+    assert select_configure_first_contract(candidate(), environ=values, release_revision=RELEASE,
+                                          authorize_requester=lambda _: pytest.fail("unexpected standing lookup")) is None
+
+
+@pytest.mark.parametrize("stage", ["publication", "retrieval"])
+def test_later_run_cannot_replace_the_independently_pinned_qualification(stage):
+    values = settings()
+    data = json.loads(values["NICO_CPP_CONFIGURE_FIRST_RETRIEVAL_JSON"])
+    # The runs remain distinct and the checksum is valid, but the qualification
+    # run no longer matches the independently protected release setting.
+    other = stage + "_run_id"
+    _repin(values, qualification_run_id=data[other], **{other: data["qualification_run_id"]})
+    assert not configure_first_readiness(environ=values, release_revision=RELEASE)["selection_settings_valid"]
+
+
+def test_release_tree_pin_is_independent_of_assessed_tree():
+    values = settings()
+    values.pop("NICO_CPP_CONFIGURE_FIRST_QUALIFIED_TREE_SHA")
+    assert not configure_first_readiness(environ=values, release_revision=RELEASE)["selection_settings_valid"]
+    values["NICO_CPP_CONFIGURE_FIRST_QUALIFIED_TREE_SHA"] = TREE
+    assert not configure_first_readiness(environ=values, release_revision=RELEASE)["selection_settings_valid"]
+
+
+@pytest.mark.parametrize("changes", [
+    {"publication_run_id": 678}, {"qualification_artifact_id": 444}, {"recipe_sha256": "f" * 64},
+    {"retrieval_run_id": 679}, {"publication_artifact_id": 445},
+    {"publication_artifact_sha256": "f" * 64}, {"publication_sha256": "e" * 64},
+    {"source_tree_sha": "5" * 40},
+])
+def test_new_verified_retrieval_cannot_take_over_an_existing_request(monkeypatch, changes):
+    from nico.assessment_worker_jobs import JobConflict, JobIdentity
+    from nico.self_serve_candidate import native_worker_authority as authority
+
+    plan = selected()
+    values = settings()
+    _repin(values, **changes)
+    if "source_tree_sha" in changes:
+        values["NICO_CPP_CONFIGURE_FIRST_QUALIFIED_TREE_SHA"] = changes["source_tree_sha"]
+    assert configure_first_readiness(environ=values, release_revision=RELEASE)["selection_settings_valid"]
+    monkeypatch.setattr(authority, "environ", values)
+    scope = JobIdentity("github-user-1", "github-repository-2", "comprun_5251" + "1" * 28, "owned-scan",
+                        "owned/control", "d" * 40, _digest(plan), RELEASE)
+    checker = Mock()
+    checker.require.return_value = True
+    with pytest.raises(JobConflict, match="worker_requester_qualification_required"):
+        authority.require_requester_claim(scope, plan, None, checker)
+    checker.require.assert_not_called()
+
+
+def test_replacement_retrieval_is_rechecked_before_enqueue(monkeypatch):
+    from nico.assessment_worker_receipts import prepare_snapshot_scan
+
+    plan = selected()
+    values = settings()
+    monkeypatch.setattr("nico.github_actions_proof_auth_v1.expected_release_sha", lambda: RELEASE)
+    scan = dict(customer_id="github-user-1", project_id="github-repository-2", run_id="comprun_5251" + "1" * 28,
+                repository="owned/control", snapshot_commit_sha="d" * 40, provider_access_mode="anonymous_public",
+                provider_credential_used=False)
+    for key, value in values.items():
+        monkeypatch.setenv(key, value)
+    _, frozen, identity = prepare_snapshot_scan(scan, plan)
+    assert frozen == plan and identity.contract_sha256 == _digest(plan)
+    _repin(values, qualification_artifact_id=444)
+    for key, value in values.items():
+        monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError, match="worker_image_release_mismatch"):
+        prepare_snapshot_scan(scan, plan)

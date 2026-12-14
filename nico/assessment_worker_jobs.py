@@ -92,20 +92,51 @@ class WorkerJobs:
 
     def _read(self, connection, identity: JobIdentity, *, lock=False):
         row = connection.execute(
-            "SELECT payload FROM client_jobs WHERE job_id=%s AND customer_id=%s "
+            "SELECT status, payload FROM client_jobs WHERE job_id=%s AND customer_id=%s "
             "AND project_id=%s AND payload->>'workflow'=%s" + (" FOR UPDATE" if lock else ""),
             self._scope(identity),
         ).fetchone()
         if row is None:
             return None
         payload = row["payload"]
-        if payload.get("identity") != asdict(identity) or payload.get("job_id") != identity.job_id:
+        if (not isinstance(payload, dict) or payload.get("identity") != asdict(identity)
+                or payload.get("job_id") != identity.job_id
+                or payload.get("status") != row["status"]):
             raise JobConflict("worker_job_identity_conflict")
         return payload
+
+    @staticmethod
+    def _locked_scan(connection, identity, scan_id):
+        row = connection.execute(
+            "SELECT status, payload FROM scanner_runs WHERE scan_id=%s AND customer_id=%s AND project_id=%s FOR UPDATE",
+            (scan_id, identity.customer_id, identity.project_id),
+        ).fetchone()
+        if row is None or not isinstance(row["payload"], dict) or any(row["payload"].get(key) != value for key, value in {
+            "scan_id": scan_id, "status": row["status"], "customer_id": identity.customer_id,
+            "project_id": identity.project_id, "run_id": identity.run_id,
+            "repository": identity.repository_id, "snapshot_commit_sha": identity.revision,
+        }.items()):
+            raise JobConflict("worker_job_scan_conflict")
+        return row["payload"]
+
+    def _locked_child(self, connection, identity, job_status):
+        child = self._locked_scan(connection, identity, identity.scan_id)
+        expected = {"completed": "complete", "budget_exhausted": "failed"}.get(job_status, job_status)
+        if child.get("worker_job_id") != identity.job_id or child["status"] != expected:
+            raise JobConflict("worker_job_scan_conflict")
+        return child
 
     def get(self, identity: JobIdentity) -> dict | None:
         with self.adapter._connect() as connection:
             return self._read(connection, identity)
+
+    def completed_result(self, identity: JobIdentity) -> tuple[dict, dict]:
+        """Read a completed worker result without normalizing away SQL/payload disagreement."""
+        with self.adapter._connect() as connection:
+            job = self._read(connection, identity, lock=True)
+            if not job or job["status"] != "completed":
+                raise JobConflict("worker_job_not_completed")
+            return job, self._locked_child(connection, identity, job["status"])
 
     def get_by_id(self, job_id: str) -> dict | None:
         """Lookup only after authenticating the token's exact job audience."""
@@ -135,13 +166,24 @@ class WorkerJobs:
         if reservation is None:
             raise JobConflict("worker_requester_reservation_required")
         rows = connection.execute(
-            "SELECT job_id, payload FROM client_jobs WHERE customer_id=%s AND project_id=%s "
-            "AND payload->>'workflow'=%s AND payload->'identity'->>'run_id'=%s LIMIT 2",
+            "SELECT job_id, status, payload FROM client_jobs WHERE customer_id=%s AND project_id=%s "
+            "AND payload->>'workflow'=%s AND payload->'identity'->>'run_id'=%s LIMIT 2 FOR UPDATE",
             (source["customer_id"], source["project_id"], WORKFLOW, source["run_id"]),
         ).fetchall()
         if not rows:
+            # A retained parent or child still consumes this run's one launch,
+            # even if its job is missing. Never replace it with a fresh budget.
+            orphan = connection.execute(
+                "SELECT scan_id FROM scanner_runs WHERE customer_id=%s AND project_id=%s "
+                "AND payload->>'run_id'=%s AND (payload->>'worker_job_id' IS NOT NULL "
+                "OR payload->>'cpp_worker_child' IS NOT NULL) LIMIT 1",
+                (source["customer_id"], source["project_id"], source["run_id"]),
+            ).fetchone()
+            if orphan is not None:
+                raise JobConflict("worker_requester_job_conflict")
             return None
-        if len(rows) != 1 or rows[0]["payload"].get("job_id") != rows[0]["job_id"]:
+        if (len(rows) != 1 or rows[0]["payload"].get("job_id") != rows[0]["job_id"]
+                or rows[0]["payload"].get("status") != rows[0]["status"]):
             raise JobConflict("worker_requester_job_conflict")
         return rows[0]["payload"]
 
@@ -153,13 +195,20 @@ class WorkerJobs:
         source["snapshot_commit_sha"] = context["commit_sha"]
         with self.adapter._connect() as connection:
             job = self._requester_job(connection, source)
-        if job is None:
-            return None
-        child = self.adapter.get("scanner_runs", job["identity"]["scan_id"])
-        if not child or not child.get("parent_scan_id"):
-            raise JobConflict("worker_requester_job_conflict")
-        parent = self.adapter.get("scanner_runs", child["parent_scan_id"])
-        _identity(parent, child, job)
+            if job is None:
+                return None
+            try:
+                identity = JobIdentity(**job["identity"])
+            except (KeyError, TypeError, ValueError):
+                raise JobConflict("worker_requester_job_conflict") from None
+            if (identity.customer_id != source["customer_id"] or identity.project_id != source["project_id"]
+                    or identity.job_id != job["job_id"]):
+                raise JobConflict("worker_requester_job_conflict")
+            child = self._locked_child(connection, identity, job["status"])
+            if not child.get("parent_scan_id"):
+                raise JobConflict("worker_requester_job_conflict")
+            parent = self._locked_scan(connection, identity, child["parent_scan_id"])
+            _identity(parent, child, job)
         if (any(parent.get(key) != value for key, value in source.items())
                 or snapshot.get("repository") != source["repository"]
                 or snapshot.get("commit_sha") != source["snapshot_commit_sha"]
@@ -192,10 +241,12 @@ class WorkerJobs:
             _identity(parent_scan, scan, {'job_id': identity.job_id,
                       'identity': asdict(identity), 'contract': contract})
         with self.adapter._connect() as connection:
+            requester_replay = False
             if parent_scan is not None:
                 from nico.assessment_cpp_production_selection import requester_native_context
                 if requester_native_context(parent_scan):
                     previous = self._requester_job(connection, parent_scan)
+                    requester_replay = previous is not None
                     if previous is not None and previous["job_id"] != identity.job_id:
                         raise JobConflict("worker_requester_job_conflict")
             now = self._now(connection)
@@ -213,42 +264,40 @@ class WorkerJobs:
             if scan is not None:
                 payload["source_access"] = {"mode": scan.get("provider_access_mode"),
                                             "credential_used": scan.get("provider_credential_used")}
-            connection.execute(
-                "INSERT INTO client_jobs(job_id,customer_id,project_id,status,payload,created_at,updated_at) "
-                "VALUES(%s,%s,%s,%s,%s,clock_timestamp(),clock_timestamp()) "
-                "ON CONFLICT(job_id) DO NOTHING",
-                (identity.job_id, identity.customer_id, identity.project_id, "queued", self.adapter._jsonb(payload)),
-            )
+            if not requester_replay:
+                connection.execute(
+                    "INSERT INTO client_jobs(job_id,customer_id,project_id,status,payload,created_at,updated_at) "
+                    "VALUES(%s,%s,%s,%s,%s,clock_timestamp(),clock_timestamp()) "
+                    "ON CONFLICT(job_id) DO NOTHING",
+                    (identity.job_id, identity.customer_id, identity.project_id, "queued", self.adapter._jsonb(payload)),
+                )
             existing = self._read(connection, identity, lock=True)
             if (existing is None or existing["limits"] != asdict(limits)
                     or existing.get("contract") != contract
                     or existing.get("source_access") != payload.get("source_access")):
                 raise JobConflict("worker_job_enqueue_conflict")
             if scan is not None:
-                connection.execute(
-                    "INSERT INTO scanner_runs(scan_id,customer_id,project_id,status,payload,created_at,updated_at) "
-                    "VALUES(%s,%s,%s,'queued',%s,clock_timestamp(),clock_timestamp()) ON CONFLICT DO NOTHING",
-                    (identity.scan_id, identity.customer_id, identity.project_id, self.adapter._jsonb(scan)),
-                )
-                stored = connection.execute("SELECT payload FROM scanner_runs WHERE scan_id=%s FOR UPDATE",
-                                            (identity.scan_id,)).fetchone()
-                if stored is None or stored["payload"].get("worker_job_id") != identity.job_id:
-                    raise JobConflict("worker_job_scan_conflict")
+                if not requester_replay:
+                    connection.execute(
+                        "INSERT INTO scanner_runs(scan_id,customer_id,project_id,status,payload,created_at,updated_at) "
+                        "VALUES(%s,%s,%s,'queued',%s,clock_timestamp(),clock_timestamp()) ON CONFLICT DO NOTHING",
+                        (identity.scan_id, identity.customer_id, identity.project_id, self.adapter._jsonb(scan)),
+                    )
+                stored = self._locked_child(connection, identity, existing["status"])
                 if parent_scan is not None:
                     from nico.assessment_cpp_integration import _identity
-                    _identity(parent_scan, stored['payload'], existing)
-                    inserted = connection.execute(
-                        "INSERT INTO scanner_runs(scan_id,customer_id,project_id,status,payload,created_at,updated_at) "
-                        "VALUES(%s,%s,%s,'queued',%s,clock_timestamp(),clock_timestamp()) "
-                        "ON CONFLICT DO NOTHING RETURNING scan_id",
-                        (parent_scan['scan_id'], identity.customer_id, identity.project_id,
-                         self.adapter._jsonb(parent_scan)),
-                    ).fetchone()
-                    parent_row = connection.execute("SELECT payload FROM scanner_runs WHERE scan_id=%s FOR UPDATE",
-                                                    (parent_scan['scan_id'],)).fetchone()
-                    if parent_row is None:
-                        raise JobConflict('worker_job_parent_missing')
-                    _identity(parent_row['payload'], stored['payload'], existing)
+                    _identity(parent_scan, stored, existing)
+                    inserted = None
+                    if not requester_replay:
+                        inserted = connection.execute(
+                            "INSERT INTO scanner_runs(scan_id,customer_id,project_id,status,payload,created_at,updated_at) "
+                            "VALUES(%s,%s,%s,'queued',%s,clock_timestamp(),clock_timestamp()) "
+                            "ON CONFLICT DO NOTHING RETURNING scan_id",
+                            (parent_scan['scan_id'], identity.customer_id, identity.project_id,
+                             self.adapter._jsonb(parent_scan)),
+                        ).fetchone()
+                    parent_row = self._locked_scan(connection, identity, parent_scan['scan_id'])
+                    _identity(parent_row, stored, existing)
                     return {**existing, 'parent_created': inserted is not None}
             return existing
 
@@ -258,24 +307,28 @@ class WorkerJobs:
             if payload is None:
                 raise JobConflict("worker_job_missing")
             # Read database time after acquiring ownership lock, not before waiting.
+            previous_status = payload["status"]
             result, changed = operation(payload, self._now(connection), connection)
             if changed:
-                connection.execute(
+                updated = connection.execute(
                     "UPDATE client_jobs SET status=%s,payload=%s,updated_at=clock_timestamp() "
                     "WHERE job_id=%s AND customer_id=%s AND project_id=%s AND payload->>'workflow'=%s",
                     (payload["status"], self.adapter._jsonb(payload), *self._scope(identity)),
                 )
+                if updated.rowcount != 1:
+                    raise JobConflict("worker_job_update_conflict")
                 if payload.get("contract") and payload["status"] != "completed":
-                    row = connection.execute("SELECT payload FROM scanner_runs WHERE scan_id=%s FOR UPDATE",
-                                             (identity.scan_id,)).fetchone()
-                    scan = row["payload"] if row else None
-                    if scan is None or scan.get("worker_job_id") != identity.job_id:
-                        raise JobConflict("worker_job_scan_conflict")
+                    scan = self._locked_child(connection, identity, previous_status)
                     scan.update(status=("failed" if payload["status"] == "budget_exhausted" else payload["status"]),
                                 current_stage="worker_" + payload["status"],
                                 worker_failure_code=payload.get("failure_code", ""))
-                    connection.execute("UPDATE scanner_runs SET status=%s,payload=%s,updated_at=clock_timestamp() "
-                                       "WHERE scan_id=%s", (scan["status"], self.adapter._jsonb(scan), identity.scan_id))
+                    updated = connection.execute(
+                        "UPDATE scanner_runs SET status=%s,payload=%s,updated_at=clock_timestamp() "
+                        "WHERE scan_id=%s AND customer_id=%s AND project_id=%s",
+                        (scan["status"], self.adapter._jsonb(scan), identity.scan_id,
+                         identity.customer_id, identity.project_id))
+                    if updated.rowcount != 1:
+                        raise JobConflict("worker_job_scan_conflict")
             return result
 
     def reserve_dispatch(self, identity: JobIdentity, repository: str, *, authentication_mode=None) -> str | None:

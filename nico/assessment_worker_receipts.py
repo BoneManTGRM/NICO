@@ -38,8 +38,11 @@ def prepare_snapshot_scan(scan: dict, contract: dict):
         raise ValueError("worker_source_access_unsupported")
     release = expected_release_sha()
     worker_release = contract["configuration"].get("worker_release")
-    if worker_release is not None and worker_release["source_sha"] != release:
-        raise ValueError("worker_image_release_mismatch")
+    if worker_release is not None:
+        from nico.assessment_cpp_release_binding import release_binding
+
+        if worker_release != release_binding(os.environ, release):
+            raise ValueError("worker_image_release_mismatch")
     contract_sha = _digest(contract)
     scan = deepcopy(scan)
     requested = sorted(set([*(scan.get("tools_requested") or []), "cppcheck"]))
@@ -512,11 +515,19 @@ def publish_receipt(jobs: WorkerJobs, identity: JobIdentity, lease: str, worker:
             reconstruction=reconstruct_configure_first(identity,job["contract"],receipt,store)
             record=project_configure_first_record(record,identity,job["contract"],receipt,reconstruction)
 
-    def publish(connection, _job):
-        row = connection.execute("SELECT payload FROM scanner_runs WHERE scan_id=%s FOR UPDATE",
-                                 (identity.scan_id,)).fetchone()
+    def publish(connection, locked_job):
+        # Reconstruction happens before acquiring the lease lock. An intervening
+        # artifact upload invalidates that reconstruction, including partial runs.
+        if (_digest(locked_job.get("contract")) != identity.contract_sha256
+                or locked_job.get("native_artifacts") != job.get("native_artifacts")):
+            raise JobConflict("worker_artifact_receipt_binding_mismatch")
+        scope = (identity.scan_id, identity.customer_id, identity.project_id)
+        row = connection.execute(
+            "SELECT payload FROM scanner_runs WHERE scan_id=%s AND customer_id=%s AND project_id=%s "
+            "AND status='running' FOR UPDATE", scope).fetchone()
         scan = row["payload"] if row else {}
-        if any(scan.get(key) != value for key, value in {
+        if not isinstance(scan, dict) or any(scan.get(key) != value for key, value in {
+            "scan_id": identity.scan_id, "status": "running",
             "worker_job_id": identity.job_id, "customer_id": identity.customer_id,
             "project_id": identity.project_id, "run_id": identity.run_id,
             "repository": identity.repository_id, "snapshot_commit_sha": identity.revision,
@@ -551,8 +562,11 @@ def publish_receipt(jobs: WorkerJobs, identity: JobIdentity, lease: str, worker:
                     "review_required": int(record.get("finding_count") or 0), "approved_or_nonblocking": 0,
                     "excluded_test_only": 0}}, "by_category": {}},
             human_review_required=True, client_delivery_allowed=False)
-        connection.execute("UPDATE scanner_runs SET status=%s,payload=%s,updated_at=clock_timestamp() "
-            "WHERE scan_id=%s AND customer_id=%s AND project_id=%s",
-            (scan["status"], jobs.adapter._jsonb(scan), identity.scan_id, identity.customer_id, identity.project_id))
+        updated = connection.execute(
+            "UPDATE scanner_runs SET status=%s,payload=%s,updated_at=clock_timestamp() "
+            "WHERE scan_id=%s AND customer_id=%s AND project_id=%s AND status='running'",
+            (scan["status"], jobs.adapter._jsonb(scan), *scope))
+        if updated.rowcount != 1:
+            raise JobConflict("worker_scan_binding_mismatch")
 
     return jobs.complete(identity, lease, raw_sha, worker_id=worker, publish=publish)

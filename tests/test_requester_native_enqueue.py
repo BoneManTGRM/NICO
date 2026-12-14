@@ -5,8 +5,9 @@ import sqlite3
 import pytest
 
 from nico.assessment_cpp_integration import enqueue_cpp_child
-from nico.assessment_worker_jobs import JobConflict, WorkerJobs
-from nico.storage import PostgresAdapter
+from nico.assessment_worker_jobs import JobConflict, JobIdentity, WorkerJobs
+from nico.comprehensive_run_store import ComprehensiveRunStore, _public_intake_payload_sha256
+from nico.storage import POSTGRES_SCHEMA, PostgresAdapter
 from scripts.owned_requester_cpp_source import IMAGE_CONFIG, _contract
 
 RUN = "comprun_5251" + "1" * 28
@@ -23,32 +24,28 @@ class _LocalRows(sqlite3.Connection):
 
 
 @pytest.fixture
-def rows(monkeypatch):
-    connection = sqlite3.connect(":memory:", factory=_LocalRows)
+def rows(monkeypatch, tmp_path):
+    path = tmp_path / "replay.db"
+    store = ComprehensiveRunStore(lambda: sqlite3.connect(path), dialect="sqlite")
+    store.ensure_schema()
+    payload = {**PARENT, "provider": "github", "requester_binding": {
+        "actor_id": 12, "app_id": 56, "installation_id": 34, "repository_id": 78,
+        "source_commit": PARENT["snapshot_commit_sha"], "request_sha256": "sha256:" + "9" * 64}}
+    lease = store.reserve_public_intake(run_id=RUN, request_sha256=_public_intake_payload_sha256(payload),
+                                        payload=payload, updated_at="2026-01-01T00:00:00Z")
+    assert store.complete_public_intake(run_id=RUN, lease_id=lease["lease_id"], commit_sha=PARENT["snapshot_commit_sha"],
+                                        updated_at="2026-01-01T00:00:01Z")
+    connection = sqlite3.connect(path, factory=_LocalRows)
+    connection.executescript(POSTGRES_SCHEMA)
     connection.create_function("clock_timestamp", 0, lambda: 10)
     connection.row_factory = lambda cursor, row: {
         column[0]: json.loads(value) if column[0] == "payload" else value
         for column, value in zip(cursor.description, row)
     }
-    for table, key in (("client_jobs", "job_id"), ("scanner_runs", "scan_id")):
-        connection.execute(f"CREATE TABLE {table} ({key} TEXT PRIMARY KEY, customer_id, project_id,"
-                           "status, payload, created_at, updated_at)")
-    connection.execute("CREATE TABLE nico_comprehensive_intake_reservations "
-                       "(run_id TEXT PRIMARY KEY, status, accepted_commit_sha, payload)")
-    connection.execute("INSERT INTO nico_comprehensive_intake_reservations VALUES (?,?,?,?)",
-                       (RUN, "accepted", PARENT["snapshot_commit_sha"], json.dumps({
-                           **PARENT, "requester_binding": {"source_commit": PARENT["snapshot_commit_sha"]}})))
-    connection.commit()
     adapter = object.__new__(PostgresAdapter)
     adapter._connect = lambda: connection
     adapter._jsonb = json.dumps
-
-    def get(table, key):
-        assert table == "scanner_runs"
-        row = connection.execute("SELECT payload FROM scanner_runs WHERE scan_id=?", (key,)).fetchone()
-        return row["payload"] if row else None
-
-    adapter.get = get
+    adapter._query = lambda sql, params: connection.execute(sql, params).fetchall()
     monkeypatch.setattr(WorkerJobs, "_now", staticmethod(lambda _: 10))
     monkeypatch.setattr("nico.github_actions_proof_auth_v1.expected_release_sha", lambda: "e" * 40)
     monkeypatch.setattr("nico.assessment_worker_dispatch.dispatch_if_enabled", lambda *_: None)
@@ -94,7 +91,8 @@ def test_requester_reservation_required_but_prefix_collision_is_still_ordinary(r
 
 
 @pytest.mark.parametrize("change", ["none", "unpinned", "snapshot", "tree", "credentials", "scope", "missing_parent",
-                                    "unverified", "missing_child", "contradictory_access"])
+                                    "unverified", "missing_child", "missing_job", "contradictory_access",
+                                    "status_column", "cancelled_child", "missing_job_scope"])
 def test_missing_selection_after_enqueue_never_starts_an_ordinary_duplicate(rows, monkeypatch, change):
     from fastapi import FastAPI
     from nico import comprehensive_native_providers as native
@@ -129,6 +127,15 @@ def test_missing_selection_after_enqueue_never_starts_an_ordinary_duplicate(rows
         connection.execute("DELETE FROM scanner_runs WHERE scan_id=?", (parent["scan_id"],))
     elif change == "missing_child":
         connection.execute("DELETE FROM scanner_runs WHERE scan_id<>?", (parent["scan_id"],))
+    elif change == "missing_job":
+        connection.execute("DELETE FROM client_jobs")
+    elif change == "missing_job_scope":
+        connection.execute("UPDATE client_jobs SET payload=json_remove(payload, '$.identity.project_id')")
+    elif change == "status_column":
+        connection.execute("UPDATE scanner_runs SET status='cancelled' WHERE scan_id<>?", (parent["scan_id"],))
+    elif change == "cancelled_child":
+        connection.execute("UPDATE scanner_runs SET status='cancelled', payload=json_set(payload, '$.status', 'cancelled') "
+                           "WHERE scan_id<>?", (parent["scan_id"],))
     elif change == "unverified":
         snapshot["exact_commit_verified"] = False
     elif change == "contradictory_access":
@@ -163,3 +170,70 @@ def test_commissioned_ordinary_request_without_a_worker_keeps_normal_scanner(row
     result = native.scanner_suite_provider(context, app=app)
     assert result["status"] == "running" and result["scan_id"] == "scan_ordinary"
     assert [request["run_id"] for request in launches] == [RUN]
+
+
+@pytest.mark.parametrize("missing", ["parent", "child", "job", "both_scans"])
+def test_retry_cannot_recreate_part_of_a_committed_requester_job(rows, monkeypatch, missing):
+    adapter, connection = rows
+    contract = _contract(IMAGE_CONFIG)
+    parent, _ = enqueue_cpp_child(PARENT, contract, adapter)
+    if missing == "parent":
+        connection.execute("DELETE FROM scanner_runs WHERE scan_id=?", (parent["scan_id"],))
+    elif missing == "child":
+        connection.execute("DELETE FROM scanner_runs WHERE scan_id<>?", (parent["scan_id"],))
+    elif missing == "both_scans":
+        connection.execute("DELETE FROM scanner_runs")
+    else:
+        connection.execute("DELETE FROM client_jobs")
+    connection.commit()
+
+    def retained():
+        return (connection.execute("SELECT * FROM client_jobs").fetchall(),
+                connection.execute("SELECT * FROM scanner_runs ORDER BY scan_id").fetchall())
+
+    before = retained()
+    attempts = []
+    monkeypatch.setattr("nico.assessment_worker_dispatch.dispatch_if_enabled", lambda *_: attempts.append(True))
+    with pytest.raises(JobConflict):
+        enqueue_cpp_child(PARENT, contract, adapter)
+    assert not attempts and retained() == before
+
+
+@pytest.mark.parametrize("drift", ["job_status", "child_status", "child_tenant", "parent_tenant"])
+def test_worker_replay_rejects_disagreement_between_columns_and_retained_job(rows, monkeypatch, drift):
+    adapter, connection = rows
+    contract = _contract(IMAGE_CONFIG)
+    parent, _ = enqueue_cpp_child(PARENT, contract, adapter)
+    if drift == "job_status":
+        connection.execute("UPDATE client_jobs SET status='cancelled'")
+    elif drift == "child_status":
+        connection.execute("UPDATE scanner_runs SET status='cancelled' WHERE scan_id<>?", (parent["scan_id"],))
+    elif drift == "child_tenant":
+        connection.execute("UPDATE scanner_runs SET customer_id='other' WHERE scan_id<>?", (parent["scan_id"],))
+    else:
+        connection.execute("UPDATE scanner_runs SET project_id='other' WHERE scan_id=?", (parent["scan_id"],))
+    connection.commit()
+    attempts = []
+    monkeypatch.setattr("nico.assessment_worker_dispatch.dispatch_if_enabled", lambda *_: attempts.append(True))
+    with pytest.raises(JobConflict):
+        enqueue_cpp_child(PARENT, contract, adapter)
+    assert not attempts
+
+
+@pytest.mark.parametrize("fault", ["client_jobs", "scanner_runs", "cancelled_child"])
+def test_dispatch_requires_both_rows_to_agree_and_commit(rows, fault):
+    adapter, connection = rows
+    parent, _ = enqueue_cpp_child(PARENT, _contract(IMAGE_CONFIG), adapter)
+    identity = JobIdentity(**parent["cpp_worker_child"]["identity"])
+    with connection:
+        if fault == "cancelled_child":
+            connection.execute("UPDATE scanner_runs SET status='cancelled', payload=json_set(payload, '$.status', 'cancelled') "
+                               "WHERE scan_id=?", (identity.scan_id,))
+        else:
+            connection.execute(f"CREATE TRIGGER no_change BEFORE UPDATE ON {fault} BEGIN SELECT RAISE(IGNORE); END")
+    jobs = WorkerJobs(adapter)
+    with pytest.raises(JobConflict):
+        jobs.reserve_dispatch(identity, "owned/repository")
+    assert not jobs.get(identity).get("dispatch")
+    child = adapter.get("scanner_runs", identity.scan_id)
+    assert child["status"] == ("cancelled" if fault == "cancelled_child" else "queued")

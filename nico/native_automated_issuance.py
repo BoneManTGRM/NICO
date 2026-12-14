@@ -281,6 +281,7 @@ def _registered_fingerprints_match(original, canonical, identity):
 
 def _confirmed_worker_result(row, tree, canonical=None):
     """Read the exact completed job and server-published scanner result. Never dispatch."""
+    from nico.assessment_cpp_production_selection import requester_native_context
     from nico.assessment_worker_jobs import JobConflict, JobIdentity, WorkerJobs
     from nico.assessment_worker_receipts import validate_contract
     from nico.storage import STORE, PostgresAdapter
@@ -292,7 +293,9 @@ def _confirmed_worker_result(row, tree, canonical=None):
         identity = JobIdentity(**provenance["identity"])
         if provenance.get("job_id") != identity.job_id:
             return False
-        job = WorkerJobs(STORE.adapter).get(identity)
+        jobs = WorkerJobs(STORE.adapter)
+        requester = requester_native_context(provenance["identity"])
+        job, scan = jobs.completed_result(identity) if requester else (jobs.get(identity), None)
         if (not job or job.get("status") != "completed" or job.get("receipt_sha256") != row["raw_artifact_sha256"]
                 or job.get("native_artifacts") != provenance["native_artifacts"]):
             return False
@@ -311,13 +314,23 @@ def _confirmed_worker_result(row, tree, canonical=None):
                 or _mapping(contract["configuration"].get("runtime_scope")).get("schema")
                 != "nico.cpp-ctest-sanitizer-scope.v1"):
             return False
-        scan = STORE.adapter.get("scanner_runs", identity.scan_id)
+        if not requester:
+            scan = STORE.adapter.get("scanner_runs", identity.scan_id)
         if (not scan or scan.get("worker_job_id") != identity.job_id
                 or scan.get("receipt_sha256") != job["receipt_sha256"] or scan.get("actual_commit_sha") != identity.revision):
             return False
         original = _native_rows(scan, "scanner_results")
         if len(original) != 1:
             return False
+        if requester:
+            scope = {"scan_id": identity.scan_id, "run_id": identity.run_id,
+                     "customer_id": identity.customer_id, "project_id": identity.project_id,
+                     "repository": identity.repository_id}
+            if (scan.get("snapshot_match") is not True
+                    or any(original[0].get(key) != value for key, value in scope.items())
+                    or original[0].get("status") != "completed" or original[0].get("completed") is not True
+                    or original[0].get("verified_for_this_report") is not True):
+                return False
         # publish_receipt writes this row in the transaction that completes the
         # job, after recomputing compiler, CTest and replay data from stored artifacts.
         return (all(original[0].get(key) == row.get(key) for key in (

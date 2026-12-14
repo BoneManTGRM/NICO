@@ -45,7 +45,8 @@ def validate_configuration(value):
         fields.add("worker_release")
         release = value["worker_release"]
         patterns = {
-            "source_sha": "[0-9a-f]{40}", "image_config_id": "sha256:[0-9a-f]{64}",
+            "source_sha": "[0-9a-f]{40}", "source_tree_sha": "[0-9a-f]{40}",
+            "retrieval_sha256": "[0-9a-f]{64}", "image_config_id": "sha256:[0-9a-f]{64}",
             "image_manifest": re.escape(REGISTRY) + "@sha256:[0-9a-f]{64}",
             "qualification_artifact_sha256": "[0-9a-f]{64}",
         }

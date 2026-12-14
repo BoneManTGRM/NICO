@@ -105,6 +105,10 @@ def trusted(monkeypatch):
         'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_REF': 'refs/heads/main',
         'GITHUB_WORKFLOW_REF': release.WORKFLOW, 'GITHUB_WORKFLOW_SHA': 'a'*40,
         'GITHUB_SHA': 'a'*40, 'RUNNER_ENVIRONMENT': 'github-hosted',
+        'NICO_IMAGE_SOURCE_SHA': 'a'*40, 'NICO_IMAGE_SOURCE_TREE_SHA': '7'*40,
+        'NICO_IMAGE_QUALIFICATION_ARTIFACT_ID': '789', 'NICO_IMAGE_QUALIFICATION_RUN_ID': '456',
+        'NICO_IMAGE_PUBLICATION_RUN_ID': '12345', 'NICO_IMAGE_PUBLICATION_ARTIFACT_ID': '790',
+        'NICO_IMAGE_PUBLICATION_ARTIFACT_SHA256': '8'*64,
         'GITHUB_JOB': 'publish-image', 'GITHUB_RUN_ATTEMPT': '1', 'NICO_IMAGE_HANDOFF_SHA256': 'b'*64}
     for key, value in values.items(): monkeypatch.setenv(key, value)
 
@@ -127,7 +131,7 @@ def test_wrong_release_context_rejected(trusted, monkeypatch, key, value):
 
 
 
-def test_marked_main_push_release_identity(trusted, monkeypatch, tmp_path):
+def test_marked_main_push_cannot_publish(trusted, monkeypatch, tmp_path):
     event = tmp_path / 'event.json'
     event.write_text(json.dumps({
         'ref': 'refs/heads/main',
@@ -135,7 +139,8 @@ def test_marked_main_push_release_identity(trusted, monkeypatch, tmp_path):
     }))
     monkeypatch.setenv('GITHUB_EVENT_NAME', 'push')
     monkeypatch.setenv('GITHUB_EVENT_PATH', str(event))
-    assert release.identity('publish') == ('a'*40, 'b'*64)
+    with pytest.raises(ValueError, match='identity'):
+        release.identity('publish')
 
 
 @pytest.mark.parametrize('payload', [
@@ -177,21 +182,25 @@ def test_legacy_handoff_cannot_publish_from_new_controller(trusted, tmp_path):
 def test_release_workflow_separates_collection_from_write_authority():
     path = Path(__file__).parents[1] / '.github/workflows/cpp-full-project-release.yml'
     workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
-    assert set(workflow['on']) == {'workflow_dispatch', 'push'}
-    assert workflow['on']['push']['branches'] == ['main']
+    assert set(workflow['on']) == {'workflow_dispatch'}
     jobs = workflow['jobs']
-    assert '[cpp-qualify]' in jobs['qualify-image']['if']
-    assert '[cpp-qualify]' in jobs['publish-image']['if']
+    assert list(jobs) == ['qualify-image']
     assert workflow['permissions'] == {'contents':'read'}
     assert 'permissions' not in jobs['qualify-image']
-    assert jobs['publish-image']['permissions']['packages'] == 'write'
-    assert jobs['verify-image']['permissions']['packages'] == 'read'
+    publication = yaml.load(path.with_name('cpp-full-project-publication.yml').read_text(), Loader=yaml.BaseLoader)
+    assert set(publication['on']) == {'workflow_dispatch'}
+    assert publication['jobs']['publish-image']['permissions']['packages'] == 'write'
+    retrieval = yaml.load(path.with_name('cpp-full-project-retrieval.yml').read_text(), Loader=yaml.BaseLoader)
+    assert set(retrieval['on']) == {'workflow_dispatch'}
+    assert retrieval['jobs']['verify-image']['permissions']['packages'] == 'read'
+    assert publication['jobs']['publish-image']['needs'] == 'verify-qualification'
+    assert 'verify-image' not in publication['jobs']
     runs = '\n'.join(s.get('run','') for s in jobs['qualify-image']['steps'])
     assert '--accept-completed-collection' in runs
     assert 'qualify_cppcheck_worker_control --image "$(cat full-project-image-id.txt)"' in runs
     assert 'docker/assessment-full-project-fuzz.Dockerfile' in runs
     assert 'cpp_full_project_handoff import' in runs
-    assert 'needs.qualify-image.outputs.handoff_sha256' in jobs['publish-image']['env']['NICO_IMAGE_HANDOFF_SHA256']
+    assert 'inputs.handoff_sha256' in publication['env']['NICO_IMAGE_HANDOFF_SHA256']
     assert 'full-project-image-handoff-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}' in path.read_text()
 
 
@@ -244,13 +253,13 @@ from tests.test_cpp_worker_image_release import receipt
 @pytest.mark.parametrize('fault', [None, 'cached', 'pull', 'config', 'manifest', 'source'])
 def test_new_controller_clean_authenticated_retrieval_boundaries(trusted, receipt, tmp_path, monkeypatch, fault):
     monkeypatch.setenv('GITHUB_JOB', 'verify-image')
+    monkeypatch.setenv('GITHUB_WORKFLOW_REF', release.RETRIEVAL_WORKFLOW)
+    monkeypatch.setenv('GITHUB_RUN_ID', '55555')
     monkeypatch.setenv('NICO_IMAGE_PULL_TOKEN', 'owned-inert-pull-token')
     monkeypatch.delenv('GITHUB_TOKEN', raising=False)
     monkeypatch.delenv('NICO_IMAGE_PUBLICATION_TOKEN', raising=False)
-    monkeypatch.setenv('GITHUB_RUN_ID', '12345')
     monkeypatch.setenv('NICO_IMAGE_QUALIFICATION_ARTIFACT_SHA256', 'e' * 64)
-    value = dict(receipt[1], workflow_ref=release.WORKFLOW, qualification_run_id=12345,
-                 qualification_artifact_sha256='e' * 64, full_project_collection_sha256='1' * 64,
+    value = dict(receipt[1], **release._qualification(), full_project_collection_sha256='1' * 64,
                  recipe_sha256='2' * 64)
     if fault in {'manifest', 'source'}:
         if fault == 'manifest': value['image_manifest'] = 'ghcr.io/foreign/image@sha256:'+'d'*64
@@ -293,7 +302,8 @@ def test_new_controller_clean_authenticated_retrieval_boundaries(trusted, receip
 
 def test_lean_publication_is_not_a_full_project_image(trusted, receipt, tmp_path, monkeypatch):
     monkeypatch.setenv('GITHUB_JOB', 'verify-image')
-    monkeypatch.setenv('GITHUB_RUN_ID', '12345')
+    monkeypatch.setenv('GITHUB_WORKFLOW_REF', release.RETRIEVAL_WORKFLOW)
+    monkeypatch.setenv('GITHUB_RUN_ID', '55555')
     monkeypatch.setenv('NICO_IMAGE_QUALIFICATION_ARTIFACT_SHA256', 'e' * 64)
     monkeypatch.setenv('NICO_IMAGE_PUBLICATION_SHA256', hashlib.sha256(receipt[0].read_bytes()).hexdigest())
     with pytest.raises(ValueError, match='image_release_publication_invalid'):
@@ -307,7 +317,9 @@ def test_publication_retrieval_and_service_share_exact_identity(trusted, package
 
     directory, _, recipe, image = package
     manifest = json.loads((directory / 'handoff.json').read_bytes())
-    manifest.update(schema='nico.qualified-image-handoff.v3', full_project_collection_sha256='c' * 64)
+    from nico.assessment_cpp_release_binding import QUALIFICATION_WORKFLOW
+    manifest.update(schema='nico.qualified-image-handoff.v3', full_project_collection_sha256='c' * 64,
+                    qualification_run_id=456, qualification_run_attempt=1, source_tree_sha='7'*40, qualification_workflow_ref=QUALIFICATION_WORKFLOW)
     (directory / 'handoff.json').write_bytes(handoff._canonical(manifest))
     (directory / 'collection').mkdir()
     for name in handoff.CONTRACTS:
@@ -316,7 +328,7 @@ def test_publication_retrieval_and_service_share_exact_identity(trusted, package
     anchor = hashlib.sha256((directory / 'handoff.json').read_bytes()).hexdigest()
     monkeypatch.setenv('NICO_IMAGE_HANDOFF_SHA256', anchor)
     monkeypatch.setenv('GITHUB_RUN_ID', '12345')
-    monkeypatch.setenv('NICO_IMAGE_QUALIFICATION_ARTIFACT_SHA256', 'sha256:' + 'e' * 64)
+    monkeypatch.setenv('NICO_IMAGE_QUALIFICATION_ARTIFACT_SHA256', 'e' * 64)
     monkeypatch.setenv('NICO_IMAGE_PUBLICATION_TOKEN', 'inert')
     monkeypatch.delenv('GITHUB_TOKEN', raising=False)
     monkeypatch.delenv('NICO_IMAGE_PULL_TOKEN', raising=False)
@@ -332,9 +344,12 @@ def test_publication_retrieval_and_service_share_exact_identity(trusted, package
     released = release.publish(directory, recipe, publication.parent, command=command)
     assert released['recipe_sha256'] == hashlib.sha256(recipe.read_bytes()).hexdigest()
     monkeypatch.setenv('GITHUB_JOB', 'verify-image')
+    monkeypatch.setenv('GITHUB_WORKFLOW_REF', release.RETRIEVAL_WORKFLOW)
+    monkeypatch.setenv('GITHUB_RUN_ID', '55555')
     monkeypatch.setenv('NICO_IMAGE_PUBLICATION_SHA256', hashlib.sha256(publication.read_bytes()).hexdigest())
     calls.clear()
-    for key, value in [('GITHUB_RUN_ID', '12346'), ('NICO_IMAGE_QUALIFICATION_ARTIFACT_SHA256', 'f' * 64),
+    for key, value in [('NICO_IMAGE_PUBLICATION_RUN_ID', '12346'), ('NICO_IMAGE_QUALIFICATION_RUN_ID', '457'),
+                       ('NICO_IMAGE_SOURCE_TREE_SHA', '8'*40), ('NICO_IMAGE_QUALIFICATION_ARTIFACT_ID', '777'), ('NICO_IMAGE_QUALIFICATION_ARTIFACT_SHA256', 'f' * 64),
                        ('NICO_IMAGE_PUBLICATION_SHA256', 'f' * 64)]:
         with monkeypatch.context() as changed:
             changed.setenv(key, value)
@@ -343,13 +358,17 @@ def test_publication_retrieval_and_service_share_exact_identity(trusted, package
             assert not calls
     release.verify(publication, tmp_path/'result', command=command)
     raw = (tmp_path/'result/verification.json').read_bytes()
+    verified = json.loads(raw)
+    assert [verified[f'{stage}_run_id'] for stage in ('qualification', 'publication', 'retrieval')] == [456, 12345, 55555]
+    assert verified['publication_sha256'] == hashlib.sha256(publication.read_bytes()).hexdigest()
     env = {'NICO_CPP_CONFIGURE_FIRST_' + name: value for name, value in {
-        'QUALIFIED_RELEASE': 'a'*40, 'IMAGE_CONFIG_ID': image, 'QUALIFICATION_RUN_ID': '12345',
+        'QUALIFIED_RELEASE': 'a'*40, 'IMAGE_CONFIG_ID': image, 'QUALIFICATION_RUN_ID': '456', 'QUALIFIED_TREE_SHA': '7'*40,
         'QUALIFICATION_ARTIFACT_SHA256': 'e'*64, 'RETRIEVAL_JSON': raw.decode(),
         'RETRIEVAL_SHA256': hashlib.sha256(raw).hexdigest()}.items()}
     assert release_binding(env, 'a'*40) == {
         'source_sha': 'a'*40, 'image_config_id': image, 'image_manifest': released['image_manifest'],
-        'qualification_run_id': 12345, 'qualification_artifact_sha256': 'e'*64}
+        'qualification_run_id': 456, 'qualification_artifact_sha256': 'e'*64,
+        'source_tree_sha': '7'*40, 'retrieval_sha256': hashlib.sha256(raw).hexdigest()}
     assert release_binding(env, 'f'*40) is None
     for key in env:
         assert release_binding({**env, key: env[key] + '0'}, 'a'*40) is None

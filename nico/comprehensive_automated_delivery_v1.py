@@ -135,6 +135,11 @@ def _prepare_automated_delivery_pdf(
     if pilot:
         receipt = render_receipt(locale=report_language, identity=identity, source_digest=source_pdf_sha)
         return _PreparedAutomatedPdf(receipt, authorization, package, identity["run_id"])
+    native_assessment = False
+    if native_requester:
+        from nico.native_automated_issuance import _native_inputs
+
+        native_assessment = _native_inputs(record.get("stage_results") or {}, canonical_source, identity["commit_sha"])
     authorized_pdf = build_authorized_report_pdf(
         source_pdf,
         identity=identity,
@@ -142,6 +147,7 @@ def _prepare_automated_delivery_pdf(
         source_pdf_sha256=source_pdf_sha,
         authorization_mode="automated",
         report_language=report_language,
+        native_assessment=native_assessment,
     )
 
     return _PreparedAutomatedPdf(authorized_pdf, authorization, package, identity.get("run_id"))

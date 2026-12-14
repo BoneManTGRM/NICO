@@ -373,6 +373,64 @@ def test_native_scores_require_independent_canonical_values_including_zero(field
             _native_cover_scores(record, {"assessment": {**scores, field: invalid}})
 
 
+@pytest.mark.parametrize(("locale", "footer", "blocked", "authorized"), [
+    ("en", "NICO | exact-artifact review package | automated final",
+     "Client delivery: Blocked", "Requester delivery: Authorized"),
+    ("es-MX", "NICO | paquete de revisión del artefacto exacto | informe automatizado final",
+     "Entrega al cliente: Bloqueada", "Entrega al solicitante: Autorizada"),
+])
+def test_partially_finalized_native_sheet_still_has_a_stale_status(locale, footer, blocked, authorized):
+    from nico.self_serve_candidate.native_finality import native_page_labels
+
+    # An already-updated footer cannot hide an old delivery status. Neither
+    # a cited sentence nor the label on a different page is a lifecycle field.
+    assert native_page_labels({footer, blocked}, locale) == {blocked: authorized}
+    assert not native_page_labels({footer, "Example: " + blocked}, locale)
+    assert not native_page_labels({blocked}, locale)
+    assert not native_page_labels({footer, authorized}, locale)
+
+
+def test_old_native_edition_is_not_eligible_for_new_activation(monkeypatch, tmp_path):
+    from nico.comprehensive_automated_delivery_v1 import _prepare_automated_delivery_pdf
+    from nico.self_serve_candidate import native_finality
+    from nico.self_serve_candidate.issuer_worker import _Ineligible, _verify_certificate
+
+    _, _, record, _, _ = _native_issuer_fixture("en", "c-only", monkeypatch, tmp_path)
+    identity = requester.report_issuance.review_artifact_identity(record)
+    with monkeypatch.context() as old:
+        old.setattr(native_finality, "native_page_labels", lambda *_: {})
+        legacy = _prepare_automated_delivery_pdf(record, expected_artifact_identity=identity, native_requester=True)
+    scope = {key: record["identity"][key] for key in ("run_id", "commit_sha", "repository")}
+    binding = dict(**scope, locale="en", source_pdf_sha256=identity["artifact_digests"]["pdf"]["sha256"])
+    _verify_certificate(legacy.pdf_bytes, **binding)
+    with pytest.raises(_Ineligible):
+        _verify_certificate(legacy.pdf_bytes, native_scores=(84, 82), **binding)
+
+
+def _assert_native_delivery_labels(content, locale):
+    from io import BytesIO
+    from pypdf import PdfReader
+
+    pages = PdfReader(BytesIO(content), strict=True).pages
+    body = "\n".join(page.extract_text() for page in pages[1:])
+    if locale == "en":
+        assert "CLIENT DELIVERY BLOCKED" not in body
+        assert "Client delivery: Blocked" not in body
+        assert "NICO | Comprehensive client review | automated draft" not in body
+        assert "Requester delivery: Authorized" in body
+        assert "Human approval: Pending" in body
+        assert "BLOCKED - AUTHORIZED HUMAN" in body
+        assert "ASan CTest: 2/2 tests passed." in " ".join(body.split())
+    else:
+        assert "ENTREGA BLOQUEADA" not in body and "ENTREGA AL CLIENTE BLOQUEADA" not in body
+        assert "Entrega al cliente: Bloqueada" not in body
+        assert "NICO | revisión integral del cliente | borrador automatizado" not in body
+        assert "Entrega al solicitante: Autorizada" in body
+        assert "Aprobación humana: Pendiente" in body
+        assert "BLOQUEADA - REQUIERE" in body
+        assert "ASan CTest: 2/2 pruebas aprobadas." in " ".join(body.split())
+
+
 @pytest.mark.parametrize(("language", "variant"), [
     ("en", None), ("es-MX", None), ("en", "cpp-only"), ("es-MX", "c-only"), ("en", "mixed"),
 ])
@@ -425,6 +483,7 @@ def test_worker_corroboration_controls_both_editions(language, variant, monkeypa
             first = private_download(recipient, edition, store=store.for_authorized_run(bound))
             second = private_download(recipient, edition, store=store.for_authorized_run(bound))
             assert first.content.startswith(b"%PDF-") and first.content == second.content
+            _assert_native_delivery_labels(first.content, locale)
         return
     assert store.available_locales(bound) == []
     for locale in ("en", "es-MX"):

@@ -15,6 +15,7 @@ from nico.comprehensive_assessment_hardening_v1 import (
     install_import_time_hardening,
 )
 from nico.comprehensive_production_capabilities import PROVIDER_STATE_KEY
+from nico.ordinary_workflow_inputs import verified_workflow_tree
 from nico.scanner_determinism_v1 import install_scanner_determinism
 
 VERSION = "nico.comprehensive-native-providers.v3"
@@ -230,6 +231,10 @@ def _immutable_delivery_score(
 ) -> tuple[int | None, list[str], list[str], dict[str, Any]]:
     """Measure sustainable delivery capacity without scoring mutable activity volume."""
 
+    if type(architecture_score) not in (int, float) or not 0 <= architecture_score <= 100:
+        architecture_score = None
+    if type(ci_score) not in (int, float) or not 0 <= ci_score <= 100:
+        ci_score = None
     score = _bounded(architecture_score * 0.60 + ci_score * 0.40) if architecture_score is not None and ci_score is not None else None
     evidence = [
         f"Architecture and technical-debt score: {str(architecture_score) + '/100' if architecture_score is not None else 'not scored'}.",
@@ -288,11 +293,25 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
     )
 
     architecture = sections.get("architecture_debt") or {}
-    architecture_score = architecture.get("presented_score")
+    # Re-read the authoritative decision. Display fields and retained numeric
+    # complexity observations are never score authorities.
+    architecture_score, decision = v2._architecture_score_input(context, legacy._complexity(context))
+    if (architecture_score is None or decision.get("status") != "scored"
+            or decision.get("accepted_score") != architecture_score
+            or architecture.get("score_input_provenance") != decision
+            or architecture.get("presented_score") != architecture_score
+            or architecture.get("exclude_from_maturity") is True):
+        architecture_score = None
+        architecture.update(score=None, presented_score=None, source_score=None, score_value=None,
+                            technical_score=None, status="gray", presented_status="gray",
+                            score_status="NOT_SCORED", exclude_from_maturity=True,
+                            score_input_provenance=decision)
     ci_score, ci_evidence, ci_findings, ci_contract = _immutable_ci_score(
         workflow,
         str(context.get("commit_sha") or ""),
     )
+    workflow_tree = verified_workflow_tree(context, repo, ci_contract)
+    same_tree = bool(workflow_tree and workflow_tree == decision.get("snapshot_tree_sha"))
     (
         velocity_score,
         velocity_evidence,
@@ -300,9 +319,16 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
         velocity_contract,
     ) = _immutable_delivery_score(
         architecture_score,
-        ci_score,
+        # Keep the separately assessed CI value visible when Architecture is
+        # absent. Only a verified same-tree pair can enter the arithmetic.
+        ci_score if architecture_score is None or same_tree else None,
         activity,
         workflow,
+    )
+    velocity_contract.update(
+        verified_workflow_tree_sha=workflow_tree,
+        architecture_decision_accepted=architecture_score is not None,
+        same_tree_inputs_verified=architecture_score is not None and same_tree,
     )
 
     ci_section = legacy._section(

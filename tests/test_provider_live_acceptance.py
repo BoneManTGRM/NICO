@@ -484,6 +484,8 @@ def test_separately_commissioned_provider_produces_bound_receipt(monkeypatch, tm
 
     raw = _commissioned_proof(monkeypatch, fixture, respond)
     assert len(lookups) == 2 and raw["passes_completed"] == 2
+    provider_live_acceptance._verify_requested_scope(
+        raw, provider=provider, repository=fixture["repository"], revision=fixture["revision"])
     evidence, receipt = tmp_path / "private.json", tmp_path / "bounded.json"
 
     def retain():

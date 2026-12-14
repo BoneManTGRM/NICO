@@ -383,6 +383,7 @@ def build_authorized_report_pdf(
     source_pdf_sha256: str,
     authorization_mode: str = "human",
     report_language: str = "en",
+    native_assessment: bool = False,
 ) -> bytes:
     from pypdf import PdfReader, PdfWriter
     from pypdf.generic import ByteStringObject, ContentStream, TextStringObject
@@ -407,12 +408,18 @@ def build_authorized_report_pdf(
     for index_in_source, page in enumerate(source_writer.pages):
         cover_cards = False
         footer_expectations = set()
+        native_labels = {}
         if draft_labels is not None:
             source_lines = {line.strip() for line in page.extract_text().splitlines()}
             footer_expectations = {
                 authorized_text(line, authorization_mode="automated")
                 for line in draft_labels.intersection(source_lines)
             }
+            if native_assessment and delivery_authorization.get("authorizer_identity") == "NICO":
+                from nico.self_serve_candidate.native_finality import native_page_labels
+
+                native_labels = native_page_labels(source_lines, report_language)
+                footer_expectations.update(native_labels.values())
         stream = ContentStream(page.get_contents(), source_writer)
         changed = False
         if authorization_mode == "automated" and index_in_source == 0:
@@ -431,7 +438,7 @@ def build_authorized_report_pdf(
             for index, operand in enumerate(targets):
                 if isinstance(operand, TextStringObject):
                     original = str(operand)
-                    updated = authorized_text(original, authorization_mode=authorization_mode)
+                    updated = native_labels.get(original) or authorized_text(original, authorization_mode=authorization_mode)
                     normalized = original.strip().casefold()
                     if updated == original and normalized == "controlled":
                         updated = "Authorized"
@@ -447,7 +454,7 @@ def build_authorized_report_pdf(
                             decoded = raw.decode(encoding)
                         except UnicodeDecodeError:
                             continue
-                        updated = authorized_text(decoded, authorization_mode=authorization_mode)
+                        updated = native_labels.get(decoded) or authorized_text(decoded, authorization_mode=authorization_mode)
                         if updated != decoded:
                             targets[index] = ByteStringObject(updated.encode(encoding))
                             changed = True

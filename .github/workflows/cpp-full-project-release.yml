@@ -1,30 +1,37 @@
-name: C++ Full Project Image Release
+name: C++ Full Project Qualification
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
+    inputs:
+      scope:
+        description: Owned controls cannot produce a release handoff. The full benchmark requires separate authorization.
+        required: true
+        type: choice
+        default: owned-controls
+        options: [owned-controls, full-benchmark]
+      expected_sha:
+        description: Reviewed NICO commit
+        type: string
+        required: true
+      expected_tree:
+        description: Reviewed NICO tree
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: cpp-full-project-image-release
+  group: cpp-full-project-qualification
   cancel-in-progress: false
 
 jobs:
   qualify-image:
     if: >-
-      github.repository == 'BoneManTGRM/NICO' &&
-      github.ref == 'refs/heads/main' &&
-      github.run_attempt == 1 &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'push' &&
-        contains(github.event.head_commit.message, '[cpp-qualify]')))
-    outputs:
-      artifact_sha256: ${{ steps.handoff-upload.outputs.artifact-digest }}
-      handoff_sha256: ${{ steps.handoff-anchor.outputs.sha256 }}
+      github.repository == 'BoneManTGRM/NICO' && github.run_attempt == 1 &&
+      github.event_name == 'workflow_dispatch' &&
+      (github.ref == 'refs/heads/main' ||
+       (github.ref == 'refs/heads/qualification/owned-requester-evidence' && inputs.scope == 'owned-controls'))
     runs-on: ubuntu-24.04
     # 7,800s baseline+runtime + 1,030s combined static + bounded setup/artifact margin.
     timeout-minutes: 175
@@ -43,11 +50,17 @@ jobs:
           --health-timeout=5s
           --health-retries=12
     env:
+      NICO_IMAGE_SOURCE_SHA: ${{ inputs.expected_sha }}
+      NICO_IMAGE_SOURCE_TREE_SHA: ${{ inputs.expected_tree }}
+      NICO_IMAGE_SCOPE: ${{ inputs.scope }}
       NICO_TEST_DATABASE_URL: postgresql://nico:nico@127.0.0.1:5432/nico
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Check the exact requested source and allowed qualification scope
+        run: python3 -I scripts/cpp_publication_gate.py qualify-image
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: cppcheck-opensource/cppcheck
@@ -89,6 +102,7 @@ jobs:
           python -m scripts.qualify_cpp_full_project_integration --generated-headers --bounded-fuzz --project-dependencies --project-compiler-options --image "$(cat full-project-image-id.txt)"
           python -m scripts.qualify_cpp_project_generated_context --project-static-analysis --extended-compiler-budget --compiler-environment --image "$(cat full-project-image-id.txt)"
       - name: Acquire pinned public qualification source without execution
+        if: inputs.scope == 'full-benchmark'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: bitcoin/bitcoin
@@ -98,6 +112,7 @@ jobs:
           submodules: false
           lfs: false
       - name: Stage the pinned unit-test asset outside the assessed source
+        if: inputs.scope == 'full-benchmark'
         run: |
           set -euo pipefail
           mkdir -p qualification-unit-test-data
@@ -106,6 +121,7 @@ jobs:
           echo 'cd789a58ec45916e1721cdd14e82ca4c93100959f1cef4e229b22e3bf539f095  qualification-unit-test-data/script_assets_test.json' | sha256sum -c -
           test "$(wc -c < qualification-unit-test-data/script_assets_test.json)" -eq 9243520
       - name: Collect the complete frozen assessment and preserve target findings
+        if: inputs.scope == 'full-benchmark'
         env:
           NICO_PRODUCER_SOURCE_SHA: ${{ github.sha }}
         run: >-
@@ -123,7 +139,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: cpp-baseline-qualification-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: cpp-${{ inputs.scope == 'full-benchmark' && 'baseline-qualification' || 'owned-controls' }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             cpp-baseline-qualification/
             cppcheck-worker-control.json
@@ -144,6 +160,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Export the exact controlled image and revalidate retained collection
+        if: inputs.scope == 'full-benchmark'
         env:
           QUALIFIED_SOURCE_SHA: ${{ github.sha }}
         run: |
@@ -158,17 +175,16 @@ jobs:
               'docker/assessment-full-project-fuzz.Dockerfile', 'full-project-image-handoff',
               source_sha=os.environ['QUALIFIED_SOURCE_SHA'])
           PYTHON
-      - name: Anchor exact handoff for this run
-        id: handoff-anchor
+      - name: Record the owned-only boundary
+        if: inputs.scope == 'owned-controls'
         run: |
-          python - <<'PYTHON'
-          import hashlib, os
-          from pathlib import Path
-          digest = hashlib.sha256(Path('full-project-image-handoff/handoff.json').read_bytes()).hexdigest()
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              output.write('sha256=' + digest + '\n')
-          PYTHON
+          echo "Owned runtime controls only. Full benchmark pending. No release handoff or publication." >> "$GITHUB_STEP_SUMMARY"
+      - name: Bind the full handoff to the exact tree and qualification run
+        if: inputs.scope == 'full-benchmark'
+        id: handoff-anchor
+        run: python -I scripts/cpp_publication_gate.py anchor
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: inputs.scope == 'full-benchmark'
         id: handoff-upload
         with:
           name: full-project-image-handoff-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -176,143 +192,14 @@ jobs:
           compression-level: 1
           if-no-files-found: error
           retention-days: 7
-
-  publish-image:
-    outputs:
-      publication_sha256: ${{ steps.publication-anchor.outputs.sha256 }}
-    needs: [qualify-image]
-    if: >-
-      github.repository == 'BoneManTGRM/NICO' &&
-      github.ref == 'refs/heads/main' &&
-      github.run_attempt == 1 &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'push' &&
-        contains(github.event.head_commit.message, '[cpp-qualify]')))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      packages: write
-    env:
-      NICO_IMAGE_QUALIFICATION_ARTIFACT_SHA256: ${{ needs.qualify-image.outputs.artifact_sha256 }}
-      NICO_IMAGE_HANDOFF_SHA256: ${{ needs.qualify-image.outputs.handoff_sha256 }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.11'
-      - name: Install existing controller dependencies
-        run: python -m pip install --disable-pip-version-check -r requirements.txt
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: full-project-image-handoff-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: full-project-image-handoff
-      - name: Record publication reservation before any registry operation
-        run: |
-          python - <<'PY'
-          import json, os
-          from pathlib import Path
-          from scripts.cpp_full_project_release import identity
-          revision, anchor = identity('publish')
-          Path('image-publication-intent.json').write_text(json.dumps({
-              'source_sha': revision, 'handoff_sha256': anchor,
-              'run_id': os.environ['GITHUB_RUN_ID'], 'run_attempt': 1,
-              'state': 'reserved', 'production_qualified': False,
-              'recovery': 'If a terminal receipt is absent, publication outcome is unknown; do not retry.'
-          }, sort_keys=True) + '\n')
-          PY
-      - name: Retain reservation before publication
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: cpp-image-publication-intent-${{ github.sha }}-${{ github.run_id }}
-          path: image-publication-intent.json
-          if-no-files-found: error
-          retention-days: 30
-      - name: Publish exact full-project image with complete retained collection
+      - name: Retain the pins for independent publication approval
+        if: inputs.scope == 'full-benchmark'
         env:
-          NICO_IMAGE_RELEASE_MODE: publish
-          NICO_IMAGE_PUBLICATION_TOKEN: ${{ github.token }}
-        run: python -m scripts.cpp_full_project_release
-      - name: Anchor the publication receipt before clean retrieval
-        id: publication-anchor
+          ARTIFACT_ID: ${{ steps.handoff-upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.handoff-upload.outputs.artifact-digest }}
+          HANDOFF_SHA256: ${{ steps.handoff-anchor.outputs.sha256 }}
         run: |
           set -euo pipefail
-          digest=$(sha256sum image-publication/publication.json)
-          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
-      - name: Retain publication outcome including uncertain pushes
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: cpp-image-publication-${{ github.sha }}-${{ github.run_id }}
-          path: image-publication/publication.json
-          if-no-files-found: warn
-          retention-days: 30
-
-  verify-image:
-    needs: [qualify-image, publish-image]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      packages: read
-    env:
-      NICO_IMAGE_QUALIFICATION_ARTIFACT_SHA256: ${{ needs.qualify-image.outputs.artifact_sha256 }}
-      NICO_IMAGE_HANDOFF_SHA256: ${{ needs.qualify-image.outputs.handoff_sha256 }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.11'
-      - name: Install existing controller dependencies
-        run: python -m pip install --disable-pip-version-check -r requirements.txt
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: cpp-image-publication-${{ github.sha }}-${{ github.run_id }}
-          path: image-publication
-      - name: Verify digest retrieval on a separate clean daemon
-        env:
-          NICO_IMAGE_PUBLICATION_SHA256: ${{ needs.publish-image.outputs.publication_sha256 }}
-          NICO_IMAGE_RELEASE_MODE: verify
-          NICO_IMAGE_PULL_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          retrieval_root=$(mktemp -d "$RUNNER_TEMP/nico-image-retrieval.XXXXXX")
-          printf '{}\n' > "$retrieval_root/daemon.json"
-          sudo --non-interactive systemctl stop docker.service docker.socket
-          cleanup() {
-            if [ -f "$retrieval_root/daemon.pid" ]; then
-              sudo --non-interactive kill -TERM "$(sudo --non-interactive cat "$retrieval_root/daemon.pid")" || true
-            fi
-          }
-          trap cleanup EXIT
-          sudo --non-interactive env -i PATH="$PATH" dockerd \
-            --config-file "$retrieval_root/daemon.json" \
-            --data-root "$retrieval_root/data" \
-            --exec-root "$retrieval_root/exec" \
-            --pidfile "$retrieval_root/daemon.pid" \
-            --host unix:///var/run/docker.sock \
-            --bridge none --iptables=false --ip6tables=false --ip-forward=false --ip-masq=false \
-            > "$retrieval_root/daemon.log" 2>&1 &
-          for attempt in $(seq 1 30); do
-            if docker --host unix:///var/run/docker.sock info > /dev/null 2>&1; then
-              break
-            fi
-            sleep 0.5
-          done
-          actual_root=$(docker --host unix:///var/run/docker.sock info --format '{{.DockerRootDir}}')
-          test "$actual_root" = "$retrieval_root/data"
-          python -m scripts.cpp_full_project_release
-      - name: Retain clean retrieval outcome and anonymous access probe
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: cpp-image-retrieval-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: image-retrieval/verification.json
-          if-no-files-found: warn
-          retention-days: 30
+          test -n "$ARTIFACT_ID" && test -n "$ARTIFACT_DIGEST" && test -n "$HANDOFF_SHA256" || exit 1
+          printf 'Commit %s, tree %s, qualification run %s, artifact %s, digest %s, handoff SHA-256 %s. Publication requires a separate decision.\n' \
+            "$GITHUB_SHA" "$NICO_IMAGE_SOURCE_TREE_SHA" "$GITHUB_RUN_ID" "$ARTIFACT_ID" "$ARTIFACT_DIGEST" "$HANDOFF_SHA256" >> "$GITHUB_STEP_SUMMARY"

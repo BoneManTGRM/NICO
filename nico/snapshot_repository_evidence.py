@@ -1276,7 +1276,9 @@ def collect_snapshot_repository_evidence(
         "idempotent_reuse": False, "human_review_required": True,
     }
     from nico.snapshot_execution_inputs import execution_input_manifest
+    from nico.ordinary_workflow_inputs import bind_workflow_inputs
     bundle['execution_input_manifest'] = execution_input_manifest(profile, snapshot)
+    bind_workflow_inputs(bundle, workflows)
     bundle["architecture_evidence"]["source_observation"] = analyze_source_architecture(
         files, run_id=run_id, repository=repository, commit_sha=snapshot_sha, snapshot_id=snapshot_id,
     )

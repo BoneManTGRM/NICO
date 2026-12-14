@@ -1,0 +1,143 @@
+name: C++ Full Project Publication
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Approved NICO main commit
+        type: string
+        required: true
+      expected_tree:
+        description: Approved NICO tree
+        type: string
+        required: true
+      qualification_run_id:
+        description: Successful full benchmark run at that exact commit
+        type: string
+        required: true
+      qualification_artifact_id:
+        description: Immutable Actions handoff artifact ID
+        type: string
+        required: true
+      qualification_artifact_sha256:
+        description: SHA-256 of the retained ZIP, 64 lowercase hex digits
+        type: string
+        required: true
+      handoff_sha256:
+        description: SHA-256 of handoff.json for the approved GHCR handoff tag
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpp-full-project-image-release
+  cancel-in-progress: false
+
+env:
+  NICO_IMAGE_SOURCE_SHA: ${{ inputs.expected_sha }}
+  NICO_IMAGE_SOURCE_TREE_SHA: ${{ inputs.expected_tree }}
+  NICO_IMAGE_QUALIFICATION_RUN_ID: ${{ inputs.qualification_run_id }}
+  NICO_IMAGE_QUALIFICATION_ARTIFACT_ID: ${{ inputs.qualification_artifact_id }}
+  NICO_IMAGE_QUALIFICATION_ARTIFACT_SHA256: ${{ inputs.qualification_artifact_sha256 }}
+  NICO_IMAGE_HANDOFF_SHA256: ${{ inputs.handoff_sha256 }}
+
+jobs:
+  verify-qualification:
+    if: >-
+      github.repository == 'BoneManTGRM/NICO' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify successful full qualification, artifact identity and absence of prior intent
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/cpp_publication_gate.py verify-qualification
+
+  publish-image:
+    needs: verify-qualification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+      - name: Install existing controller dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Download the approved cross-run artifact by its immutable ID
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -I scripts/cpp_publication_gate.py publish-image
+          gh api --hostname github.com "repos/BoneManTGRM/NICO/actions/artifacts/$NICO_IMAGE_QUALIFICATION_ARTIFACT_ID/zip" > "$RUNNER_TEMP/full-project.zip"
+      - name: Verify the entire ZIP before extracting the handoff
+        run: python -I scripts/cpp_publication_gate.py extract
+      - name: Record publication reservation before any registry operation
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from scripts.cpp_full_project_release import identity, _qualification
+          revision, anchor = identity('publish')
+          Path('image-publication-intent.json').write_text(json.dumps({
+              **_qualification(), 'source_sha': revision, 'handoff_sha256': anchor,
+              'run_id': os.environ['GITHUB_RUN_ID'], 'run_attempt': 1,
+              'state': 'reserved', 'production_qualified': False,
+              'recovery': 'If a terminal receipt is absent, publication outcome is unknown; do not retry.'
+          }, sort_keys=True) + '\n')
+          PY
+      - name: Retain reservation before publication
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: cpp-image-publication-intent-${{ inputs.handoff_sha256 }}
+          path: image-publication-intent.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish exact full-project image with complete retained collection
+        env:
+          NICO_IMAGE_RELEASE_MODE: publish
+          NICO_IMAGE_PUBLICATION_TOKEN: ${{ github.token }}
+        run: python -m scripts.cpp_full_project_release
+      - name: Anchor the publication receipt before clean retrieval
+        id: publication-anchor
+        run: |
+          set -euo pipefail
+          digest=$(sha256sum image-publication/publication.json)
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Retain publication outcome including uncertain pushes
+        id: publication-upload
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: cpp-image-publication-${{ github.sha }}-${{ github.run_id }}
+          path: image-publication/publication.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Retain the publication pins for an independent clean pull
+        env:
+          ARTIFACT_ID: ${{ steps.publication-upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.publication-upload.outputs.artifact-digest }}
+          RECEIPT_SHA256: ${{ steps.publication-anchor.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          test -n "$ARTIFACT_ID" && test -n "$ARTIFACT_DIGEST" && test -n "$RECEIPT_SHA256" || exit 1
+          printf 'Qualification %s, publication %s, publication artifact %s, ZIP digest %s, publication.json SHA-256 %s. Clean retrieval pending.\n' \
+            "$NICO_IMAGE_QUALIFICATION_RUN_ID" "$GITHUB_RUN_ID" "$ARTIFACT_ID" "$ARTIFACT_DIGEST" "$RECEIPT_SHA256" >> "$GITHUB_STEP_SUMMARY"
