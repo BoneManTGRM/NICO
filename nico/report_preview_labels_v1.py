@@ -156,6 +156,97 @@ def stage_preview_labels(stage: Mapping[str, Any], context: Mapping[str, Any], *
     return [label + ' Complete details: roadmap in canonical JSON.']
 
 
+def native_output_summary(context, *, spanish):
+    """Evidence expected in each requester edition built from a protected worker."""
+    from nico.native_automated_issuance import _native_rows
+    from nico.native_build_report_status import observed_native_objects
+
+    rows = _native_rows(context)
+    if len(rows) != 1:
+        return None
+    outputs = observed_native_objects(rows[0])
+    if not outputs:
+        return None
+    count = rows[0]["finding_count"]
+    units = outputs["original_units"]
+    tests = rows[0]["cpp_build_evidence"]["tests_passed_count"]
+    if spanish:
+        return f"C/C++ | Unidades con archivo objeto nuevo: {units} | Pruebas CTest aprobadas: {tests} | Candidatos de Cppcheck: {count}"
+    return f"C/C++ | Units with new object files: {units} | CTest cases passed: {tests} | Cppcheck candidates: {count}"
+
+
+def _native_pdf_lines(context: Mapping[str, Any], *, spanish: bool) -> list[str]:
+    """The compact PDF drops the stage appendix. Keep its bound native summary and candidate index."""
+    records = context.get('scanner_execution_records')
+    if not isinstance(records, list) or not any(isinstance(row, Mapping) and row.get('cpp_build_evidence')
+                                                for row in records):
+        return []
+    from nico.assessment_cpp_production_selection import requester_native_context
+    from nico.native_automated_issuance import _native_rows, _qualified
+    from nico.native_build_report_status import describe_native_build
+
+    identity = context.get('identity')
+    if not isinstance(identity, Mapping) or not requester_native_context(identity):
+        return []
+    rows = _native_rows(context)
+    if len(rows) != 1 or not _qualified(rows[0], context, identity):
+        return []
+
+    # Rebuild from typed evidence in the requested language. A retained stage
+    # summary may still be in the language of the original edition.
+    stage = describe_native_build(
+        {**context, 'report_language': 'es-MX' if spanish else 'en'},
+        {'summary': '', 'evidence': [], 'unavailable': []},
+    )
+    from textwrap import wrap
+
+    summary = native_output_summary(context, spanish=spanish)
+    lines = [summary] if summary else []
+    # Each paragraph is independently bounded by the compact renderer.
+    lines.extend(wrap(stage['summary'], width=1400, break_on_hyphens=False))
+    lines.extend(stage['unavailable'])
+    candidates = context['assessment']['canonical_scanner_finding_register']['findings']
+    decisions = context.get('client_finding_remediation_register') or {}
+    indexed = {
+        identifier
+        for key in ('code_findings', 'operational_findings')
+        for item in decisions.get(key) or [] if isinstance(item, Mapping)
+        for identifier in (item.get('finding_id'), *(item.get('finding_aliases') or []))
+        if identifier
+    }
+    # The compact scanner row has no embedded payload. The canonical register
+    # expands duplicate observations into distinct candidate identities.
+    counts = Counter()
+    groups = {}
+    for item in candidates:
+        if item['scanner'] != 'cppcheck' or item.get('finding_id') in indexed:
+            continue
+        fingerprint = item.get('aggregate_source_fingerprint') or item['raw_fingerprint']
+        counts[fingerprint] += item['occurrence_count']
+        groups.setdefault(fingerprint, item)
+    if groups:
+        lines.append('Candidatos de análisis estático de C/C++ pendientes de revisión humana.'
+                     if spanish else 'C/C++ static analysis candidates pending human review.')
+    origins = {
+        'original': 'repositorio' if spanish else 'repository',
+        'generated': 'archivo generado' if spanish else 'generated file',
+        'toolchain': 'herramientas de compilación' if spanish else 'toolchain',
+        'compiler_predefines': 'macros del compilador' if spanish else 'compiler predefines',
+    }
+    for fingerprint, item in groups.items():
+        location = item.get('source_path') or ('ubicación no disponible' if spanish else 'location unavailable')
+        if item.get('line'):
+            location += f":{item['line']}"
+            if item.get('column'):
+                location += f":{item['column']}"
+        origin = origins.get(item.get('origin'))
+        if origin:
+            location = f"{origin} / {location}"
+        label = 'observaciones' if spanish else 'observations'
+        lines.append(f"{item['finding_id']} · {item['rule_id']} · {location} · {label} {counts[fingerprint]}")
+    return lines
+
+
 def retained_coverage_disclosures(context: Mapping[str, Any], *, spanish: bool) -> list[str]:
     """Final client-summary disclosures from retained typed data, without mutation."""
     lines: list[str] = []
@@ -236,6 +327,7 @@ def retained_coverage_disclosures(context: Mapping[str, Any], *, spanish: bool) 
         name = str(record.get('scanner_name') or record.get('tool') or 'unknown')
         lines.append((f'{name}: recuento de candidatos originales={display}; el recuento original no implica hallazgos materiales confirmados.'
                       if spanish else f'{name}: raw candidate count={display}; raw count does not imply confirmed material findings.'))
+    lines.extend(_native_pdf_lines(context, spanish=spanish))
     report, identity = context.get('analyzer_evidence_report'), context.get('identity')
     if (isinstance(report, Mapping) and isinstance(identity, Mapping)
             and identity.get('commit_sha') and report.get('commit_sha') == identity.get('commit_sha')):

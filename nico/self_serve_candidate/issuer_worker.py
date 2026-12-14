@@ -55,7 +55,7 @@ async def _read(client, method, path, *, payload=None, language=None, limit=32_7
 
 
 def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilot=False,
-                        source_pdf_sha256=None, native_scores=None):
+                        source_pdf_sha256=None, native_scores=None, native_summary=None):
     if not content.startswith(b"%PDF-"):
         raise _Ineligible()
     from pypdf.errors import PyPdfError
@@ -71,9 +71,15 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
 
             # A retry may find a pair prepared before the current finalizer.
             # Never change sealed bytes or expose contradictory delivery states.
+            summary_seen = native_summary is None
             for page in pages[2:]:
-                if native_page_labels({line.strip() for line in page.extract_text().splitlines()}, locale):
+                text = page.extract_text()
+                if native_page_labels({line.strip() for line in text.splitlines()}, locale):
                     raise _Ineligible()
+                if native_summary and native_summary in " ".join(text.split()):
+                    summary_seen = True
+            if not summary_seen:
+                raise _Ineligible()
             technical, adjusted = native_scores
             cover = _cover_text_at_positions(pages[1])
             expected = {

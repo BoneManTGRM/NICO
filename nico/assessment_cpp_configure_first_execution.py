@@ -98,7 +98,9 @@ def summarize_probe(result, targets, artifacts):
         and compiler.get("complete") is True and static.get("complete") is True
         and stage.get("complete") is True and result.get("boundary_verified") is True
         and result.get("cleanup_verified") is True and _REQUIRED_ARTIFACTS <= set(refs)
-        and cr_count==cc_count and sr_count==sa_count
+        and result.get("scratch_capacity_verified") is True
+        and cr_count > 0 and cr_count == result.get("configured_invocations")
+        and compiler_required == compiler_checked == static_required == static_analyzed
     )
     return {
         "schema":"nico.cpp-configure-first-native.v1","status":result.get("status"),
@@ -203,7 +205,7 @@ def run_configure_first(contract, source, acquisition, *, checkpoint, timeout_se
     baseline_raw = retained_baseline_bytes(result, targets, cfg, contract["image_digest"], runtime_plan=runtime_plan)
     if baseline_raw is not None:
         sink("project-baseline-evidence", baseline_raw)
-    if runtime_plan is not None and (cfg["schema"] != SCHEMA_V4 or result.get("runtime_evidence") is not None):
+    if runtime_plan is not None and result.get("runtime_evidence") is not None:
         if cfg["schema"] == SCHEMA_V4:
             from nico.assessment_cpp_ctest_sanitizer_evidence import retained_ctest_sanitizer_bytes
             runtime_raw = retained_ctest_sanitizer_bytes(runtime_plan, result.get("runtime_evidence"))

@@ -109,6 +109,15 @@ def validate_transport(probe, operations, targets, *, snapshot=None, runtime_pla
             'post-build-database': [*program(READ_PROGRAM), '/work/build/compile_commands.json', str(4*1024*1024)],
             'project-generated-context': private(PROJECT_SNAPSHOT_PROGRAM, True),
             'project-compiler-evidence': private(COMPILER_PROGRAM, True)})
+        if 'objects-before' in operations or 'objects-after' in operations:
+            from nico.assessment_cpp_configuration_probe import object_command, object_plan
+            from nico.assessment_cpp_full_project import compilation_contexts
+
+            require((runtime_plan or {}).get('schema') == 'nico.cpp-ctest-sanitizer-plan.v1')
+            database = base64.b64decode(probe['compilation_database'], validate=True)
+            plan = object_plan(compilation_contexts(database, targets, '/work/build'))
+            for phase in ('before', 'after'):
+                specs['objects-' + phase] = object_command(name, plan, phase)
         if baseline_only:
             specs.pop('project-generated-context')
             specs.pop('project-compiler-evidence')

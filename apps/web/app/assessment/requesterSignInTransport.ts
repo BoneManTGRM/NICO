@@ -7,7 +7,8 @@ export type RequesterForm = {
   permission_attested: boolean;
 };
 const nativeDeliveryNotices = ["native_checks_unverified", "native_scope_unverified", "native_baseline_failed", "native_build_unverified", "native_profile_unsupported",
-  "native_replays_unverified", "native_asan_replay_unverified", "native_ubsan_replay_unverified"] as const;
+  "native_cppcheck_timeout", "native_cppcheck_truncated", "native_cppcheck_fallback",
+  "native_source_unsupported", "native_replays_unverified", "native_asan_replay_unverified", "native_ubsan_replay_unverified"] as const;
 export type NativeDeliveryNotice = typeof nativeDeliveryNotices[number];
 export type RequesterProgress = {
   run_id: string;

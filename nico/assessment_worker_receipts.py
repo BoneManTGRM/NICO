@@ -379,7 +379,12 @@ def _configure_first_record(identity, contract, receipt, encoded):
     if native.get('complete_execution') is True:
         discovered=native['tests_discovered_count']
         passed=native['tests_passed_count']
-        if (discovered < 1 or native['tests_executed_count'] != discovered
+        if (native['status'] != 'BASELINE_EXECUTED' or native['error'] is not None
+                or any(native[key] is not True for key in (
+                    'compiled', 'tests_executed', 'generated_context_verified', 'project_compiler_complete',
+                    'project_static_complete', 'boundary_verified', 'cleanup_verified', 'scratch_capacity_verified'))
+                or (runtime_contract and not native['runtime_complete'])
+                or discovered < 1 or native['tests_executed_count'] != discovered
                 or native['tests_executed_sha256'] != native['tests_discovered_sha256']
                 or native['tests_skipped_count'] != 0 or passed > discovered
                 or native['tests_passed'] is not (passed == discovered)
@@ -409,7 +414,8 @@ def _configure_first_record(identity, contract, receipt, encoded):
         'snapshot_commit_sha':identity.revision,'output_capture_complete':True,'raw_artifact_capture_complete':True,
         'returncode_valid':execution_complete,'exit_code':0 if execution_complete else None,'timed_out':False,
         'output_truncated':False,'duration_seconds':(native.get('aggregate_duration_ms') or native.get('duration_ms') or 0)/1000,
-        'findings':[],'finding_count':native['project_static_findings_count'],'scanner_tool_version':contract['tool_version'],
+        'findings':[],'finding_count':0,'scanner_tool_version':contract['tool_version'],
+        'unprojected_finding_count':native['project_static_findings_count'],
         'applicable':True,'evidence_required':True,
         'reason':('Configure-first execution completed; canonical findings projection from retained native artifacts is pending.'
                   if execution_complete else
@@ -424,14 +430,14 @@ def _configure_first_record(identity, contract, receipt, encoded):
             **({'worker_release':deepcopy(config['worker_release'])} if 'worker_release' in config else {}),
             'provisioning':deepcopy(receipt.get('provisioning')),'native_artifacts':deepcopy(refs)},
         'cppcheck_source_coverage':{'requested_target_count':native['project_static_required_count'],
-            'observed_target_count':native['project_static_analyzed_count'],
+            'observed_target_count':0,
             'required_contexts_sha256':native['project_static_required_sha256'],
-            'analyzed_contexts_sha256':native['project_static_analyzed_sha256'],
+            'analyzed_contexts_sha256':_digest([]),
             'limitations_count':native['project_static_limitations_count'],
             'limitations_sha256':native['project_static_limitations_sha256'],
-            'population_sha256':native['source_population_sha256'],'configuration_aware':True,
-            'header_context_verified':True,'repository_build_executed':native['compiled'],
-            'all_repository_configurations_analyzed':native['project_static_complete']},
+            'population_sha256':native['source_population_sha256'],'configuration_aware':False,
+            'header_context_verified':False,'repository_build_executed':native['compiled'],
+            'all_repository_configurations_analyzed':False},
         'cpp_build_evidence':{'profile':contract['profile'],'compiled':native['compiled'],'tests_executed':native['tests_executed'],
             'tests_passed':native['tests_passed'],'configured_invocations':native['configured_invocations'],
             'tests_discovered_count':native['tests_discovered_count'],

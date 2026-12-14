@@ -276,6 +276,7 @@ def validate_project_static(raw, request):
     if not version_ok or version.strip() != ('Cppcheck ' + TOOL_VERSION).encode():
         raise ValueError('worker_project_static_tool_version')
     attempted, analyzed, findings, limitations, modeled_inputs = [], [], [], [], []
+    timed_out = output_truncated = False
     environment_model = request.get('compiler_environment')
     duration = evidence['version']['duration_ms']
     legacy_fields = {'context_id', 'invocation', 'database_sha256', 'execution', 'xml', 'xml_sha256', 'error'}
@@ -295,6 +296,8 @@ def validate_project_static(raw, request):
             limitations.append({'context_id': context['context_id'], 'rule_id': row['error']})
             continue
         success, progress = _execution(row['execution'], 93000)
+        timed_out |= row['execution']['timed_out']
+        output_truncated |= row['execution']['output_truncated']
         attempted.append(context['context_id'])
         duration += row['execution']['duration_ms']
         if not success or row['error']:
@@ -362,6 +365,7 @@ def validate_project_static(raw, request):
         raise ValueError('worker_project_static_duration_invalid')
     required = [c['context_id'] for c in request['contexts']]
     return {'required_contexts': required, 'attempted_contexts': attempted, 'analyzed_contexts': analyzed,
+        'timed_out': timed_out, 'output_truncated': output_truncated,
         'complete': analyzed == required, 'findings': findings, 'limitations': limitations,
         **({'modeled_inputs': modeled_inputs, 'compiler_environment_sha256': environment_model['native_evidence_sha256']}
            if environment_model is not None else {}),

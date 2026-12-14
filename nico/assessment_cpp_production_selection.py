@@ -11,7 +11,7 @@ import json
 import os
 import re
 
-from nico.assessment_cpp_cmake_policy import POLICY
+from nico.assessment_cpp_cmake_policy import MAX_CMAKE_BYTES, POLICY
 from nico.assessment_cpp_release_binding import release_binding
 from nico.assessment_cpp_configure_first_contract import (
     PROFILE, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, ctest_sanitizer_scope, maximum_wall_seconds,
@@ -84,43 +84,7 @@ def requester_native_context(context):
                  or str(context.get("project_id", "")).startswith("github-repository-")))
 
 
-def _requester_inputs(snapshot, evidence, manifest, paths):
-    # The complete execution manifest is authoritative for the inventory.
-    # Older snapshots may omit duplicated provider fields, never contradict them.
-    if (any(record.get("provider_access_mode", "anonymous_public") != "anonymous_public"
-            or record.get("provider_credential_used", False) is not False
-            or record.get("provider_access_observed", True) is not True for record in (snapshot, evidence))
-            or evidence.get("provider_access_binding_consistent", True) is not True
-            or evidence.get("required_source_evidence_complete", True) is not True
-            or evidence.get("repository_provider", "github") != "github"
-            or evidence.get("repository_provider_instance", "github.com") != "github.com"
-            or evidence.get("snapshot_commit_sha", snapshot["commit_sha"]) != snapshot["commit_sha"]
-            or evidence.get("snapshot_tree_sha", snapshot["tree_sha"]) != snapshot["tree_sha"]):
-        return False
-    # Excluded symlinks, submodules and LFS pointers cannot nominate either
-    # the root build or a translation unit for this snapshot.
-    excluded = manifest.get("excluded_paths")
-    if (paths != sorted(set(paths)) or not isinstance(excluded, list)
-            or not all(isinstance(path, str) and path for path in excluded)
-            or excluded != sorted(set(excluded))):
-        return False
-    usable = set(paths) - set(excluded)
-    if "CMakeLists.txt" not in usable or not any(path.lower().endswith(_SOURCE_SUFFIXES) for path in usable):
-        return False
-    try:
-        body = {key: value for key, value in manifest.items() if key != "manifest_sha256"}
-        encoded = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    except (TypeError, ValueError, RecursionError):
-        return False
-    return sha256(encoded).hexdigest() == manifest.get("manifest_sha256")
-
-
-def select_configure_first_contract(repo_step, *, environ=None, release_revision=None,
-                                    authorize_requester=None, requester_run=False):
-    if not isinstance(repo_step,dict) or repo_step.get('status')!='complete':
-        return None
-    snapshot=repo_step.get('repository_snapshot')
-    evidence=repo_step.get('repository_evidence')
+def _source_paths(snapshot, evidence):
     if not isinstance(snapshot,dict) or not isinstance(evidence,dict):
         return None
     if (snapshot.get('status')!='attached' or snapshot.get('exact_commit_verified') is not True
@@ -138,13 +102,90 @@ def select_configure_first_contract(repo_step, *, environ=None, release_revision
             or manifest.get('snapshot_tree_sha')!=snapshot['tree_sha']):
         return None
     paths=manifest.get('inventory_paths')
-    if (not isinstance(paths,list) or not 1 <= len(paths) <= 20000
-            or 'CMakeLists.txt' not in paths
-            or not all(isinstance(path, str) and path for path in paths)
-            or not any(path.lower().endswith(_SOURCE_SUFFIXES) for path in paths)):
+    if not isinstance(paths, list) or not all(isinstance(path, str) and path for path in paths):
         return None
+    return paths
+
+
+def _native_candidate(paths):
+    return ("CMakeLists.txt" in paths and any(path.lower().endswith(_SOURCE_SUFFIXES) for path in paths))
+
+
+def requester_source_supported(snapshot, evidence) -> bool | None:
+    """Return None for unverified evidence and False for a known unsupported source.
+
+    True nominates a candidate. Only the worker can establish actual target membership.
+    """
+    paths = _source_paths(snapshot, evidence)
+    if paths is None:
+        return None
+    manifest = evidence["execution_input_manifest"]
+    # The complete execution manifest is authoritative for the inventory.
+    # Older snapshots may omit duplicated provider fields, never contradict them.
+    if (any(record.get("provider_access_mode", "anonymous_public") != "anonymous_public"
+            or record.get("provider_credential_used", False) is not False
+            or record.get("provider_access_observed", True) is not True for record in (snapshot, evidence))
+            or evidence.get("provider_access_binding_consistent", True) is not True
+            or evidence.get("required_source_evidence_complete", True) is not True
+            or snapshot.get("provider_instance", "github.com") != "github.com"
+            or snapshot.get("repository_visibility") in ("private", "internal")
+            or snapshot.get("expected_commit_sha", snapshot["commit_sha"]) != snapshot["commit_sha"]
+            or any(snapshot[key] != evidence[key] for key in ("run_id", "repository", "snapshot_id")
+                   if key in snapshot and key in evidence)
+            or evidence.get("repository_provider", "github") != "github"
+            or evidence.get("repository_provider_instance", "github.com") != "github.com"
+            or evidence.get("snapshot_commit_sha", snapshot["commit_sha"]) != snapshot["commit_sha"]
+            or evidence.get("snapshot_tree_sha", snapshot["tree_sha"]) != snapshot["tree_sha"]):
+        return None
+    # Excluded symlinks, submodules and LFS pointers cannot nominate either
+    # the root build or a translation unit for this snapshot.
+    excluded = manifest.get("excluded_paths")
+    unverified = manifest.get("unverified_paths", [])
+    for items in (paths, excluded, unverified):
+        if (not isinstance(items, list) or not all(isinstance(path, str) and path for path in items)
+                or items != sorted(set(items))):
+            return None
+    try:
+        body = {key: value for key, value in manifest.items() if key != "manifest_sha256"}
+        encoded = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if sha256(encoded).hexdigest() != manifest.get("manifest_sha256"):
+        return None
+    candidates = set(paths).difference(excluded)
+    if len(paths) > 20000 or not _native_candidate(candidates):
+        return False
+    if not _native_candidate(candidates.difference(unverified)):
+        return None
+    # The bounded report sample need not contain the root. When it does,
+    # reject sizes the worker's CMake policy cannot consume before dispatch.
+    members = manifest.get("members", {})
+    if not isinstance(members, dict):
+        return None
+    if "CMakeLists.txt" in members:
+        root = members["CMakeLists.txt"]
+        if not isinstance(root, dict) or type(root.get("bytes")) is not int:
+            return None
+        return 0 < root["bytes"] <= MAX_CMAKE_BYTES
+    return True
+
+
+def select_configure_first_contract(repo_step, *, environ=None, release_revision=None,
+                                    authorize_requester=None, requester_run=False):
+    if not isinstance(repo_step,dict) or repo_step.get('status')!='complete':
+        return None
+    snapshot=repo_step.get('repository_snapshot')
+    evidence=repo_step.get('repository_evidence')
     if environ is None:
-        environ=os.environ
+        environ = os.environ
+    requester_mode = environ.get('NICO_CPP_CONFIGURE_FIRST_ENABLED') == REQUESTER_CTEST_MODE
+    if requester_mode:
+        if requester_source_supported(snapshot, evidence) is not True:
+            return None
+    else:
+        paths = _source_paths(snapshot, evidence)
+        if paths is None or len(paths) > 20000 or not _native_candidate(paths):
+            return None
     if release_revision is None:
         try:
             from nico.github_actions_proof_auth_v1 import expected_release_sha
@@ -154,10 +195,8 @@ def select_configure_first_contract(repo_step, *, environ=None, release_revision
     qualification=_settings(environ,release_revision)
     if qualification is None:
         return None
-    if environ.get('NICO_CPP_CONFIGURE_FIRST_ENABLED') == REQUESTER_CTEST_MODE:
-        # A complete inventory nominates a candidate for configuration. Only the
-        # worker's actual compiler database establishes native target membership.
-        if (not _requester_inputs(snapshot, evidence, manifest, paths) or 'image_manifest' not in qualification
+    if requester_mode:
+        if ('image_manifest' not in qualification
                 or authorize_requester is None or authorize_requester(snapshot) is not True):
             return None
         return configure_first_contract(SCHEMA_V4, snapshot['tree_sha'], qualification['image_config_id'],

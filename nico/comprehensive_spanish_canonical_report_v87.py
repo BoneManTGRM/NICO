@@ -45,6 +45,10 @@ _CANONICAL_PARITY_EXACT = {
     "Retain the required exact-SHA applicability dispositions.": "Conserve las determinaciones de aplicabilidad requeridas para el SHA exacto.",
     "Configure-first execution is incomplete; retained native evidence requires repair.": "La ejecución con configuración inicial está incompleta; la evidencia nativa conservada requiere reparación.",
     "cppcheck: Configure-first execution is incomplete; retained native evidence requires repair.": "cppcheck: La ejecución con configuración inicial está incompleta; la evidencia nativa conservada requiere reparación.",
+    "Cppcheck timed out on a required compilation context.": "Cppcheck agotó el tiempo de espera en un contexto de compilación requerido.",
+    "cppcheck: Cppcheck timed out on a required compilation context.": "cppcheck: Cppcheck agotó el tiempo de espera en un contexto de compilación requerido.",
+    "Clang fallback covered contexts that Cppcheck did not complete.": "El análisis alternativo con Clang cubrió los contextos que Cppcheck dejó incompletos.",
+    "cppcheck: Clang fallback covered contexts that Cppcheck did not complete.": "cppcheck: El análisis alternativo con Clang cubrió los contextos que Cppcheck dejó incompletos.",
     "The dedicated worker retained native scanner evidence. Individual tool records state completion and limitations.": "El trabajador dedicado conservó evidencia nativa de los analizadores. Cada registro indica el estado de ejecución y sus limitaciones.",
     "The selected worker profile does not execute this requested tool.": "El perfil seleccionado del trabajador no ejecuta esta herramienta solicitada.",
     # Exact scanner-owned absence and the final renderer's derived display label.

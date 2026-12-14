@@ -75,12 +75,35 @@ def reconstruct_configure_first(identity, contract, receipt, store):
     baseline = validate_retained_baseline(
         baseline_raw, targets, contract["configuration"], contract["image_digest"], native)
     partial = {"baseline": baseline, "analysis": {"complete": False, "analyzed_contexts": []}}
-    if missing & {"project-compilation-database", "project-generated-context", "project-compiler-evidence"}:
+    if "project-compilation-database" in missing:
         return partial
     database=_read_artifact(store,identity,refs["project-compilation-database"],"project-compilation-database")
     if hashlib.sha256(database).hexdigest()!=native["compilation_database_sha256"]:
         raise ValueError("worker_configure_first_database_mismatch")
     contexts=_database(database,None,"/work/build",nested=True,source_targets=targets)
+    if native["configured_invocations"] != contexts["context_count"]:
+        raise ValueError("worker_configure_first_summary_mismatch")
+    # Runtime collection precedes the isolated static stage. Its independently
+    # bound results remain useful even when static evidence is missing.
+    runtime=None
+    if runtime_contract and "project-runtime-evidence" not in missing:
+        runtime_raw = _read_artifact(store, identity, refs["project-runtime-evidence"], "project-runtime-evidence")
+        scope = contract["configuration"]["runtime_scope"]
+        if contract["configuration"]["schema"] == SCHEMA_V4:
+            from nico.assessment_cpp_ctest_sanitizer_evidence import validate_retained_ctest_sanitizers
+            runtime = validate_retained_ctest_sanitizers(
+                runtime_raw, targets, native["project_options"], scope, baseline["required"], baseline_contexts=contexts)
+        else:
+            from nico.assessment_cpp_runtime_scope import validate_retained_runtime
+            runtime = validate_retained_runtime(runtime_raw, targets, native["project_options"], scope)
+        if (native.get("runtime_complete") is not runtime["summary"]["complete"]
+                or native.get("runtime_plan_sha256")!=hashlib.sha256(canonical_bytes(runtime["plan"])).hexdigest()
+                or native.get("runtime_summary_sha256")!=hashlib.sha256(canonical_bytes(runtime["summary"])).hexdigest()
+                or native.get("runtime_duration_ms")!=runtime["duration_ms"]):
+            raise ValueError("worker_configure_first_summary_mismatch")
+    partial.update(contexts=contexts, runtime=runtime)
+    if missing & {"project-generated-context", "project-compiler-evidence"}:
+        return partial
     snapshot_raw=_read_artifact(store,identity,refs["project-generated-context"],"project-generated-context")
     snapshot=validate_project_snapshot(_json(snapshot_raw),contexts)
     compiler_raw=_read_artifact(store,identity,refs["project-compiler-evidence"],"project-compiler-evidence")
@@ -90,11 +113,10 @@ def reconstruct_configure_first(identity, contract, receipt, store):
                            ("project_compiler_checked", compiler["checked_contexts"])):
         if _population(values) != (native[prefix + "_count"], native[prefix + "_sha256"]):
             raise ValueError("worker_configure_first_summary_mismatch")
-    if (native["configured_invocations"] != contexts["context_count"]
-            or native["project_compiler_complete"] is not compiler["complete"]):
+    if native["project_compiler_complete"] is not compiler["complete"]:
         raise ValueError("worker_configure_first_summary_mismatch")
     if missing & {"project-static-environment", "project-static-evidence"}:
-        return {**partial, "contexts": contexts, "compiler": compiler}
+        return {**partial, "compiler": compiler}
     env_raw=_read_artifact(store,identity,refs["project-static-environment"],"project-static-environment")
     env_request=environment_request(compiler_request,compiler_raw,contract["image_digest"])
     environment=validate_environment(env_raw,env_request)
@@ -126,26 +148,11 @@ def reconstruct_configure_first(identity, contract, receipt, store):
         count,digest=_population(values)
         if native[prefix+"_count"]!=count or native[prefix+"_sha256"]!=digest:
             raise ValueError("worker_configure_first_summary_mismatch")
-    if native["project_static_complete"] is not analysis["complete"]:
+    if (native["project_static_complete"] is not analysis["complete"]
+            or native["clang_fallback_complete"] is not fallback.get("complete")):
         raise ValueError("worker_configure_first_summary_mismatch")
-    runtime=None
-    if runtime_contract and "project-runtime-evidence" not in missing:
-        runtime_raw = _read_artifact(store, identity, refs["project-runtime-evidence"], "project-runtime-evidence")
-        scope = contract["configuration"]["runtime_scope"]
-        if contract["configuration"]["schema"] == SCHEMA_V4:
-            from nico.assessment_cpp_ctest_sanitizer_evidence import validate_retained_ctest_sanitizers
-            runtime = validate_retained_ctest_sanitizers(
-                runtime_raw, targets, native["project_options"], scope, baseline["required"], baseline_contexts=contexts)
-        else:
-            from nico.assessment_cpp_runtime_scope import validate_retained_runtime
-            runtime = validate_retained_runtime(runtime_raw, targets, native["project_options"], scope)
-        if (native.get("runtime_complete") is not runtime["summary"]["complete"]
-                or native.get("runtime_plan_sha256")!=hashlib.sha256(canonical_bytes(runtime["plan"])).hexdigest()
-                or native.get("runtime_summary_sha256")!=hashlib.sha256(canonical_bytes(runtime["summary"])).hexdigest()
-                or native.get("runtime_duration_ms")!=runtime["duration_ms"]):
-            raise ValueError("worker_configure_first_summary_mismatch")
     return {"contexts":contexts,"snapshot":snapshot,"compiler":compiler,
-            "environment":environment,"analysis":analysis,"runtime":runtime,"baseline":baseline}
+            "environment":environment,"analysis":analysis,"primary":primary,"runtime":runtime,"baseline":baseline}
 
 
 def project_configure_first_record(record, identity, contract, receipt, reconstruction):
@@ -169,8 +176,18 @@ def project_configure_first_record(record, identity, contract, receipt, reconstr
         projection["compiler_native_sha256"] = compiler["native_evidence_sha256"]
         projection["compilation_database_sha256"] = native["compilation_database_sha256"]
     contexts = reconstruction.get("contexts")
-    if contexts is not None and compiler is not None:
+    # Merged coverage is used only to reconcile the producer and preserve
+    # candidate findings. Cppcheck gets credit for its own validated rows.
+    primary = reconstruction.get("primary", analysis)
+    analyzed = set(primary.get("analyzed_contexts", []))
+    if contexts is not None:
         rows = contexts["contexts"]
+        units = {(row["origin"], row["path"]) for row in rows}
+        gaps = {(row["origin"], row["path"]) for row in rows if row["context_id"] not in analyzed}
+        output["cppcheck_source_coverage"].update(
+            requested_target_count=len(units), observed_target_count=len(units - gaps),
+        )
+    if contexts is not None and compiler is not None:
         checked = set(compiler["checked_contexts"])
         build["compilation_scope"] = {
             "database_sha256": contexts["database_sha256"],
@@ -180,22 +197,51 @@ def project_configure_first_record(record, identity, contract, receipt, reconstr
             "required_contexts": len(rows), "checked_contexts": len(checked),
             "original_units": len(contexts["original_units"]), "generated_units": len(contexts["generated_units"]),
         }
-        # Only translation units named in the frozen database are scan targets.
-        # The source archive also includes manifests, documentation and headers.
-        analyzed = set(analysis["analyzed_contexts"])
-        compiled_units = {(row["origin"], row["path"]) for row in rows}
-        analyzed_units = {(row["origin"], row["path"]) for row in rows if row["context_id"] in analyzed}
         output["cppcheck_source_coverage"].update(
-            requested_target_count=len(compiled_units), observed_target_count=len(analyzed_units),
-        )
+            configuration_aware=True,
+            header_context_verified=(compiler.get("complete") is True
+                and compiler.get("unvisited_source_headers") == []
+                and compiler.get("unvisited_generated_headers") == []))
+    if primary.get("native_evidence_sha256"):
+        projection["static_native_sha256"] = primary["native_evidence_sha256"]
+        coverage = output["cppcheck_source_coverage"]
+        coverage.update(
+            required_context_count=len(primary["required_contexts"]),
+            analyzed_context_count=len(analyzed),
+            analyzed_contexts_sha256=_population(primary["analyzed_contexts"])[1],
+            limitations=deepcopy(analysis["limitations"]),
+            limitations_count=len(analysis["limitations"]),
+            all_repository_configurations_analyzed=primary["complete"] is True,
+            analyzer_header_coverage_verified=primary.get("analyzer_header_coverage_verified") is True)
+        if "attempted_contexts" in primary:
+            output["execution_observed_for_this_report"] = bool(primary["attempted_contexts"])
+        fallback = analysis.get("clang_fallback")
+        if fallback:
+            coverage["clang_fallback"] = {
+                "required_context_count": len(fallback["required_contexts"]),
+                "analyzed_context_count": len(fallback["analyzed_contexts"]),
+                "native_evidence_sha256": fallback["native_evidence_sha256"],
+                "complete": fallback["complete"],
+            }
+        if primary["complete"] is not True:
+            timeout = primary.get("timed_out") is True
+            truncated = primary.get("output_truncated") is True
+            output.update(completed=False, verified_complete=False, verified_for_this_report=False,
+                returncode_valid=False, exit_code=None, timed_out=timeout, output_truncated=truncated,
+                output_capture_complete=not truncated)
+            if timeout:
+                output.update(status="timed_out", reason="Cppcheck timed out on a required compilation context.")
+            elif native["complete_execution"] is True:
+                output.update(status="partial", reason="Clang fallback covered contexts that Cppcheck did not complete.")
     if build:
         output["cpp_build_evidence"] = build
     if projection:
         output.setdefault("worker_provenance", {})["canonical_projection"] = projection
     if analysis["complete"] is not True:
         return output
-    execution_complete = (native["complete_execution"] is True
+    execution_complete = (primary["complete"] is True and native["complete_execution"] is True
         and (runtime is None or runtime["summary"]["complete"] is True))
+    output.pop("unprojected_finding_count", None)
     findings=[]
     primary_ref=native["artifacts"]["project-static-evidence"]["artifact_id"]
     fallback_ref=(native["artifacts"].get("project-static-clang-fallback") or {}).get("artifact_id")
@@ -207,20 +253,13 @@ def project_configure_first_record(record, identity, contract, receipt, reconstr
         finding["observation_id"]="cppcheck_"+_digest({k:finding.get(k) for k in
             ("rule_id","path","line","column","context_id","source_sha256","commit_sha","configuration_sha256")})
         findings.append(finding)
-    output.update(execution_observed_for_this_report=True,findings=findings,
-        finding_count=len(findings),canonical_findings_projected=True)
+    attempted = primary.get("attempted_contexts", primary["analyzed_contexts"])
+    output.update(execution_observed_for_this_report=bool(attempted),
+        findings=findings, finding_count=len(findings), canonical_findings_projected=True)
     if execution_complete and reconstruction.get("baseline", {}).get("collection_complete") is True:
         output.update(status="completed",completed=True,verified_complete=True,
             verified_for_this_report=True,returncode_valid=True,reason="")
     # Otherwise retain the producer's failure and incomplete/invalid-exit flags.
     # Canonical projection proves observation identity, not whole-scope success.
-    output["cppcheck_source_coverage"].update(
-        required_context_count=len(analysis["required_contexts"]),
-        analyzed_context_count=len(analysis["analyzed_contexts"]),
-        limitations=deepcopy(analysis["limitations"]),
-        limitations_count=len(analysis["limitations"]),
-        all_repository_configurations_analyzed=analysis["complete"],
-        analyzer_header_coverage_verified=analysis.get("analyzer_header_coverage_verified") is True)
-    projection.update(static_native_sha256=analysis["native_evidence_sha256"],
-                      finding_population_sha256=hashlib.sha256(canonical_bytes(findings)).hexdigest())
+    projection["finding_population_sha256"] = hashlib.sha256(canonical_bytes(findings)).hexdigest()
     return output

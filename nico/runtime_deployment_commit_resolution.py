@@ -152,6 +152,9 @@ def _install_durable_explicit_sha_intake() -> dict[str, Any]:
         service = getattr(controller, "_service", None)
         run_id = str(prepared["run_id"])
         lease_id = str(reservation.get("lease_id") or "")
+        recovered = routes._recover_started_intake(request, reservation)
+        if recovered is not None:
+            return project(recovered)
         canonical_started = False
         try:
             if service is not None and not service.heartbeat_public_intake(

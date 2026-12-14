@@ -1152,6 +1152,31 @@ def _accepted_public_intake_response(
     return existing or _public_intake_reservation_projection(request, reservation)
 
 
+def _recover_started_intake(request: Request, reservation: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Finish a reclaimed lease if the original holder already persisted the run."""
+    if reservation.get("lease_owner") is not True or int(reservation.get("attempt_count") or 0) < 2:
+        return None
+    payload = reservation["payload"]
+    existing = _matching_public_intake_response(
+        request, payload=payload, expected_commit_sha_value=payload.get("expected_commit_sha") or "",
+    )
+    if existing is None:
+        return None
+    run_id = reservation["run_id"]
+    commit = existing.get("commit_sha")
+    service = _service(_controller(request))
+    if (existing.get("run_id") != run_id or not commit or not payload.get("evidence_ledger_id")
+            or existing.get("evidence_ledger_id") != payload["evidence_ledger_id"]
+            or service.load_read_only(run_id).get("repository_provider") != payload.get("provider")):
+        raise ComprehensiveRunConflict("public_intake_idempotency_conflict")
+    if not service.complete_public_intake(run_id=run_id, lease_id=reservation["lease_id"], commit_sha=commit):
+        completed = service.load_public_intake(run_id)
+        if (not completed or completed["status"] != "accepted" or completed["accepted_commit_sha"] != commit
+                or completed["request_sha256"] != reservation["request_sha256"]):
+            raise ComprehensiveRunConflict("public_intake_reservation_completion_conflict")
+    return existing
+
+
 def _execute_public_intake_reservation(
     request: Request,
     reservation: Mapping[str, Any],
@@ -1175,6 +1200,11 @@ def _execute_public_intake_reservation(
         ):
             raise ComprehensiveRunConflict("public_intake_reservation_lease_lost")
 
+    recovered = _recover_started_intake(request, reservation)
+    if recovered is not None:
+        return recovered
+
+    canonical_started = False
     try:
         heartbeat()
         provider = ProviderKind(str(payload.get("provider") or ""))
@@ -1240,6 +1270,7 @@ def _execute_public_intake_reservation(
             )
             if response is None:
                 raise
+        canonical_started = True
         if service is not None and not service.complete_public_intake(
             run_id=run_id,
             lease_id=lease_id,
@@ -1262,8 +1293,10 @@ def _execute_public_intake_reservation(
             },
         )
     except Exception as exc:
-        failure_code, retryable = _public_intake_failure_truth(exc)
-        if service is not None:
+        # Once the run exists, a lost completion acknowledgment must leave
+        # the reservation reconcilable, regardless of the hosted provider.
+        if service is not None and not canonical_started:
+            failure_code, retryable = _public_intake_failure_truth(exc)
             service.fail_public_intake(
                 run_id=run_id,
                 lease_id=lease_id,

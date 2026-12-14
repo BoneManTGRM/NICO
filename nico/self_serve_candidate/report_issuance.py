@@ -21,6 +21,7 @@ from .issuer_policy import IssuerPolicy, bound_native_policy, current_native_pol
 from .issuer_worker import _verify_certificate
 from .pilot_receipt import require_fixture_mode
 from .prefill_http import _read_form
+from .report_store import PreparationInProgress
 from .run_identity import is_requester_run_id
 from .sealed_readback import SealedPdf
 
@@ -73,7 +74,37 @@ def _native_cover_scores(record, canonical):
     return tuple(round(value) for value in values)
 
 
+def _native_edition_evidence(canonical):
+    # Matching cover scores can hide different weights or assurance factors.
+    # Compare the numeric control ledger independently of localized labels.
+    from nico.comprehensive_final_artifact_truth_v54 import weighted_score_diagnostics
+
+    from nico.comprehensive_final_artifact_truth_v54_compat import _strict_truth_package
+    from nico.native_automated_issuance import _native_rows
+
+    assessment = canonical["assessment"]
+    register = assessment["canonical_scanner_finding_register"]
+    findings = sorted((item for item in register["findings"] if item["scanner"] == "cppcheck"),
+                      key=lambda item: item["raw_fingerprint"])
+    # Historical unweighted reports use the existing exact section-score
+    # projection. A protected release must always carry its weighted ledger.
+    protected = any(row.get("worker_provenance", {}).get("worker_release") for row in _native_rows(canonical))
+    if not protected and not _strict_truth_package(canonical) and "scoring_weights" not in assessment:
+        return None, findings
+    diagnostics = weighted_score_diagnostics(canonical)
+    if diagnostics.get("matches") is not True or not diagnostics.get("rows"):
+        raise ValueError("native_score_ledger_unverified")
+    section_ids = [row.get("section_id") for row in diagnostics["rows"]]
+    if (any(not isinstance(key, str) or not key.strip() for key in section_ids)
+            or len(set(section_ids)) != len(section_ids)):
+        raise ValueError("native_score_ledger_unverified")
+    controls = sorted(diagnostics["rows"], key=lambda row: row["section_id"])
+    return controls, findings
+
+
 def _sealed_pair(record, payload, *, pilot=False):
+    from nico.report_preview_labels_v1 import native_output_summary
+
     source = record["identity"]["report_language"]
     if source not in _LANGUAGES:
         raise ValueError("invalid_report_language")
@@ -95,6 +126,8 @@ def _sealed_pair(record, payload, *, pilot=False):
         _validate_localized_package(_assessment_truth_projection(package["json"]), localized)
     else:
         localized = _assemble_target(package["json"], other)
+        if scores is not None and _native_edition_evidence(package["json"]) != _native_edition_evidence(localized["json"]):
+            raise ValueError("native_edition_evidence_mismatch")
     # The locale renderer returns a package built from canonical JSON. Carry
     # the validated source report ID when the outer envelope omits that field.
     localized.setdefault("report_id", source_id)
@@ -124,7 +157,9 @@ def _sealed_pair(record, payload, *, pilot=False):
         _verify_certificate(content, locale=language, run_id=record["identity"]["run_id"],
                             repository=record["identity"]["repository"],
                             commit_sha=record["identity"]["commit_sha"], pilot=pilot,
-                            source_pdf_sha256=source_digest, native_scores=scores)
+                            source_pdf_sha256=source_digest, native_scores=scores,
+                            native_summary=native_output_summary(package["json"], spanish=language == "es-MX")
+                            if scores is not None else None)
         pair.append(RetainedEdition(language, SealedPdf(sha256(content).hexdigest(), len(content)), content))
     if pair[0].binding.sha256_hex == pair[1].binding.sha256_hex:
         raise ValueError("requester_report_editions_not_distinct")
@@ -188,8 +223,12 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
                 raise DownloadUnavailable()
             expected = {lang: SealedPdf(seal.sha256, seal.size) for lang, seal in form.editions.items()}
             if not pilot:
-                scores = _native_cover_scores(record, report_package_from_record(record)["json"])
+                from nico.report_preview_labels_v1 import native_output_summary
+
+                canonical = report_package_from_record(record)["json"]
+                scores = _native_cover_scores(record, canonical)
                 if scores is not None:
+                    _native_edition_evidence(canonical)
                     # A retry can reuse a pair prepared by an earlier release.
                     # Verify its actual bytes before locking for activation,
                     # which independently rechecks both exact seals.
@@ -199,16 +238,20 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
                     for item in pair:
                         _verify_certificate(item.content, locale=item.locale, run_id=run_id,
                                             repository=record["identity"]["repository"],
-                                            commit_sha=record["identity"]["commit_sha"], native_scores=scores)
+                                            commit_sha=record["identity"]["commit_sha"], native_scores=scores,
+                                            native_summary=native_output_summary(canonical, spanish=item.locale == "es-MX"))
             store.activate_pair(record=record, recipient=recipient, expected=expected, policy=form.policy_scope,
                                 authorize=lambda: bound_native_policy(request, form.policy_scope))
             return {"state": "active", "human_reviewed": False}
-        previous = store.prepared_pair(record=record, recipient=recipient, policy=form.policy_scope)
-        if previous:
-            seals = {ed.locale: {"sha256": ed.binding.sha256_hex, "size": ed.binding.size} for ed in previous}
-        else:
-            seals = store.prepare_pair(record=record, recipient=recipient, editions=_sealed_pair(record, payload, pilot=pilot),
-                                       policy=form.policy_scope)
+        def render():
+            if not bound_native_policy(request, form.policy_scope):
+                raise DownloadUnavailable()
+            pair = _sealed_pair(record, payload, pilot=pilot)
+            if not bound_native_policy(request, form.policy_scope):
+                raise DownloadUnavailable()
+            return pair
+
+        seals = store.prepare_pair(record=record, recipient=recipient, render=render, policy=form.policy_scope)
         return {"editions": seals, "human_reviewed": False}
 
     @router.post("/candidates")
@@ -242,6 +285,8 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
                 return form
         try:
             result = await run_in_threadpool(operate, request, run_id, operation, form)
+        except PreparationInProgress:
+            return JSONResponse({"reason": "preparation_in_progress"}, status_code=503, headers=_PRIVATE)
         except Exception:
             # Never expose private run contents or database/provider diagnostics.
             return JSONResponse({"reason": "issuance_unavailable"}, status_code=409, headers=_PRIVATE)

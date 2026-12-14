@@ -71,16 +71,49 @@ def _exchange(client_id, secret, redirect, code, pending):
 
 
 def _configured_handoff(app, store):
-    from .ordinary_intake import accept_ordinary_request
+    from .ordinary_intake import VerifiedOrdinaryRequest, accept_ordinary_request
     from .requester_reports import configured_reports
 
     app_id = os.getenv("NICO_REQUESTER_GITHUB_APP_ID", "")
     if not re.fullmatch(r"[1-9][0-9]{0,18}", app_id):
         raise ValueError("invalid_requester_app_id")
 
-    def resolve(session, intake):
+    def resolve(session, intake, *, reserved_commit=None):
         with httpx.Client(trust_env=False) as client:
-            return resolve_target(client, session, app_id=int(app_id), repository=intake.repository)
+            return resolve_target(client, session, app_id=int(app_id), repository=intake.repository,
+                                  reserved_commit=reserved_commit)
+
+    def recheck(session, intake, record):
+        # SQL can commit before either the dispatch acknowledgment or the
+        # short-lived browser receipt. Only a matching durable reservation
+        # switches the provider check from first admission to immutable retry.
+        from .github_requester_standing import Standing
+        from .intake_binding import bind_verified_intake
+
+        run_id = record["run_id"]
+        reservation = app.state.comprehensive_api_controller._service.load_public_intake(run_id)
+        if reservation is None:
+            return None if record["accepted"] else resolve(session, intake)
+        payload = reservation["payload"]
+        target = record["target"]
+        standing = Standing(**target["standing"])
+        intent = bind_verified_intake(
+            run_id, authority=standing, source_commit=target["commit"], full_name=intake.full_name,
+            permission_attested=intake.permission_attested, terms_revision=intake.terms_shown,
+        )
+        binding = VerifiedOrdinaryRequest(
+            intent, standing, target["commit"], target["repository"], intake.locale, pilot=pilot_scope is not None,
+        ).fields()
+        status = reservation["status"]
+        if (status not in ("acquiring", "accepted") or (record["accepted"] and status != "accepted")
+                or payload.get("requester_binding") != binding or payload.get("run_id") != run_id
+                or payload.get("provider") != "github" or payload.get("repository") != target["repository"]
+                or payload.get("report_language") != intake.locale):
+            return None
+        pinned = reservation["accepted_commit_sha"] if status == "accepted" else payload.get("expected_commit_sha")
+        if pinned != target["commit"]:
+            return None
+        return resolve(session, intake, reserved_commit=pinned)
 
     secret = os.environ["NICO_REQUESTER_GITHUB_CLIENT_SECRET"].encode("ascii")
     key = hmac.digest(secret, b"nico ordinary requester run identity v1", "sha256")
@@ -92,7 +125,8 @@ def _configured_handoff(app, store):
         # its read probe. No private read can rely on an unverified store.
         reports = None
     return OrdinaryRequesterHandoff(
-        resolve_target=resolve, accept=accept_ordinary_request, clock=monotonic, key=key, store=store, reports=reports,
+        resolve_target=resolve, recheck_target=recheck, accept=accept_ordinary_request,
+        clock=monotonic, key=key, store=store, reports=reports,
         pilot_scope=pilot_scope, pinned_scope=pinned_request_scope(app),
     )
 

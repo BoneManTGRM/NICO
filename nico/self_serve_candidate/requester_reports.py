@@ -21,6 +21,31 @@ from .provider_download import VerifiedSession
 from .report_store import RequesterReportStore
 
 
+def _static_gap(row):
+    """Explain only incomplete Cppcheck work bound to retained static evidence."""
+    from nico.native_build_report_status import _digest, _mapping
+
+    coverage = _mapping(row.get("cppcheck_source_coverage"))
+    provenance = row["worker_provenance"]
+    artifacts = _mapping(provenance.get("native_artifacts"))
+    digest = _mapping(provenance.get("canonical_projection")).get("static_native_sha256")
+    if (coverage.get("all_repository_configurations_analyzed") is not False
+            or row.get("execution_observed_for_this_report") is not True
+            or not _digest(digest) or _mapping(artifacts.get("project-static-evidence")).get("sha256") != digest):
+        return None
+    if row.get("timed_out") is True:
+        return "native_cppcheck_timeout"
+    if row.get("output_truncated") is True:
+        return "native_cppcheck_truncated"
+    fallback = _mapping(coverage.get("clang_fallback"))
+    fallback_digest = fallback.get("native_evidence_sha256")
+    analyzed = fallback.get("analyzed_context_count")
+    if (type(analyzed) is int and analyzed > 0 and _digest(fallback_digest)
+            and _mapping(artifacts.get("project-static-clang-fallback")).get("sha256") == fallback_digest):
+        return "native_cppcheck_fallback"
+    return None
+
+
 def _native_gap(canonical, identity):
     from nico.assessment_cpp_configure_first_contract import PROFILE
     from nico.configure_first_report import configure_first_report_evidence
@@ -41,6 +66,9 @@ def _native_gap(canonical, identity):
     if (retained_baseline_is_bound(rows[0]) and baseline.get("native_exit_code") == 8
             and baseline.get("tests_passed") is False and isinstance(baseline.get("failed"), list) and baseline["failed"]):
         return "native_baseline_failed"
+    static_gap = _static_gap(rows[0])
+    if static_gap:
+        return static_gap
     _, _, verified = configure_first_report_evidence(rows[0], False, _replay_outcomes_valid)
     if not verified:
         return "native_replays_unverified"
@@ -53,7 +81,9 @@ def _native_gap(canonical, identity):
 
 def _native_delivery_notice(service, run, source):
     """Explain an absent pair on the authenticated progress route without issuing editions."""
+    from nico.assessment_cpp_production_selection import requester_source_supported
     from nico.native_automated_issuance import _native_inputs, native_evidence_allows_issuance
+    from nico.native_build_report_status import _mapping
 
     # Most progress reads use the compact browser projection. Only a terminal
     # revision with no active grant needs the retained assessment to explain it.
@@ -67,9 +97,18 @@ def _native_delivery_notice(service, run, source):
     if not isinstance(canonical, dict):
         canonical = {}
     if not native_evidence_allows_issuance(source, canonical):
-        if not _native_inputs(source["stage_results"], canonical, source["identity"]["commit_sha"]):
+        stages = source["stage_results"]
+        commit = source["identity"]["commit_sha"]
+        if not _native_inputs(stages, canonical, commit):
             return {"delivery_notice": "native_scope_unverified"}
-        return {"delivery_notice": _native_gap(canonical, source["identity"])}
+        gap = _native_gap(canonical, source["identity"])
+        if gap == "native_build_unverified":
+            snapshot = _mapping(stages.get("immutable_repository_snapshot")).get("snapshot")
+            evidence = _mapping(stages.get("repository_and_delivery_evidence")).get("repository_evidence")
+            if (isinstance(snapshot, dict) and snapshot.get("commit_sha") == commit
+                    and requester_source_supported(snapshot, evidence) is False):
+                gap = "native_source_unsupported"
+        return {"delivery_notice": gap}
     return {}
 
 

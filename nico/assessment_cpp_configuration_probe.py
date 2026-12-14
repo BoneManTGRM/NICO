@@ -21,6 +21,76 @@ from nico.assessment_cpp_full_project_execution import (
 
 SCRATCH_PROGRAM = "import json, os; s=os.statvfs('/work'); print(json.dumps({'capacity_bytes':s.f_blocks*s.f_frsize,'available_bytes':s.f_bavail*s.f_frsize}))"
 
+# Read only the frozen output paths. An output appearing during the build
+# is an observation, not proof of the command or compiler that produced it.
+OBJECT_PROGRAM = r'''
+import hashlib, json, os, stat, sys
+
+plan = sys.stdin.buffer.read(8 * 1024 * 1024 + 1)
+if len(plan) > 8 * 1024 * 1024 or hashlib.sha256(plan).hexdigest() != sys.argv[1]:
+    raise SystemExit(2)
+remaining = 512 * 1024 * 1024
+flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+def inspect_output(path):
+    global remaining
+    parts = path.split('/')
+    if parts[:3] != ['', 'work', 'build'] or any(p in ('', '.', '..') for p in parts[3:]):
+        raise SystemExit(2)
+    directory = os.open('/work/build', flags | os.O_DIRECTORY)
+    try:
+        for part in parts[3:-1]:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        with os.fdopen(os.open(parts[-1], flags, dir_fd=directory), 'rb') as stream:
+            if sys.argv[2] == 'before':
+                return 'present'
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or not 64 <= info.st_size <= min(remaining, 64 * 1024 * 1024)):
+                return 'unverified'
+            remaining -= info.st_size
+            header = stream.read(64)
+            if (header[:7] != b'\x7fELF\x02\x01\x01' or header[16:20] != b'\x01\x00\x3e\x00'):
+                return 'unverified'
+            digest = hashlib.sha256(header)
+            left = info.st_size - len(header)
+            while left:
+                chunk = stream.read(min(left, 1024 * 1024))
+                if not chunk:
+                    return 'unverified'
+                digest.update(chunk)
+                left -= len(chunk)
+            final = os.fstat(stream.fileno())
+            if final.st_ctime_ns != info.st_ctime_ns or final.st_size != info.st_size:
+                return 'unverified'
+            return {'bytes': info.st_size, 'sha256': digest.hexdigest()}
+    except FileNotFoundError:
+        return 'absent'
+    except (OSError, ValueError):
+        return 'unverified'
+    finally:
+        os.close(directory)
+
+results = [inspect_output(path) for _, path in json.loads(plan)['outputs']]
+print(json.dumps({'plan_sha256': sys.argv[1], 'phase': sys.argv[2], 'results': results},
+                 separators=(',', ':')))
+'''
+
+
+def object_plan(contexts):
+    from nico.assessment_worker_receipts import canonical_bytes
+
+    return canonical_bytes({'database_sha256': contexts['database_sha256'],
+        'outputs': [[row['context_id'], row['output_path']] for row in contexts['contexts']]})
+
+
+def object_command(name, plan, phase):
+    return ['docker', 'exec', '--interactive', name, 'python3', '-I', '-S', '-c',
+            OBJECT_PROGRAM, hashlib.sha256(plan).hexdigest(), phase]
+
+
 # ctest's console log can exceed the controller stream budget while the process
 # is still producing the JUnit file. Keep that log on the work tmpfs and let
 # the test process finish; retain a bounded copy afterwards.
@@ -363,6 +433,10 @@ def probe_project_configuration(source, targets, image, *, project_options,
                 result['unit_test_data'] = expected
                 save()
                 del payload
+            if ctest_sanitizers:
+                plan = object_plan(contexts)
+                invoke('objects-before', object_command(name, plan, 'before'),
+                       data=plan, limit=4*1024*1024, seconds=30)
             invoke('baseline-build', [*prefix, 'cmake', '--build', '/work/build', '--parallel',
                 str(baseline_execution['parallel'])], seconds=baseline_execution['build_seconds'],
                 limit=1024*1024)
@@ -376,6 +450,9 @@ def probe_project_configuration(source, targets, image, *, project_options,
                     or hashlib.sha256(base64.b64decode(after['data'], validate=True)).hexdigest()
                        != result['compilation_database_sha256']):
                 raise ValueError('worker_configuration_probe_frozen_database_mismatch')
+            if ctest_sanitizers:
+                invoke('objects-after', object_command(name, plan, 'after'),
+                       data=plan, limit=4*1024*1024, seconds=30)
             # Generated CTest includes (secp256k1 discover_tests) only expand
             # after the test binaries exist. Freeze that runnable population
             # before testing. A leftover DISCOVERY_FAILURE is not a test.

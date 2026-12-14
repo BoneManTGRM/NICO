@@ -317,6 +317,14 @@ def _materialize_archive(name, revision, stage, entries, population, inputs,
         **({'exact_blob_overrides': sorted(originals)} if originals else {})}
 
 
+def _valid_input_path(path):
+    return (isinstance(path, str) and 0 < len(path) <= 1000
+            and not path.startswith('/') and ':' not in path and '\\' not in path
+            and PurePosixPath(path).as_posix() == path
+            and not any(part in {'.', '..', '.git'} for part in path.split('/'))
+            and not any(ord(char) < 32 or ord(char) == 127 for char in path))
+
+
 def acquire_public_github_inputs(job, root, checkpoint, *, download=download_public):
     identity = job['identity']
     repository = identity['repository_id']
@@ -348,11 +356,7 @@ def acquire_public_github_inputs(job, root, checkpoint, *, download=download_pub
     if (not derive_population and not 1 <= len(population) <= 20000) or len(population) > 20000:
         raise ValueError('worker_source_population_invalid')
     for path, digest in population.items():
-        if (not isinstance(path, str) or not path or len(path) > 1000
-                or path.startswith('/') or ':' in path or '\\' in path
-                or PurePosixPath(path).as_posix() != path
-                or any(part in {'.', '..', '.git'} for part in path.split('/'))
-                or any(ord(char) < 32 or ord(char) == 127 for char in path)
+        if (not _valid_input_path(path)
                 or not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)):
             raise ValueError('worker_source_population_invalid')
     root = Path(root).resolve(strict=True)
@@ -393,7 +397,12 @@ def acquire_public_github_inputs(job, root, checkpoint, *, download=download_pub
                 raise ValueError('worker_source_tree_identity_mismatch')
             for path, entry in sorted(entries.items()):
                 mode, kind, size = entry.get('mode'), entry.get('type'), entry.get('size')
-                if kind == 'blob' and mode in {'100644', '100755'}:
+                # Configure-first contracts start with no targets. Validate the
+                # entire provider inventory before deriving any output paths.
+                if (not _valid_input_path(path) or not isinstance(entry.get('sha'), str)
+                        or not re.fullmatch(r'[0-9a-f]{40}', entry['sha'])):
+                    raise ValueError('worker_source_tree_invalid')
+                if kind == 'blob' and mode in ('100644', '100755'):
                     if type(size) is not int or not 0 <= size <= maximum:
                         raise ValueError('worker_source_type_or_size_invalid')
                     population[path] = None
@@ -403,6 +412,8 @@ def acquire_public_github_inputs(job, root, checkpoint, *, download=download_pub
                         raise ValueError('worker_source_required_source_symlink')
                 elif kind == 'commit' and mode == '160000':
                     excluded.append({'path': path, 'reason': 'unmaterialized_gitlink'})
+                elif kind != 'tree' or mode != '040000':
+                    raise ValueError('worker_source_tree_invalid')
             if not population or len(population) > 20000:
                 raise ValueError('worker_source_population_invalid')
         total = 0

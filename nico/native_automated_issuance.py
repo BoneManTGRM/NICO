@@ -137,6 +137,10 @@ def _qualified(row, canonical, identity):
         return False
     projection = _mapping(provenance.get("canonical_projection"))
     artifacts = _mapping(provenance.get("native_artifacts"))
+    # Earlier projections merged Clang coverage into Cppcheck completion.
+    # The worker dispatches fallback only after an incomplete primary pass.
+    if "project-static-clang-fallback" in artifacts:
+        return False
     # Reconstruction only emits these fields after checking that the compiler
     # completed every requested context against the source and compilation DB.
     if not _finding_population_matches(row, projection) or not _requester_register_matches(row, canonical, identity):
@@ -203,6 +207,13 @@ def _retained_bytes_verified(original, identity, contract):
     from nico.assessment_worker_jobs import CPP_ARTIFACT_KEYS, MAX_CPP_ARTIFACT_GZIP_BYTES, MAX_CPP_ARTIFACT_RAW_BYTES
     from nico.scanner_raw_artifact_storage_v1 import read_scanner_artifact
 
+    # The protected requester contract requires actual baseline output
+    # evidence for new issuance. Historical downloads use the sealed grant.
+    if "worker_release" in contract["configuration"]:
+        from nico.native_build_report_status import observed_native_objects
+
+        if not observed_native_objects(original):
+            return False
     binding = dict(run_id=identity.run_id, scan_id=identity.scan_id, customer_id=identity.customer_id,
                    project_id=identity.project_id, repository=identity.repository_id, commit_sha=identity.revision,
                    scanner_name="cppcheck")

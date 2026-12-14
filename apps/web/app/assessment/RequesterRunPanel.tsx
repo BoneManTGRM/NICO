@@ -14,8 +14,12 @@ const copy = {
       native_checks_unverified: "NICO could not verify passing compiler, CTest, ASan, UBSan, and isolated replay evidence for this commit and assessment.",
       native_scope_unverified: "The retained repository inventory could not confirm whether C/C++ checks apply to this commit.",
       native_baseline_failed: "At least one baseline CTest case failed in the assessed project.",
+      native_cppcheck_timeout: "Cppcheck timed out while analyzing a required compilation context.",
+      native_cppcheck_truncated: "NICO captured only part of the Cppcheck output.",
+      native_cppcheck_fallback: "Clang provided additional coverage, but Cppcheck did not complete the required analysis.",
       native_build_unverified: "NICO could not verify which C or C++ sources were compiled for this commit and assessment.",
       native_profile_unsupported: "The observed build uses a configuration outside the supported automated C/C++ checks.",
+      native_source_unsupported: "This commit falls outside the supported C/C++ build limits. NICO requires at most 20,000 paths, a usable CMakeLists.txt at the repository root (1 byte to 2 MiB) and at least one usable C or C++ source file.",
       native_replays_unverified: "NICO could not verify the isolated ASan and UBSan test replays.",
       native_asan_replay_unverified: "NICO could not verify the isolated ASan test replay.",
       native_ubsan_replay_unverified: "NICO could not verify the isolated UBSan test replay.",
@@ -35,8 +39,12 @@ const copy = {
       native_checks_unverified: "NICO no pudo confirmar para esta revisión y evaluación que la compilación, las pruebas de CTest con y sin ASan y UBSan, y las repeticiones aisladas se completaran correctamente.",
       native_scope_unverified: "El inventario conservado del repositorio no permite confirmar si esta revisión requiere comprobaciones de C/C++.",
       native_baseline_failed: "Al menos una prueba base de CTest falló en el proyecto evaluado.",
+      native_cppcheck_timeout: "Cppcheck agotó el tiempo de espera al analizar un contexto de compilación requerido.",
+      native_cppcheck_truncated: "NICO solo capturó parte de los resultados de Cppcheck.",
+      native_cppcheck_fallback: "Clang aportó cobertura adicional, pero Cppcheck no completó el análisis requerido.",
       native_build_unverified: "NICO no pudo verificar qué archivos de C o C++ se compilaron para esta revisión y evaluación.",
       native_profile_unsupported: "Las comprobaciones automatizadas de C/C++ no admiten la configuración de compilación observada.",
+      native_source_unsupported: "Esta revisión no cumple los requisitos de compilación de C/C++. NICO admite hasta 20,000 rutas y requiere un archivo CMakeLists.txt utilizable en la raíz del repositorio (de 1 byte a 2 MiB) y al menos un archivo fuente de C o C++ utilizable.",
       native_replays_unverified: "NICO no pudo verificar las repeticiones aisladas de las pruebas con ASan y UBSan.",
       native_asan_replay_unverified: "NICO no pudo verificar la repetición aislada de las pruebas con ASan.",
       native_ubsan_replay_unverified: "NICO no pudo verificar la repetición aislada de las pruebas con UBSan.",
@@ -164,6 +172,13 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
     setError("");
     try {
       const result = await readRequesterPdf(fetch, runId, language, controller.signal);
+      if (controller.signal.aborted) return;
+      // Polling stops when both editions are available. Check again after
+      // buffering, before granting the browser a local URL for these bytes.
+      const current = await readRequesterProgress(fetch, runId, controller.signal);
+      if (current.status !== "completed" || !current.available_locales.includes(language)) {
+        throw new RequesterReadDenied("requester_pdf_unavailable");
+      }
       if (!controller.signal.aborted) downloadBlob(result.blob, result.filename);
     } catch (failure) {
       if (!controller.signal.aborted) {

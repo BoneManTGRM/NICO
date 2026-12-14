@@ -59,6 +59,22 @@ def _bound_build(canonical, row, *, allow_baseline_only=False):
             and row["worker_provenance"].get("profile") == row["cpp_build_evidence"]["profile"])
 
 
+def observed_native_objects(row):
+    """Return bound original-source outputs separately from configured entries."""
+    build = _mapping(row.get("cpp_build_evidence"))
+    objects = _mapping(_mapping(build.get("baseline_native_evidence")).get("object_observations"))
+    fields = ("original_units", "gcc_outputs", "gxx_outputs", "observed_contexts", "configured_contexts")
+    if (not retained_baseline_is_bound(row)
+            or any(type(objects.get(key)) is not int or objects[key] < 0 for key in fields)
+            or not all(_digest(objects.get(key)) for key in
+                       ("before_sha256", "after_sha256", "database_sha256", "objects_sha256"))
+            or objects["database_sha256"] != build.get("compilation_database_sha256")
+            or objects["configured_contexts"] != build.get("configured_invocations")):
+        return None
+    units, gcc, gxx, observed, configured = (objects[key] for key in fields)
+    return objects if 0 < units <= gcc + gxx <= observed <= configured else None
+
+
 def _observed_build(row):
     build = row["cpp_build_evidence"]
     database = build.get("compilation_database_sha256")
@@ -67,6 +83,9 @@ def _observed_build(row):
         return False
     if build["profile"] == "cpp-configure-first-v2":
         count = build.get("configured_invocations")
+        baseline = _mapping(build.get("baseline_native_evidence"))
+        if "object_observations" in baseline and not observed_native_objects(row):
+            return False
         return build.get("compiled") is True and type(count) is int and count > 0
     if build.get("build_completed") is not True or build.get("project_build_system_executed") is not True:
         return False
@@ -281,6 +300,17 @@ def describe_native_build(canonical, stage):
         scope_line = _configured_scope_line(row, spanish)
         if scope_line:
             lines.append(scope_line)
+        objects = observed_native_objects(row)
+        if objects:
+            units = objects["original_units"]
+            gcc, gxx = objects["gcc_outputs"], objects["gxx_outputs"]
+            lines.append(
+                (f"Se observaron archivos objeto nuevos para {units} unidades del repositorio "
+                 f"durante la compilación base (gcc: {gcc}, g++: {gxx}).")
+                if spanish else
+                (f"New object files appeared for {units} repository translation units "
+                 f"during the baseline build (gcc: {gcc}, g++: {gxx}).")
+            )
     else:
         report_build, lines, verified = _full_project_report_evidence(build)
     stage = enrich_scanner_stage({**canonical, "scanner_execution_records": [{**row, "cpp_build_evidence": report_build}]}, stage)
