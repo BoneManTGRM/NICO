@@ -30,6 +30,16 @@ class _PdfForm(_RunForm):
     locale: Literal["en", "es-MX"]
 
 
+class _BufferedPdf(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    locale: Literal["en", "es-MX"]
+    sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$", max_length=64)]
+
+
+class _ProgressForm(_RunForm):
+    buffered_pdf: _BufferedPdf | None = None
+
+
 class RequesterReports:
     def __init__(self, store, *, client_factory, delivery_ready=True, pilot_scope=None, pinned_scope=None):
         self.store = store
@@ -72,7 +82,9 @@ class RequesterReports:
         return ((expected is None or current == expected)
                 and not current.terminal and current.status in ("ready", "running"))
 
-    def _progress(self, request, run, current_session):
+    def _progress(self, request, run, current_session, buffered_pdf=None):
+        if buffered_pdf is not None and (not self.delivery_ready or not run.terminal or run.status != "review_required"):
+            raise DownloadUnavailable()
         controller = ordinary_routes._controller(request)
         service = ordinary_routes._service(controller)
         try:
@@ -97,12 +109,15 @@ class RequesterReports:
             ordinary_routes.dispatch_browser_continuation(guarded, run_id=run.run_id, payload={})
         else:
             status = "blocked"
+        locales = self.store.available_locales(run, buffered_pdf=buffered_pdf) if self.delivery_ready else []
+        if buffered_pdf is not None and buffered_pdf.locale not in locales:
+            raise DownloadUnavailable()
         return JSONResponse({"run_id": run.run_id, "status": status,
                              "completed_stages": len(completed), "total_stages": len(COMPREHENSIVE_STAGES),
-                             "available_locales": self.store.available_locales(run) if self.delivery_ready else []},
+                             "available_locales": locales},
                             headers=_PRIVATE)
 
-    def read(self, request, *, run_id, locale, action, session, current_session=None):
+    def read(self, request, *, run_id, locale, action, session, current_session=None, buffered_pdf=None):
         run = self._authorized(run_id, session)
         if current_session is not None and current_session(run_id) != session:
             raise PermissionError()
@@ -113,7 +128,7 @@ class RequesterReports:
                                      store=self.store.for_authorized_run(run))
             response = Response(value.content, headers={**_PRIVATE, **value.headers})
         elif action == "progress":
-            response = self._progress(request, run, current_session)
+            response = self._progress(request, run, current_session, buffered_pdf)
         else:
             raise DownloadUnavailable()
         if self._pinned_scope is not None and not self._pinned_scope.allows_pinned_request(
@@ -145,7 +160,8 @@ class RequesterReports:
                 current_session = ordinary.session_reader(request)
                 session = current_session(form.run_id)
                 return self.read(request, run_id=form.run_id, locale=getattr(form, "locale", None),
-                                 action=action, session=session, current_session=current_session)
+                                 action=action, session=session, current_session=current_session,
+                                 buffered_pdf=getattr(form, "buffered_pdf", None))
             try:
                 return await run_in_threadpool(process)
             except FreshSignInRequired:
@@ -157,7 +173,7 @@ class RequesterReports:
 
         @router.post("/progress", include_in_schema=False)
         async def progress(request: Request):
-            return await handle(request, "progress", _RunForm)
+            return await handle(request, "progress", _ProgressForm)
 
         @router.post("/download", include_in_schema=False)
         async def download(request: Request):

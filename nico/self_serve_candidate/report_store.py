@@ -298,7 +298,16 @@ class RequesterReportStore:
             cur.execute(_REVOKE.replace("?", self.p), (run_id, revision))
             return cur.rowcount == 1
 
-    def available_locales(self, run):
+    def _still_active(self, run, grant):
+        # Verifying large blobs can outlast the grant. Leave the original
+        # repeatable-read snapshot before checking withdrawal and expiry.
+        try:
+            with self._transaction() as cur:
+                return self._bound(cur, run.run_id) == run and self._grant(cur, run) == grant
+        except DownloadUnavailable:
+            return False
+
+    def available_locales(self, run, *, buffered_pdf=None):
         if not run.terminal or run.status != "review_required":
             return []
         with self._transaction() as cur:
@@ -309,7 +318,20 @@ class RequesterReportStore:
                 grant = self._grant(cur, run)
             except DownloadUnavailable:
                 return []
-            return list(LOCALES) if grant and grant[0] == "active" else []
+            if not grant or grant[0] != "active":
+                return []
+            # A grant can outlive one of its sealed blobs. Advertise only the
+            # original bytes that still match it in this snapshot. Download
+            # rechecks the grant and requested edition in a new transaction.
+            available = [
+                locale for locale in LOCALES
+                if read_edition(cur, dialect=self.dialect, run_id=run.run_id, revision=run.revision,
+                                locale=locale, expected=grant[1][locale]) is not None
+            ]
+        if buffered_pdf is not None and (buffered_pdf.locale not in available
+                                         or grant[1][buffered_pdf.locale].sha256_hex != buffered_pdf.sha256):
+            raise DownloadUnavailable()
+        return available if available and self._still_active(run, grant) else []
 
     def for_authorized_run(self, run):
         # The same snapshot that reads the grant and original bytes must match
@@ -331,6 +353,8 @@ class RequesterReportStore:
                 artifact = self._retained(cur, run, edition.locale, row[1][edition.locale])
                 repo = str(run.scope.repository_id)
                 grant = Grant(run.principal, edition, repo, run.commit, artifact.binding)
-                return DownloadSnapshot(grant, repo, run.commit, True, artifact.content)
+            if not self._still_active(run, row):
+                return None
+            return DownloadSnapshot(grant, repo, run.commit, True, artifact.content)
         except DownloadUnavailable:
             return None

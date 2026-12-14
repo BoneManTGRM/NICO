@@ -215,15 +215,27 @@ function waitForProgressRetry(delay: number, signal?: AbortSignal) {
   });
 }
 
-export async function readRequesterProgress(request: typeof fetch, id: string, signal?: AbortSignal) {
-  let response = await readBound(request, "/progress", {run_id: id}, signal);
+export async function readRequesterProgress(
+  request: typeof fetch, id: string, signal?: AbortSignal, buffered?: {locale: RequesterLocale; blob: Blob},
+) {
+  const body = buffered ? {
+    run_id: id,
+    buffered_pdf: {
+      locale: buffered.locale,
+      sha256: Array.from(
+        new Uint8Array(await crypto.subtle.digest("SHA-256", await buffered.blob.arrayBuffer())),
+        byte => byte.toString(16).padStart(2, "0"),
+      ).join(""),
+    },
+  } : {run_id: id};
+  let response = await readBound(request, "/progress", body, signal);
   // A worker can move the bound revision between authorized reads. Only poll
   // this run again; the panel aborts both the wait and fetch when it is hidden.
   for (const delay of [500, 1000]) {
     if (response.status !== 503) break;
     await response.body?.cancel();
     await waitForProgressRetry(delay, signal);
-    response = await readBound(request, "/progress", {run_id: id}, signal);
+    response = await readBound(request, "/progress", body, signal);
   }
   checkRead(response);
   return checkedProgress(await response.json(), id);
