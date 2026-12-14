@@ -74,6 +74,10 @@ class _AuthorizedSnapshot:
         return self.store.read_active(principal, edition, expected=self.run)
 
 
+class PreparationInProgress(RuntimeError):
+    """Another issuer owns this run until its preparation transaction ends."""
+
+
 class RequesterReportStore:
     def __init__(self, connect, *, dialect, pilot=False):
         if dialect not in ("postgres", "sqlite"):
@@ -177,11 +181,11 @@ class RequesterReportStore:
                                        "revision": run.revision, "commit_sha": run.commit})
             return {"runs": candidates, "next_after": ids[15] if len(ids) > 16 else None}
 
-    def _issuer_run(self, cur, record, recipient, policy=None):
+    def _issuer_run(self, cur, record, recipient, policy=None, *, lock=True):
         if self.pilot and policy is None:
             raise DownloadUnavailable()
         identity = record["identity"]
-        run = self._bound(cur, identity.get("run_id"), lock=True)
+        run = self._bound(cur, identity.get("run_id"), lock=lock)
         if (run.principal != recipient or (policy is not None and not policy.matches(run))
                 or run.status != "review_required" or not run.terminal
                 or record.get("status") != run.status or record.get("terminal") is not True
@@ -229,10 +233,23 @@ class RequesterReportStore:
             grant = self._grant(cur, run, lock=True, expected_issuer=self._native_issuer if policy is not None else "legacy")
             return tuple(self._retained(cur, run, lang, grant[1][lang]) for lang in LOCALES) if grant else ()
 
-    def prepare_pair(self, *, record, recipient, editions, policy=None):
+    def prepare_pair(self, *, record, recipient, editions=None, policy=None, render=None):
         with self._transaction(write=True) as cur:
+            issuer = self._native_issuer if policy is not None else "legacy"
+            if render is not None:
+                # Serialize the expensive render across issuer processes. Avoid
+                # holding run or grant row locks until the bytes are ready.
+                # SQLite already uses BEGIN IMMEDIATE for write transactions.
+                if self.dialect == "postgres":
+                    cur.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))",
+                                ("nico:prepare-pair:" + record["identity"]["run_id"],))
+                    if cur.fetchone()[0] is not True:
+                        raise PreparationInProgress()
+                run = self._issuer_run(cur, record, recipient, policy, lock=False)
+                if not self._grant(cur, run, expected_issuer=issuer):
+                    editions = render()
             run = self._issuer_run(cur, record, recipient, policy)
-            existing = self._grant(cur, run, lock=True, expected_issuer=self._native_issuer if policy is not None else "legacy")
+            existing = self._grant(cur, run, lock=True, expected_issuer=issuer)
             if existing:
                 editions = tuple(self._retained(cur, run, lang, existing[1][lang]) for lang in LOCALES)
             else:

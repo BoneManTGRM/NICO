@@ -42,9 +42,14 @@ async def _read(client, method, path, *, payload=None, language=None, limit=32_7
             data.extend(chunk)
         if language:
             return bytes(data)
-        value = json.loads(data)
+        try:
+            value = json.loads(data)
+        except (ValueError, RecursionError) as exc:
+            # A malformed receipt leaves this run unconfirmed. Keep processing
+            # the other candidates and allow the next sweep to retry it.
+            raise RuntimeError("issuer_receipt_unavailable") from exc
         if not isinstance(value, dict):
-            raise _Ineligible()
+            raise RuntimeError("issuer_receipt_unavailable")
         return value
 
 

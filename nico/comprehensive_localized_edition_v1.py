@@ -88,6 +88,8 @@ def _context(root: dict[str, Any], entry: Mapping[str, Any]) -> dict[str, Any]:
         context.pop(field, None)
     context.update(deepcopy(entry["state"]))
     context["identity"]["report_language"] = entry["report_language"]
+    if "locale" in context["identity"]:
+        context["identity"]["locale"] = entry["report_language"]
     package = deepcopy(entry["report_package"])
     final_stage = context["stage_results"][FINAL_REPORT_STAGE_ID]
     final_stage["report_package"] = package

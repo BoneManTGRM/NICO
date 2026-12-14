@@ -20,6 +20,7 @@ from .download_binding import DownloadUnavailable, Principal
 from .issuer_policy import IssuerPolicy, bound_native_policy, current_native_policy, native_issuer_origin
 from .pilot_receipt import require_fixture_mode
 from .prefill_http import _read_form
+from .report_store import PreparationInProgress
 from .run_identity import is_requester_run_id
 from .sealed_readback import SealedPdf
 
@@ -155,12 +156,16 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
             store.activate_pair(record=record, recipient=recipient, expected=expected, policy=form.policy_scope,
                                 authorize=lambda: bound_native_policy(request, form.policy_scope))
             return {"state": "active", "human_reviewed": False}
-        previous = store.prepared_pair(record=record, recipient=recipient, policy=form.policy_scope)
-        if previous:
-            seals = {ed.locale: {"sha256": ed.binding.sha256_hex, "size": ed.binding.size} for ed in previous}
-        else:
-            seals = store.prepare_pair(record=record, recipient=recipient, editions=_sealed_pair(record, payload, pilot=pilot),
-                                       policy=form.policy_scope)
+
+        def render():
+            if not bound_native_policy(request, form.policy_scope):
+                raise DownloadUnavailable()
+            pair = _sealed_pair(record, payload, pilot=pilot)
+            if not bound_native_policy(request, form.policy_scope):
+                raise DownloadUnavailable()
+            return pair
+
+        seals = store.prepare_pair(record=record, recipient=recipient, render=render, policy=form.policy_scope)
         return {"editions": seals, "human_reviewed": False}
 
     @router.post("/candidates")
@@ -194,6 +199,8 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
                 return form
         try:
             result = await run_in_threadpool(operate, request, run_id, operation, form)
+        except PreparationInProgress:
+            return JSONResponse({"reason": "preparation_in_progress"}, status_code=503, headers=_PRIVATE)
         except Exception:
             # Never expose private run contents or database/provider diagnostics.
             return JSONResponse({"reason": "issuance_unavailable"}, status_code=409, headers=_PRIVATE)
