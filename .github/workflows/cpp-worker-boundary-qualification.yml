@@ -45,6 +45,12 @@ on:
       - scripts/cpp_worker_image_release.py
       - docker/assessment-cppcheck.Dockerfile
   workflow_dispatch:
+    inputs:
+      promote_retained_image:
+        description: Promote only the retained image after protected owner review
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -55,6 +61,7 @@ concurrency:
 
 jobs:
   boundary:
+    if: github.event_name != 'workflow_dispatch' || inputs.promote_retained_image != true
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -78,6 +85,7 @@ jobs:
           retention-days: 30
 
   native-static-control:
+    if: github.event_name != 'workflow_dispatch' || inputs.promote_retained_image != true
     outputs:
       handoff_sha256: ${{ steps.handoff-anchor.outputs.sha256 }}
     runs-on: ubuntu-24.04
@@ -284,5 +292,66 @@ jobs:
         with:
           name: cpp-image-retrieval-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: image-retrieval/verification.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  promote-retained-image:
+    if: github.event_name == 'workflow_dispatch' && inputs.promote_retained_image == true && github.repository == 'BoneManTGRM/NICO' && github.ref == 'refs/heads/release/native-report-seals' && github.ref_protected == true && github.run_attempt == 1
+    environment: nico-native-image-promotion
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    env:
+      NICO_APPROVED_IMAGE_PROMOTION_RUN: ${{ vars.NICO_APPROVED_IMAGE_PROMOTION_RUN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+      - name: Confirm exact owner review before staging
+        env:
+          NICO_PROMOTION_REVIEW_READ_TOKEN: ${{ github.token }}
+        run: python -m scripts.authorize_retained_cpp_image > owner-review.json
+      - name: Retrieve and validate only the retained worker image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          gh api --hostname github.com repos/BoneManTGRM/NICO/actions/artifacts/16704027155/zip > worker-image.zip 2>/dev/null
+          unset GH_TOKEN
+          python -m scripts.verify_retained_cpp_worker_image worker-image.zip docker/assessment-cppcheck.Dockerfile \
+            --expected-zip 316e613ea8237395e0d56fb0c128571ecda7b461f9f0f2145642fcf431b62b54 \
+            --expected-handoff bcdc27bae88994b1d36a9b8b34034018dbfa8f0cdb532684289876e080411101 \
+            --expected-source 5c47a0851ee7377c03541851f70f0853e9995587 \
+            --expected-image sha256:380b9fd38574a7a0417837c492c9ba55baa4751d814e821a26c52a61ec6fa6e9 > archive-review.json
+          python -m scripts.stage_exact_native_image worker-image.zip archive-review.json staged-native-image
+      - name: Retain approved reservation before the registry operation
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: retained-cpp-image-publication-intent-${{ github.sha }}-${{ github.run_id }}
+          path: owner-review.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Install existing controller dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Recheck approval and publish only the exact staged image
+        env:
+          NICO_PROMOTION_REVIEW_READ_TOKEN: ${{ github.token }}
+          NICO_RETAINED_REGISTRY_TOKEN: ${{ github.token }}
+        run: python -m scripts.promote_retained_cpp_image
+      - name: Retain the terminal or uncertain publication receipt
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: retained-cpp-image-publication-${{ github.sha }}-${{ github.run_id }}
+          path: retained-publication/publication.json
           if-no-files-found: warn
           retention-days: 30
