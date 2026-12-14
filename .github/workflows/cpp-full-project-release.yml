@@ -97,7 +97,10 @@ jobs:
           docker cp "$toolchain_container:/opt/nico-cpp-runtime-toolchain.json" cpp-runtime-toolchain.json
       - name: Verify container boundary and same-image owned runtime controls
         run: |
-          python scripts/qualify_cpp_worker_container.py
+          image_id="$(cat full-project-image-id.txt)"
+          python scripts/qualify_cpp_worker_container.py --image "$image_id"
+          PYTHONPATH="$GITHUB_WORKSPACE/nico" python scripts/qualify_cpp_worker_container.py \
+            --image "$image_id" --verify-receipt cpp-worker-boundary-receipt.json
           python -m scripts.qualify_cppcheck_worker_control --image "$(cat full-project-image-id.txt)"
           python -m scripts.qualify_cpp_full_project_integration --generated-headers --bounded-fuzz --project-dependencies --project-compiler-options --image "$(cat full-project-image-id.txt)"
           python -m scripts.qualify_cpp_project_generated_context --project-static-analysis --extended-compiler-budget --compiler-environment --image "$(cat full-project-image-id.txt)"
@@ -144,6 +147,7 @@ jobs:
             cpp-baseline-qualification/
             cppcheck-worker-control.json
             cpp-worker-boundary-evidence.json
+            cpp-worker-boundary-receipt.json
             cpp-full-project-integration/
             cpp-generated-context-qualification/
             full-project-image-id.txt

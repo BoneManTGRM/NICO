@@ -75,6 +75,7 @@ REMAINING = ["production job dispatch and durable recovery",
              "production evidence ingestion and artifact trust",
              "build/test/fuzz scope and aggregate resource qualification"]
 PASSED = "boundary_probe_passed_not_production_qualified"
+IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
 
 
 def checked_json(raw):
@@ -86,7 +87,7 @@ def checked_json(raw):
     return json.loads(raw, object_pairs_hook=unique)
 
 
-def public_receipt(path, identity):
+def public_receipt(path, identity, *, expected_image=None):
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 128 * 1024:
         raise ValueError("missing or oversized probe evidence")
     raw = path.read_bytes()
@@ -102,10 +103,13 @@ def public_receipt(path, identity):
             or data["status"] != PASSED or data["repository_executed"] is not False
             or data["container_removed"] is not True or type(data["exit_code"]) is not int
             or data["exit_code"] != 0 or data["limits"] != LIMITS or data["remaining"] != REMAINING
-            or not re.fullmatch(r"sha256:[a-f0-9]{64}", data["image_id"])):
+            or not isinstance(data["image_id"], str) or not IMAGE_ID.fullmatch(data["image_id"])):
         raise ValueError("invalid runtime probe identity, result or cleanup")
     digests = data["image_repo_digests"]
-    if (not isinstance(digests, list) or not digests
+    if expected_image is not None:
+        if not IMAGE_ID.fullmatch(expected_image) or data["image_id"] != expected_image or digests != []:
+            raise ValueError("runtime probe is not bound to the expected local image")
+    elif (not isinstance(digests, list) or not digests
             or not all(re.fullmatch(r"(?:docker\.io/library/)?python@sha256:[a-f0-9]{64}", x)
                        for x in digests)):
         raise ValueError("invalid runtime image digest")
@@ -130,9 +134,11 @@ def public_receipt(path, identity):
             "probe_sha256": data["probe_sha256"], "evidence_sha256": hashlib.sha256(raw).hexdigest()}
 
 
-def collect(output: Path) -> None:
+def collect(output: Path, *, local_image: str | None = None) -> None:
     # Controller holds CI authentication; it is never passed into the container.
-    image = 'python:3.13-slim'
+    if local_image is not None and not IMAGE_ID.fullmatch(local_image):
+        raise ValueError("expected a local sha256 image configuration ID")
+    image = local_image if local_image is not None else 'python:3.13-slim'
     name = 'nico-boundary-' + str(os.getpid())
     receipt = {
         'schema': 'nico.cpp_worker_boundary_qualification.v1',
@@ -147,16 +153,21 @@ def collect(output: Path) -> None:
     }
     created = False
     try:
-        run('docker', 'pull', image, timeout=120)
+        if local_image is None:
+            run('docker', 'pull', image, timeout=120)
         metadata = json.loads(run('docker', 'image', 'inspect', image))[0]
-        receipt['image_id'] = metadata['Id']
-        receipt['image_repo_digests'] = metadata['RepoDigests']
+        image_id = metadata['Id']
+        if not IMAGE_ID.fullmatch(image_id) or (local_image is not None and image_id != local_image):
+            raise ValueError("inspection did not return the expected image configuration")
+        receipt['image_id'] = image_id
+        # Local build qualification attests to the config ID, not a registry manifest.
+        receipt['image_repo_digests'] = [] if local_image is not None else metadata['RepoDigests']
         run('docker', 'create', '--name', name, '--interactive', '--network=none',
             '--read-only', '--user=1000:1000', '--cap-drop=ALL',
             '--security-opt=no-new-privileges', '--cpus=0.5', '--memory=256m',
             '--memory-swap=256m', '--pids-limit=32',
             '--tmpfs=/work:rw,nosuid,nodev,size=16777216,mode=1777',
-            '--log-driver=none', metadata['Id'], 'python', '-I', '-S', '-')
+            '--log-driver=none', '--entrypoint=python', image_id, '-I', '-S', '-')
         created = True
         result = subprocess.run(['docker', 'start', '--attach', '--interactive', name],
                                 input=PROBE, text=True, capture_output=True, timeout=20)
@@ -188,12 +199,14 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence", type=Path, default=Path("cpp-worker-boundary-evidence.json"))
     parser.add_argument("--verify-receipt", type=Path)
+    parser.add_argument("--image", help="Exact local sha256 image configuration ID; never pulled")
     args = parser.parse_args()
     if args.verify_receipt is None:
-        collect(args.evidence)
+        collect(args.evidence, local_image=args.image)
     else:
         # The workflow exposes the stdlib-only receipt module without importing the application.
         from ci_audit_receipt import workflow_identity
 
-        verified = public_receipt(args.evidence, workflow_identity(os.environ["GITHUB_SHA"]))
+        verified = public_receipt(args.evidence, workflow_identity(os.environ["GITHUB_SHA"]),
+                                  expected_image=args.image)
         args.verify_receipt.write_text(json.dumps(verified, sort_keys=True) + "\n")
