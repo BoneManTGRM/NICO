@@ -1,0 +1,99 @@
+name: C++ Retained Image Cold Read
+'on':
+  push:
+    branches:
+    - release/native-report-seals
+    paths:
+    - .github/workflows/cpp-retained-image-cold-read.yml
+permissions:
+  contents: read
+jobs:
+  verify-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+    env:
+      NICO_IMAGE_HANDOFF_SHA256: bcdc27bae88994b1d36a9b8b34034018dbfa8f0cdb532684289876e080411101
+      NICO_IMAGE_QUALIFIED_SOURCE_SHA: 5c47a0851ee7377c03541851f70f0853e9995587
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: '3.11'
+    - name: Install existing controller dependencies
+      run: python -m pip install --disable-pip-version-check -r requirements.txt
+    - name: Verify original publication receipt
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        umask 077
+        mkdir image-publication
+        gh api --hostname github.com repos/BoneManTGRM/NICO/actions/artifacts/16712022266/zip > image-publication/receipt.zip 2>/dev/null
+        unset GH_TOKEN
+        python - <<'PY_RECEIPT'
+        import hashlib, json, zipfile
+        from pathlib import Path
+        root = Path('image-publication')
+        blob = (root / 'receipt.zip').read_bytes()
+        assert len(blob) == 521
+        assert hashlib.sha256(blob).hexdigest() == '8516a64469efc7e97cf4e404ef70efbc53a5ef51bf5344c5e1cb6ee65944a63b'
+        with zipfile.ZipFile(root / 'receipt.zip') as z:
+            assert len(z.infolist()) == 1 and z.infolist()[0].file_size <= 65536
+            receipt = z.read(z.infolist()[0])
+        doc = json.loads(receipt)
+        assert doc['image_manifest'] == 'ghcr.io/bonemantgrm/nico/assessment-cppcheck@sha256:daf3d66911deb5b145773d9c5b680708bb4ddbe8023e5db2cdbd3ced89bc009c'
+        assert doc['image_config_id'] == 'sha256:380b9fd38574a7a0417837c492c9ba55baa4751d814e821a26c52a61ec6fa6e9'
+        (root / 'publication.json').write_bytes(receipt)
+        PY_RECEIPT
+    - name: Retrieve published immutable image using job-scoped package access
+      env:
+        NICO_IMAGE_RELEASE_MODE: verify
+        NICO_IMAGE_PULL_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        # Hosted images can contain preloaded Docker images. Preserve that
+        # store and use a newly created daemon root for this retrieval only.
+        retrieval_root=$(mktemp -d "$RUNNER_TEMP/nico-image-retrieval.XXXXXX")
+        printf '{}\n' > "$retrieval_root/daemon.json"
+        sudo --non-interactive systemctl stop docker.service docker.socket
+        cleanup() {
+          if [ -f "$retrieval_root/daemon.pid" ]; then
+            sudo --non-interactive kill -TERM "$(sudo --non-interactive cat "$retrieval_root/daemon.pid")" || true
+          fi
+        }
+        trap cleanup EXIT
+        sudo --non-interactive env -i PATH="$PATH" dockerd \
+          --config-file "$retrieval_root/daemon.json" \
+          --data-root "$retrieval_root/data" \
+          --exec-root "$retrieval_root/exec" \
+          --pidfile "$retrieval_root/daemon.pid" \
+          --host unix:///var/run/docker.sock \
+          --bridge none --iptables=false --ip6tables=false --ip-forward=false --ip-masq=false \
+          > "$retrieval_root/daemon.log" 2>&1 &
+        for attempt in $(seq 1 30); do
+          if docker --host unix:///var/run/docker.sock info > /dev/null 2>&1; then
+            break
+          fi
+          sleep 0.5
+        done
+        actual_root=$(docker --host unix:///var/run/docker.sock info --format '{{.DockerRootDir}}')
+        test "$actual_root" = "$retrieval_root/data"
+        python -m scripts.cpp_worker_image_release
+    - name: Retain actual registry access and retrieval result
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: cpp-image-retrieval-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: image-retrieval/verification.json
+        if-no-files-found: warn
+        retention-days: 30
+    if: github.repository == 'BoneManTGRM/NICO' && github.ref_protected == true && github.event.before == '87b6e718bb3a255215e22c1e043e36d9cae6b8fb'
+      && github.run_attempt == 1 && !github.event.forced && !github.event.created && !github.event.deleted

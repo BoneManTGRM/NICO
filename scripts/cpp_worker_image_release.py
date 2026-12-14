@@ -17,6 +17,8 @@ REPOSITORY = 'BoneManTGRM/NICO'
 BRANCH = 'refs/heads/feat/cpp-full-project-capacity'
 WORKFLOW = REPOSITORY + '/.github/workflows/cpp-worker-boundary-qualification.yml@' + BRANCH
 RETRIEVAL_WORKFLOW = REPOSITORY + '/.github/workflows/cpp-worker-image-retrieval.yml@' + BRANCH
+RETAINED_READ_BRANCH = 'refs/heads/release/native-report-seals'
+RETAINED_READ_WORKFLOW = REPOSITORY + '/.github/workflows/cpp-retained-image-cold-read.yml@' + RETAINED_READ_BRANCH
 SAFE_ERRORS = {'image_release_clean_daemon_required', 'worker_container_control_failed',
     'worker_container_timed_out', 'worker_image_identity_mismatch', 'worker_image_credential_invalid',
     'image_release_retrieval_deadline', 'image_release_identity_invalid', 'image_release_publication_invalid'}
@@ -26,13 +28,25 @@ def identity(mode):
     revision = os.environ.get('GITHUB_SHA', '')
     anchor = os.environ.get('NICO_IMAGE_HANDOFF_SHA256', '')
     attempt = os.environ.get('GITHUB_RUN_ATTEMPT', '')
+    retained_read = (
+        mode == 'verify'
+        and os.environ.get('GITHUB_REF') == RETAINED_READ_BRANCH
+        and os.environ.get('GITHUB_WORKFLOW_REF') == RETAINED_READ_WORKFLOW
+        and os.environ.get('GITHUB_REF_PROTECTED') == 'true'
+        and os.environ.get('NICO_IMAGE_QUALIFIED_SOURCE_SHA') == '5c47a0851ee7377c03541851f70f0853e9995587'
+        and anchor == 'bcdc27bae88994b1d36a9b8b34034018dbfa8f0cdb532684289876e080411101'
+        and attempt == '1'
+    )
+    legacy = (
+        os.environ.get('GITHUB_REF') == BRANCH
+        and os.environ.get('GITHUB_WORKFLOW_REF') in (
+            {WORKFLOW, RETRIEVAL_WORKFLOW} if mode == 'verify' else {WORKFLOW})
+    )
     if (mode not in {'publish', 'verify'}
             or os.environ.get('GITHUB_REPOSITORY') != REPOSITORY
             or os.environ.get('GITHUB_REPOSITORY_ID') != '1282576027'
             or os.environ.get('GITHUB_EVENT_NAME') != 'push'
-            or os.environ.get('GITHUB_REF') != BRANCH
-            or os.environ.get('GITHUB_WORKFLOW_REF') not in (
-                {WORKFLOW, RETRIEVAL_WORKFLOW} if mode == 'verify' else {WORKFLOW})
+            or not (legacy or retained_read)
             or os.environ.get('GITHUB_WORKFLOW_SHA') != revision
             or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted'
             or os.environ.get('GITHUB_JOB') != mode + '-image'
