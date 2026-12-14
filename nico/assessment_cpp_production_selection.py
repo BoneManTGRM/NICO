@@ -6,10 +6,13 @@ CMake evidence, anonymous public source access, a release-bound enablement, and
 the exact qualified worker image config ID supplied by deployment settings.
 """
 from __future__ import annotations
+from hashlib import sha256
+import json
 import os
 import re
 
 from nico.assessment_cpp_cmake_policy import POLICY
+from nico.assessment_cpp_release_binding import release_binding
 from nico.assessment_cpp_configure_first_contract import (
     PROFILE, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, ctest_sanitizer_scope, maximum_wall_seconds,
 )
@@ -39,6 +42,8 @@ def _settings(environ, release_revision):
             or re.fullmatch(r'[1-9][0-9]{0,19}',run_id) is None
             or re.fullmatch(r'[0-9a-f]{64}',artifact) is None):
         return None
+    if environ.get('NICO_CPP_CONFIGURE_FIRST_ENABLED') == REQUESTER_CTEST_MODE:
+        return release_binding(environ, release_revision)
     return {'image_config_id':image,'qualification_run_id':int(run_id),
             'qualification_artifact_sha256':artifact}
 
@@ -63,6 +68,8 @@ def configure_first_readiness(*, environ=None, release_revision=None):
             re.fullmatch(r'[1-9][0-9]{0,19}', environ.get('NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_RUN_ID', '')) is not None
             and re.fullmatch(r'[0-9a-f]{64}', environ.get('NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_ARTIFACT_SHA256', '')) is not None),
     }
+    if environ.get('NICO_CPP_CONFIGURE_FIRST_ENABLED') == REQUESTER_CTEST_MODE:
+        checks['full_project_retrieval_bound'] = release_binding(environ, release_revision) is not None
     return {'schema': 'nico.cpp-selection-readiness.v1', **checks,
         'selection_settings_valid': all(checks.values()),
         'reason': next((name + '_not_satisfied' for name, passed in checks.items() if not passed), ''),
@@ -75,6 +82,37 @@ def requester_native_context(context):
     return (is_requester_run_id(context.get("run_id"))
             and (str(context.get("customer_id", "")).startswith("github-user-")
                  or str(context.get("project_id", "")).startswith("github-repository-")))
+
+
+def _requester_inputs(snapshot, evidence, manifest, paths):
+    # The complete execution manifest is authoritative for the inventory.
+    # Older snapshots may omit duplicated provider fields, never contradict them.
+    if (any(record.get("provider_access_mode", "anonymous_public") != "anonymous_public"
+            or record.get("provider_credential_used", False) is not False
+            or record.get("provider_access_observed", True) is not True for record in (snapshot, evidence))
+            or evidence.get("provider_access_binding_consistent", True) is not True
+            or evidence.get("required_source_evidence_complete", True) is not True
+            or evidence.get("repository_provider", "github") != "github"
+            or evidence.get("repository_provider_instance", "github.com") != "github.com"
+            or evidence.get("snapshot_commit_sha", snapshot["commit_sha"]) != snapshot["commit_sha"]
+            or evidence.get("snapshot_tree_sha", snapshot["tree_sha"]) != snapshot["tree_sha"]):
+        return False
+    # Excluded symlinks, submodules and LFS pointers cannot nominate either
+    # the root build or a translation unit for this snapshot.
+    excluded = manifest.get("excluded_paths")
+    if (paths != sorted(set(paths)) or not isinstance(excluded, list)
+            or not all(isinstance(path, str) and path for path in excluded)
+            or excluded != sorted(set(excluded))):
+        return False
+    usable = set(paths) - set(excluded)
+    if "CMakeLists.txt" not in usable or not any(path.lower().endswith(_SOURCE_SUFFIXES) for path in usable):
+        return False
+    try:
+        body = {key: value for key, value in manifest.items() if key != "manifest_sha256"}
+        encoded = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return sha256(encoded).hexdigest() == manifest.get("manifest_sha256")
 
 
 def select_configure_first_contract(repo_step, *, environ=None, release_revision=None,
@@ -119,9 +157,11 @@ def select_configure_first_contract(repo_step, *, environ=None, release_revision
     if environ.get('NICO_CPP_CONFIGURE_FIRST_ENABLED') == REQUESTER_CTEST_MODE:
         # A complete inventory nominates a candidate for configuration. Only the
         # worker's actual compiler database establishes native target membership.
-        if authorize_requester is None or authorize_requester(snapshot) is not True:
+        if (not _requester_inputs(snapshot, evidence, manifest, paths) or 'image_manifest' not in qualification
+                or authorize_requester is None or authorize_requester(snapshot) is not True):
             return None
-        schema = SCHEMA_V4
+        return configure_first_contract(SCHEMA_V4, snapshot['tree_sha'], qualification['image_config_id'],
+                                        worker_release=qualification)
     elif requester_run:
         # Generic qualification never grants a private request native execution.
         return None
@@ -130,7 +170,7 @@ def select_configure_first_contract(repo_step, *, environ=None, release_revision
     return configure_first_contract(schema, snapshot['tree_sha'], qualification['image_config_id'])
 
 
-def configure_first_contract(schema, tree_sha, image_config_id):
+def configure_first_contract(schema, tree_sha, image_config_id, *, worker_release=None):
     """Build the same fixed worker input for the installed product and its owned control."""
     if schema not in (SCHEMA_V2, SCHEMA_V3, SCHEMA_V4):
         raise ValueError("unsupported_configure_first_schema")
@@ -147,6 +187,8 @@ def configure_first_contract(schema, tree_sha, image_config_id):
             "project_static_analysis": True, "extended_compiler_budget": True, "compiler_environment": True,
         },
     }
+    if worker_release is not None:
+        configuration["worker_release"] = dict(worker_release)
     if schema == SCHEMA_V4:
         configuration["runtime_scope"] = ctest_sanitizer_scope()
     elif schema == SCHEMA_V3:

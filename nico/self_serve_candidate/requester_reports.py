@@ -106,7 +106,9 @@ class RequesterReports:
     def authorized_resume(self, request, run_id, session):
         self._authorized(run_id, session)
 
-    def can_continue(self, run_id, *, current_session, expected=None):
+    def can_continue(self, run_id, *, current_session, expected=None, raise_session_expiry=False):
+        from .requester_handoff import FreshSignInRequired
+
         try:
             # The dispatcher calls this after it holds the run lock. Revalidate
             # the in-memory GitHub session for a commissioned request at that point.
@@ -119,6 +121,12 @@ class RequesterReports:
                     return False
             else:
                 current = self.store.bound_run(run_id, expected.principal)
+        except FreshSignInRequired:
+            # A detached job can wait for same-run sign-in within its existing
+            # deadline. Ordinary continuations still stop on a missing session.
+            if raise_session_expiry:
+                raise
+            return False
         except (PermissionError, DownloadUnavailable):
             return False
         return ((expected is None or current == expected)

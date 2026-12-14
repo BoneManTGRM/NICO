@@ -19,7 +19,8 @@ def test_report_actions_characterization():
     if available.returncode:
         pytest.skip("Frontend TypeScript is unavailable; install apps/web dependencies first.")
     result = subprocess.run(
-        [node, "--test", "tests/frontend/report_actions_characterization.test.cjs"],
+        [node, "--test", "tests/frontend/report_actions_characterization.test.cjs",
+         "tests/frontend/requester_pdf_withdrawal.test.cjs"],
         cwd=ROOT, capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr

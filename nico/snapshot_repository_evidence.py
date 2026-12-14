@@ -17,7 +17,7 @@ from urllib.parse import quote
 
 from nico import repository_snapshot as snapshot_capture
 from nico.full_assessment_ci_evidence import collect_ci_runtime_evidence
-from nico.full_assessment_complexity_evidence import SOURCE_SUFFIXES, collect_complexity_evidence
+from nico.full_assessment_complexity_evidence import CPP_SOURCE_SUFFIXES, SOURCE_SUFFIXES, collect_complexity_evidence
 from nico.hosted_assessment import (
     KNOWN_FILE_PATHS,
     MAX_FILE_BYTES,
@@ -421,6 +421,10 @@ def _text_file(client: Any, repository: str, path: str, ref: str) -> tuple[str |
 
 
 def _profile(client: Any, repository: str, snapshot: dict[str, Any]) -> dict[str, Any]:
+    return _api_snapshot_profile(client, repository, snapshot)
+
+
+def _api_snapshot_profile(client, repository, snapshot, *, bounded_fetch=None):
     commit_sha = str(snapshot.get("commit_sha") or "")
     tree_ref = str(snapshot.get("tree_sha") or commit_sha)
     tree_value, tree_error = _get_json(client, repository, f"/git/trees/{quote(tree_ref, safe='')}", {"recursive": "1"})
@@ -437,7 +441,15 @@ def _profile(client: Any, repository: str, snapshot: dict[str, Any]) -> dict[str
     invalid_paths: set[str] = set()
     inventory_paths: set[str] = set()
     seen: set[str] = set()
-    inventory_valid = True
+    tree_sha = tree_value.get("sha") if isinstance(tree_value, dict) else None
+    truncated = tree_value.get("truncated") if isinstance(tree_value, dict) else None
+    inventory_valid = (
+        type(truncated) is bool and isinstance(tree_sha, str)
+        and snapshot_capture._EXACT_SHA_RE.fullmatch(tree_sha) is not None
+        and tree_sha.lower() == str(snapshot.get("tree_sha") or "").lower()
+    )
+    if not inventory_valid:
+        unavailable.append("The provider did not confirm the captured tree identity and truncation state.")
     for item in tree:
         path = item.get("path") if isinstance(item, dict) else None
         if (not isinstance(path, str) or not path or path.startswith("/")
@@ -450,7 +462,7 @@ def _profile(client: Any, repository: str, snapshot: dict[str, Any]) -> dict[str
         modes = {"blob": {"100644", "100755", "120000"}, "commit": {"160000"}, "tree": {"040000"}}
         valid = (path not in seen and isinstance(kind, str) and isinstance(mode, str)
                  and mode in modes.get(kind, set())
-                 and isinstance(object_id, str) and snapshot_capture._SHA_RE.fullmatch(object_id)
+                 and isinstance(object_id, str) and snapshot_capture._EXACT_SHA_RE.fullmatch(object_id)
                  and (kind != "blob" or (type(item.get("size")) is int and item["size"] >= 0)))
         seen.add(path)
         if not valid:
@@ -467,17 +479,31 @@ def _profile(client: Any, repository: str, snapshot: dict[str, Any]) -> dict[str
     sizes = {str(item["path"]): int(item.get("size") or 0) for item in blobs}
     from nico.full_source_archive_profile_v1 import _eligible
     candidates = [path for path in KNOWN_FILE_PATHS if path in sizes]
-    candidates.extend(path for path in sorted(sizes) if path not in candidates
-                      and (should_fetch_path(path, sizes[path]) or (_eligible(path) and sizes[path] <= MAX_FILE_BYTES)))
+    priority_paths = set(candidates)
+    if bounded_fetch is None:
+        candidates.extend(path for path in sorted(sizes) if path not in priority_paths
+                          and (should_fetch_path(path, sizes[path]) or (_eligible(path) and sizes[path] <= MAX_FILE_BYTES)))
+    else:
+        # Preserve the installed collector's priority and file budget. Use
+        # remaining slots for native files omitted by the hosted text policy.
+        candidates.extend(path for path in sizes if path not in priority_paths and should_fetch_path(path, sizes[path]))
+        if len(candidates) < MAX_TEXT_FILES:
+            priority_paths.update(candidates)
+            candidates.extend(path for path in sorted(sizes) if path.lower().endswith(CPP_SOURCE_SUFFIXES)
+                              and _eligible(path) and sizes[path] <= MAX_FILE_BYTES and path not in priority_paths)
     files: dict[str, str] = {}
     raw_records: dict[str, dict] = {}
     from nico.snapshot_execution_inputs import raw_input_record, matches_tree
     unavailable_paths: list[str] = sorted(invalid_paths | symlink_paths | {row["path"] for row in submodules})
     from nico.full_source_archive_profile_v1 import lfs_pointer_entry
-    for path in candidates[:MAX_TEXT_FILES]:
-        if path in symlink_paths:
-            continue
-        raw, error = _raw_file(client, repository, path, commit_sha)
+    selected = [path for path in candidates[:MAX_TEXT_FILES] if path not in symlink_paths]
+
+    def read(path):
+        return _raw_file(client, repository, path, commit_sha)
+
+    fetched = bounded_fetch(selected, read) if bounded_fetch is not None else None
+    for path in selected:
+        raw, error = read(path) if fetched is None else fetched.get(path, (None, "Missing result."))
         if raw is not None:
             text = raw.decode('utf-8', errors='replace')
             pointer = lfs_pointer_entry(path, text)
@@ -505,16 +531,8 @@ def _profile(client: Any, repository: str, snapshot: dict[str, Any]) -> dict[str
         "symlink_paths_not_followed": sorted(symlink_paths),
         "lfs_pointer_entries": lfs_entries,
         "size_excluded_paths": sorted(path for path, size in sizes.items() if size > MAX_FILE_BYTES),
-        "tree_sha": (
-            str(tree_value.get("sha") or "").strip().lower()
-            if isinstance(tree_value, dict)
-            else ""
-        ),
-        "tree_truncated": (
-            bool(tree_value.get("truncated"))
-            if isinstance(tree_value, dict)
-            else False
-        ),
+        "tree_sha": tree_sha.lower() if isinstance(tree_sha, str) else "",
+        "tree_truncated": truncated if type(truncated) is bool else None,
         "tree_collection_succeeded": (
             tree_error is None
             and inventory_valid
@@ -846,14 +864,10 @@ def collect_snapshot_repository_evidence(
     snapshot_id = str(snapshot.get("snapshot_id") or "")
     evidence_id = _id("snapshot_repo", run_id, repository, snapshot_id)
     complexity_id = _id("snapshot_complexity", run_id, repository, snapshot_id)
-    existing = active_store.get("evidence_items", evidence_id)
-    existing_complexity = active_store.get("evidence_items", complexity_id)
-    if isinstance(existing, dict) and isinstance(existing.get("evidence"), dict) and isinstance(existing_complexity, dict) and isinstance(existing_complexity.get("evidence"), dict):
-        bundle, complexity = dict(existing["evidence"]), dict(existing_complexity["evidence"])
-        bundle["idempotent_reuse"] = complexity["idempotent_reuse"] = True
-        return bundle, complexity
-
-    if not (snapshot.get("status") == "attached" and snapshot.get("run_id") == run_id and snapshot.get("repository") == repository and snapshot.get("commit_sha")):
+    snapshot_sha = str(snapshot.get("commit_sha") or "")
+    if (snapshot.get("status") != "attached" or snapshot.get("run_id") != run_id
+            or snapshot.get("repository") != repository or not snapshot_sha
+            or (context.get("commit_sha") and str(context["commit_sha"]).lower() != snapshot_sha.lower())):
         unavailable = {
             "status": "unavailable", "evidence_id": evidence_id, "run_id": run_id, "repository": repository,
             "customer_id": context.get("customer_id") or "default_customer", "project_id": context.get("project_id") or "default_project",
@@ -862,6 +876,38 @@ def collect_snapshot_repository_evidence(
             "idempotent_reuse": False, "human_review_required": True,
         }
         return unavailable, {**unavailable, "evidence_id": complexity_id, "source": "github_api_snapshot_bound_complexity"}
+
+    existing = active_store.get("evidence_items", evidence_id)
+    existing_complexity = active_store.get("evidence_items", complexity_id)
+    if existing is not None or existing_complexity is not None:
+        # The storage key contains the stable snapshot ID, not the captured
+        # commit/tree. Validate each retained record even after a partial write.
+        expected = {
+            "run_id": run_id, "repository": repository, "snapshot_id": snapshot_id,
+            "snapshot_commit_sha": snapshot["commit_sha"], "snapshot_tree_sha": snapshot.get("tree_sha") or "",
+            "customer_id": context.get("customer_id") or "default_customer",
+            "project_id": context.get("project_id") or "default_project",
+        }
+        cached = []
+        for entry, key in ((existing, evidence_id), (existing_complexity, complexity_id)):
+            if entry is None:
+                continue
+            record = entry.get("evidence") if isinstance(entry, dict) else None
+            fields = {**expected, "evidence_id": key}
+            if key == evidence_id and snapshot.get("provider_access_observed") is True:
+                fields.update(provider_access_mode=snapshot.get("access_mode"),
+                              provider_credential_used=snapshot.get("credential_used"))
+            if (not isinstance(record, dict)
+                    or any(record.get(k) != v or type(record.get(k)) is not type(v) for k, v in fields.items())):
+                unavailable = {
+                    **expected, "status": "unavailable", "evidence_id": evidence_id,
+                    "unavailable_data_notes": ["Stored source evidence does not match the captured snapshot."],
+                    "idempotent_reuse": False, "human_review_required": True,
+                }
+                return unavailable, {**unavailable, "evidence_id": complexity_id}
+            cached.append({**record, "idempotent_reuse": True})
+        if len(cached) == 2:
+            return cached[0], cached[1]
 
     github = _client_for_context(context, client)
     (
@@ -1000,26 +1046,29 @@ def collect_snapshot_repository_evidence(
         if error:
             notes.append(_safe_note(label, error))
 
-    snapshot_sha = str(snapshot.get("commit_sha") or "")
-    tree_sha = str(
-        profile.get("tree_sha")
-        or snapshot.get("tree_sha")
-        or ""
-    ).strip().lower()
+    tree_sha = str(snapshot.get("tree_sha") or "").strip().lower()
     source_fingerprint, exact_source_locators = _exact_source_identity(
         repository,
         snapshot_sha,
-        tree_sha,
+        tree_sha if profile.get("tree_sha") == tree_sha else "",
         paths,
         list(files),
     )
+    # Preserve bounded report observations separately from exact acquisition.
+    # A returned text sample without its matching original cannot establish
+    # complete required source, even if the inventory itself was complete.
+    raw_records = profile.get("raw_input_records")
+    unverified_files = isinstance(raw_records, dict) and bool(files.keys() - raw_records.keys())
+    if unverified_files:
+        notes.append("Some retained file bytes did not match the captured tree.")
     required_source_evidence_complete = bool(
         snapshot_sha
+        and not unverified_files
         and paths
         and source_fingerprint
         and exact_source_locators
         and profile.get("tree_collection_succeeded") is True
-        and profile.get("tree_truncated") is not True
+        and profile.get("tree_truncated") is False
     )
     pagination_limitation = (
         "GitHub operational collections are bounded to one provider page; "

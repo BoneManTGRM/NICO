@@ -247,11 +247,16 @@ def test_new_controller_clean_authenticated_retrieval_boundaries(trusted, receip
     monkeypatch.setenv('NICO_IMAGE_PULL_TOKEN', 'owned-inert-pull-token')
     monkeypatch.delenv('GITHUB_TOKEN', raising=False)
     monkeypatch.delenv('NICO_IMAGE_PUBLICATION_TOKEN', raising=False)
+    monkeypatch.setenv('GITHUB_RUN_ID', '12345')
+    monkeypatch.setenv('NICO_IMAGE_QUALIFICATION_ARTIFACT_SHA256', 'e' * 64)
+    value = dict(receipt[1], workflow_ref=release.WORKFLOW, qualification_run_id=12345,
+                 qualification_artifact_sha256='e' * 64, full_project_collection_sha256='1' * 64,
+                 recipe_sha256='2' * 64)
     if fault in {'manifest', 'source'}:
-        value = receipt[1].copy()
         if fault == 'manifest': value['image_manifest'] = 'ghcr.io/foreign/image@sha256:'+'d'*64
         else: value['source_sha'] = 'e'*40
-        receipt[0].write_text(json.dumps(value))
+    receipt[0].write_text(json.dumps(value))
+    monkeypatch.setenv('NICO_IMAGE_PUBLICATION_SHA256', hashlib.sha256(receipt[0].read_bytes()).hexdigest())
     calls = []
     def command(argv, **kwargs):
         assert 'NICO_IMAGE_PULL_TOKEN' not in release.os.environ
@@ -284,3 +289,89 @@ def test_new_controller_clean_authenticated_retrieval_boundaries(trusted, receip
     assert result['anonymous_pull_verified'] is False and result['production_qualified'] is False
     assert 'owned-inert-pull-token' not in json.dumps(result) and 'secret-bearing' not in json.dumps(result)
     assert not list((tmp_path/'result').glob('private-*'))
+
+
+def test_lean_publication_is_not_a_full_project_image(trusted, receipt, tmp_path, monkeypatch):
+    monkeypatch.setenv('GITHUB_JOB', 'verify-image')
+    monkeypatch.setenv('GITHUB_RUN_ID', '12345')
+    monkeypatch.setenv('NICO_IMAGE_QUALIFICATION_ARTIFACT_SHA256', 'e' * 64)
+    monkeypatch.setenv('NICO_IMAGE_PUBLICATION_SHA256', hashlib.sha256(receipt[0].read_bytes()).hexdigest())
+    with pytest.raises(ValueError, match='image_release_publication_invalid'):
+        release.verify(receipt[0], tmp_path / 'result',
+                       command=lambda *a, **k: pytest.fail('lean receipt reached Docker'))
+
+
+def test_publication_retrieval_and_service_share_exact_identity(trusted, package, tmp_path, monkeypatch):
+    from nico.assessment_cpp_release_binding import release_binding
+    from tests.test_cpp_worker_image_promotion import fake_docker
+
+    directory, _, recipe, image = package
+    manifest = json.loads((directory / 'handoff.json').read_bytes())
+    manifest.update(schema='nico.qualified-image-handoff.v3', full_project_collection_sha256='c' * 64)
+    (directory / 'handoff.json').write_bytes(handoff._canonical(manifest))
+    (directory / 'collection').mkdir()
+    for name in handoff.CONTRACTS:
+        (directory / 'collection' / name).write_bytes((Path('tests/fixtures/cpp') / name).read_bytes())
+    monkeypatch.setattr(handoff, 'validate_collection', lambda *a, **k: 'c' * 64)
+    anchor = hashlib.sha256((directory / 'handoff.json').read_bytes()).hexdigest()
+    monkeypatch.setenv('NICO_IMAGE_HANDOFF_SHA256', anchor)
+    monkeypatch.setenv('GITHUB_RUN_ID', '12345')
+    monkeypatch.setenv('NICO_IMAGE_QUALIFICATION_ARTIFACT_SHA256', 'sha256:' + 'e' * 64)
+    monkeypatch.setenv('NICO_IMAGE_PUBLICATION_TOKEN', 'inert')
+    monkeypatch.delenv('GITHUB_TOKEN', raising=False)
+    monkeypatch.delenv('NICO_IMAGE_PULL_TOKEN', raising=False)
+    publication = tmp_path / 'promotion/publication.json'
+    calls = []
+    docker = fake_docker(image, calls)
+
+    def command(argv, **kwargs):
+        if 'push' in argv:
+            kwargs['receipt_probe'] = publication
+        return docker(argv, **kwargs)
+
+    released = release.publish(directory, recipe, publication.parent, command=command)
+    assert released['recipe_sha256'] == hashlib.sha256(recipe.read_bytes()).hexdigest()
+    monkeypatch.setenv('GITHUB_JOB', 'verify-image')
+    monkeypatch.setenv('NICO_IMAGE_PUBLICATION_SHA256', hashlib.sha256(publication.read_bytes()).hexdigest())
+    calls.clear()
+    for key, value in [('GITHUB_RUN_ID', '12346'), ('NICO_IMAGE_QUALIFICATION_ARTIFACT_SHA256', 'f' * 64),
+                       ('NICO_IMAGE_PUBLICATION_SHA256', 'f' * 64)]:
+        with monkeypatch.context() as changed:
+            changed.setenv(key, value)
+            with pytest.raises(ValueError, match='publication_invalid'):
+                release.verify(publication, tmp_path/'result', command=command)
+            assert not calls
+    release.verify(publication, tmp_path/'result', command=command)
+    raw = (tmp_path/'result/verification.json').read_bytes()
+    env = {'NICO_CPP_CONFIGURE_FIRST_' + name: value for name, value in {
+        'QUALIFIED_RELEASE': 'a'*40, 'IMAGE_CONFIG_ID': image, 'QUALIFICATION_RUN_ID': '12345',
+        'QUALIFICATION_ARTIFACT_SHA256': 'e'*64, 'RETRIEVAL_JSON': raw.decode(),
+        'RETRIEVAL_SHA256': hashlib.sha256(raw).hexdigest()}.items()}
+    assert release_binding(env, 'a'*40) == {
+        'source_sha': 'a'*40, 'image_config_id': image, 'image_manifest': released['image_manifest'],
+        'qualification_run_id': 12345, 'qualification_artifact_sha256': 'e'*64}
+    assert release_binding(env, 'f'*40) is None
+    for key in env:
+        assert release_binding({**env, key: env[key] + '0'}, 'a'*40) is None
+
+
+@pytest.mark.parametrize('key,value', [
+    ('schema', 'nico.image-retrieval.v2'), ('workflow_ref', 'wrong'), ('qualification_run_id', True),
+    ('qualification_artifact_sha256', 'a'*64), ('source_sha', 'f'*40), ('controller_source_sha', 'e'*40),
+    ('image_manifest', 'other'), ('image_config_id', 'sha256:' + 'f'*64), ('full_project_collection_sha256', None),
+    ('recipe_sha256', ''), ('registry_published', 1), ('production_qualified', True),
+    ('anonymous_pull_verified', True), ('failure_stage', 'pull'), ('image_pull_verified', False),
+])
+def test_retrieval_pin_alone_does_not_authorize_incomplete_or_mixed_evidence(key, value):
+    from nico.assessment_cpp_release_binding import release_binding
+    from tests.cpp_release_fixture import retrieval_settings
+    from tests.test_cpp_production_selection import env
+    settings = env()
+    settings.update(retrieval_settings(settings))
+    assert release_binding(settings, 'a'*40)
+    data = json.loads(settings['NICO_CPP_CONFIGURE_FIRST_RETRIEVAL_JSON'])
+    data[key] = value
+    raw = handoff._canonical(data) + b'\n'
+    settings.update(NICO_CPP_CONFIGURE_FIRST_RETRIEVAL_JSON=raw.decode(),
+                    NICO_CPP_CONFIGURE_FIRST_RETRIEVAL_SHA256=hashlib.sha256(raw).hexdigest())
+    assert release_binding(settings, 'a'*40) is None

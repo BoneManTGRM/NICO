@@ -59,6 +59,20 @@ class _Revocation(BaseModel):
     revision: Annotated[int, Field(gt=0, lt=2**31)]
 
 
+def _native_cover_scores(record, canonical):
+    from nico.native_automated_issuance import _native_inputs
+
+    if not _native_inputs(record["stage_results"], canonical, record["identity"]["commit_sha"]):
+        return None
+    # The renderer has legacy display fallbacks. Neither missing score can
+    # be inferred from the other when authorizing a new native edition.
+    assessment = canonical["assessment"]
+    values = (assessment.get("technical_score"), assessment.get("canonical_evidence_adjusted_score"))
+    if any(type(value) not in (int, float) or not 0 <= value <= 100 for value in values):
+        raise ValueError("native_report_scores_unverified")
+    return tuple(round(value) for value in values)
+
+
 def _sealed_pair(record, payload, *, pilot=False):
     source = record["identity"]["report_language"]
     if source not in _LANGUAGES:
@@ -66,6 +80,7 @@ def _sealed_pair(record, payload, *, pilot=False):
     expected = assert_expected_review_artifact_identity(record, payload["expected_artifact_identity"])
     other = "es-MX" if source == "en" else "en"
     package = report_package_from_record(record)
+    scores = None if pilot else _native_cover_scores(record, package["json"])
     source_id = _validate_status_canonical_identity(
         {**record["identity"], "reports": package}, package["json"],
     )["report_id"]
@@ -109,7 +124,7 @@ def _sealed_pair(record, payload, *, pilot=False):
         _verify_certificate(content, locale=language, run_id=record["identity"]["run_id"],
                             repository=record["identity"]["repository"],
                             commit_sha=record["identity"]["commit_sha"], pilot=pilot,
-                            source_pdf_sha256=source_digest)
+                            source_pdf_sha256=source_digest, native_scores=scores)
         pair.append(RetainedEdition(language, SealedPdf(sha256(content).hexdigest(), len(content)), content))
     if pair[0].binding.sha256_hex == pair[1].binding.sha256_hex:
         raise ValueError("requester_report_editions_not_distinct")
@@ -172,6 +187,19 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
             if set(form.editions) != set(_LANGUAGES):
                 raise DownloadUnavailable()
             expected = {lang: SealedPdf(seal.sha256, seal.size) for lang, seal in form.editions.items()}
+            if not pilot:
+                scores = _native_cover_scores(record, report_package_from_record(record)["json"])
+                if scores is not None:
+                    # A retry can reuse a pair prepared by an earlier release.
+                    # Verify its actual bytes before locking for activation,
+                    # which independently rechecks both exact seals.
+                    pair = store.prepared_pair(record=record, recipient=recipient, policy=form.policy_scope)
+                    if {item.locale: item.binding for item in pair} != expected:
+                        raise DownloadUnavailable()
+                    for item in pair:
+                        _verify_certificate(item.content, locale=item.locale, run_id=run_id,
+                                            repository=record["identity"]["repository"],
+                                            commit_sha=record["identity"]["commit_sha"], native_scores=scores)
             store.activate_pair(record=record, recipient=recipient, expected=expected, policy=form.policy_scope,
                                 authorize=lambda: bound_native_policy(request, form.policy_scope))
             return {"state": "active", "human_reviewed": False}

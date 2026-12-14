@@ -119,6 +119,61 @@ class WorkerJobs:
             raise JobConflict("worker_job_identity_conflict")
         return self.get(identity)
 
+    @staticmethod
+    def _requester_job(connection, source):
+        # A crash after enqueue but before the scanner stage save can leave the
+        # caller without a scan ID. Lock the stable reservation first, since
+        # release, tool or contract drift would otherwise create a new job ID.
+        reservation = connection.execute(
+            "SELECT run_id FROM nico_comprehensive_intake_reservations "
+            "WHERE run_id=%s AND status='accepted' AND accepted_commit_sha=%s "
+            "AND payload->>'customer_id'=%s AND payload->>'project_id'=%s "
+            "AND payload->>'repository'=%s AND payload->'requester_binding'->>'source_commit'=%s FOR UPDATE",
+            (source["run_id"], source["snapshot_commit_sha"], source["customer_id"], source["project_id"],
+             source["repository"], source["snapshot_commit_sha"]),
+        ).fetchone()
+        if reservation is None:
+            raise JobConflict("worker_requester_reservation_required")
+        rows = connection.execute(
+            "SELECT job_id, payload FROM client_jobs WHERE customer_id=%s AND project_id=%s "
+            "AND payload->>'workflow'=%s AND payload->'identity'->>'run_id'=%s LIMIT 2",
+            (source["customer_id"], source["project_id"], WORKFLOW, source["run_id"]),
+        ).fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1 or rows[0]["payload"].get("job_id") != rows[0]["job_id"]:
+            raise JobConflict("worker_requester_job_conflict")
+        return rows[0]["payload"]
+
+    def requester_parent_id(self, context, snapshot):
+        """Recover only a previously committed link. Never create or dispatch work."""
+        from nico.assessment_cpp_integration import _identity
+
+        source = {key: context[key] for key in ("run_id", "customer_id", "project_id", "repository")}
+        source["snapshot_commit_sha"] = context["commit_sha"]
+        with self.adapter._connect() as connection:
+            job = self._requester_job(connection, source)
+        if job is None:
+            return None
+        child = self.adapter.get("scanner_runs", job["identity"]["scan_id"])
+        if not child or not child.get("parent_scan_id"):
+            raise JobConflict("worker_requester_job_conflict")
+        parent = self.adapter.get("scanner_runs", child["parent_scan_id"])
+        _identity(parent, child, job)
+        if (any(parent.get(key) != value for key, value in source.items())
+                or snapshot.get("repository") != source["repository"]
+                or snapshot.get("commit_sha") != source["snapshot_commit_sha"]
+                or snapshot.get("snapshot_id") != parent["snapshot_id"]
+                or snapshot.get("tree_sha") != job["contract"]["configuration"]["expected_tree_sha"]
+                or snapshot.get("provider") != "github"
+                or snapshot.get("exact_commit_verified") is not True
+                or snapshot.get("provider_access_mode", "anonymous_public") != "anonymous_public"
+                or snapshot.get("provider_credential_used", False) is not False
+                or snapshot.get("access_mode") != parent["provider_access_mode"]
+                or snapshot.get("credential_used") is not parent["provider_credential_used"]):
+            raise JobConflict("worker_requester_job_conflict")
+        return parent["scan_id"]
+
     def enqueue(self, identity: JobIdentity, limits: JobLimits, *, contract=None, scan=None, parent_scan=None) -> dict:
         if contract is not None and (not isinstance(contract, dict) or _digest(contract) != identity.contract_sha256):
             raise ValueError("worker_job_contract_mismatch")
@@ -137,6 +192,12 @@ class WorkerJobs:
             _identity(parent_scan, scan, {'job_id': identity.job_id,
                       'identity': asdict(identity), 'contract': contract})
         with self.adapter._connect() as connection:
+            if parent_scan is not None:
+                from nico.assessment_cpp_production_selection import requester_native_context
+                if requester_native_context(parent_scan):
+                    previous = self._requester_job(connection, parent_scan)
+                    if previous is not None and previous["job_id"] != identity.job_id:
+                        raise JobConflict("worker_requester_job_conflict")
             now = self._now(connection)
             payload = {
                 "job_id": identity.job_id, "workflow": WORKFLOW,

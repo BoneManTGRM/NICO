@@ -136,9 +136,16 @@ def run(job_id, backend, reference):
     transport = WorkerTransport(backend, job_id, revision, ActionsWorkerToken(job_id))
 
     def acquire(job, root, checkpoint):
+        from nico.assessment_cpp_configure_first_contract import SCHEMA_V4
         from nico.assessment_worker_source import acquire_public_github_inputs
         nonlocal registry_token
         try:
+            configuration = job['contract'].get('configuration', {})
+            if configuration.get('schema') == SCHEMA_V4:
+                release = configuration.get('worker_release', {})
+                if (release.get('source_sha') != revision or release.get('image_manifest') != reference
+                        or release.get('image_config_id') != job['contract']['image_digest']):
+                    raise ValueError('worker_image_release_mismatch')
             image = provision_image(job['contract']['image_digest'], reference, repository, root, checkpoint,
                                     registry_token=registry_token)
         finally:

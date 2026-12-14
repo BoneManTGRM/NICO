@@ -37,6 +37,9 @@ def prepare_snapshot_scan(scan: dict, contract: dict):
             or scan.get("provider_credential_used") is not False):
         raise ValueError("worker_source_access_unsupported")
     release = expected_release_sha()
+    worker_release = contract["configuration"].get("worker_release")
+    if worker_release is not None and worker_release["source_sha"] != release:
+        raise ValueError("worker_image_release_mismatch")
     contract_sha = _digest(contract)
     scan = deepcopy(scan)
     requested = sorted(set([*(scan.get("tools_requested") or []), "cppcheck"]))
@@ -89,6 +92,9 @@ def validate_contract(contract: dict) -> dict:
     if configure_first:
         from nico.assessment_cpp_configure_first_contract import validate_configuration
         validate_configuration(contract['configuration'])
+        release = contract['configuration'].get('worker_release')
+        if release is not None and release['image_config_id'] != contract['image_digest']:
+            raise ValueError('worker_configure_first_release_invalid')
         maximum_wall = maximum_wall_seconds(contract['configuration']['schema'])
         if (not isinstance(contract['limits'], dict) or type(contract['limits'].get('wall_seconds')) is not int
                 or not 1 <= contract['limits']['wall_seconds'] <= maximum_wall
@@ -169,6 +175,11 @@ def validate_receipt(identity: JobIdentity, contract: dict, lease: str, worker: 
                 "configuration_sha256", "target_hashes", "native", "native_sha256"}
     if not isinstance(receipt, dict) or set(receipt) not in (required, required | {'provisioning'}):
         raise ValueError("worker_receipt_schema_invalid")
+    release = contract['configuration'].get('worker_release')
+    if release is not None and (identity.release_revision != release['source_sha']
+            or not isinstance(receipt.get('provisioning'), dict)
+            or receipt['provisioning'].get('image_manifest') != release['image_manifest']):
+        raise ValueError('worker_provisioning_binding_invalid')
     if 'provisioning' in receipt:
         _validate_provisioning(identity, contract, receipt['provisioning'], receipt.get('target_hashes'))
     if receipt["schema"] not in {"nico.worker-native-receipt.v1", "nico.worker-native-receipt.v2", "nico.worker-native-receipt.v3", "nico.worker-native-receipt.v4", "nico.worker-native-receipt.v5", "nico.worker-native-receipt.v6", "nico.worker-native-receipt.v7"}:
@@ -407,6 +418,7 @@ def _configure_first_record(identity, contract, receipt, encoded):
             'release_revision':identity.release_revision,'image_digest':contract['image_digest'],
             'contract_sha256':identity.contract_sha256,'configuration_sha256':receipt['configuration_sha256'],
             'receipt_sha256':receipt_sha,'profile':contract['profile'],'identity':asdict(identity),
+            **({'worker_release':deepcopy(config['worker_release'])} if 'worker_release' in config else {}),
             'provisioning':deepcopy(receipt.get('provisioning')),'native_artifacts':deepcopy(refs)},
         'cppcheck_source_coverage':{'requested_target_count':native['project_static_required_count'],
             'observed_target_count':native['project_static_analyzed_count'],

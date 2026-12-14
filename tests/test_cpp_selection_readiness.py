@@ -30,3 +30,20 @@ def test_readiness_identifies_the_same_fail_closed_selector_condition(key, value
     assert result['selection_settings_valid'] is False
     assert result['reason'] == reason + '_not_satisfied'
     assert select_configure_first_contract(repo_step(), environ=values, release_revision=RELEASE) is None
+
+
+def test_requester_selection_needs_actual_image_retrieval_before_checking_standing():
+    from nico.assessment_cpp_production_selection import REQUESTER_CTEST_MODE
+    from nico.snapshot_execution_inputs import execution_input_manifest
+
+    values = {**env(), 'NICO_CPP_CONFIGURE_FIRST_ENABLED': REQUESTER_CTEST_MODE}
+    step = repo_step()
+    snapshot = step['repository_snapshot']
+    step['repository_evidence']['execution_input_manifest'] = execution_input_manifest(
+        dict(tree_sha=snapshot['tree_sha'], tree_paths=['CMakeLists.txt', 'main.c'],
+             tree_collection_succeeded=True, tree_truncated=False), snapshot)
+    result = configure_first_readiness(environ=values, release_revision=RELEASE)
+    assert result['selection_settings_valid'] is False
+    assert result['reason'] == 'full_project_retrieval_bound_not_satisfied'
+    assert select_configure_first_contract(step, environ=values, release_revision=RELEASE,
+        authorize_requester=lambda _: pytest.fail('unexpected standing check')) is None

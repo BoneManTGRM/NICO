@@ -6,6 +6,7 @@ from nico.assessment_cpp_configure_first_contract import SCHEMA_V4
 from nico.assessment_cpp_production_selection import REQUESTER_CTEST_MODE, _settings, configure_first_contract
 
 from .download_binding import Principal
+from .requester_handoff import FreshSignInRequired
 from .run_identity import is_requester_run_id
 
 
@@ -25,7 +26,7 @@ def require_requester_claim(identity, contract, connection, checker):
                 or qualification is None or not isinstance(configuration, dict) or configuration.get("schema") != SCHEMA_V4
                 or _digest(contract) != identity.contract_sha256
                 or contract != configure_first_contract(SCHEMA_V4, configuration.get("expected_tree_sha"),
-                                                        qualification["image_config_id"])):
+                                                        qualification["image_config_id"], worker_release=qualification)):
             raise JobConflict("worker_requester_qualification_required")
         check = getattr(checker, "require", None)
         if callable(check) and check(*fields) is True:
@@ -87,10 +88,13 @@ class NativeWorkerAuthority:
             if key is None:
                 raise NativeSessionUnavailable()
             session = partial(handoff._run_session, key, require_accepted=False)
-            return (handoff.reports.can_continue(run_id, current_session=session, expected=run) is True
+            return (handoff.reports.can_continue(run_id, current_session=session, expected=run,
+                                                 raise_session_expiry=True) is True
                     and environ.get("NICO_CPP_CONFIGURE_FIRST_ENABLED") == REQUESTER_CTEST_MODE
                     and environ.get("NICO_ASSESSMENT_WORKER_DISPATCH_ENABLED") == "1"
                     and policy.allows_pinned_request(run.actor_id, run.scope, run.commit))
+        except FreshSignInRequired:
+            raise NativeSessionUnavailable() from None
         except NativeSessionUnavailable:
             raise
         except Exception:

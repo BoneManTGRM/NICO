@@ -55,7 +55,7 @@ async def _read(client, method, path, *, payload=None, language=None, limit=32_7
 
 
 def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilot=False,
-                        source_pdf_sha256=None):
+                        source_pdf_sha256=None, native_scores=None):
     if not content.startswith(b"%PDF-"):
         raise _Ineligible()
     from pypdf.errors import PyPdfError
@@ -63,6 +63,22 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
         pages = PdfReader(BytesIO(content), strict=True).pages
         if pilot and len(pages) != 1:
             raise _Ineligible()
+        if native_scores is not None:
+            # Check the actual localized cards after finalization. A correct
+            # certificate alone cannot establish the values in the report.
+            from nico.comprehensive_authorized_report_v1 import _cover_text_at_positions
+
+            technical, adjusted = native_scores
+            cover = _cover_text_at_positions(pages[1])
+            expected = {
+                (52, 649): "TECHNICAL MATURITY" if locale == "en" else "MADUREZ TÉCNICA",
+                (52, 625): f"{technical}/100",
+                (186.25, 649): "EVIDENCE-ADJUSTED" if locale == "en" else "AJUSTE POR EVIDENCIA",
+                (186.25, 625): f"{adjusted}/100",
+                (55, 546): commit_sha,
+            }
+            if any(cover.get(position) != [value] for position, value in expected.items()):
+                raise _Ineligible()
         first_page = pages[0]
         lines = [part.strip() for part in first_page.extract_text().splitlines() if part.strip()]
     except (PyPdfError, IndexError, KeyError, ValueError) as exc:

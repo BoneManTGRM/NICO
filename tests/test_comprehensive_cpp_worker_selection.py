@@ -1,11 +1,15 @@
 """Exercise C++ selection through the installed Comprehensive provider."""
 from copy import deepcopy
+import os
 from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
 
 from nico import comprehensive_native_providers as native
+from nico.assessment_cpp_release_binding import release_binding
+from nico.snapshot_execution_inputs import execution_input_manifest
+from tests.cpp_release_fixture import retrieval_settings
 from nico.comprehensive_native_providers_v5 import install_native_comprehensive_providers
 
 
@@ -25,6 +29,7 @@ def configured(monkeypatch):
         "NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_RUN_ID": "12345",
         "NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_ARTIFACT_SHA256": "e" * 64,
     }
+    settings.update(retrieval_settings(settings))
     for key, value in settings.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setattr("nico.github_actions_proof_auth_v1.expected_release_sha", lambda: RELEASE)
@@ -50,11 +55,8 @@ def context(runtime=False):
         "exact_commit_verified": True, "access_mode": "anonymous_public",
         "credential_used": False,
     }
-    evidence = {"execution_input_manifest": {
-        "schema": "nico.snapshot-execution-inputs.v1", "snapshot_commit_sha": COMMIT,
-        "snapshot_tree_sha": TREE, "snapshot_identity_verified": True,
-        "inventory_complete": True, "inventory_paths": paths,
-    }}
+    evidence = {"execution_input_manifest": execution_input_manifest(
+        dict(tree_sha=TREE, tree_paths=paths, tree_collection_succeeded=True, tree_truncated=False), snapshot)}
     return {
         "run_id": "comprun_cpp_selection", "repository": "example/project",
         "commit_sha": COMMIT, "evidence_ledger_id": "ledger_cpp",
@@ -159,15 +161,17 @@ def test_scoped_requester_uses_qualified_ctest_contract_at_ordinary_entry(config
     _, observed = configured
     monkeypatch.setenv("NICO_CPP_CONFIGURE_FIRST_ENABLED", REQUESTER_CTEST_MODE)
     monkeypatch.setenv("NICO_CPP_CONFIGURE_FIRST_IMAGE_CONFIG_ID", IMAGE_CONFIG)
+    for key, value in retrieval_settings(os.environ).items():
+        monkeypatch.setenv(key, value)
     app = FastAPI()
     provider = install_native_comprehensive_providers(app)["scanner_suite"]
     value = context()
     value["run_id"] = "comprun_5251" + "1" * 28
     stages = value["prior_stage_results"]
     snapshot = stages["immutable_repository_snapshot"]["snapshot"]
-    manifest = stages["repository_and_delivery_evidence"]["repository_evidence"]["execution_input_manifest"]
-    snapshot["tree_sha"] = manifest["snapshot_tree_sha"] = FIXTURE_TREE
-    manifest["inventory_paths"] = paths
+    snapshot["tree_sha"] = FIXTURE_TREE
+    stages["repository_and_delivery_evidence"]["repository_evidence"]["execution_input_manifest"] = execution_input_manifest(
+        dict(tree_sha=FIXTURE_TREE, tree_paths=paths, tree_collection_succeeded=True, tree_truncated=False), snapshot)
     expected = (value["run_id"], value["repository"], COMMIT, value["customer_id"], value["project_id"])
     calls = []
 
@@ -178,7 +182,8 @@ def test_scoped_requester_uses_qualified_ctest_contract_at_ordinary_entry(config
     app.state.requester_native_worker_authorized = SimpleNamespace(require=authorize)
     assert provider(value)["status"] == "running"
     assert calls == [expected]
-    assert validate_contract(observed[0][1]["cpp_contract"]) == _contract(IMAGE_CONFIG)
+    assert validate_contract(observed[0][1]["cpp_contract"]) == _contract(
+        IMAGE_CONFIG, worker_release=release_binding(os.environ, RELEASE))
     assert "authorize_requester" not in observed[0][0]
 
 

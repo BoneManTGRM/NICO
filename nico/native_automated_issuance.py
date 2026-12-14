@@ -98,6 +98,35 @@ def _finding_population_matches(row, projection):
             and sha256(canonical_bytes(findings)).hexdigest() == digest)
 
 
+def _requester_register_matches(row, canonical, identity):
+    """An empty review queue cannot erase native candidates during compaction."""
+    from nico.assessment_cpp_production_selection import requester_native_context
+
+    if not requester_native_context(identity):
+        return True
+    if row.get("compact_record") is True:
+        raw = _mapping(row.get("finding_summary")).get("raw")
+        if type(raw) is not int or raw != row["finding_count"]:
+            return False
+    register = _mapping(_mapping(canonical.get("assessment")).get("canonical_scanner_finding_register"))
+    findings = register.get("findings")
+    if register.get("exact_commit_sha") != identity["commit_sha"] or not isinstance(findings, list):
+        return False
+    total = 0
+    for item in findings:
+        if not isinstance(item, dict):
+            return False
+        if item.get("scanner") != "cppcheck":
+            continue
+        count = item.get("occurrence_count")
+        if (type(count) is not int or count < 1 or item.get("exact_commit_sha") != identity["commit_sha"]
+                or not _digest(item.get("raw_fingerprint"))
+                or item.get("evidence_quality") not in {"exact_source", "source_path", "payload_without_source"}):
+            return False
+        total += count
+    return total == row["finding_count"]
+
+
 def _qualified(row, canonical, identity):
     build = _mapping(row.get("cpp_build_evidence"))
     provenance = _mapping(row.get("worker_provenance"))
@@ -110,7 +139,7 @@ def _qualified(row, canonical, identity):
     artifacts = _mapping(provenance.get("native_artifacts"))
     # Reconstruction only emits these fields after checking that the compiler
     # completed every requested context against the source and compilation DB.
-    if not _finding_population_matches(row, projection):
+    if not _finding_population_matches(row, projection) or not _requester_register_matches(row, canonical, identity):
         return False
     coverage = _mapping(row.get("cppcheck_source_coverage"))
     contexts = coverage.get("required_context_count")
@@ -198,7 +227,59 @@ def _retained_bytes_verified(original, identity, contract):
     return True
 
 
-def _confirmed_worker_result(row, tree):
+def _requester_release_matches(identity, contract, row, tree):
+    """Recheck before new issuance. Active sealed editions use their original grants."""
+    from os import environ
+    from nico.assessment_cpp_production_selection import requester_native_context
+    from nico.assessment_cpp_release_binding import release_binding
+    from nico.github_actions_proof_auth_v1 import expected_release_sha
+
+    provenance = row["worker_provenance"]
+    if not requester_native_context(provenance["identity"]):
+        return True
+    release = release_binding(environ, expected_release_sha())
+    provision = _mapping(provenance.get("provisioning"))
+    return (release is not None and release["source_sha"] == identity.release_revision
+            and contract["configuration"].get("worker_release") == release
+            and provenance.get("worker_release") == release
+            and provision.get("image_config_id") == release["image_config_id"]
+            and provision.get("image_manifest") == release["image_manifest"]
+            and provision.get("commit_sha") == identity.revision and provision.get("tree_sha") == tree
+            and provision.get("population_sha256") == row["cppcheck_source_coverage"]["population_sha256"])
+
+
+def _registered_fingerprints_match(original, canonical, identity):
+    """Compare the register with the full retained population, including duplicates."""
+    from collections import Counter
+    from nico.assessment_cpp_production_selection import requester_native_context
+    from nico.comprehensive_native_providers_v5 import _normalized_record
+
+    if not requester_native_context(original["worker_provenance"]["identity"]):
+        return True
+    findings = original["findings"]
+    if not findings:
+        # _requester_register_matches already checked the exact zero count.
+        return True
+    expected = Counter(_normalized_record(commit_sha=identity.revision, scanner="cppcheck",
+                                          category="static", finding=item)["raw_fingerprint"]
+                       for item in findings)
+    actual = Counter()
+    seen = set()
+    for item in canonical["assessment"]["canonical_scanner_finding_register"]["findings"]:
+        if item["scanner"] == "cppcheck":
+            # Expanded duplicates retain their source fingerprint separately.
+            fingerprint = item["raw_fingerprint"]
+            if fingerprint in seen:
+                return False
+            seen.add(fingerprint)
+            source = item.get("aggregate_source_fingerprint", fingerprint)
+            if not _digest(source):
+                return False
+            actual[source] += item["occurrence_count"]
+    return actual == expected
+
+
+def _confirmed_worker_result(row, tree, canonical=None):
     """Read the exact completed job and server-published scanner result. Never dispatch."""
     from nico.assessment_worker_jobs import JobConflict, JobIdentity, WorkerJobs
     from nico.assessment_worker_receipts import validate_contract
@@ -226,6 +307,7 @@ def _confirmed_worker_result(row, tree):
                 or row.get("scanner_tool_version") != contract["tool_version"]
                 or contract["configuration"].get("expected_tree_sha") != tree
                 or contract["profile"] != PROFILE
+                or not _requester_release_matches(identity, contract, row, tree)
                 or _mapping(contract["configuration"].get("runtime_scope")).get("schema")
                 != "nico.cpp-ctest-sanitizer-scope.v1"):
             return False
@@ -244,6 +326,7 @@ def _confirmed_worker_result(row, tree):
             "finding_count"))
             and original[0].get("compact_record") is not True
             and _finding_population_matches(original[0], provenance["canonical_projection"])
+            and _registered_fingerprints_match(original[0], canonical, identity)
             and original[0].get("raw_artifact_retention_complete") is True
             and original[0].get("verified_complete") is True
             and _retained_bytes_verified(original[0], identity, contract))
@@ -271,7 +354,7 @@ def _bound_scope_allows_issuance(record, canonical):
               "cpp_build_evidence", "cppcheck_source_coverage", "worker_provenance",
               "scanner_tool_version", "findings", "finding_count", "canonical_findings_projected")
     return (all(retained[0].get(field) == reported[0].get(field) for field in fields)
-            and _qualified(reported[0], canonical, identity) and _confirmed_worker_result(reported[0], tree))
+            and _qualified(reported[0], canonical, identity) and _confirmed_worker_result(reported[0], tree, canonical))
 
 
 def native_evidence_allows_issuance(record, canonical):

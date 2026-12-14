@@ -39,6 +39,21 @@ def validate_configuration(value):
     fields |= ({"project_options"} if schema == SCHEMA else {"project_option_policy"})
     if schema in RUNTIME_SCHEMAS:
         fields.add("runtime_scope")
+    if schema == SCHEMA_V4 and "worker_release" in value:
+        from nico.assessment_cpp_release_binding import REGISTRY
+
+        fields.add("worker_release")
+        release = value["worker_release"]
+        patterns = {
+            "source_sha": "[0-9a-f]{40}", "image_config_id": "sha256:[0-9a-f]{64}",
+            "image_manifest": re.escape(REGISTRY) + "@sha256:[0-9a-f]{64}",
+            "qualification_artifact_sha256": "[0-9a-f]{64}",
+        }
+        if (not isinstance(release, dict) or set(release) != {*patterns, "qualification_run_id"}
+                or type(release["qualification_run_id"]) is not int or not 0 < release["qualification_run_id"] < 10**20
+                or not all(isinstance(release[key], str) and re.fullmatch(pattern, release[key])
+                           for key, pattern in patterns.items())):
+            raise ValueError("worker_configure_first_release_invalid")
     if (not isinstance(value, dict) or set(value) != fields or schema not in {SCHEMA, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4}
             or value.get("platform") != "linux/amd64"
             or not isinstance(value.get("expected_tree_sha"), str)

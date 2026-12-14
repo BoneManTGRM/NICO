@@ -575,10 +575,11 @@ class GitHubAcceptanceClient:
                 release_fixture: bool = False) -> AcceptanceCollection:
         if release_fixture and (repository_id != RELEASE_REPOSITORY or revision != RELEASE_REVISION):
             raise LiveAcceptanceError("provider_release_fixture_not_commissioned")
-        parts = [part for part in _text(repository_id).split("/") if part]
-        if len(parts) != 2:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", repository_id):
             raise LiveAcceptanceError("provider_acceptance_github_repository_format_required")
-        owner, repo = parts
+        if revision and not re.fullmatch(r"[a-f0-9]{40}", revision):
+            raise LiveAcceptanceError("provider_acceptance_github_revision_invalid")
+        owner, repo = repository_id.split("/")
         root = f"{self.base_url}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
         repo_raw, _ = self._get(root, required=True)
         repo_payload = dict(repo_raw if isinstance(repo_raw, Mapping) else {})
@@ -588,41 +589,32 @@ class GitHubAcceptanceClient:
             or repo_payload.get("private") is not False
         ):
             raise LiveAcceptanceError("provider_release_repository_mismatch")
-        default_branch = _text(repo_payload.get("default_branch")) or "main"
-        pinned_tree = ""
-        if release_fixture:
-            # Only the commissioned commit is evidence; its ancestry is not.
-            commit_raw, _ = self._get(f"{root}/commits/{quote(revision, safe='')}", required=True)
-            self.pages_fetched += 1
-            metadata = commit_raw.get("commit") if isinstance(commit_raw, Mapping) else None
-            tree = metadata.get("tree") if isinstance(metadata, Mapping) else None
-            if (not isinstance(tree, Mapping) or tree.get("sha") != RELEASE_TREE
-                    or commit_raw.get("sha") != RELEASE_REVISION):
-                raise LiveAcceptanceError("provider_release_commit_mismatch")
-            exact_revision = revision
-        elif re.fullmatch(r"[a-f0-9]{40}", revision):
-            # A pinned snapshot needs the exact commit and its root tree,
-            # not the entire history reached by the paginated commits list.
-            commit_raw, _ = self._get(f"{root}/git/commits/{revision}", required=True)
-            self.pages_fetched += 1
-            root_tree = commit_raw.get("tree") if isinstance(commit_raw, Mapping) else None
-            pinned_tree = _text(root_tree.get("sha")) if isinstance(root_tree, Mapping) else ""
-            if (not re.fullmatch(r"[a-f0-9]{40}", pinned_tree)
-                    or commit_raw.get("sha") != revision):
-                raise LiveAcceptanceError("provider_acceptance_github_commit_mismatch")
-            exact_revision = revision
-        else:
-            commits = self._pages(
-                f"{root}/commits",
-                {"sha": revision or default_branch, "per_page": 1},
-                required=True,
-            )
-            exact_revision = _text(revision or (commits[0].get("sha") if commits else ""))
-        if not exact_revision:
-            raise ProviderClientError("provider_snapshot_revision_missing")
-        # The tree endpoint may echo the requested object ID. Use the root tree
-        # already verified in the commit response for a commissioned release.
-        tree_object = RELEASE_TREE if release_fixture else (pinned_tree or exact_revision)
+        if (type(repo_payload.get("id")) is not int or repo_payload["id"] <= 0
+                or not isinstance(repo_payload.get("full_name"), str)
+                or repo_payload["full_name"].lower() != repository_id.lower()
+                or (not self.credential_used and repo_payload.get("private") is not False)):
+            raise LiveAcceptanceError("provider_acceptance_github_repository_mismatch")
+        default_branch = _text(repo_payload.get("default_branch"))
+        if not revision and not default_branch:
+            raise LiveAcceptanceError("provider_snapshot_revision_missing")
+        # Resolve the default head once. Both the branch endpoint and the
+        # exact Git commit endpoint provide the root tree without a history walk.
+        use_rest_commit = release_fixture or not revision
+        commit_path = "commits" if use_rest_commit else "git/commits"
+        ref = quote(revision or default_branch, safe="")
+        commit_raw, _ = self._get(f"{root}/{commit_path}/{ref}", required=True)
+        self.pages_fetched += 1
+        commit = commit_raw if isinstance(commit_raw, Mapping) else {}
+        metadata = commit.get("commit") if use_rest_commit else commit
+        tree = metadata.get("tree") if isinstance(metadata, Mapping) else None
+        tree_object = tree.get("sha") if isinstance(tree, Mapping) else None
+        exact_revision = commit.get("sha")
+        if release_fixture and (tree_object != RELEASE_TREE or exact_revision != RELEASE_REVISION):
+            raise LiveAcceptanceError("provider_release_commit_mismatch")
+        if (not isinstance(exact_revision, str) or not re.fullmatch(r"[a-f0-9]{40}", exact_revision)
+                or not isinstance(tree_object, str) or not re.fullmatch(r"[a-f0-9]{40}", tree_object)
+                or (revision and exact_revision != revision)):
+            raise LiveAcceptanceError("provider_acceptance_github_commit_mismatch")
         tree_raw, _ = self._get(
             f"{root}/git/trees/{quote(tree_object, safe='')}",
             params={"recursive": "1"},
@@ -631,23 +623,26 @@ class GitHubAcceptanceClient:
         tree_payload = dict(tree_raw if isinstance(tree_raw, Mapping) else {})
         if release_fixture and (tree_payload.get("sha") != RELEASE_TREE or tree_payload.get("truncated") is not False):
             raise LiveAcceptanceError("provider_release_tree_mismatch")
-        if pinned_tree and (tree_payload.get("sha") != pinned_tree or tree_payload.get("truncated") is not False):
+        if tree_payload.get("sha") != tree_object or tree_payload.get("truncated") is not False:
             raise LiveAcceptanceError("provider_acceptance_github_tree_mismatch")
-        tree_items = [
-            dict(item)
-            for item in tree_payload.get("tree", ())
-            if isinstance(item, Mapping) and _text(item.get("path"))
-        ]
-        if not tree_items:
-            raise ProviderClientError("provider_required_source_evidence_unavailable")
+        tree_items = tree_payload.get("tree")
+        if not isinstance(tree_items, list) or not tree_items:
+            raise LiveAcceptanceError("provider_acceptance_github_tree_incomplete")
         self.pages_fetched += 1
-        immutable_repository_id = _text(repo_payload.get("id") or repository_id)
+        immutable_repository_id = str(repo_payload["id"])
+        paths = set()
         source_objects: list[CanonicalSourceObject] = []
         exact_source_locators: list[CanonicalExactSourceLocator] = []
         for item in tree_items:
-            path = _text(item.get("path"))
-            object_id = _text(item.get("sha")) or path
-            object_type = _text(item.get("type")) or "blob"
+            if not isinstance(item, Mapping):
+                raise LiveAcceptanceError("provider_acceptance_github_tree_incomplete")
+            path, object_id, object_type = item.get("path"), item.get("sha"), item.get("type")
+            if (not isinstance(path, str) or not path or path in paths
+                    or any(part in ("", ".", "..") for part in path.split("/"))
+                    or not isinstance(object_id, str) or not re.fullmatch(r"[a-f0-9]{40}", object_id)
+                    or object_type not in ("blob", "commit", "tree")):
+                raise LiveAcceptanceError("provider_acceptance_github_tree_incomplete")
+            paths.add(path)
             exact_url = (
                 f"https://github.com/{owner}/{repo}/"
                 f"{'tree' if object_type == 'tree' else 'blob'}/"
@@ -676,9 +671,6 @@ class GitHubAcceptanceClient:
                     exact_url=exact_url,
                 )
             )
-        self.pagination_complete = not bool(tree_payload.get("truncated"))
-        if not self.pagination_complete:
-            self.collection_limitations.append("github recursive source tree was truncated")
         collected_at = _utc_now()
         capabilities = (
             Capability.REPOSITORY,
@@ -746,7 +738,7 @@ class GitHubAcceptanceClient:
             requests_made=self.requests_made,
             envelope=envelope,
             warnings=tuple(validate_provider_envelope(envelope)),
-            verified_source_tree=pinned_tree or None,
+            verified_source_tree=tree_object,
         )
 
 
@@ -932,6 +924,8 @@ def run_acceptance(*, provider: str, repository: str, revision: str, access_mode
         raise LiveAcceptanceError("provider_acceptance_expected_outcome_invalid")
 
     provider = _text(provider).lower().replace("-", "_")
+    if provider == "github" and revision and not re.fullmatch(r"[a-f0-9]{40}", revision):
+        raise LiveAcceptanceError("provider_acceptance_github_revision_invalid")
     pinned_revision = _text(revision)
     runs: list[dict[str, Any]] = []
     raw_secrets: list[str] = []
@@ -1073,6 +1067,12 @@ def run_acceptance(*, provider: str, repository: str, revision: str, access_mode
             ("exact_source_inventory_stable", "exact_source_inventory_fingerprint"),
         ):
             proof[key] = len({item[run_key] for item in runs}) == 1
+        if provider == "github":
+            tree = runs[0].get("source_tree")
+            proof["source_tree_stable"] = (
+                isinstance(tree, str) and re.fullmatch(r"[a-f0-9]{40}", tree) is not None
+                and all(item.get("source_tree") == tree for item in runs)
+            )
         proof["pagination_complete"] = all(
             item["pagination_complete"] is True for item in runs
         )
@@ -1152,8 +1152,8 @@ def _verify_requested_scope(payload: Mapping[str, Any], *, provider: str,
                    or row["pass"] != number or row.get("outcome") != outcome
                    for number, row in enumerate(runs, 1))):
         raise LiveAcceptanceError("provider_acceptance_artifact_pass_mismatch")
-    if outcome == EXPECTED_SUCCESS and provider == "github" and re.fullmatch(r"[a-f0-9]{40}", revision):
-        _verified_pinned_github_identity(runs)
+    if outcome == EXPECTED_SUCCESS and provider == "github":
+        _verified_pinned_github_identity(runs, payload)
     # Authentication denials do not observe a revision. Do not infer one
     # from the dispatch request or require source fields in denial rows.
     if outcome == EXPECTED_SUCCESS and (
@@ -1197,6 +1197,8 @@ def verify_artifact(path: Path | bytes, *, access_mode: str, expected_outcome: s
         "anonymous_auth_headers_absent",
     }
     if observed_outcome == EXPECTED_SUCCESS:
+        if payload.get("provider") == "github":
+            required_checks.add("source_tree_stable")
         required_checks.update({
             "repository_identity_stable", "immutable_revision_stable", "source_fingerprint_stable",
             "source_inventory_stable", "exact_source_inventory_stable", "pagination_complete",
@@ -1217,13 +1219,30 @@ def verify_artifact(path: Path | bytes, *, access_mode: str, expected_outcome: s
     return payload
 
 
-def _verified_pinned_github_identity(runs: list[Mapping[str, Any]]) -> tuple[str, str]:
+def _verified_pinned_github_identity(runs: list[Mapping[str, Any]], payload: Mapping[str, Any]) -> tuple[str, str]:
     repository_id, source_tree = runs[0].get("repository_id"), runs[0].get("source_tree")
     if (not isinstance(repository_id, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", repository_id)
             or not isinstance(source_tree, str) or not re.fullmatch(r"[a-f0-9]{40}", source_tree)
             or any(row.get("repository_id") != repository_id or row.get("source_tree") != source_tree
                    for row in runs)):
         raise LiveAcceptanceError("provider_acceptance_artifact_source_identity_mismatch")
+    revision = payload.get("expected_revision")
+    access = payload.get("access_mode")
+    if (not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision)
+            or access not in (ANONYMOUS_PUBLIC, AUTHENTICATED_READ_ONLY)
+            or payload.get("credential_used") is not (access == AUTHENTICATED_READ_ONLY)):
+        raise LiveAcceptanceError("provider_acceptance_artifact_source_identity_mismatch")
+    for row in runs:
+        count = row.get("source_object_count")
+        if (row.get("provider") != "github" or row.get("revision") != revision
+                or row.get("access_mode") != access or row.get("credential_used") is not payload["credential_used"]
+                or row.get("pagination_complete") is not True
+                or type(count) is not int or count <= 0 or count != runs[0]["source_object_count"]
+                or type(row.get("exact_source_locator_count")) is not int or row["exact_source_locator_count"] != count
+                or any(not isinstance(row.get(key), str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", row[key])
+                       or row[key] != runs[0][key] for key in (
+                           "source_fingerprint", "source_inventory_fingerprint", "exact_source_inventory_fingerprint"))):
+            raise LiveAcceptanceError("provider_acceptance_artifact_source_inventory_mismatch")
     return repository_id, source_tree
 
 
@@ -1276,15 +1295,10 @@ def write_receipt(payload: Mapping[str, Any], path: Path, *, provider: str,
         ):
             raise LiveAcceptanceError("provider_receipt_fixture_mismatch")
         receipt.update(repository_id=RELEASE_REPOSITORY_ID, source_commit=RELEASE_REVISION, source_tree=RELEASE_TREE)
-    elif provider == "github" and payload["observed_outcome"] == EXPECTED_SUCCESS and any(
-            "source_tree" in row for row in runs):
-        repository_id, source_tree = _verified_pinned_github_identity(runs)
-        source_commit = payload.get("expected_revision")
-        if (not isinstance(source_commit, str) or not re.fullmatch(r"[a-f0-9]{40}", source_commit)
-                or any(row.get("revision") != source_commit for row in runs)):
-            raise LiveAcceptanceError("provider_receipt_source_revision_mismatch")
-        receipt.update(repository_id=repository_id, source_commit=source_commit,
-                       source_tree=source_tree, credential_used=payload.get("credential_used"))
+    elif provider == "github" and payload["observed_outcome"] == EXPECTED_SUCCESS:
+        repository_id, source_tree = _verified_pinned_github_identity(runs, payload)
+        receipt.update(repository_id=repository_id, source_commit=payload["expected_revision"],
+                       source_tree=source_tree, credential_used=payload["credential_used"])
     path.write_text(json.dumps(receipt, sort_keys=True) + "\n", encoding="utf-8")
 
 

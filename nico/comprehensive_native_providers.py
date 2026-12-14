@@ -246,6 +246,21 @@ def scanner_suite_provider(context: dict[str, Any], *, app: FastAPI | None = Non
                            summary="Resume this assessment with GitHub to authorize the queued native checks.")
         except PermissionError:
             return _result(context, "blocked", reason="requester_native_execution_denied")
+        if (cpp_contract is None and requester_native_context(context) and app is not None
+                and getattr(app.state, "requester_pilot_scope", None) is None
+                and (getattr(app.state, "requester_pinned_scope", None) is not None
+                     or getattr(app.state, "requester_handoff_enabled", False) is True)):
+            # Qualification may have changed since the job committed. Recover
+            # the exact parent before falling through to an ordinary-only scan.
+            from nico.assessment_worker_jobs import JobConflict, WorkerJobs
+            from nico.storage import PostgresAdapter, STORE
+
+            if not isinstance(STORE.adapter, PostgresAdapter):
+                return _result(context, "blocked", reason="requester_scan_storage_unavailable")
+            try:
+                scan_id = WorkerJobs(STORE.adapter).requester_parent_id(context, snapshot)
+            except JobConflict:
+                return _result(context, "blocked", reason="requester_scan_identity_conflict")
     scan = get_scan(scan_id) if scan_id else start_snapshot_scan(
         {
             "repository": context["repository"],

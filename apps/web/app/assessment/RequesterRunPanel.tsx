@@ -79,11 +79,11 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
   const [downloadAuth, setDownloadAuth] = useState<RequesterLocale>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const operation = useRef<AbortController>();
+  const pendingPdf = useRef<{language: RequesterLocale; controller: AbortController}>();
   const progressRead = useRef<AbortController>();
   useEffect(() => () => {
-    operation.current?.abort();
-    operation.current = undefined;
+    pendingPdf.current?.controller.abort();
+    pendingPdf.current = undefined;
   }, []);
 
   useEffect(() => {
@@ -115,12 +115,15 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
       try {
         const current = await readRequesterProgress(fetch, runId, controller.signal);
         if (!active || controller.signal.aborted) return;
+        // A newer successful read can withdraw one edition while its bytes are buffered.
+        const pending = pendingPdf.current;
+        if (pending && !current.available_locales.includes(pending.language)) pending.controller.abort();
         setProgress(current);
         setReadState("ready");
         scheduleRead(current);
       } catch (failure) {
         if (!active || controller.signal.aborted) return;
-        if (failure instanceof RequesterReadDenied) operation.current?.abort();
+        if (failure instanceof RequesterReadDenied) pendingPdf.current?.controller.abort();
         setProgress(undefined);
         setReadState(failure instanceof RequesterAuthenticationRequired ? "expired" : "error");
       }
@@ -154,9 +157,9 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
   }, [runId, initial, revision, pilotOnly]);
 
   async function save(language: RequesterLocale) {
-    if (operation.current) return;
+    if (pendingPdf.current) return;
     const controller = new AbortController();
-    operation.current = controller;
+    pendingPdf.current = {language, controller};
     setBusy(true);
     setError("");
     try {
@@ -177,8 +180,8 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
         }
       }
     } finally {
-      if (operation.current === controller) {
-        operation.current = undefined;
+      if (pendingPdf.current?.controller === controller) {
+        pendingPdf.current = undefined;
         setBusy(false);
       }
     }

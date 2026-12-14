@@ -36,7 +36,7 @@ def execution_input_manifest(profile: dict, snapshot: dict) -> dict:
         and isinstance(tree, str) and re.fullmatch(r'[0-9a-f]{40}', tree) is not None
         and tree == profile.get('tree_sha'))
     inventory_complete = (profile.get('tree_collection_succeeded') is True
-                          and profile.get('tree_truncated') is not True)
+                          and profile.get('tree_truncated') is False)
     missing = sorted(set(selected) - set(members))
     result = {'schema': 'nico.snapshot-execution-inputs.v1',
         'snapshot_commit_sha': commit, 'snapshot_tree_sha': tree,

@@ -5,11 +5,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import quote
 
-from nico.assessment_cpp_production_selection import REQUESTER_CTEST_MODE
 from nico.assessment_worker_jobs import JobConflict, JobIdentity, JobLimits, WorkerJobs
 from nico.assessment_worker_receipts import canonical_bytes
 from nico.self_serve_candidate import native_worker_authority
-from scripts.owned_requester_cpp_source import FIXTURES
+from scripts.owned_requester_cpp_source import FIXTURES, fixture_claim_settings
 
 HOSTED_DATABASE = "postgresql://nico:nico@127.0.0.1:5432/nico"
 
@@ -54,14 +53,7 @@ def claim_owned_fixture(adapter, scope, contract, revision, release, *, authoriz
     nonce = jobs.reserve_dispatch(identity, scope["repository"])
     assert nonce and jobs.reserve_dispatch(identity, scope["repository"]) is None
     # The qualification owns a local worker, with no external transport request.
-    settings = {
-        "NICO_CPP_CONFIGURE_FIRST_ENABLED": REQUESTER_CTEST_MODE,
-        "NICO_ASSESSMENT_WORKER_DISPATCH_ENABLED": "1",
-        "NICO_CPP_CONFIGURE_FIRST_QUALIFIED_RELEASE": release,
-        "NICO_CPP_CONFIGURE_FIRST_IMAGE_CONFIG_ID": contract["image_digest"],
-        "NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_RUN_ID": "1",
-        "NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_ARTIFACT_SHA256": contract_sha,
-    }
+    settings = fixture_claim_settings(release, contract["image_digest"])
     with patch.object(native_worker_authority, "environ", settings):
         worker = "owned-local-fixture-worker"
         nonce = sha256((identity.job_id + worker).encode()).hexdigest()

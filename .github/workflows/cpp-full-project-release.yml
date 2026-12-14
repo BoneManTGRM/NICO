@@ -23,6 +23,7 @@ jobs:
        (github.event_name == 'push' &&
         contains(github.event.head_commit.message, '[cpp-qualify]')))
     outputs:
+      artifact_sha256: ${{ steps.handoff-upload.outputs.artifact-digest }}
       handoff_sha256: ${{ steps.handoff-anchor.outputs.sha256 }}
     runs-on: ubuntu-24.04
     # 7,800s baseline+runtime + 1,030s combined static + bounded setup/artifact margin.
@@ -168,6 +169,7 @@ jobs:
               output.write('sha256=' + digest + '\n')
           PYTHON
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        id: handoff-upload
         with:
           name: full-project-image-handoff-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: full-project-image-handoff/
@@ -176,6 +178,8 @@ jobs:
           retention-days: 7
 
   publish-image:
+    outputs:
+      publication_sha256: ${{ steps.publication-anchor.outputs.sha256 }}
     needs: [qualify-image]
     if: >-
       github.repository == 'BoneManTGRM/NICO' &&
@@ -190,6 +194,7 @@ jobs:
       contents: read
       packages: write
     env:
+      NICO_IMAGE_QUALIFICATION_ARTIFACT_SHA256: ${{ needs.qualify-image.outputs.artifact_sha256 }}
       NICO_IMAGE_HANDOFF_SHA256: ${{ needs.qualify-image.outputs.handoff_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -231,6 +236,12 @@ jobs:
           NICO_IMAGE_RELEASE_MODE: publish
           NICO_IMAGE_PUBLICATION_TOKEN: ${{ github.token }}
         run: python -m scripts.cpp_full_project_release
+      - name: Anchor the publication receipt before clean retrieval
+        id: publication-anchor
+        run: |
+          set -euo pipefail
+          digest=$(sha256sum image-publication/publication.json)
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
       - name: Retain publication outcome including uncertain pushes
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -248,6 +259,7 @@ jobs:
       contents: read
       packages: read
     env:
+      NICO_IMAGE_QUALIFICATION_ARTIFACT_SHA256: ${{ needs.qualify-image.outputs.artifact_sha256 }}
       NICO_IMAGE_HANDOFF_SHA256: ${{ needs.qualify-image.outputs.handoff_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -265,6 +277,7 @@ jobs:
           path: image-publication
       - name: Verify digest retrieval on a separate clean daemon
         env:
+          NICO_IMAGE_PUBLICATION_SHA256: ${{ needs.publish-image.outputs.publication_sha256 }}
           NICO_IMAGE_RELEASE_MODE: verify
           NICO_IMAGE_PULL_TOKEN: ${{ github.token }}
         run: |

@@ -56,7 +56,7 @@ def owned_source_stages(commit, *, tree="b" * 40, paths=("owned.py",)):
     from nico.snapshot_execution_inputs import execution_input_manifest
 
     snapshot = {"status": "attached", "exact_commit_verified": True, "commit_sha": commit, "tree_sha": tree}
-    profile = {"tree_sha": tree, "tree_collection_succeeded": True, "tree_paths": list(paths)}
+    profile = {"tree_sha": tree, "tree_collection_succeeded": True, "tree_truncated": False, "tree_paths": list(paths)}
     return {
         "immutable_repository_snapshot": {"snapshot": snapshot},
         "repository_and_delivery_evidence": {
@@ -220,3 +220,38 @@ def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
             assert not reports.available_locales(bound)
 
     asyncio.run(scenario())
+
+
+def test_progress_withdraws_only_the_missing_or_corrupt_active_edition(tmp_path, monkeypatch):
+    from nico.self_serve_candidate.bilingual_seal import RetainedEdition
+    from nico.self_serve_candidate.download_binding import DownloadUnavailable
+    from nico.self_serve_candidate.sealed_readback import SealedPdf
+
+    _, reports, record, _, _, _, principal = issuer_fixture(tmp_path, monkeypatch)
+    run = reports.bound_run(record["identity"]["run_id"], principal)
+    read = reports.for_authorized_run(run)
+    # A legacy grant stays usable after the requester service switches issuer.
+    editions = []
+    for locale in ("en", "es-MX"):
+        content = b"%PDF-" + locale.encode()
+        editions.append(RetainedEdition(locale, SealedPdf(sha256(content).hexdigest(), len(content)), content))
+    reports.prepare_pair(record=record, recipient=principal, editions=tuple(editions))
+    assert reports.available_locales(run) == []
+    reports.activate_pair(record=record, recipient=principal, expected={e.locale: e.binding for e in editions})
+    assert reports.available_locales(run) == ["en", "es-MX"]
+    for damaged, intact in (editions, editions[::-1]):
+        with sqlite3.connect(tmp_path / "issuance.sqlite") as db:
+            db.execute("UPDATE nico_self_serve_retained_editions SET content=? WHERE locale=?",
+                       (damaged.content[:-1] + b"!", damaged.locale))
+            db.commit()
+            assert reports.available_locales(run) == [intact.locale]
+            with pytest.raises(DownloadUnavailable):
+                private_download(principal, Edition(run.run_id, damaged.locale), store=read)
+            assert private_download(principal, Edition(run.run_id, intact.locale), store=read).content == intact.content
+            db.execute("UPDATE nico_self_serve_retained_editions SET content=? WHERE locale=?",
+                       (damaged.content, damaged.locale))
+    with sqlite3.connect(tmp_path / "issuance.sqlite") as db:
+        db.execute("DELETE FROM nico_self_serve_retained_editions WHERE locale='en'")
+    assert reports.available_locales(run) == ["es-MX"]
+    assert reports.revoke_pair(run_id=run.run_id, revision=run.revision)
+    assert reports.available_locales(run) == []

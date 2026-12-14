@@ -7,7 +7,8 @@ from typing import NamedTuple
 from urllib.parse import quote
 
 from nico.assessment_cpp_configure_first_contract import SCHEMA_V4
-from nico.assessment_cpp_production_selection import configure_first_contract
+from nico.assessment_cpp_production_selection import REQUESTER_CTEST_MODE, configure_first_contract
+from nico.assessment_cpp_release_binding import release_binding
 from nico.assessment_worker_receipts import canonical_bytes, validate_contract
 from nico.assessment_worker_launch import provision_image
 from nico.assessment_worker_source import acquire_public_github_inputs
@@ -73,11 +74,33 @@ def _control_inputs(source, variant):
     return {name: sha256((source / name).read_bytes()).hexdigest() for name in sorted(contents)}
 
 
-def _contract(image, tree=FIXTURE_TREE):
-    return validate_contract(configure_first_contract(SCHEMA_V4, tree, image))
+def fixture_release_settings(release, image):
+    """Synthetic loopback settings only. They confer no production authority."""
+    from tests.cpp_release_fixture import retrieval_settings
+
+    settings = {
+        "NICO_CPP_CONFIGURE_FIRST_QUALIFIED_RELEASE": release,
+        "NICO_CPP_CONFIGURE_FIRST_IMAGE_CONFIG_ID": image,
+        "NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_RUN_ID": "1",
+        "NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_ARTIFACT_SHA256": sha256(b"owned loopback fixture").hexdigest(),
+    }
+    return settings | retrieval_settings(settings, manifest=IMAGE_MANIFEST)
 
 
-def owned_source(root, image, *, variant="cpp-only"):
+def fixture_claim_settings(release, image):
+    # Only the local claim verifier receives these flags, never os.environ.
+    return {
+        **fixture_release_settings(release, image),
+        "NICO_CPP_CONFIGURE_FIRST_ENABLED": REQUESTER_CTEST_MODE,
+        "NICO_ASSESSMENT_WORKER_DISPATCH_ENABLED": "1",
+    }
+
+
+def _contract(image, tree=FIXTURE_TREE, *, worker_release=None):
+    return validate_contract(configure_first_contract(SCHEMA_V4, tree, image, worker_release=worker_release))
+
+
+def owned_source(root, image, *, variant="cpp-only", release=None):
     """Return a fixture contract, its loopback-only acquisition function and original file inventory."""
     if variant not in FIXTURES:
         raise ValueError("owned_source_variant_invalid")
@@ -122,12 +145,18 @@ def owned_source(root, image, *, variant="cpp-only"):
             raise ValueError("owned_source_request_out_of_scope")
         destination.write_bytes(raw)
 
-    contract = _contract(image, tree)
+    binding = None
+    if release is not None:
+        binding = release_binding(fixture_release_settings(release, image), release)
+        if binding is None:
+            raise ValueError("owned_source_release_mismatch")
+    contract = _contract(image, tree, worker_release=binding)
     contract_digest = sha256(canonical_bytes(contract)).hexdigest()
 
     def acquire(job, destination, checkpoint):
         identity = job["identity"]
         if (identity.get("repository_id") != repo or identity.get("revision") != revision
+                or (release is not None and identity.get("release_revision") != release)
                 or image != IMAGE_CONFIG
                 or identity.get("contract_sha256") != contract_digest
                 or sha256(canonical_bytes(job["contract"])).hexdigest() != contract_digest):

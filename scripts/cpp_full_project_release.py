@@ -1,6 +1,7 @@
 """Main-only full-project image publication and independent clean retrieval."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,13 +10,13 @@ import tempfile
 import time
 import requests
 
+from nico.assessment_cpp_release_binding import WORKFLOW
 from nico.assessment_worker_container import _command
 from nico.assessment_worker_launch import image_reference, provision_image
 from scripts.promote_cpp_worker_image import DESTINATION, _read, _receipt, publish_image
 
 REPOSITORY = 'BoneManTGRM/NICO'
 BRANCH = 'refs/heads/main'
-WORKFLOW = REPOSITORY + '/.github/workflows/cpp-full-project-release.yml@' + BRANCH
 RETRIEVAL_WORKFLOW = WORKFLOW
 SAFE_ERRORS = {'image_release_clean_daemon_required', 'worker_container_control_failed',
     'worker_container_timed_out', 'worker_image_identity_mismatch', 'worker_image_credential_invalid',
@@ -62,19 +63,34 @@ def identity(mode):
     return revision, anchor
 
 
+def _qualification():
+    # Supplied by the same run's qualify-image job, never a dispatch input.
+    run = os.environ.get('GITHUB_RUN_ID', '')
+    artifact = os.environ.get('NICO_IMAGE_QUALIFICATION_ARTIFACT_SHA256', '').removeprefix('sha256:')
+    if not re.fullmatch(r'[1-9][0-9]{0,19}', run) or not re.fullmatch(r'[0-9a-f]{64}', artifact):
+        raise ValueError('image_release_identity_invalid')
+    return {'workflow_ref': WORKFLOW, 'qualification_run_id': int(run),
+            'qualification_artifact_sha256': artifact}
+
+
 def publish(directory, recipe, output, *, command=_command):
     revision, anchor = identity('publish')
     manifest = json.loads(_read(Path(directory) / 'handoff.json', 65536))
     if (not isinstance(manifest, dict) or manifest.get('source_sha') != revision
             or manifest.get('schema') != 'nico.qualified-image-handoff.v3'):
         raise ValueError('image_release_source_mismatch')
+    qualification = _qualification()
     from scripts.cpp_full_project_handoff import CONTRACTS
     for name in CONTRACTS:
         if _read(Path(directory) / 'collection' / name, 16384) != _read(Path('tests/fixtures/cpp') / name, 16384):
             raise ValueError('image_release_contract_mismatch')
     # Remove the credential from this process environment before subprocesses.
     token = os.environ.pop('NICO_IMAGE_PUBLICATION_TOKEN', '')
-    return publish_image(directory, anchor, recipe, output, registry_token=token, command=command)
+    result = publish_image(directory, anchor, recipe, output, registry_token=token, command=command)
+    if result['registry_published'] is True and result['image_manifest']:
+        result.update(qualification, recipe_sha256=manifest['recipe_sha256'])
+        _receipt(Path(output) / 'publication.json', result)
+    return result
 
 
 def anonymous_registry_status():
@@ -103,8 +119,16 @@ def verify(publication, output, *, command=_command, registry_probe=anonymous_re
     image_source = revision
     if not re.fullmatch(r'[0-9a-f]{40}', image_source):
         raise ValueError('image_release_publication_invalid')
-    receipt = json.loads(_read(publication, 65536))
+    raw = _read(publication, 65536)
+    if hashlib.sha256(raw).hexdigest() != os.environ.get('NICO_IMAGE_PUBLICATION_SHA256'):
+        raise ValueError('image_release_publication_invalid')
+    receipt = json.loads(raw)
+    qualification = _qualification()
     if (not isinstance(receipt, dict) or receipt.get('schema') != 'nico.image-publication.v1'
+            or any(receipt.get(key) != expected or type(receipt.get(key)) is not type(expected)
+                   for key, expected in qualification.items())
+            or not all(isinstance(receipt.get(key), str) and re.fullmatch(r'[0-9a-f]{64}', receipt[key])
+                       for key in ('full_project_collection_sha256', 'recipe_sha256'))
             or receipt.get('source_sha') != image_source or receipt.get('handoff_sha256') != anchor
             or receipt.get('state') != 'published_but_unverified'
             or receipt.get('registry_published') is not True
@@ -117,7 +141,7 @@ def verify(publication, output, *, command=_command, registry_probe=anonymous_re
     reference = image_reference(receipt.get('image_manifest'), REPOSITORY)
     output = Path(output)
     output.mkdir(mode=0o700)
-    result = {**receipt, 'schema': 'nico.image-retrieval.v2', 'state': 'retrieval_unverified',
+    result = {**receipt, 'schema': 'nico.full-project-image-retrieval.v1', 'state': 'retrieval_unverified',
         'controller_source_sha': revision, 'image_pull_verified': False,
         'registry_access_mode': 'actions_package_token' if token is not None else 'anonymous',
         'failure_stage': 'inventory', 'error_code': None, 'anonymous_token_http_status': None}

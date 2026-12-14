@@ -24,7 +24,7 @@ from nico.self_serve_candidate.oauth_state import TOKEN
 from nico.self_serve_candidate.run_identity import is_requester_run_id
 from scripts import requester_mounted_webkit_proof as mounted
 from scripts.owned_native_frontend import start_requester_fixture
-from scripts.owned_requester_cpp_source import FIXTURES, IMAGE_CONFIG, IMAGE_MANIFEST, owned_source
+from scripts.owned_requester_cpp_source import FIXTURES, IMAGE_CONFIG, IMAGE_MANIFEST, fixture_release_settings, owned_source
 from scripts.qualify_cppcheck_worker_control import consume_control
 
 DATABASE = "postgresql://nico:nico@127.0.0.1:5432/nico"
@@ -246,8 +246,12 @@ def _backend(root, port, image, variant="cpp-only"):
     from nico import comprehensive_api_routes as ordinary
 
     fixture = FIXTURES[variant]
-    contract, acquire, paths = owned_source(root, IMAGE_CONFIG, variant=variant)
     release = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    contract, acquire, paths = owned_source(root, IMAGE_CONFIG, variant=variant, release=release)
+    # Only in the disposable fixture child process. Never enable dispatch.
+    os.environ["NICO_ASSESSMENT_WORKER_DISPATCH_ENABLED"] = "0"
+    os.environ["NICO_RELEASE_COMMIT_SHA"] = release
+    os.environ.update(fixture_release_settings(release, IMAGE_CONFIG))
     ordinary.require_automated_delivery_authorization = _observe_native_authorization(
         root, variant, missing=image == "missing", authorize=ordinary.require_automated_delivery_authorization,
     )

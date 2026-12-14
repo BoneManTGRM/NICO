@@ -221,16 +221,12 @@ def consume_control(plan, git_dir, tree, revision, source_sha, evidence, *, requ
     claim_settings = nullcontext()
     if requester_claim_check is not None:
         from nico.self_serve_candidate import native_worker_authority
-        from nico.assessment_cpp_production_selection import REQUESTER_CTEST_MODE
+        from scripts.owned_requester_cpp_source import fixture_claim_settings
         app.state.requester_native_worker_authorized = SimpleNamespace(require=requester_claim_check)
         # Exercise the real claim contract validator with a synthetic qualification.
         # Replace only this test application's claim settings, never process dispatch.
-        claim_settings = patch.object(native_worker_authority, "environ", {
-            "NICO_CPP_CONFIGURE_FIRST_ENABLED": REQUESTER_CTEST_MODE, "NICO_ASSESSMENT_WORKER_DISPATCH_ENABLED": "1",
-            "NICO_CPP_CONFIGURE_FIRST_QUALIFIED_RELEASE": source_sha, "NICO_CPP_CONFIGURE_FIRST_IMAGE_CONFIG_ID": plan["image_digest"],
-            "NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_RUN_ID": "1",
-            "NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_ARTIFACT_SHA256": hashlib.sha256(canonical_bytes(plan)).hexdigest(),
-        })
+        claim_settings = patch.object(native_worker_authority, "environ",
+                                      fixture_claim_settings(source_sha, plan["image_digest"]))
     scope = requester_scope or {'repository': 'owned/in-memory-control', 'customer_id': 'owned-ci-control',
         'project_id': 'cppcheck-smoke', 'run_id': 'owned-control-' + uuid4().hex}
     scan = start_snapshot_scan({**scope, 'authorized': True, 'authorized_by': 'owned_native_control',

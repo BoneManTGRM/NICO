@@ -75,7 +75,7 @@ def _native_row(identity):
 def test_incomplete_retained_or_localized_evidence_blocks_issuance(defect, monkeypatch):
     # Exercise projection validation separately from the mandatory independent
     # worker-store read. A complete-looking projection alone is covered below.
-    monkeypatch.setattr(issuance, "_confirmed_worker_result", lambda row, tree: True)
+    monkeypatch.setattr(issuance, "_confirmed_worker_result", lambda row, tree, canonical=None: True)
     identity = dict(run_id="owned-run", repository="owned/control", commit_sha="a" * 40,
                     project_id="project", customer_id="customer")
     row = _native_row(identity)
@@ -265,19 +265,13 @@ def test_missing_or_stale_native_scope_cannot_default_to_ordinary(defect):
     assert not native_evidence_allows_issuance({"identity": identity, "stage_results": stages}, {"identity": identity})
 
 
-@pytest.mark.parametrize(("language", "variant"), [
-    ("en", None), ("es-MX", None), ("en", "cpp-only"), ("es-MX", "c-only"), ("en", "mixed"),
-])
-def test_worker_corroboration_controls_both_editions(language, variant, monkeypatch, tmp_path):
-    import sqlite3
-    from unittest.mock import Mock
+def _native_issuer_fixture(language, variant, monkeypatch, tmp_path):
     from scripts.owned_requester_cpp_source import FIXTURES
-    from scripts.qualify_owned_requester_native import _observe_native_authorization
 
     worker_confirmed = variant is not None
     if worker_confirmed:
         # Receipt/storage binding has its own real artifact-store regression above.
-        monkeypatch.setattr(issuance, "_confirmed_worker_result", lambda row, tree: tree == "b" * 40)
+        monkeypatch.setattr(issuance, "_confirmed_worker_result", lambda row, tree, canonical=None: tree == "b" * 40)
     original_package = requester._package
     original_record = requester.eligible_requester_record
     original_apply = requester.apply_comprehensive_stage_result
@@ -288,8 +282,11 @@ def test_worker_corroboration_controls_both_editions(language, variant, monkeypa
             identity["commit_sha"] = FIXTURES[variant].commit
         identity = dict(identity, report_language=language)
         raw = _native_row(identity)
-        row, = compact_scanner_records(dict(scan_id=raw["scan_id"], scanner_results=[raw]),
-                                       commit_sha=identity["commit_sha"])
+        row, = compact_scanner_records(
+            dict(scan_id=raw["scan_id"], scanner_results=[raw],
+                 finding_summary={"by_tool": {"cppcheck": {"raw": raw["finding_count"]}}}),
+            commit_sha=identity["commit_sha"],
+        )
 
         def package(locale):
             value = original_package(locale)
@@ -309,6 +306,83 @@ def test_worker_corroboration_controls_both_editions(language, variant, monkeypa
     monkeypatch.setattr(requester, "eligible_requester_record", source_record)
     app, store, record, _, _, _, recipient = requester.issuer_fixture(tmp_path, monkeypatch, automatic=True)
     policy = requester._enable_issuer(tmp_path, monkeypatch, record)
+
+    return app, store, record, recipient, policy
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_wrong_localized_native_score_with_correct_source_seal_blocks_both(tmp_path, monkeypatch, retry):
+    import sqlite3
+
+    from nico import v2_dark_branded_cover as cover
+
+    app, store, record, recipient, policy = _native_issuer_fixture("en", "mixed", monkeypatch, tmp_path)
+    render = cover._score_pair
+    observed = []
+
+    def stale(assessment, *, spanish):
+        scores = render(assessment, spanish=spanish)
+        observed.append((spanish, scores))
+        return scores[::-1] if spanish else scores
+
+    # Only the printed cover changes. JSON, review gates, and source PDF
+    # digest still agree with the localized renderer's output.
+    monkeypatch.setattr(cover, "_score_pair", stale)
+    if retry:
+        # Simulate a prior issuer that checked the source seal only. Restore
+        # every current gate before the real retry reads the saved pair.
+        module = requester.report_issuance
+        payload = dict(expected_artifact_identity=module.review_artifact_identity(record),
+                       automated_authorization_confirmed=True, automated_disclosure_confirmed=True,
+                       exact_artifact_confirmed=True)
+        with monkeypatch.context() as old:
+            old.setattr(module, "_native_cover_scores", lambda *args: None)
+            editions = module._sealed_pair(record, payload)
+        store.prepare_pair(record=record, recipient=recipient, editions=editions,
+                           policy=requester.IssuerPolicy.model_validate(policy))
+        monkeypatch.setattr(cover, "_score_pair", render)
+
+    async def sweep():
+        async with native_issuer_client(app) as client:
+            return await reconcile_requester_reports(client, policy=policy)
+
+    result = asyncio.run(sweep())
+    assert (True, ("84/100", "82/100")) in observed
+    assert result["blocked"] == 1 and result["activated"] == 0
+    assert store.available_locales(store.bound_run(record["identity"]["run_id"], recipient)) == []
+    with sqlite3.connect(tmp_path / "issuance.sqlite") as db:
+        assert db.execute("SELECT state FROM nico_self_serve_report_grants").fetchall() == (
+            [("prepared",)] if retry else []
+        )
+        assert db.execute("SELECT COUNT(*) FROM nico_self_serve_retained_editions").fetchone() == (2 if retry else 0,)
+
+
+@pytest.mark.parametrize("field", ["technical_score", "canonical_evidence_adjusted_score"])
+def test_native_scores_require_independent_canonical_values_including_zero(field):
+    from nico.self_serve_candidate.report_issuance import _native_cover_scores
+
+    commit = "a" * 40
+    record = {"identity": {"commit_sha": commit}, "stage_results": requester.owned_source_stages(commit, paths=["src.c"])}
+    scores = {"technical_score": 0, "canonical_evidence_adjusted_score": 0}
+    assert _native_cover_scores(record, {"assessment": scores}) == (0, 0)
+    del scores[field]
+    with pytest.raises(ValueError, match="native_report_scores_unverified"):
+        _native_cover_scores(record, {"assessment": scores})
+    for invalid in (None, False, -1, 101, "0", float("nan")):
+        with pytest.raises(ValueError, match="native_report_scores_unverified"):
+            _native_cover_scores(record, {"assessment": {**scores, field: invalid}})
+
+
+@pytest.mark.parametrize(("language", "variant"), [
+    ("en", None), ("es-MX", None), ("en", "cpp-only"), ("es-MX", "c-only"), ("en", "mixed"),
+])
+def test_worker_corroboration_controls_both_editions(language, variant, monkeypatch, tmp_path):
+    import sqlite3
+    from unittest.mock import Mock
+    from scripts.qualify_owned_requester_native import _observe_native_authorization
+
+    worker_confirmed = variant is not None
+    app, store, record, recipient, policy = _native_issuer_fixture(language, variant, monkeypatch, tmp_path)
 
     async def sweep():
         async with native_issuer_client(app) as client:
@@ -362,3 +436,55 @@ def test_worker_corroboration_controls_both_editions(language, variant, monkeypa
                                      {"repository_and_delivery_evidence": {"repository_evidence": {"execution_input_manifest": 3}}}])
 def test_malformed_stage_data_withholds_without_raising(stages):
     assert not native_evidence_allows_issuance({"identity": {"commit_sha": "a" * 40}, "stage_results": stages}, {})
+
+
+@pytest.mark.parametrize(("locale", "summary_present"), [("en", True), ("es-MX", True), ("en", False)])
+def test_compact_native_findings_survive_render_and_cannot_disappear_from_review(locale, summary_present, monkeypatch):
+    identity = dict(run_id="comprun_5251" + "3" * 28, repository="owned/control", commit_sha="a" * 40,
+                    customer_id="github-user-12", project_id="github-repository-78", report_language=locale)
+    raw = _native_row(identity)
+    raw["findings"] = [{"rule_id": "owned"}]
+    raw["finding_count"] = 1
+    raw["worker_provenance"]["canonical_projection"]["finding_population_sha256"] = _digest(raw["findings"])
+    summary = {"by_tool": {"cppcheck": {"raw": raw["finding_count"]}}} if summary_present else {}
+    row, = compact_scanner_records(dict(scan_id=raw["scan_id"], scanner_results=[raw], finding_summary=summary),
+                                   commit_sha=identity["commit_sha"])
+    assert row["finding_count"] == 1 and row["findings"] == []
+    # With just the compact row, the synthetic report builder has no detailed
+    # scanner candidates. The retained count cannot be reported as zero or
+    # accepted as proof that there is no review work.
+    native = {"paths": ["source.c"], "scanner": row}
+    canonical = requester.eligible_requester_package(identity, "owned", native=native)["json"]
+    reported, = canonical["scanner_execution_records"]
+    assert reported["findings"] == []
+    if summary_present:
+        assert reported["finding_count"] == 1 and reported["status"] == "completed_with_findings"
+    else:
+        assert reported["finding_count"] is None and not reported["completed"]
+    assert not canonical["assessment"]["canonical_scanner_finding_register"]["findings"]
+    monkeypatch.setattr(issuance, "_confirmed_worker_result", lambda row, tree, canonical=None: True)
+    stages = requester.owned_source_stages(identity["commit_sha"], paths=native["paths"])
+    stages["dependency_security_static_analysis"] = {"scanner_execution_records": [row]}
+    assert not native_evidence_allows_issuance({"identity": identity, "stage_results": stages}, canonical)
+
+
+@pytest.mark.parametrize("invalid", [None, False, -1, "0"])
+def test_invalid_compact_native_count_is_not_a_verified_zero(invalid):
+    from nico.comprehensive_client_readiness_v59 import _scanner_state
+
+    row = dict(scanner_name="cppcheck", compact_record=True, raw_findings_embedded=False, findings=[],
+               finding_count=invalid, finding_summary={"raw": 0}, completed=True, verified=True,
+               exact_commit_match=True, status="completed_no_findings")
+    state = _scanner_state(row)
+    assert state["status"] == "partial" and not state["completed"] and not state["verified"]
+
+
+@pytest.mark.parametrize("summary", [{}, {"raw": False}, {"raw": 1}, {"raw": 0}])
+def test_verified_compact_zero_requires_matching_native_summary(summary):
+    from nico.comprehensive_client_readiness_v59 import _scanner_state
+
+    row = dict(scanner_name="cppcheck", compact_record=True, raw_findings_embedded=False, findings=[],
+               finding_count=0, finding_summary=summary, completed=True, verified=True,
+               exact_commit_match=True, status="completed")
+    state = _scanner_state(row)
+    assert state["verified"] is (type(summary.get("raw")) is int and summary["raw"] == 0)

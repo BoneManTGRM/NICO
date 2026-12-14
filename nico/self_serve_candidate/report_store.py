@@ -292,7 +292,16 @@ class RequesterReportStore:
                 grant = self._grant(cur, run)
             except DownloadUnavailable:
                 return []
-            return list(LOCALES) if grant and grant[0] == "active" else []
+            if not grant or grant[0] != "active":
+                return []
+            # A grant can outlive one of its sealed blobs. Advertise only the
+            # original bytes that still match it in this snapshot. Download
+            # rechecks the grant and requested edition in a new transaction.
+            return [
+                locale for locale in LOCALES
+                if read_edition(cur, dialect=self.dialect, run_id=run.run_id, revision=run.revision,
+                                locale=locale, expected=grant[1][locale]) is not None
+            ]
 
     def for_authorized_run(self, run):
         # The same snapshot that reads the grant and original bytes must match

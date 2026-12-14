@@ -1,5 +1,6 @@
 """Benign synthetic requester controls. No network, job dispatch or assessed source."""
 from dataclasses import replace
+import os
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -9,12 +10,19 @@ from nico.assessment_worker_jobs import JobConflict, WorkerJobs, _digest
 from nico.assessment_cpp_configure_first_contract import SCHEMA_V4
 from nico.assessment_cpp_production_selection import configure_first_contract
 from nico.self_serve_candidate.native_worker_authority import NativeSessionUnavailable, NativeWorkerAuthority
+from nico.assessment_cpp_release_binding import release_binding
 from scripts.worker_protocol_fixture import identity
+from tests.cpp_release_fixture import retrieval_settings
 
 RUN = "comprun_5251" + "1" * 28
 COMMIT = "a" * 40
 SCOPE = (RUN, "owned/cmake", COMMIT, "github-user-12", "github-repository-78")
 IMAGE = "sha256:" + "c" * 64
+
+
+def bound_contract():
+    return configure_first_contract(SCHEMA_V4, "8" * 40, IMAGE,
+                                    worker_release=release_binding(os.environ, identity().release_revision))
 
 
 @pytest.fixture
@@ -25,6 +33,8 @@ def control(monkeypatch):
     monkeypatch.setenv("NICO_CPP_CONFIGURE_FIRST_IMAGE_CONFIG_ID", IMAGE)
     monkeypatch.setenv("NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_RUN_ID", "1")
     monkeypatch.setenv("NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_ARTIFACT_SHA256", "9" * 64)
+    for key, value in retrieval_settings(os.environ).items():
+        monkeypatch.setenv(key, value)
     run = SimpleNamespace(run_id=RUN, repository=SCOPE[1], commit=COMMIT, actor_id=12,
                           scope=SimpleNamespace(repository_id=78), terminal=False, status="running")
     policy = SimpleNamespace(commit_sha=COMMIT, recipient_actor_id=12, allows_pinned_request=Mock(return_value=True))
@@ -81,7 +91,7 @@ def test_worker_rechecks_each_held_claim_under_lock_with_same_nonce(control):
     job = replace(identity(), run_id=RUN, repository_id=SCOPE[1], revision=COMMIT,
                   customer_id=SCOPE[3], project_id=SCOPE[4])
     raw = {"status": "queued", "deadline_epoch": 100, "attempts": 0, "limits": {"lease_seconds": 30, "max_attempts": 1}}
-    raw["contract"] = configure_first_contract(SCHEMA_V4, "8" * 40, IMAGE)
+    raw["contract"] = bound_contract()
     job = replace(job, contract_sha256=_digest(raw["contract"]))
     state = SimpleNamespace(locked=False)
     worker = object.__new__(WorkerJobs)
@@ -146,7 +156,7 @@ def test_wait_receipt_requires_no_lease_and_zero_attempts(control):
     job = replace(identity(), run_id=RUN, repository_id=SCOPE[1], revision=COMMIT,
                   customer_id=SCOPE[3], project_id=SCOPE[4])
     row = {"status": "queued", "attempts": 0, "deadline_epoch": 185, "limits": {"wall_seconds": 200}}
-    row["contract"] = configure_first_contract(SCHEMA_V4, "8" * 40, IMAGE)
+    row["contract"] = bound_contract()
     job = replace(job, contract_sha256=_digest(row["contract"]))
     worker = object.__new__(WorkerJobs)
     worker._change = lambda _, operation: operation(row, 100, None)
@@ -201,12 +211,14 @@ def test_transport_accepts_wait_only_from_bounded_unclaimed_claim(code, seconds,
     ("NICO_CPP_CONFIGURE_FIRST_ENABLED", "1"),
     ("NICO_CPP_CONFIGURE_FIRST_ENABLED", ""),
     ("NICO_CPP_CONFIGURE_FIRST_QUALIFIED_RELEASE", "d" * 40),
+    ("NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_RUN_ID", "2"),
+    ("NICO_CPP_CONFIGURE_FIRST_QUALIFICATION_ARTIFACT_SHA256", "b" * 64),
     ("NICO_CPP_CONFIGURE_FIRST_IMAGE_CONFIG_ID", "sha256:" + "d" * 64),
     ("NICO_ASSESSMENT_WORKER_DISPATCH_ENABLED", "0"),
 ])
 def test_all_claim_checkers_enforce_release_mode_and_image(control, monkeypatch, setting, value):
     from nico.self_serve_candidate.native_worker_authority import require_requester_claim
-    contract = configure_first_contract(SCHEMA_V4, "8" * 40, IMAGE)
+    contract = bound_contract()
     job = replace(identity(), run_id=RUN, repository_id=SCOPE[1], revision=COMMIT, customer_id=SCOPE[3],
                   project_id=SCOPE[4], contract_sha256=_digest(contract))
     verifier = SimpleNamespace(require=Mock(return_value=True))
@@ -214,6 +226,9 @@ def test_all_claim_checkers_enforce_release_mode_and_image(control, monkeypatch,
     verifier.require.assert_called_once()
     verifier.require.reset_mock()
     monkeypatch.setenv(setting, value)
+    # Even an internally consistent replacement pin cannot take over a queued job.
+    for key, updated in retrieval_settings(os.environ).items():
+        monkeypatch.setenv(key, updated)
     with pytest.raises(JobConflict, match="qualification_required"):
         require_requester_claim(job, contract, None, verifier)
     verifier.require.assert_not_called()

@@ -268,7 +268,19 @@ def _scanner_state(record: Mapping[str, Any]) -> dict[str, Any] | None:
     verified = any(_truthy(value) for value in verified_values)
     completed = bool(completed and exact and (verified or not verification_declared))
     findings = record.get("findings")
-    if isinstance(findings, list):
+    if name == "cppcheck" and record.get("compact_record") is True:
+        # Native findings stay in the child scan. The compact list is an
+        # intentional empty placeholder, never a measurement of its size.
+        summary = record.get("finding_summary")
+        raw = summary.get("raw") if isinstance(summary, Mapping) else None
+        finding_count = record.get("finding_count")
+        if (record.get("raw_findings_embedded") is not False or findings != []
+                or type(raw) is not int or raw < 0 or type(finding_count) is not int or raw != finding_count):
+            finding_count = None
+            completed = False
+            if status in _COMPLETED or status == "completed_no_findings":
+                status = "partial"
+    elif isinstance(findings, list):
         finding_count = len(findings)
     else:
         try:

@@ -165,13 +165,18 @@ def install_full_source_archive_profile_v1() -> dict[str, Any]:
         for path in unavailable_content:
             existing.pop(path, None)
             source_files.pop(path, None)
+        # Export substitutions can change archive bytes. A previously verified
+        # original from the captured tree takes precedence over the ZIP member.
+        records = result.setdefault('raw_input_records', {})
+        for path in records.keys() & source_files.keys():
+            if records[path] != metadata["source_raw_input_records"][path]:
+                source_files.pop(path)
         existing.update(source_files)
         metadata["source_files_loaded"] = len(source_files)
         metadata["source_bytes_loaded"] = sum(metadata["source_file_bytes"][path] for path in source_files)
         metadata["source_file_bytes"] = {path: metadata["source_file_bytes"][path] for path in source_files}
         result["files"] = existing
         from nico.snapshot_execution_inputs import matches_tree
-        records = result.setdefault('raw_input_records', {})
         inventory = result.get('raw_blob_inventory') or {}
         # Archive bytes are usable only when they match the exact Git inventory;
         # replacement-decoded report text never supplies execution hashes.
@@ -184,7 +189,12 @@ def install_full_source_archive_profile_v1() -> dict[str, Any]:
         # Archive sampling can extend a truncated API inventory. Retain the
         # observed paths before coverage validates membership, without claiming
         # that an incomplete API inventory became a complete repository tree.
-        result["tree_paths"] = sorted(set(result.get("tree_paths") or []) | set(metadata["source_inventory_paths"]))
+        tree_paths = set(result.get("tree_paths") or [])
+        archive_paths = set(metadata["source_inventory_paths"])
+        if result.get("tree_truncated") is False and archive_paths - tree_paths:
+            result["tree_collection_succeeded"] = False
+            result["unavailable"].append("Archive paths conflict with the captured recursive source tree.")
+        result["tree_paths"] = sorted(tree_paths | archive_paths)
         result["unavailable_paths"] = sorted((set(result.get("unavailable_paths") or []) | unavailable_content) - set(source_files))
         result["symlink_paths_not_followed"] = sorted(set(result.get("symlink_paths_not_followed") or []) | set(metadata["symlink_paths_not_followed"]))
         pointers = {row["path"]: row for row in result.get("lfs_pointer_entries") or []}
