@@ -6,6 +6,7 @@
   "git": {
     "deploymentEnabled": {
       "main": true,
+      "release/ordinary-private-delivery": false,
       "release/ordinary-pdf-cache-reprobe": false,
       "release/ordinary-report-locale-followup": false,
       "release/ordinary-safari-save-followup": false,
