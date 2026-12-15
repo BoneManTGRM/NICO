@@ -87,15 +87,22 @@ def _grant(host, profile):
 
 def _available(cur, host, profile):
     """Check live roles and withdrawals under db.locked, including during recovery."""
+    _storage(cur)
     gid = _grant(host, profile)
     for role in ("owner", "reviewer"):
         db.role(cur, role, host.bindings[role])
     subjects = [gid, c.digest(_user(profile))]
     if profile.candidate_sha256 is not None:
         subjects.append(profile.candidate_sha256)
-    cur.execute("SELECT 1 FROM nico_review_natural_withdrawals WHERE subject_sha256=ANY(%s)", (subjects,))
-    require(cur.fetchone() is None and profile.valid_from <= custody._now(cur) < profile.expires_at)
+    _unwithdrawn(cur, subjects)
+    require(profile.valid_from <= custody._now(cur) < profile.expires_at)
     return gid
+
+
+def _unwithdrawn(cur, subjects):
+    require(all(c.identifier(s) for s in subjects))
+    cur.execute("SELECT 1 FROM nico_review_natural_withdrawals WHERE subject_sha256=ANY(%s)", (subjects,))
+    require(cur.fetchone() is None)
 
 
 def _storage(cur, *, passkey=True):
@@ -103,30 +110,51 @@ def _storage(cur, *, passkey=True):
     tables = ("intent", "original", "reads")
     if passkey:
         tables += ("enrollment", "candidate", "withdrawals")
-    for suffix in tables:
-        name = "nico_review_natural_" + suffix
-        cur.execute("LOCK TABLE " + name + " IN ACCESS SHARE MODE")
-        cur.execute("""SELECT has_table_privilege(oid, 'SELECT'),
-                              has_table_privilege(oid, 'INSERT'),
-                              has_table_privilege(oid, 'DELETE'),
-                              has_table_privilege(oid, 'TRUNCATE'),
-                              has_any_column_privilege(oid, 'UPDATE'),
-                              pg_has_role(relowner, 'MEMBER'),
-                              EXISTS (SELECT 1 FROM aclexplode(coalesce(relacl,acldefault('r',relowner))) a
-                                      WHERE a.grantee=0)
-                       FROM pg_class WHERE oid=to_regclass(%s) AND relkind='r'""", (name,))
-        require(cur.fetchone() == (True, suffix != "withdrawals", suffix in ("intent", "enrollment"),
-                                    False, suffix == "intent", False, False))
+    names = ["nico_review_natural_" + suffix for suffix in tables]
+    cur.execute("LOCK TABLE " + ", ".join(names) + " IN ACCESS SHARE MODE")
+    # A filtered deny list is not a negative revocation read. Check effective
+    # column permissions too, including grants invisible to table ACL probes.
+    cur.execute("""SELECT n.name, has_table_privilege(t.oid, 'INSERT'),
+                          has_any_column_privilege(t.oid, 'INSERT'),
+                          has_table_privilege(t.oid, 'DELETE'),
+                          ARRAY(SELECT a.attname::text FROM pg_attribute a
+                                WHERE a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
+                                  AND has_column_privilege(t.oid,a.attnum,'UPDATE'))
+                   FROM unnest(%s::text[]) n(name) JOIN pg_class t ON t.oid=to_regclass(n.name)
+                   WHERE t.relkind='r' AND t.relpersistence='p' AND NOT t.relrowsecurity
+                     AND current_setting('session_replication_role')='origin'
+                     AND has_table_privilege(t.oid,'SELECT')
+                     AND NOT has_table_privilege(t.oid,'TRUNCATE,TRIGGER')
+                     AND NOT pg_has_role(t.relowner,'MEMBER')
+                     AND NOT EXISTS (
+                         SELECT FROM aclexplode(coalesce(t.relacl,acldefault('r',t.relowner))) g
+                         WHERE g.grantee=0 OR (g.grantee<>t.relowner AND g.grantee<>current_user::regrole
+                           AND NOT (n.name='nico_review_natural_withdrawals' AND g.privilege_type='INSERT')))
+                     AND NOT EXISTS (
+                         SELECT FROM pg_attribute a CROSS JOIN LATERAL aclexplode(a.attacl) g
+                         WHERE a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
+                           AND g.grantee<>t.relowner AND g.grantee<>current_user::regrole)""", (names,))
+    permissions = {name: rest for name, *rest in cur.fetchall()}
+    for name, suffix in zip(names, tables, strict=True):
+        insert = suffix != "withdrawals"
+        require(permissions.get(name) == [insert, insert, suffix in ("intent", "enrollment"),
+                                          ["consumed_at"] if suffix == "intent" else []])
+    # pg_trigger.tgtype = ROW(1) | BEFORE(2) | INSERT(4) / DELETE(8) / UPDATE(16).
     cur.execute("""SELECT has_column_privilege('nico_review_natural_intent','consumed_at','UPDATE')
                    AND EXISTS (SELECT FROM pg_trigger WHERE tgenabled IN ('O','A')
                        AND tgrelid='nico_review_natural_intent'::regclass
-                       AND tgname='nico_review_keep_natural_claim')""")
+                       AND tgname='nico_review_keep_natural_claim' AND tgtype=27
+                       AND tgfoid='nico_review_keep_natural_claim()'::regprocedure
+                       AND tgqual IS NULL AND cardinality(tgattr)=0)""")
     require(cur.fetchone() == (True,))
     if passkey:
         cur.execute("""SELECT count(*) FROM pg_trigger WHERE tgenabled IN ('O','A')
-                       AND ((tgrelid='nico_review_natural_withdrawals'::regclass
+                       AND tgqual IS NULL AND cardinality(tgattr)=0
+                       AND ((tgrelid='nico_review_natural_withdrawals'::regclass AND tgtype=31
+                             AND tgfoid='nico_review_guard_natural_withdrawal()'::regprocedure
                              AND tgname='nico_review_guard_natural_withdrawal')
-                         OR (tgrelid='nico_review_natural_intent'::regclass
+                         OR (tgrelid='nico_review_natural_intent'::regclass AND tgtype=23
+                             AND tgfoid='nico_review_natural_receipt_time()'::regprocedure
                              AND tgname='nico_review_natural_receipt_time'))""")
         require(cur.fetchone() == (2,))
     cur.execute("""SELECT i.operation,a.original,a.original_sha256,a.scope_sha256,r.receipt
@@ -149,6 +177,7 @@ def _candidate(cur, profile):
         require(grant == _grant(review._INSTANCE, profile))
     identifier, key = bytes(identifier), bytes(key)
     require(fingerprint == _fingerprint(profile, grant, identifier, key, counter, response))
+    _unwithdrawn(cur, [grant, fingerprint])
     return fingerprint, identifier, key, counter
 
 
@@ -181,7 +210,6 @@ class Access:
         # this short-lived browser binding remains, never the operator handle.
         require(login.slot == "owner" and self.host.app.state.ordinary_review_browser.natural is self)
         db.session(cur, login)
-        _storage(cur)
         _available(cur, self.host, self.profile)
         until = min(custody._now(cur) + timedelta(minutes=5), self.profile.expires_at, login.expiry)
         token = secrets.token_hex(32)
@@ -213,7 +241,6 @@ class Access:
         self.host._permission(login)
         db.session(cur, login)
         gid = _available(cur, self.host, self.profile)
-        _storage(cur)
         require(custody._now(cur) < session.expires_at)
         return gid
 
@@ -285,7 +312,6 @@ class Archive(Access):
     def current(self, cursor, scope_sha256, nonce):
         require(scope_sha256 == custody._CUSTODIAN_SCOPE and type(nonce) is bytes and len(nonce) == 32)
         profile = self.profile
-        _storage(cursor)
         grant = _available(cursor, self.host, profile)
         require(_candidate(cursor, profile) == (
             profile.candidate_sha256, self.identifier, self.key, self.counter))
@@ -320,7 +346,6 @@ def _prepare(enroll):
     _grant(host, profile)
     release._verify(profile.packet)
     with db.locked(host.store) as cur:
-        _storage(cur)
         gid = _available(cur, host, profile)
         if enroll:
             custody._predecessor(cur, pending=True)

@@ -175,6 +175,10 @@ def _facts(pin):
 
 
 def _standing(cur, pin, facts):
+    if not _passkey(pin):
+        from scripts.ordinary_natural_passkey_v2 import _storage
+
+        _storage(cur, passkey=False)
     scope = c.digest(c.encode(facts))
     require(scope == _CUSTODIAN_SCOPE)
     nonce = secrets.token_bytes(32)
@@ -275,6 +279,9 @@ def _events(raw):
 
 
 def _archived(cur, pin):
+    # Check access before fetching original bytes, then revalidate the event
+    # and authority under the same withdrawal lock before returning them.
+    _standing(cur, pin, _facts(pin))
     cur.execute("""SELECT a.operation,a.original_sha256,a.original,a.scope_sha256,a.signed_at
                    FROM nico_review_natural_original a JOIN nico_review_natural_intent i
                    ON i.operation=a.operation WHERE i.root=%s AND i.previous=%s""",
@@ -366,8 +373,6 @@ class _Action:
         require(host is self.host and pin is self.pin and self.origin == _action_origin(host, pin))
 
     def preview(self, headers):
-        from scripts.ordinary_natural_passkey_v2 import _storage
-
         self._check()
         pin = self.pin
         session = _session(pin, headers)
@@ -378,8 +383,6 @@ class _Action:
             previous = _predecessor(cur, pending=True)
             if self.passkey:
                 pin.archive.check(cur, session)
-            else:
-                _storage(cur, passkey=False)
             grant = _standing(cur, pin, facts)
             now = _now(cur)
             expires = min(now + _WINDOW, session.expires_at, grant.expires_at, pin.action_until)
@@ -403,8 +406,6 @@ class _Action:
         return fields, challenge
 
     def consent(self, headers, challenge, proof=None):
-        from scripts.ordinary_natural_passkey_v2 import _storage
-
         self._check()
         pin = self.pin
         require((self.passkey and type(proof) is bytes and 0 < len(proof) <= 65536)
@@ -426,8 +427,6 @@ class _Action:
                     require(secrets.compare_digest(saved, proof) and _now(cur) < deadline)
                     return
                 _predecessor(cur, pending=True)
-            else:
-                _storage(cur, passkey=False)
             require(consumed is None)
             grant = _standing(cur, pin, facts)
             require(grant.valid_from <= intent.issued and intent.expires <= min(
@@ -454,6 +453,7 @@ class _Action:
         original = pin.archive.sign_once(session, operation, message, intent.expires)
         with db.locked(self.host.store) as cur:
             self._check()
+            _standing(cur, pin, facts)
             _retain(cur, pin, original, operation)
 
 
@@ -500,13 +500,14 @@ def recover_original():
         host._live(cur, pair)
         _predecessor(cur, pending=True)
         facts = _facts(pin)
+        _standing(cur, pin, facts)
         _, operation, consumed = _intent(cur, pin, facts)
         require(consumed is not None)
-        _standing(cur, pin, facts)
     original = pin.archive.retrieve(operation)
     with db.locked(host.store) as cur:
         require(_bound()[1] is pin)
         host._live(cur, pair)
+        _standing(cur, pin, facts)
         _retain(cur, pin, original, operation)
 
 
