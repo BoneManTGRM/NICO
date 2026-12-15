@@ -36,6 +36,9 @@ class Profile:
     private_action_sha256: str
     owner_signature: bytes
     reviewer_signature: bytes
+    # A new pair of signatures can authorize fingerprint recovery for one
+    # prior enrollment. That mode has no browser enrollment or signing action.
+    recover_enrollment: str | None = None
 
 
 _PROFILE: Profile | None = None
@@ -53,6 +56,7 @@ def _terms(host, profile):
     """Only these fields can be approved. Bind the protected deployment and access path."""
     return dict(version=VERSION, principal=profile.principal, purpose=profile.purpose,
                 scope=custody._CUSTODIAN_SCOPE, previous=custody._PREVIOUS,
+                recover_enrollment=profile.recover_enrollment,
                 candidate=profile.candidate_sha256, private_action=profile.private_action_sha256,
                 owner=host.bindings["owner"], reviewer=host.bindings["reviewer"],
                 valid_from=c.stamp(profile.valid_from), expires_at=c.stamp(profile.expires_at))
@@ -68,6 +72,7 @@ def _grant(host, profile):
             and profile.principal != host.release.reviewer.principal)
     host._check()
     enroll = profile.purpose == ENROLL
+    require(profile.recover_enrollment is None or (enroll and c.identifier(profile.recover_enrollment)))
     require((enroll and profile.candidate_sha256 is None) or
             (profile.purpose == custody._PHASE and c.identifier(profile.candidate_sha256)))
     url = _origin(host) + (page.ENROLL if enroll else page.PATH)
@@ -92,6 +97,8 @@ def _available(cur, host, profile):
     for role in ("owner", "reviewer"):
         db.role(cur, role, host.bindings[role])
     subjects = [gid, c.digest(_user(profile))]
+    if profile.recover_enrollment is not None:
+        subjects.append(profile.recover_enrollment)
     if profile.candidate_sha256 is not None:
         subjects.append(profile.candidate_sha256)
     _unwithdrawn(cur, subjects)
@@ -174,7 +181,7 @@ def _candidate(cur, profile):
                    WHERE root=%s""", (release.ROOT,))
     grant, identifier, key, counter, response, fingerprint = cur.fetchone()
     if profile.purpose == ENROLL:
-        require(grant == _grant(review._INSTANCE, profile))
+        require(grant == (profile.recover_enrollment or _grant(review._INSTANCE, profile)))
     identifier, key = bytes(identifier), bytes(key)
     require(fingerprint == _fingerprint(profile, grant, identifier, key, counter, response))
     _unwithdrawn(cur, [grant, fingerprint])
@@ -190,6 +197,7 @@ def candidate_digest():
         pair = host._pair()
         host._live(cur, pair)
         _available(cur, host, profile)
+        custody._predecessor(cur, pending=True)
         fingerprint = _candidate(cur, profile)[0]
         host._live(cur, pair)
         _available(cur, host, profile)
@@ -349,6 +357,9 @@ def _prepare(enroll):
         gid = _available(cur, host, profile)
         if enroll:
             custody._predecessor(cur, pending=True)
+            if profile.recover_enrollment is not None:
+                _candidate(cur, profile)
+                return Access(host, profile)
             return Enrollment(host, profile)
         archive = Archive(host, profile, _candidate(cur, profile))
     return custody.Binding(host.release, profile.packet, profile.principal, archive.key,
@@ -362,7 +373,8 @@ def install_enrollment(app):
     browser = app.state.ordinary_review_browser
     require(browser.host is action.host and browser.host.app is app and browser.natural is None
             and custody._BINDING is None and custody.q._CUSTODY is None)
-    app.add_middleware(page.ConsentBoundary, action=None, enrollment=action)
+    if action.profile.recover_enrollment is None:
+        app.add_middleware(page.ConsentBoundary, action=None, enrollment=action)
     browser.natural = action
 
 
@@ -378,7 +390,7 @@ def install_if_bound(app):
         return "disabled"
     if _PROFILE.purpose == ENROLL:
         install_enrollment(app)
-        return "enrollment_only"
+        return "candidate_digest_only" if _PROFILE.recover_enrollment is not None else "enrollment_only"
     require(custody.q._CUSTODY is custody.VERIFIER and custody._BINDING is None)
     binding = signing_binding()
     custody._BINDING = binding
