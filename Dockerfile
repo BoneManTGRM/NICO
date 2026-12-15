@@ -112,7 +112,13 @@ RUN set -eu; \
 # Release boundary: report renderer, terminal truth, and production-acceptance
 # changes must rebuild Railway so the web client and API use the same exact SHA.
 COPY . .
-RUN python -m pip install --no-cache-dir --no-deps . \
+# Optional private image packaging only. No authority, enrollment or mount.
+ARG NICO_PACKAGE_PRIVATE_CUSTODY=0
+RUN case "${NICO_PACKAGE_PRIVATE_CUSTODY}" in \
+        0) python -m pip install --no-cache-dir --no-deps . ;; \
+        1) python -m pip install --no-cache-dir --requirement requirements.txt '.[private-custody]' ;; \
+        *) exit 1 ;; \
+    esac \
     && if [ -f apps/web/package-lock.json ]; then cd apps/web && npm ci --ignore-scripts --no-audit --no-fund; fi \
     && chown -R nico:nico /app /data /opt/nico-tools
 

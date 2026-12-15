@@ -26,8 +26,11 @@ signature is authenticated.
 
 ## Release wiring
 
-The optional `private-custody` dependencies support WebAuthn ES256. They are
-outside the normal runtime. The existing private host calls
+The optional `private-custody` dependencies support WebAuthn ES256. The normal
+image omits them. Only a separately approved build with the packaging argument
+`NICO_PACKAGE_PRIVATE_CUSTODY=1` includes them. Verify the resolved dependency
+set, pinned interpreter and release image separately. The build argument
+grants no authority. The existing private host calls
 `scripts.ordinary_natural_passkey_v2.install_if_bound`. Its detached
 `_PROFILE` defaults to `None`. Enrollment and signing are mutually exclusive.
 Never source these pins from the browser, the candidate repository or a PR.
