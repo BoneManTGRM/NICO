@@ -71,13 +71,37 @@ private access.
    subject is the grant digest, candidate fingerprint or SHA-256 of the
    stable WebAuthn user handle. An absent authority read must deny access.
 4. The approved private owner and reviewer each sign the exact role-separated
-   bytes specified by `_grant` over `_terms`. These are separate authorizations
+   bytes specified by `_signed_grant` over `_terms`. These are separate authorizations
    for `enroll_candidate_only` with no candidate, then `natural_source_only`
    with one specific candidate fingerprint. A new deployment, URL, purpose,
    identity or validity interval needs a new authorization. The release must
    separately pin `declared_python_qualification_v2._CUSTODY` to
    `ordinary_natural_custody_v2.VERIFIER` for signing only. The archived
    Ed25519 mechanism remains separate and cannot accept a passkey response.
+
+## Private automation
+
+Use `scripts.ordinary_natural_workflow_v2.precheck(app)` inside the trusted
+operator process. It returns a single prerequisite code. No HTTP route
+exposes it. The store administrator must confirm one current, unwithdrawn
+owner binding to `github:235159333` in the same protected release. On a
+missing or conflicting binding, stop for the administrator. Never write
+roles from the proposal.
+
+For standalone signing the two detached approvals must cover
+`natural-record-on-exact-grant.v1`, `permanent_https_origin` and
+`passkey_rp_id`. Leave both pins unset until the private ingress owner
+confirms a permanent origin. Use its exact DNS host for the RP, with
+the registered private callback and consent paths on that origin.
+The offline proposal cannot supply trust. Earlier approvals cannot turn
+on automatic recording. First enrollment stays a separate ceremony.
+
+Before mounting and again before a signing challenge, NICO checks the
+protected roles, archive permissions, import, enrollment, signing grant
+and withdrawals in a read-only transaction. The existing consent action
+checks the session and authority again under lock. If a response was
+already retained, a fresh authorized view verifies the original and
+shows a confirmation without offering another signature.
 
 ## Private browser path
 
@@ -114,6 +138,21 @@ cannot produce an attestation.
   acknowledgement means the signature needs repeating.
 
 ## Operator recording and recovery
+
+In the standalone workflow call `scripts.ordinary_natural_workflow_v2.advance(app)`
+inside `host.reviewing(reviewer_handle)`. Read `next_required` privately.
+If an exact recording grant is missing, only the authenticated pair can
+obtain `recording_scope` for `nico.declared-python.v2.natural_source_only`.
+Use the existing detached two-person decision below. The private host
+attempts recording after that grant commits. Its grant ID alone establishes
+no recording result. Call `advance(app)` to recover or read back the result
+with current standing. It reuses the same receipt and issues no new grant.
+If a session was replaced, the old session grant cannot be carried forward.
+
+Only `freeze_ready=True` means the exact natural event was verified and
+recorded and the next required artifact is a separately signed freeze.
+This result grants no authority. Keep operator handles and grant messages
+off the browser. Keep signing material out of logs.
 
 Under `host.reviewing(reviewer_handle)`, use `recording_scope()` to obtain
 the authenticated original digest and the exact purpose and scope derived

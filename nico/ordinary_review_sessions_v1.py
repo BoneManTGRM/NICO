@@ -59,21 +59,22 @@ def _lock_authority(cur, *, nonblocking):
 
 
 @contextmanager
-def locked(store, *, maintenance=False, report_cursor=None):
+def locked(store, *, maintenance=False, report_cursor=None, read_only=False):
     """All writes, including cancellation, use this same transaction order."""
     require(store._dialect == "postgres")
     if report_cursor is not None:
         # The issuer already holds the run. Never wait behind a custodian
         # that might need that run. The issuer alone commits or rolls back,
         # so both advisory and row locks survive this context's exit.
-        require(maintenance and report_cursor.connection.autocommit is False)
+        require(not read_only and maintenance and report_cursor.connection.autocommit is False)
         _lock_authority(report_cursor, nonblocking=True)
         yield report_cursor
         return
     with store._connection() as conn:
         require(conn.autocommit is False)
         cur = conn.cursor()
-        cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY" if read_only
+                    else "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         _lock_authority(cur, nonblocking=maintenance)
         yield cur
         conn.commit()

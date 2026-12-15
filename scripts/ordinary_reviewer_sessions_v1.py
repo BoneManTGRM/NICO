@@ -510,6 +510,15 @@ class _Host:
             self._live(cur, pair)
             self._scope(cur, purpose, scope, expires_at)
             db.authorize(cur, pair, grant)
+        if self.natural_profile is not None:
+            from scripts import ordinary_natural_passkey_v2 as keys
+
+            if keys._private_signing(self.natural_profile):
+                # Only after the two signatures and exact archived scope committed.
+                # A crash here is recovered with advance(), never by reissuing a grant.
+                from scripts.ordinary_natural_workflow_v2 import advance
+
+                advance(self.app)
         return grant.grant_id
 
     def _report_cursor(self, report):

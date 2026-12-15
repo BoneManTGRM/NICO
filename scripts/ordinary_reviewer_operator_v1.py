@@ -9,27 +9,35 @@ from scripts.ordinary_reviewer_identity_v1 import _client_id
 from scripts.ordinary_reviewer_ingress_v1 import ingress_status
 
 
+def _role_status(cur, release):
+    cur.execute("SELECT slot,binding,withdrawn FROM nico_review_roles")
+    rows = cur.fetchall()
+    for slot in sessions._SLOTS:
+        matches = [(binding, withdrawn) for name, binding, withdrawn in rows if name == slot]
+        if not matches:
+            return "private_review_" + slot + "_enrollment_required"
+        if len(matches) != 1:
+            return "private_review_" + slot + "_ambiguous"
+        binding, withdrawn = matches[0]
+        if withdrawn is not False:
+            return "private_review_" + slot + "_withdrawn"
+        if binding != sessions._binding(release, slot):
+            return "private_review_" + slot + "_binding_changed"
+    return "verified"
+
+
 def _storage(app, release):
     """Read only schema and the two existing role commitments. No case or token reads."""
     reason = "private_review_postgres_unverified"
     try:
         store = enrollment._store(app)
-        with db.locked(store, maintenance=True) as cur:
+        with db.locked(store, maintenance=True, read_only=True) as cur:
             cur.execute("SET LOCAL lock_timeout = '500ms'")
             for table, statement in sessions._SCHEMA_PROBES.items():
                 reason = "private_review_" + table + "_schema_required"
                 cur.execute(statement)
             reason = "private_review_roles_schema_required"
-            cur.execute("SELECT slot,binding,withdrawn FROM nico_review_roles")
-            roles = {slot: (binding, withdrawn) for slot, binding, withdrawn in cur.fetchall()}
-            for slot in sessions._SLOTS:
-                if slot not in roles:
-                    return "private_review_" + slot + "_enrollment_required"
-                if roles[slot][1] is not False:
-                    return "private_review_" + slot + "_withdrawn"
-                if roles[slot][0] != sessions._binding(release, slot):
-                    return "private_review_" + slot + "_binding_changed"
-        return "verified"
+            return _role_status(cur, release)
     except Exception:
         return reason
 
@@ -156,10 +164,16 @@ def install_private_review(app):
     """Last middleware installed before startup. Nothing is mounted on failed admission."""
     status = operator_preflight(app)
     if status == ("private_natural_binding_required",):
-        from scripts.ordinary_natural_passkey_v2 import standalone_profile
+        from scripts.ordinary_natural_passkey_v2 import _private_signing, standalone_profile
 
         profile = standalone_profile(app)
         require(profile is not None)
+        if _private_signing(profile):
+            from scripts import ordinary_natural_workflow_v2 as workflow
+
+            prerequisite = workflow.precheck(app)
+            if prerequisite not in (workflow.CONSENT, workflow.RECOVER):
+                return (prerequisite,)
         sessions.open_private_review(app, natural_profile=profile)
         return ("private_natural_only", app.state.ordinary_natural_status)
     if status != ("private_review_live_sign_in_required",):

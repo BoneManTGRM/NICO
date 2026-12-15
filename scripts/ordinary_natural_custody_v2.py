@@ -371,22 +371,40 @@ class _Action:
     def _check(self):
         host, pin = _bound()
         require(host is self.host and pin is self.pin and self.origin == _action_origin(host, pin))
+        if self.passkey:
+            from scripts import ordinary_natural_workflow_v2 as workflow
+
+            workflow.live(host, pin)
 
     def preview(self, headers):
         self._check()
         pin = self.pin
         session = _session(pin, headers)
+        if self.passkey:
+            from nico.declared_python_consent_v2 import ARCHIVED
+            from scripts import ordinary_natural_workflow_v2 as workflow
+
+            status = workflow.precheck(self.host.app)
+            require(status in (workflow.CONSENT, workflow.RECOVER))
         release._verify(pin.packet)
         facts = _facts(pin)
-        challenge = secrets.token_hex(32)
         with db.locked(self.host.store) as cur:
-            previous = _predecessor(cur, pending=True)
             if self.passkey:
                 pin.archive.check(cur, session)
+                # Another tab may have committed since the read-only precheck.
+                cur.execute("""SELECT consumed_at IS NOT NULL FROM nico_review_natural_intent
+                               WHERE root=%s FOR UPDATE""", (release.ROOT,))
+                if cur.fetchone() == (True,):
+                    _archived(cur, pin)
+                    self._check()
+                    return ARCHIVED
+                require(status == workflow.CONSENT)
+            previous = _predecessor(cur, pending=True)
             grant = _standing(cur, pin, facts)
             now = _now(cur)
             expires = min(now + _WINDOW, session.expires_at, grant.expires_at, pin.action_until)
             require(datetime.fromisoformat(facts["capture_utc"]) <= previous <= now < expires)
+            challenge = secrets.token_hex(32)
             intent = Intent(session.binding_sha256, c.digest(challenge.encode("ascii")), now, expires)
             operation = c.digest(intent.message(pin, facts))
             # Only the most recent unspent view can consent. A claimed operation

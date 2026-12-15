@@ -42,6 +42,9 @@ class Profile:
     recover_enrollment: str | None = None
     private_only: bool = False
     withdrawal_role_oid: int | None = None
+    # Detached pins for this standalone ceremony. Never infer approval from Host.
+    permanent_https_origin: str | None = None
+    passkey_rp_id: str | None = None
 
 
 _PROFILE: Profile | None = None
@@ -68,39 +71,70 @@ def _user(profile):
     return bytes.fromhex(c.digest(c.encode([VERSION, profile.principal, release.ROOT])))
 
 
+def _private_signing(profile):
+    return type(profile) is Profile and profile.private_only is True and profile.purpose == custody._PHASE
+
+
+def _private_origin(profile):
+    from scripts.ordinary_reviewer_identity_v1 import _REDIRECT
+
+    trusted = profile.host_release
+    origin = profile.permanent_https_origin
+    require(type(origin) is str and type(profile.passkey_rp_id) is str
+            and _REDIRECT.fullmatch(trusted.redirect)
+            and trusted.redirect == origin + "/internal/ordinary-review/github-callback"
+            and origin == "https://" + profile.passkey_rp_id)
+    return origin
+
+
 def _terms(host, profile):
     """Only these fields can be approved. Bind the protected deployment and access path."""
-    return dict(version=VERSION, principal=profile.principal, purpose=profile.purpose,
+    bindings = {slot: review._binding(profile.host_release, slot) for slot in review._SLOTS}
+    if host is not None:
+        require(host.release is profile.host_release and host.bindings == bindings)
+    workflow = {}
+    if _private_signing(profile):
+        workflow = dict(workflow="natural-record-on-exact-grant.v1",
+                        permanent_https_origin=_private_origin(profile), passkey_rp_id=profile.passkey_rp_id)
+    return dict(**workflow, version=VERSION, principal=profile.principal, purpose=profile.purpose,
                 scope=custody._CUSTODIAN_SCOPE, previous=custody._PREVIOUS,
                 recover_enrollment=profile.recover_enrollment, private_only=profile.private_only,
                 withdrawal_role_oid=profile.withdrawal_role_oid,
                 candidate=profile.candidate_sha256, private_action=profile.private_action_sha256,
-                owner=host.bindings["owner"], reviewer=host.bindings["reviewer"],
+                owner=bindings["owner"], reviewer=bindings["reviewer"],
                 valid_from=c.stamp(profile.valid_from), expires_at=c.stamp(profile.expires_at))
 
 
 def _grant(host, profile):
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
     require(type(profile) is Profile and profile is _PROFILE and host is review._INSTANCE
-            and type(host) is review._Host and host.release is profile.host_release
-            and host.release.controlled_release_root == release.ROOT
-            and host.release.owner.principal == profile.principal
-            and profile.principal != host.release.reviewer.principal)
+            and type(host) is review._Host and host.release is profile.host_release)
     host._check()
     require(profile.private_only is (host.natural_profile is not None))
+    return _signed_grant(profile, host=host)
+
+
+def _signed_grant(profile, *, host=None):
+    """Also usable before mount. Only the pinned release can select either verifier."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    trusted = review._RELEASE
+    require(type(profile) is Profile and profile is _PROFILE and type(trusted) is review.Release
+            and trusted is profile.host_release and trusted.controlled_release_root == release.ROOT
+            and trusted.owner.principal == profile.principal != trusted.reviewer.principal)
     enroll = profile.purpose == ENROLL
+    if not enroll:
+        require(_private_signing(profile) and profile.principal == "github:235159333"
+                and trusted.owner.github_id == 235159333)
     require(profile.recover_enrollment is None or (enroll and c.identifier(profile.recover_enrollment)))
-    require((enroll and profile.candidate_sha256 is None) or
-            (profile.purpose == custody._PHASE and c.identifier(profile.candidate_sha256)))
-    url = _origin(host) + (page.ENROLL if enroll else page.PATH)
+    require(profile.candidate_sha256 is None if enroll else c.identifier(profile.candidate_sha256))
+    url = "https://" + urlsplit(trusted.redirect).netloc + (page.ENROLL if enroll else page.PATH)
     boundary = dict(deployment=ingress._deployment(), url=url, methods=["GET", "POST"],
                     controls=ingress._CONTROLS, verifier=VERSION, purpose=profile.purpose,
                     expires=c.stamp(profile.expires_at))
     require(c.digest(c.encode(boundary)) == profile.private_action_sha256)
     terms = c.encode(_terms(host, profile))
     for role in ("owner", "reviewer"):
-        key = getattr(host.release, role).verification_key
+        key = getattr(trusted, role).verification_key
         signature = getattr(profile, role + "_signature")
         require(type(signature) is bytes and len(signature) == 64)
         Ed25519PublicKey.from_public_bytes(key).verify(
@@ -114,6 +148,10 @@ def _available(cur, host, profile):
     gid = _grant(host, profile)
     for role in ("owner", "reviewer"):
         db.role(cur, role, host.bindings[role])
+    return _current(cur, profile, gid)
+
+
+def _current(cur, profile, gid):
     subjects = [gid, c.digest(_user(profile))]
     if profile.recover_enrollment is not None:
         subjects.append(profile.recover_enrollment)

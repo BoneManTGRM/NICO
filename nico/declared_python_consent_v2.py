@@ -16,6 +16,7 @@ from nico.ordinary_reviewer_callback_v1 import _HEADERS, _single
 
 PATH = "/internal/ordinary-review/natural-source"
 ENROLL = PATH + "/enroll"
+ARCHIVED = object()  # Only after the private action reauthenticates the retained bytes.
 _CONSENT = "sign-natural-source-only"
 _REGISTER = "enroll-natural-source-only"
 _MAX_POST = 65536
@@ -248,7 +249,10 @@ class ConsentBoundary:
                         and _single(headers, b"content-type") is None
                         and _single(headers, b"origin", origin) == origin)
                 preview = await run_in_threadpool(action.preview, session)
-                if self.passkey:
+                if preview is ARCHIVED:
+                    require(self.passkey and path == PATH)
+                    response = _page("Natural source already signed and archived privately.")
+                elif self.passkey:
                     fields, challenge, options = preview
                     require(isinstance(options, dict) and options)
                     response = _preview(fields, challenge, path=path, options=options)
