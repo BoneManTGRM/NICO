@@ -79,6 +79,44 @@ private access.
    `ordinary_natural_custody_v2.VERIFIER` for signing only. The archived
    Ed25519 mechanism remains separate and cannot accept a passkey response.
 
+## Administrator readback only
+
+The private operator process can call
+`scripts.ordinary_natural_owner_status_v2.owner_status` with its existing
+authenticated administrator credential in memory. There is no CLI or HTTP
+endpoint. Never copy credentials to a command line, log or chat. The
+administrator check identifies the caller only. The owner must independently
+match `github:235159333` and the protected release binding.
+
+The detached release defaults to `owner_status_reader=None`. Live use needs
+separate approval from the release and private store owners for the exact
+build, existing primary store and the following readback boundary.
+
+1. Review the unapplied `scripts/ordinary_natural_owner_status_v2.sql`
+   definition against the private store. Use the existing trusted owner,
+   an owner-only default ACL and a trusted schema search path. The view
+   projects comparison tags and denial flags. NICO reads only aggregate
+   counts and the store time from the lookup. The signing checks reject
+   direct archive grants to an additional reader.
+2. The existing non-owner reader needs database `CONNECT`, schema `USAGE`,
+   ordinary PostgreSQL catalog visibility and only `SELECT` on
+   `public.nico_review_owner_status_v2` without grant option. Require a
+   private, authenticated libpq profile for that single primary. No PUBLIC
+   access to the view, role switching, table access or write privileges.
+3. Pin its service name, database, reader role and the independently reviewed
+   SHA-256 of the UTF-8 output of `pg_get_viewdef(view_oid, false)` with
+   `search_path=pg_catalog` in `Release.owner_status_reader`. The definition
+   hash is specific to the server rendering. Never learn a pin on first use.
+
+The bounded transaction always rolls back. `ABSENT` requires a verified
+empty owner or candidate lookup. `CONFLICT` requires reconciliation.
+`UNVERIFIED` covers missing access or unauthenticated evidence. `MATCH`
+is a snapshot of the binding and detached signing grant. All locked
+prechecks, explicit enrollment, consent and separate operator approvals
+still apply. To roll back, remove only the reader binding and withdraw
+its view access under the approved change record. Preserve the underlying
+records, role bindings and withdrawals.
+
 ## Private automation
 
 Use `scripts.ordinary_natural_workflow_v2.precheck(app)` inside the trusted

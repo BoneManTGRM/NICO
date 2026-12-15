@@ -53,6 +53,15 @@ _SOURCE_PINS = (
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class OwnerStatusReader:
+    """Private release pins for an existing SELECT-only libpq service."""
+    service: str
+    database: str
+    role: str
+    view_sha256: str
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class Release:
     owner: Member
     reviewer: Member
@@ -68,6 +77,7 @@ class Release:
     direct_policy: SignedPolicy | None = None
     # Exact private release only. No effect on study grants or signing keys.
     controlled_release_root: str | None = None
+    owner_status_reader: OwnerStatusReader | None = None
 
 
 # Release-owned only. Configuration, credential input, a requester, a grant or
