@@ -51,7 +51,12 @@ class _Store:
 
 
 @pytest.fixture(scope="module")
-def authorized_record(tmp_path_factory):
+def pending_record(tmp_path_factory):
+    from nico.comprehensive_artifact_manifest_approval_v1 import rebind_artifact_manifest
+    from nico.comprehensive_final_artifact_truth_v54 import validate_final_report_package
+    from nico.comprehensive_scanner_register_projection_truth_v57 import (
+        bind_final_scanner_register_projection,
+    )
     from tests.offline_seven_controls_fixture import scored_review_record
 
     install_comprehensive_review_work_runtime_v1()
@@ -59,14 +64,30 @@ def authorized_record(tmp_path_factory):
     # Keep the exact test declaration in scope through delivery and readback.
     with pytest.MonkeyPatch.context() as local:
         source = scored_review_record(local, tmp_path_factory.mktemp("review"), candidates=1)
-        record = _authorize_phase4_record(source)
-        assert validate_comprehensive_run_record(record)["status"] == "valid"
-        assert _final_report_package_integrity_bound(
-            record["stage_results"]["final_comprehensive_report_generation"][
-                "report_package"
-            ]
+        # Finalize the pending scanner projection before verifying the draft.
+        # The legacy CSV alias must be its only subsequent integrity defect.
+        stages = source["stage_results"]
+        final = stages["final_comprehensive_report_generation"]
+        projected = bind_final_scanner_register_projection(final["report_package"])
+        package = final["report_package"] = rebind_artifact_manifest(projected)
+        truth = validate_final_report_package(package)
+        assert _final_report_package_integrity_bound(package)
+        assert truth["status"] == "verified" and truth["failed_checks"] == []
+        stages["cross_format_truth_verification"].update(
+            failed_checks=truth["failed_checks"], final_artifact_truth=truth,
         )
-        yield record
+        source["integrity_sha256"] = _record_hash(source)
+        yield source
+
+
+@pytest.fixture(scope="module")
+def authorized_record(pending_record):
+    record = _authorize_phase4_record(deepcopy(pending_record))
+    assert validate_comprehensive_run_record(record)["status"] == "valid"
+    assert _final_report_package_integrity_bound(
+        record["stage_results"]["final_comprehensive_report_generation"]["report_package"]
+    )
+    return record
 
 
 @pytest.fixture(scope="module")
@@ -144,18 +165,6 @@ def _apply_legacy_findings_csv_alias_defect(record: dict) -> dict:
         }
     )
     final_stage["evidence"] = evidence
-    stage_results.setdefault(
-        "cross_format_truth_verification",
-        {
-            "status": "complete",
-            "failed_checks": [],
-            "final_artifact_truth": {"status": "verified", "failed_checks": []},
-        },
-    )
-    stage_results.setdefault("human_review_request", {"status": "complete"})
-    stage_results.setdefault(
-        "client_acceptance_pending", {"status": "review_required"}
-    )
     report = final_stage["report_package"]
     legacy_bytes = b"legacy,v2,findings,csv\n"
     assert legacy_bytes != report["findings_csv"].encode("utf-8")
@@ -340,11 +349,9 @@ def test_pdf_substitution_cannot_hide_behind_a_stripped_manifest_entry(
 
 
 def test_resume_repairs_only_the_known_pending_v2_findings_csv_alias(
-    authorized_record: dict,
+    pending_record: dict,
 ) -> None:
-    affected = _apply_legacy_findings_csv_alias_defect(
-        _review_ready(authorized_record)
-    )
+    affected = _apply_legacy_findings_csv_alias_defect(pending_record)
     previous_revision = int(affected["revision"])
     previous_report = affected["stage_results"][
         "final_comprehensive_report_generation"
@@ -381,10 +388,10 @@ def test_resume_repairs_only_the_known_pending_v2_findings_csv_alias(
 
 
 def test_pending_alias_repair_keeps_unknown_integrity_failures_blocked(
-    authorized_record: dict,
+    pending_record: dict,
 ) -> None:
     affected = _apply_legacy_findings_csv_alias_defect(
-        _corrupt_canonical_truth_hash(_review_ready(authorized_record))
+        _corrupt_canonical_truth_hash(pending_record)
     )
 
     assert repair_pending_findings_csv_alias(affected) == affected

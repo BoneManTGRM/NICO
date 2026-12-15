@@ -27,6 +27,8 @@ from nico.comprehensive_delivery_authorization_v1 import (
     authorize_accepted_edition,
     validate_delivery_authorization,
 )
+from nico.comprehensive_final_decision_truth_v1 import synchronize_final_decision_truth
+from nico.comprehensive_run_record import _record_hash, apply_comprehensive_review_decision
 from nico.comprehensive_review_decision_v1 import (
     build_reviewed_edition,
     review_artifact_identity,
@@ -35,6 +37,7 @@ from nico.comprehensive_review_work_safe_v1 import apply_review_work_action
 from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
 from nico.comprehensive_run_service import ComprehensiveRunService
 from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
+from nico.strategic_human_evidence_v1 import normalize_strategic_human_evidence
 
 
 def _pdf() -> str:
@@ -254,13 +257,32 @@ def _record() -> dict:
     return deepcopy(_record_template())
 
 
-def _reviewed_record() -> dict:
-    record = _record()
+@pytest.fixture(scope="module")
+def phase4_source(tmp_path_factory):
+    from tests.offline_seven_controls_fixture import scored_review_record
+
+    # Keep the offline declaration available through issuance and readback.
+    with pytest.MonkeyPatch.context() as local:
+        record = scored_review_record(local, tmp_path_factory.mktemp("phase4"), candidates=1, automated=True)
+        package = record["stage_results"]["final_comprehensive_report_generation"]["report_package"]
+        package["report_id"] = package["json"]["report_id"]
+        record["identity"]["client_id"] = "client-phase4"
+        evidence = record["human_evidence"]["modules"]["stakeholder_context"]["evidence"]
+        evidence.update(client_identity=["Acme Holdings"], project_identity=["Python service review"])
+        record["human_evidence"] = normalize_strategic_human_evidence(record["human_evidence"])
+        record["integrity_sha256"] = _record_hash(record)
+        yield record
+
+
+def _reviewed_record(phase4_source) -> dict:
+    record = deepcopy(phase4_source)
+    package = record["stage_results"]["final_comprehensive_report_generation"]["report_package"]
+    candidate, = package["json"]["assessment"]["canonical_scanner_finding_register"]["findings"]
     ledger = apply_review_work_action(
         record,
         {
             "action": "disposition_candidate",
-            "candidate_id": "candidate-phase4-1",
+            "candidate_id": candidate["candidate_id"],
             "disposition": "false_positive",
             "rationale": "Exact retained evidence supports a non-actionable human disposition.",
             "reviewer": "Alice Security",
@@ -271,29 +293,32 @@ def _reviewed_record() -> dict:
         now=datetime(2026, 8, 21, 14, 0, tzinfo=UTC),
     )
     record["review_work_ledger"] = ledger
+    record["integrity_sha256"] = _record_hash(record)
     return record
 
 
-def _approved_pending_authorization() -> tuple[dict, dict]:
-    decision_record = _reviewed_record()
-    manifest = build_reviewed_edition(
-        decision_record,
+@pytest.fixture(scope="module")
+def phase4_pending(phase4_source) -> tuple[dict, dict]:
+    decision = dict(
         reviewer="Alice Security",
         reviewer_role="Cybersecurity specialist",
         decision="approved",
         decision_reason="All exact candidate and residual-risk review gates are complete.",
         decided_at="2026-08-21T15:00:00+00:00",
     )
-    decision_record["status"] = "approved"
-    decision_record["human_review_completed"] = True
-    decision_record["accepted_edition"] = deepcopy(manifest)
-    decision_record["review_decision"] = deepcopy(manifest)
-    decision_record["review_history"] = [deepcopy(manifest)]
+    decision_record = synchronize_final_decision_truth(_reviewed_record(phase4_source), **decision)
+    manifest = build_reviewed_edition(decision_record, **decision)
+    decision_record = apply_comprehensive_review_decision(
+        decision_record, manifest=manifest, now=datetime.fromisoformat(decision["decided_at"]),
+    )
+    assert decision_record["accepted_edition"] == manifest
+    assert decision_record["review_history"] == [manifest]
+    assert decision_record["client_delivery_allowed"] is False
     return decision_record, manifest
 
 
-def _decision_and_manifest() -> tuple[dict, dict]:
-    decision_record, manifest = _approved_pending_authorization()
+def _decision_and_manifest(phase4_pending) -> tuple[dict, dict]:
+    decision_record, manifest = deepcopy(phase4_pending)
     decision_record["delivery_authorization"] = authorize_accepted_edition(
         decision_record,
         manifest,
@@ -303,6 +328,7 @@ def _decision_and_manifest() -> tuple[dict, dict]:
         authorized_at="2026-08-21T15:05:00+00:00",
         expected_artifact_identity=review_artifact_identity(decision_record),
     )
+    decision_record["integrity_sha256"] = _record_hash(decision_record)
     return decision_record, manifest
 
 
@@ -348,8 +374,8 @@ def _fully_rehash_archive(
     return output
 
 
-def test_phase4_approved_delivery_binds_full_identity_and_receipt_inside_one_report_package() -> None:
-    decision_record, manifest = _decision_and_manifest()
+def test_phase4_approved_delivery_binds_full_identity_and_receipt_inside_one_report_package(phase4_pending) -> None:
+    decision_record, manifest = _decision_and_manifest(phase4_pending)
     attached = attach_approved_delivery_package(decision_record, manifest)
     delivery = attached["approved_delivery_package"]
     receipt = delivery["phase4_approval_receipt"]
@@ -361,9 +387,10 @@ def test_phase4_approved_delivery_binds_full_identity_and_receipt_inside_one_rep
     ]
     assert receipt["client_identity"] == "Acme Holdings"
     assert receipt["project_identity"] == "Python service review"
-    assert receipt["assessment_run_id"] == "comprun_phase4_delivery"
-    assert receipt["repository"] == "OutsideOrg/python-service"
-    assert receipt["assessed_repository_commit"] == "a" * 40
+    snapshot = phase4_pending[0]["stage_results"]["immutable_repository_snapshot"]["snapshot"]
+    assert receipt["assessment_run_id"] == snapshot["run_id"]
+    assert receipt["repository"] == snapshot["repository"]
+    assert receipt["assessed_repository_commit"] == snapshot["commit_sha"]
     assert receipt["review"]["authorization_basis"] == "protected_admin_write_and_explicit_review_authorization"
     assert receipt["review"]["automation_may_not_approve"] is True
     assert certificate["phase4_approval_receipt_sha256"] == receipt["approval_receipt_sha256"]
@@ -404,8 +431,8 @@ def test_phase4_approved_delivery_binds_full_identity_and_receipt_inside_one_rep
     assert validation["validation_errors"] == []
 
 
-def test_delivery_authorization_keeps_accepted_edition_byte_for_byte_immutable() -> None:
-    record, manifest = _approved_pending_authorization()
+def test_delivery_authorization_keeps_accepted_edition_byte_for_byte_immutable(phase4_pending) -> None:
+    record, manifest = deepcopy(phase4_pending)
     before = _json_bytes(manifest)
     before_hash = manifest["accepted_edition_manifest_sha256"]
 
@@ -433,9 +460,10 @@ def test_delivery_authorization_keeps_accepted_edition_byte_for_byte_immutable()
 
 
 def test_service_authorization_is_distinct_atomic_revision_and_replay_fails(
+    phase4_pending,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    record, manifest = _approved_pending_authorization()
+    record, manifest = deepcopy(phase4_pending)
     before = _json_bytes(manifest)
 
     class Store:
@@ -485,8 +513,8 @@ def test_service_authorization_is_distinct_atomic_revision_and_replay_fails(
         )
 
 
-def test_delivery_authorization_rejects_stale_replay_and_invalid_human_authority() -> None:
-    record, manifest = _approved_pending_authorization()
+def test_delivery_authorization_rejects_stale_replay_and_invalid_human_authority(phase4_pending) -> None:
+    record, manifest = deepcopy(phase4_pending)
     identity = review_artifact_identity(record)
     stale = deepcopy(identity)
     stale["artifact_digests"]["pdf"]["sha256"] = "0" * 64
@@ -534,8 +562,8 @@ def test_delivery_authorization_rejects_stale_replay_and_invalid_human_authority
 
 
 @pytest.mark.parametrize("status", ["review_required", "rejected", "failed"])
-def test_delivery_authorization_rejects_nonapproved_runs(status: str) -> None:
-    record, manifest = _approved_pending_authorization()
+def test_delivery_authorization_rejects_nonapproved_runs(phase4_pending, status: str) -> None:
+    record, manifest = deepcopy(phase4_pending)
     record["status"] = status
     with pytest.raises(ValueError, match="delivery_authorization_requires_approved_run"):
         authorize_accepted_edition(
@@ -549,8 +577,8 @@ def test_delivery_authorization_rejects_nonapproved_runs(status: str) -> None:
         )
 
 
-def test_delivery_authorization_rejects_tampered_manifest_and_pdf() -> None:
-    record, manifest = _approved_pending_authorization()
+def test_delivery_authorization_rejects_tampered_manifest_and_pdf(phase4_pending) -> None:
+    record, manifest = deepcopy(phase4_pending)
     tampered_manifest = deepcopy(manifest)
     tampered_manifest["report_artifact_digest"] = "0" * 64
     with pytest.raises(ValueError, match="accepted_edition_manifest_hash_mismatch"):
@@ -584,10 +612,14 @@ def test_delivery_authorization_rejects_tampered_manifest_and_pdf() -> None:
     )
 
 
-def test_cross_project_mutation_invalidates_delivery() -> None:
-    decision_record, manifest = _decision_and_manifest()
-    attached = attach_approved_delivery_package(decision_record, manifest)
-    tampered = deepcopy(attached)
+@pytest.fixture(scope="module")
+def phase4_attached(phase4_pending):
+    record, manifest = _decision_and_manifest(phase4_pending)
+    return attach_approved_delivery_package(record, manifest)
+
+
+def test_cross_project_mutation_invalidates_delivery(phase4_attached) -> None:
+    tampered = deepcopy(phase4_attached)
     tampered["identity"]["project_id"] = "other-project"
     validation = validate_approved_delivery_package(
         tampered,
@@ -602,10 +634,8 @@ def test_cross_project_mutation_invalidates_delivery() -> None:
     )
 
 
-def test_report_regeneration_after_approval_invalidates_receipt() -> None:
-    decision_record, manifest = _decision_and_manifest()
-    attached = attach_approved_delivery_package(decision_record, manifest)
-    tampered = deepcopy(attached)
+def test_report_regeneration_after_approval_invalidates_receipt(phase4_attached) -> None:
+    tampered = deepcopy(phase4_attached)
     package = tampered["stage_results"]["final_comprehensive_report_generation"]["report_package"]
     package["markdown"] += "\nRegenerated after approval.\n"
     validation = validate_approved_delivery_package(tampered, tampered["approved_delivery_package"])
@@ -616,16 +646,16 @@ def test_report_regeneration_after_approval_invalidates_receipt() -> None:
     ]
 
 
-def test_accepted_reviewer_identity_cannot_be_rewritten_after_approval() -> None:
-    decision_record, manifest = _decision_and_manifest()
+def test_accepted_reviewer_identity_cannot_be_rewritten_after_approval(phase4_pending) -> None:
+    decision_record, manifest = _decision_and_manifest(phase4_pending)
     manifest = deepcopy(manifest)
     manifest["review"]["reviewer"] = "automation"
     with pytest.raises(ValueError, match="accepted_edition_manifest_hash_mismatch"):
         bind_phase4_approval_manifest(decision_record, manifest)
 
 
-def test_internal_assessment_cannot_become_phase4_client_final() -> None:
-    decision_record, manifest = _decision_and_manifest()
+def test_internal_assessment_cannot_become_phase4_client_final(phase4_pending) -> None:
+    decision_record, manifest = _decision_and_manifest(phase4_pending)
     decision_record = deepcopy(decision_record)
     evidence = decision_record["human_evidence"]["modules"]["stakeholder_context"]["evidence"]
     evidence["engagement_mode"] = ["internal"]
@@ -633,9 +663,8 @@ def test_internal_assessment_cannot_become_phase4_client_final() -> None:
         attach_approved_delivery_package(decision_record, manifest)
 
 
-def test_receipt_derived_certificate_fields_cannot_be_rewritten_with_a_new_self_hash() -> None:
-    decision_record, manifest = _decision_and_manifest()
-    attached = attach_approved_delivery_package(decision_record, manifest)
+def test_receipt_derived_certificate_fields_cannot_be_rewritten_with_a_new_self_hash(phase4_attached) -> None:
+    attached = deepcopy(phase4_attached)
     delivery = deepcopy(attached["approved_delivery_package"])
     certificate = delivery["certificate"]
     certificate["reviewer_identity"] = "Mallory"
@@ -648,9 +677,8 @@ def test_receipt_derived_certificate_fields_cannot_be_rewritten_with_a_new_self_
     assert "phase4_reviewer_identity_mismatch" in validation["validation_errors"]
 
 
-def test_in_memory_and_archived_delivery_manifests_must_be_identical() -> None:
-    decision_record, manifest = _decision_and_manifest()
-    attached = attach_approved_delivery_package(decision_record, manifest)
+def test_in_memory_and_archived_delivery_manifests_must_be_identical(phase4_attached) -> None:
+    attached = deepcopy(phase4_attached)
     delivery = deepcopy(attached["approved_delivery_package"])
     delivery["manifest"]["artifacts"][0]["sha256"] = "0" * 64
 
@@ -660,9 +688,8 @@ def test_in_memory_and_archived_delivery_manifests_must_be_identical() -> None:
     assert "phase4_evidence_manifest_archive_mismatch" in validation["validation_errors"]
 
 
-def test_top_level_receipt_binding_cannot_diverge_from_exact_receipt() -> None:
-    decision_record, manifest = _decision_and_manifest()
-    attached = attach_approved_delivery_package(decision_record, manifest)
+def test_top_level_receipt_binding_cannot_diverge_from_exact_receipt(phase4_attached) -> None:
+    attached = deepcopy(phase4_attached)
     delivery = deepcopy(attached["approved_delivery_package"])
     delivery["phase4_approval_receipt_sha256"] = "0" * 64
 
@@ -672,9 +699,8 @@ def test_top_level_receipt_binding_cannot_diverge_from_exact_receipt() -> None:
     assert "phase4_receipt_package_hash_mismatch" in validation["validation_errors"]
 
 
-def test_fully_rehashed_archive_cannot_replace_exact_approval_record_or_pdf() -> None:
-    decision_record, manifest = _decision_and_manifest()
-    attached = attach_approved_delivery_package(decision_record, manifest)
+def test_fully_rehashed_archive_cannot_replace_exact_approval_record_or_pdf(phase4_attached) -> None:
+    attached = deepcopy(phase4_attached)
     delivery = attached["approved_delivery_package"]
 
     forged_approval = deepcopy(attached["accepted_edition"])
@@ -740,12 +766,12 @@ def test_fully_rehashed_archive_cannot_replace_exact_approval_record_or_pdf() ->
     ],
 )
 def test_fully_rehashed_archive_manifest_cannot_change_identity_or_boundary(
+    phase4_attached,
     field: str,
     value: object,
     expected_error: str,
 ) -> None:
-    decision_record, manifest = _decision_and_manifest()
-    attached = attach_approved_delivery_package(decision_record, manifest)
+    attached = deepcopy(phase4_attached)
     forged = _fully_rehash_archive(
         attached["approved_delivery_package"],
         manifest_changes={field: value},
@@ -777,12 +803,12 @@ def test_fully_rehashed_archive_manifest_cannot_change_identity_or_boundary(
     ],
 )
 def test_rehashed_certificate_cannot_contradict_exact_approval(
+    phase4_attached,
     field: str,
     value: object,
     expected_error: str,
 ) -> None:
-    decision_record, manifest = _decision_and_manifest()
-    attached = attach_approved_delivery_package(decision_record, manifest)
+    attached = deepcopy(phase4_attached)
     delivery = deepcopy(attached["approved_delivery_package"])
     certificate = delivery["certificate"]
     certificate[field] = value
@@ -795,8 +821,8 @@ def test_rehashed_certificate_cannot_contradict_exact_approval(
     assert expected_error in validation["validation_errors"]
 
 
-def test_automated_delivery_is_authorized_without_claiming_human_review() -> None:
-    record = deepcopy(_record_template())
+def test_automated_delivery_is_authorized_without_claiming_human_review(phase4_source) -> None:
+    record = deepcopy(phase4_source)
     identity = review_artifact_identity(record)
     package = build_automated_delivery_package(
         record,

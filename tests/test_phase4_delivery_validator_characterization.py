@@ -15,12 +15,14 @@ import nico.comprehensive_approved_delivery_v4 as delivery_v4
 from test_phase4_approved_delivery_v4 import (
     _decision_and_manifest,
     _fully_rehash_archive,
+    phase4_source as phase4_source,
+    phase4_pending as phase4_pending,
 )
 
 
 @pytest.fixture(scope="module")
-def approved_record():
-    record, manifest = _decision_and_manifest()
+def approved_record(phase4_pending):
+    record, manifest = _decision_and_manifest(phase4_pending)
     return delivery_v4.attach_approved_delivery_package(record, manifest)
 
 

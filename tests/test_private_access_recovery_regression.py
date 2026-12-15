@@ -10,11 +10,12 @@ from nico.hosted_provider_comprehensive_runtime_v1 import (
     _github_access_diagnostics, _github_access_report_snapshot,
 )
 from nico.snapshot_repository_evidence import collect_snapshot_repository_evidence
+from tests.test_source_architecture_profile_evidence import git_tree_fixture
 from tests.test_snapshot_repository_evidence import FakeSnapshotClient, _context, _snapshot
 
 
 @pytest.mark.parametrize('bounded', [False, True])
-def test_contents_only_private_fixture_preserves_optional_access_limits(monkeypatch, bounded):
+def test_contents_only_private_fixture_preserves_optional_access_limits(monkeypatch, bounded, tmp_path):
     if bounded:
         monkeypatch.setattr(snapshot_evidence, '_profile', network_budget._bounded_snapshot_profile)
     context = _context()
@@ -22,6 +23,7 @@ def test_contents_only_private_fixture_preserves_optional_access_limits(monkeypa
     snapshot.update(provider_access_observed=True, access_mode='authenticated_read_only', credential_used=True)
     client = FakeSnapshotClient(credential_used=True, pull_error='403: Resource not accessible')
     client.files = {'README.md': '# Synthetic private access fixture\n'}
+    snapshot['tree_sha'] = client.tree_sha = git_tree_fixture(tmp_path, client.files)[0]
     client.get_workflow_runs = lambda *args: ([], '403: Resource not accessible')
     bundle, _ = collect_snapshot_repository_evidence(context, snapshot, client=client)
     assert _github_access_report_snapshot(snapshot, bundle) is not None

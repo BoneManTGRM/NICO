@@ -216,9 +216,10 @@ def test_approval_appendix_updates_only_lifecycle_cells(authorized):
     assert 'Quality control\n0/9' in text
 
 
-def test_new_source_lifecycle_preserves_reviewed_bytes_and_validates_fresh_state(tmp_path):
+def test_new_source_lifecycle_preserves_reviewed_bytes_and_validates_fresh_state(tmp_path, monkeypatch):
     import base64, hashlib, sqlite3
-    from tests.test_comprehensive_operator_approval_v1 import fixture_record, payload
+    from tests.offline_seven_controls_fixture import scored_review_record
+    from tests.test_comprehensive_operator_approval_v1 import payload
     from nico.comprehensive_operator_approval_v1 import approve_operator_report, presented_operator_identity
     from nico.comprehensive_operator_delivery_v1 import authorize_operator_delivery, validated_operator_delivery
     from nico.comprehensive_review_decision_v1 import report_package_from_record
@@ -226,7 +227,7 @@ def test_new_source_lifecycle_preserves_reviewed_bytes_and_validates_fresh_state
     from nico.comprehensive_run_service import ComprehensiveRunService
     from nico.comprehensive_run_store import ComprehensiveRunStore
     from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
-    record = deepcopy(fixture_record())
+    record = scored_review_record(monkeypatch, tmp_path, candidates=3)
     canonical = report_package_from_record(record)['json']
     canonical['human_report_export_schema'] = 'nico.human_report_export.v1'
     canonical['report_truth_schema'] = 'nico.report_truth.v2'

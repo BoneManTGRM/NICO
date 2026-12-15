@@ -23,6 +23,7 @@ from nico.comprehensive_run_record import (
 )
 from nico.comprehensive_run_service import ComprehensiveRunService
 from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
+from tests.offline_seven_controls_fixture import scored_review_record
 from tests.test_v2_premium_report_renderer import _package
 
 
@@ -225,8 +226,8 @@ class _MemoryStore:
         return deepcopy(record)
 
 
-def test_service_persists_human_approval_with_delivery_blocked() -> None:
-    record = _review_ready_record()
+def test_service_persists_human_approval_with_delivery_blocked(monkeypatch, tmp_path) -> None:
+    record = scored_review_record(monkeypatch, tmp_path)
     store = _MemoryStore(record)
     service = ComprehensiveRunService(store, {})  # type: ignore[arg-type]
 
@@ -253,8 +254,8 @@ def _pdf_text(encoded: str) -> str:
     return "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(payload)).pages)
 
 
-def test_approved_delivery_uses_a_final_pdf_without_stale_blocked_language() -> None:
-    record = _review_ready_record()
+def test_approved_delivery_uses_a_final_pdf_without_stale_blocked_language(monkeypatch, tmp_path) -> None:
+    record = scored_review_record(monkeypatch, tmp_path)
     source_pdf_sha256 = record["stage_results"]["final_comprehensive_report_generation"][
         "report_package"
     ]["pdf_sha256"]
@@ -326,8 +327,8 @@ def test_approved_delivery_uses_a_final_pdf_without_stale_blocked_language() -> 
     assert authorized["client_delivery_allowed"] is True
 
 
-def test_spanish_approval_finalizes_lifecycle_markers_without_changing_analysis() -> None:
-    record = _review_ready_record(report_language="es-MX")
+def test_spanish_approval_finalizes_lifecycle_markers_without_changing_analysis(monkeypatch, tmp_path) -> None:
+    record = scored_review_record(monkeypatch, tmp_path, language="es-MX")
     store = _MemoryStore(record)
     service = ComprehensiveRunService(store, {})  # type: ignore[arg-type]
 
@@ -352,8 +353,8 @@ def test_spanish_approval_finalizes_lifecycle_markers_without_changing_analysis(
     assert approved_report["analysis_regenerated_during_approval"] is False
 
 
-def test_service_blocks_approval_of_unchanged_report_after_more_evidence_request() -> None:
-    record = _review_ready_record()
+def test_service_blocks_approval_of_unchanged_report_after_more_evidence_request(monkeypatch, tmp_path) -> None:
+    record = scored_review_record(monkeypatch, tmp_path)
     store = _MemoryStore(record)
     service = ComprehensiveRunService(store, {})  # type: ignore[arg-type]
 

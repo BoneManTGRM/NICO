@@ -305,8 +305,17 @@ def ordinary_deadline_claim(monkeypatch):
     clock = [100.0]
     revoked = Event()
     monkeypatch.setattr(lease, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    run_id = "comprun_5251" + "1" * 28
+    binding = lease.RunBinding(
+        "BoneManTGRM/NICO", run_id, "a" * 40, "b" * 40,
+        "ledger_comprehensive_" + run_id.removeprefix("comprun_"), "github-user-1", "github-repository-2",
+    )
+    capture = lease.OrdinaryCaptureLease(
+        binding, lease.repository_snapshot_id(run_id, binding.repository), "stagepub_" + "c" * 32,
+        revision=2, integrity="d" * 64,
+    )
     token = lease._ACTIVE_CLAIM.set(lease.OrdinaryCaptureWorkerClaim(
-        lease=None, worker_ticket_id="deadline-unit", canonical_claim={},
+        lease=capture, worker_ticket_id=capture.ticket_id, canonical_claim={},
         existing_deadline=102.0, _revoked=revoked,
     ))
     try:

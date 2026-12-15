@@ -135,15 +135,22 @@ def test_measured_python_nesting_keeps_existing_score_contract():
                for reason in assessment['sections'][0]['score_evidence_breakdown']['reasons'])
 
 
-def test_cpp_architecture_and_analysis_use_the_same_source_population(monkeypatch):
+def test_cpp_architecture_and_analysis_use_the_same_source_population(monkeypatch, tmp_path):
     from nico import snapshot_repository_evidence as module
     from nico.storage import MemoryAdapter
+    from nico.snapshot_execution_inputs import raw_input_record
+    from tests.test_source_architecture_profile_evidence import git_tree_fixture
     from tests.test_snapshot_repository_evidence import FakeSnapshotClient, _context, _snapshot
     client = FakeSnapshotClient()
     client.files = {'src/value.cpp': 'int value(int x) { return x; }\n',
                     'include/value.hpp': 'int value(int x);\n'}
+    tree_sha, rows = git_tree_fixture(tmp_path, client.files)
+    client.tree_sha = tree_sha
     profile = {'files': client.files, 'tree_paths': sorted(client.files), 'root_items': ['src', 'include'],
-               'unavailable': [], 'unavailable_paths': [], 'tree_sha': 'b' * 40,
+               'unavailable': [], 'unavailable_paths': [], 'tree_sha': tree_sha,
+               'raw_blob_inventory': {row['path']: row for row in rows},
+               'raw_input_records': {path: raw_input_record(text.encode()) for path, text in client.files.items()},
+               'inventory_complete': True,
                'tree_collection_succeeded': True, 'tree_truncated': False}
     monkeypatch.setattr(module, '_profile', lambda *args: profile)
     monkeypatch.setattr(module, '_public_git_profile', lambda *args: (profile, ''))
@@ -153,6 +160,7 @@ def test_cpp_architecture_and_analysis_use_the_same_source_population(monkeypatc
     store = SyntheticStore()
     context = _context()
     snapshot = _snapshot(context)
+    snapshot['tree_sha'] = tree_sha
     repository, complexity = module.collect_snapshot_repository_evidence(context, snapshot, client=client, store=store)
     assert repository['snapshot_commit_sha'] == complexity['snapshot_commit_sha'] == snapshot['commit_sha']
     assert complexity['cpp_files_analyzed'] == 2
