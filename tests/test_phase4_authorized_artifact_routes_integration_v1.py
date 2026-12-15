@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from copy import deepcopy
 from datetime import UTC, datetime
 
 from fastapi import FastAPI
@@ -30,7 +31,7 @@ from nico.comprehensive_run_record import (
 from nico.comprehensive_same_run_locale_report_v1 import (
     install_same_run_locale_report,
 )
-from tests.offline_seven_controls_fixture import scored_review_record
+from tests.test_phase4_approved_delivery_v4 import phase4_source as phase4_source
 
 
 class _ReadOnlyService:
@@ -92,6 +93,7 @@ def _authorize_phase4_record(record: dict) -> dict:
         now=datetime(2026, 8, 21, 15, 0, tzinfo=UTC),
     )
     assert record["accepted_edition"] == accepted_edition
+    assert record["review_history"] == [accepted_edition]
     assert record["client_delivery_allowed"] is False
     record["delivery_authorization"] = authorize_accepted_edition(
         record,
@@ -125,11 +127,10 @@ def _app(record: dict) -> FastAPI:
 
 
 def test_real_phase4_authorization_reaches_generic_and_localized_artifact_routes(
-    monkeypatch, tmp_path,
+    phase4_source,
 ) -> None:
-    # Keep the measured snapshot declaration active through both route reads.
-    pending = scored_review_record(monkeypatch, tmp_path, candidates=1)
-    record = _authorize_phase4_record(pending)
+    # Retain the same report identity across the approval and both route reads.
+    record = _authorize_phase4_record(deepcopy(phase4_source))
     run_id = record["identity"]["run_id"]
     report = record["stage_results"]["final_comprehensive_report_generation"][
         "report_package"
@@ -182,9 +183,10 @@ def test_real_phase4_authorization_reaches_generic_and_localized_artifact_routes
     assert generic_pdf.headers["x-nico-accepted-pdf-sha256"] == expected_pdf_sha256
     assert generic_pdf.headers["x-nico-client-delivery-allowed"] == "true"
 
-    assert localized_json.status_code == 200
+    assert localized_json.status_code == 200, localized_json.json().get("detail")
     localized_body = localized_json.json()
     assert localized_body["run_id"] == run_id
+    assert localized_body["source_report_id"] == report["report_id"] == report["json"]["report_id"]
     assert localized_body["report_language"] == "en"
     assert localized_body["assessment_rerun"] is False
     assert localized_body["canonical_truth_sha256"] == report[
