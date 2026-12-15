@@ -175,7 +175,18 @@ def _storage(cur, *, passkey=True):
         writer = _PROFILE.withdrawal_role_oid
         require(type(writer) is int and 0 < writer < 2**32)
     names = ["nico_review_natural_" + suffix for suffix in tables]
-    cur.execute("LOCK TABLE " + ", ".join(names) + " IN ACCESS SHARE MODE")
+    locked = [*names, "nico_review_roles"] if passkey else names
+    cur.execute("LOCK TABLE " + ", ".join(locked) + " IN ACCESS SHARE MODE")
+    if passkey:
+        # The independent owner readback uses ONLY public tables. Require
+        # the same unfiltered relations for the live, unqualified reads.
+        cur.execute("""SELECT count(*) FROM unnest(%s::text[]) n(name)
+                       JOIN pg_catalog.pg_class t ON t.oid=pg_catalog.to_regclass(n.name)
+                       WHERE t.relnamespace='public'::regnamespace
+                         AND t.relkind='r' AND t.relpersistence='p' AND NOT t.relrowsecurity
+                         AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits WHERE inhparent=t.oid)""",
+                    (locked,))
+        require(cur.fetchone() == (len(locked),))
     # A filtered deny list is not a negative revocation read. Check effective
     # column permissions too, including grants invisible to table ACL probes.
     cur.execute("""SELECT n.name, has_table_privilege(t.oid, 'INSERT'),
@@ -244,6 +255,7 @@ def _candidate(cur, profile):
                    FROM nico_review_natural_candidate k JOIN nico_review_natural_enrollment e USING (root)
                    WHERE root=%s""", (release.ROOT,))
     grant, identifier, key, counter, response, fingerprint = cur.fetchone()
+    require(cur.fetchone() is None and c.identifier(response))
     if profile.purpose == ENROLL:
         require(grant == (profile.recover_enrollment or _grant(review._INSTANCE, profile)))
     identifier, key = bytes(identifier), bytes(key)
