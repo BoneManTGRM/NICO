@@ -6,8 +6,8 @@ import json
 
 from nico import declared_python_policy_v2 as policy
 from nico import ordinary_score_inputs as inputs
-from nico.controlled_intake_v2 import Approval, Hold
-from nico.controlled_start_receipt_v2 import require_committed_start
+from nico.controlled_intake_v2 import Hold
+from nico.controlled_start_receipt_v2 import require_delivery_start
 from nico.final_score_delivery_v1 import require_final_seven_controls
 
 from .download_binding import DownloadUnavailable
@@ -67,25 +67,13 @@ def _bound(reports, hold, current_session):
     return session, run
 
 
-def _admission(hold, store):
-    selected = policy._ADOPTED
-    _require(type(selected) is policy.Adoption and selected.report_store is store
-             and policy._hold(selected) == hold, "wrong release or reservation")
-    policy.current(selected)
-    approval = Approval(hold, selected.decision_sha256, selected.deployed_commit_sha,
-                        selected.deployed_tree_sha, selected.expires_at)
-    row = selected.intake_store.load_public_intake(hold.run_id)
-    require_committed_start(selected, approval, row["payload"]["_v2_start"])
-    return selected.decision_sha256
-
-
 def verify_pair(reports, request, hold, *, current_session, saved):
     """Read back both previously approved downloads, including physically saved bytes."""
     _require(type(saved) is dict and saved.keys() == set(LOCALES)
              and all(type(body) is bytes for body in saved.values()), "two saved editions required")
     session, run = _bound(reports, hold, current_session)
     store = reports.store
-    decision = _admission(hold, store)
+    decision = require_delivery_start(hold, store)
     with store._transaction() as cur:
         records = []
         source = store._protected_source(cur, run, score_records=records)
@@ -117,7 +105,7 @@ def verify_pair(reports, request, hold, *, current_session, saved):
                  and response.headers.get("content-language") == locale
                  and response.headers.get("content-type") == "application/pdf"
                  and {"private", "no-store"} <= cache, "private download mismatch")
-    _require(decision == _admission(hold, store)
+    _require(decision == require_delivery_start(hold, store)
              and _bound(reports, hold, current_session) == (session, run), "authority changed")
     store._confirm_active(run, grant)
     return dict(run_id=run.run_id, revision=run.revision, source_commit=run.commit, tree=source.tree_sha,

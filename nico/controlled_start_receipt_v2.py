@@ -1,11 +1,26 @@
-"""Read back the two committed heads after verifying the current v2 adoption."""
+"""Verify the same committed start for recovery, new delivery and final proof."""
+from dataclasses import asdict
 from datetime import UTC, datetime
 
 from nico import declared_python_comparison_v2 as c
 from nico import declared_python_policy_v2 as policy
 from nico import declared_python_qualification_v2 as qualification
 from nico import declared_python_release_v2 as release
-from nico.controlled_intake_v2 import start_scope
+from nico.controlled_intake_v2 import Approval, _FIELD, start_scope
+
+
+def require_delivery_start(hold, store):
+    """Use the release's intake reader. The report writer needs no new privileges."""
+    selected = policy._ADOPTED
+    c.require(type(selected) is policy.Adoption and selected.report_store is store
+              and policy._hold(selected) == hold, "wrong release or reservation")
+    policy.current(selected)
+    approval = Approval(hold, selected.decision_sha256, selected.deployed_commit_sha,
+                        selected.deployed_tree_sha, selected.expires_at)
+    row = selected.intake_store.load_public_intake(hold.run_id)
+    c.require(row and type(row.get("payload")) is dict, "missing accepted intake")
+    require_committed_start(selected, approval, row["payload"].get("_v2_start"))
+    return selected.decision_sha256
 
 
 def require_committed_start(selected, approval, start):
@@ -30,7 +45,8 @@ def require_committed_start(selected, approval, start):
         chain.append(c.digest(c.encode([release.ROOT, chain[-1], release.STEPS[-1],
                                         hold.pins.qualification_sha256])))
         c.require(start["qualification_receipt"] == chain[-1], "wrong qualification")
-        # One snapshot, outside the issuer and start transactions. Decisions
+        accepted = {**asdict(approval), "expires_at": approval.expires_at.isoformat()}
+        # Rejoin both the adopted hold and its start in the same snapshot. Decisions
         # persist after session and live grant pruning. Only the original
         # recording time must precede expiry.
         with store._connection() as conn:
@@ -44,11 +60,12 @@ def require_committed_start(selected, approval, start):
                              AND s.recorded_at < %s AND s.recorded_at <= clock_timestamp()
                              AND i.status='accepted' AND i.attempt_count=1
                              AND i.request_sha256=%s AND i.accepted_commit_sha=%s
+                             AND (i.payload -> %s::text) = %s::jsonb
                              AND i.payload->'_v2_start'=%s::jsonb
                            LIMIT 7""",
                         (root, scope, hold.run_id, release.ROOT, root, start["grant_id"], expiry,
                          approval.expires_at, hold.request_sha256, hold.commit_sha,
-                         c.encode(start).decode("ascii")))
+                         _FIELD, c.encode(accepted).decode("ascii"), c.encode(start).decode("ascii")))
             rows = cur.fetchall()
         expected = {(root, scope, 1, root, scope, release.START, True, True)}
         previous = release.ROOT

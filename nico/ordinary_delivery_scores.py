@@ -1,7 +1,7 @@
 """Seven-control eligibility for new Ordinary releases, independent of review clearance."""
 from collections.abc import Mapping
 
-from nico.ordinary_score_inputs import DELIVERY, MARKER, _digest, marked, validate_stage_projection
+from nico.ordinary_score_inputs import DECLARED_V2, DELIVERY, MARKER, _digest, marked, validate_stage_projection
 
 
 def require_current_delivery_approval(record: Mapping, *, report=None) -> None:
@@ -46,6 +46,21 @@ def _require_live_approval(record: Mapping, *, report=None) -> None:
     assessment = stages["evidence_reconciliation_and_scoring"]["assessment"]
     proof = next(s["score_input_provenance"] for s in assessment["sections"] if s["id"] == "architecture_debt")
     if proof["version"] in declared.VERSIONS:
+        if proof["version"] == DECLARED_V2:
+            from nico import declared_python_policy_v2 as policy
+            from nico.controlled_start_receipt_v2 import require_delivery_start
+
+            # A valid adoption alone cannot establish that this run was commissioned.
+            # Keep report_record's locked, exact-edition authorization last.
+            selected = policy._ADOPTED
+            measurement = proof["declared_measurement"]
+            if (type(selected) is not policy.Adoption or not measurement
+                    or selected.run.run_id != record["identity"]["run_id"]
+                    or selected.run.evidence_ledger_id != record["identity"]["evidence_ledger_id"]):
+                raise ValueError("ordinary_delivery_current_approval_required")
+            store = selected.report_store if report is None else report.store
+            if require_delivery_start(policy._hold(selected), store) != measurement["decision_sha256"]:
+                raise ValueError("ordinary_delivery_current_approval_required")
         result = declared.report_record({**record["identity"], "prior_stage_results": stages}, report=report)
         if result is None or result["score"] is None:
             raise ValueError("ordinary_delivery_current_approval_required")
