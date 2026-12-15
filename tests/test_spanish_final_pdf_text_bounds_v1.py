@@ -13,9 +13,10 @@ def test_final_spanish_worker_localizes_long_evidence_before_layout() -> None:
         r"""
         import base64
         import io
+        from functools import cache
 
         from pypdf import PdfReader
-        from reportlab.pdfbase.pdfmetrics import stringWidth
+        from reportlab.pdfbase.pdfmetrics import getFont, stringWidth
 
         from nico.api import final_report_worker_bootstrap as worker
         from nico import phase17_canonical_artifact_rebuild_v1 as phase17
@@ -23,6 +24,16 @@ def test_final_spanish_worker_localizes_long_evidence_before_layout() -> None:
 
 
         def text_bound_violations(pdf):
+            # ReportLab searches every installed AFM on each unregistered
+            # subset name. Resolve once per document, still measure every span.
+            @cache
+            def width_font(name):
+                try:
+                    getFont(name)
+                except KeyError:
+                    return "Helvetica"
+                return name
+
             reader = PdfReader(io.BytesIO(pdf))
             violations = []
             for page_number, page in enumerate(reader.pages, start=1):
@@ -35,10 +46,7 @@ def test_final_spanish_worker_localizes_long_evidence_before_layout() -> None:
                         return
                     font_name = str((font or {}).get("/BaseFont") or "/Helvetica")
                     font_name = font_name.split("+")[-1].lstrip("/") or "Helvetica"
-                    try:
-                        width = stringWidth(value, font_name, font_size)
-                    except Exception:
-                        width = stringWidth(value, "Helvetica", font_size)
+                    width = stringWidth(value, width_font(font_name), font_size)
                     origin = cm[4] + (tm[4] * cm[0]) + (tm[5] * cm[2])
                     scale = abs((tm[0] * cm[0]) + (tm[1] * cm[2])) or 1.0
                     edge = origin + (width * scale)
