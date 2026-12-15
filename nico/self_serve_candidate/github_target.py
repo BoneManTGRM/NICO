@@ -18,6 +18,15 @@ query RequesterTarget($owner: String!, $name: String!) {
   }
 }
 """
+_PINNED_QUERY = """
+query RequesterCommit($owner: String!, $name: String!, $commit: GitObjectID!) {
+  repository(owner: $owner, name: $name) {
+    databaseId nameWithOwner visibility
+    owner { ... on User { databaseId } ... on Organization { databaseId } }
+    object(oid: $commit) { __typename oid }
+  }
+}
+"""
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
@@ -29,7 +38,7 @@ class VerifiedTarget:
 
 
 def resolve_target(client: httpx.Client, session: VerifiedSession, *, app_id: int,
-                   repository: str) -> VerifiedTarget | None:
+                   repository: str, reserved_commit: str | None = None) -> VerifiedTarget | None:
     """Select the unique installation of this app on this repository's owning account."""
     if (type(session) is not VerifiedSession or type(session.actor_id) is not int
             or session.actor_id <= 0 or type(app_id) is not int or app_id <= 0
@@ -43,8 +52,13 @@ def resolve_target(client: httpx.Client, session: VerifiedSession, *, app_id: in
         headers = user_headers(session.token)
         # A single repository object binds the numeric ID and head; a second
         # lookup by mutable owner/name could point at a replacement repository.
+        variables = {"owner": owner, "name": repo}
+        if reserved_commit is not None:
+            if type(reserved_commit) is not str or not _COMMIT.fullmatch(reserved_commit):
+                return None
+            variables["commit"] = reserved_commit
         result = _object(client, "POST", "/graphql", headers, json={
-            "query": _TARGET_QUERY, "variables": {"owner": owner, "name": repo},
+            "query": _PINNED_QUERY if reserved_commit is not None else _TARGET_QUERY, "variables": variables,
         })
         if "errors" in result:
             return None
@@ -55,10 +69,11 @@ def resolve_target(client: httpx.Client, session: VerifiedSession, *, app_id: in
         repo_id = record["databaseId"]
         canonical = record["nameWithOwner"]
         owner_id = record["owner"]["databaseId"]
-        target = record["defaultBranchRef"]["target"]
+        target = record["object"] if reserved_commit is not None else record["defaultBranchRef"]["target"]
         commit = target["oid"]
         if (type(repo_id) is not int or repo_id <= 0 or type(owner_id) is not int or owner_id <= 0
                 or type(canonical) is not str or not canonical.isascii() or canonical.lower() != name.lower()
+                or (reserved_commit is not None and commit != reserved_commit)
                 or target["__typename"] != "Commit" or type(commit) is not str or not _COMMIT.fullmatch(commit)):
             return None
 

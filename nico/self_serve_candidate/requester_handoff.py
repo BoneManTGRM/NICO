@@ -57,12 +57,13 @@ class OrdinaryRequesterHandoff:
     The existing ordinary reservation owns the durable actor/target/run binding.
     """
     def __init__(self, *, resolve_target, accept, clock, key: bytes, store: SqlRequesterPrefill, reports=None,
-                 pilot_scope=None, pinned_scope=None):
+                 pilot_scope=None, pinned_scope=None, recheck_target=None):
         if type(key) is not bytes or len(key) < 32:
             raise ValueError("invalid requester handoff key")
         self._key = hmac.digest(key, b"nico private requester pilot v1", "sha256") if pilot_scope else key
         self._store = store
         self._resolve = resolve_target
+        self._recheck = recheck_target
         self._accept = accept
         self._clock = clock
         self.reports = reports
@@ -118,8 +119,11 @@ class OrdinaryRequesterHandoff:
                             secure=True, httponly=True, samesite="strict")
         return response
 
-    def _authorized_target(self, session, intake):
-        target = self._resolve(session, intake)
+    def _authorized_target(self, session, intake, record=None):
+        if self._recheck is not None and record is not None and is_requester_run_id(record.get("run_id")):
+            target = self._recheck(session, intake, record)
+        else:
+            target = self._resolve(session, intake)
         if self._pinned_scope is not None and (
             target is None or target.standing.actor_id != session.actor_id
             or not self._pinned_scope.allows_pinned_request(session.actor_id, target.standing, target.commit)
@@ -147,7 +151,7 @@ class OrdinaryRequesterHandoff:
     def _fresh_target(self, key, actor, record, session):
         if session.actor_id != actor or not self._store.session_is_active(key=key, actor_id=actor):
             return False
-        current = self._authorized_target(session, PendingIntake(**record["intake"]))
+        current = self._authorized_target(session, PendingIntake(**record["intake"]), record)
         return (isinstance(current, VerifiedTarget) and asdict(current) == record["target"]
                 and self._store.session_is_active(key=key, actor_id=actor))
 

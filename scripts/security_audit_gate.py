@@ -489,6 +489,10 @@ _HISTORICAL_GITLAB_NONSECRET = {
     # Audit run 48666150243 matched this exact unverified reference-name row.
     ('5513ccdb5d58fba37812a861a0dd6cf12d1b87ae', '.github/workflows/provider-live-acceptance.yml', 197):
         ('054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760', 'approved_nonsecret_secret_reference_name'),
+    # PR #1945 full-history replay. Blob 128d8fd70e65be8807e8a0c212ad3501f7619baa
+    # contains the same literal Actions reference name at this distinct site.
+    ("ba20c3cac42538edddeb49497f4e25db089187fd", ".github/workflows/provider-live-acceptance.yml", 118):
+        ("054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760", "approved_nonsecret_secret_reference_name"),
 }
 
 

@@ -56,12 +56,16 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
   const [downloadAuth, setDownloadAuth] = useState<RequesterLocale>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const operation = useRef<AbortController>();
+  const pendingPdf = useRef<{language: RequesterLocale; controller: AbortController}>();
   const progressRead = useRef<AbortController>();
-  useEffect(() => () => {
-    operation.current?.abort();
-    operation.current = undefined;
-  }, []);
+  useEffect(() => {
+    setBusy(false);
+    setDownloadAuth(undefined);
+    return () => {
+      pendingPdf.current?.controller.abort();
+      pendingPdf.current = undefined;
+    };
+  }, [runId, pilotOnly]);
 
   useEffect(() => {
     let active = true;
@@ -72,7 +76,7 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
     function scheduleRead(current: RequesterProgress) {
       const delay = nextRead(current);
       if (!delay) return;
-      if (!pilotOnly && current.status === "completed" && current.available_locales.length === 0) {
+      if (!pilotOnly && current.status === "completed" && current.available_locales.length < 2) {
         if (remainingReads === 0) return;
         remainingReads -= 1;
       } else {
@@ -92,12 +96,16 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
       try {
         const current = await readRequesterProgress(fetch, runId, controller.signal);
         if (!active || controller.signal.aborted) return;
+        // A newer successful read can withdraw one edition while its bytes are buffered.
+        const pending = pendingPdf.current;
+        if (pending && !current.available_locales.includes(pending.language)) pending.controller.abort();
+        setDownloadAuth(undefined);
         setProgress(current);
         setReadState("ready");
         scheduleRead(current);
       } catch (failure) {
         if (!active || controller.signal.aborted) return;
-        if (failure instanceof RequesterReadDenied) operation.current?.abort();
+        if (failure instanceof RequesterReadDenied) pendingPdf.current?.controller.abort();
         setProgress(undefined);
         setReadState(failure instanceof RequesterAuthenticationRequired ? "expired" : "error");
       }
@@ -105,6 +113,7 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
     function onVisibility() {
       if (document.visibilityState === "hidden") {
         cancelRead();
+        pendingPdf.current?.controller.abort();
         setProgress(undefined);
         setReadState("loading");
       } else {
@@ -131,13 +140,20 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
   }, [runId, initial, revision, pilotOnly]);
 
   async function save(language: RequesterLocale) {
-    if (operation.current) return;
+    if (pendingPdf.current) return;
     const controller = new AbortController();
-    operation.current = controller;
+    pendingPdf.current = {language, controller};
     setBusy(true);
     setError("");
     try {
       const result = await readRequesterPdf(fetch, runId, language, controller.signal);
+      if (controller.signal.aborted) return;
+      // A new revision can make the same language available again. Confirm
+      // the exact buffered bytes against the current grant before saving.
+      const current = await readRequesterProgress(fetch, runId, controller.signal, {locale: language, blob: result.blob});
+      if (current.status !== "completed" || !current.available_locales.includes(language)) {
+        throw new RequesterReadDenied("requester_pdf_unavailable");
+      }
       if (!controller.signal.aborted) downloadBlob(result.blob, result.filename);
     } catch (failure) {
       if (!controller.signal.aborted) {
@@ -154,8 +170,8 @@ export default function RequesterRunPanel({runId, locale, initial, pilotOnly = f
         }
       }
     } finally {
-      if (operation.current === controller) {
-        operation.current = undefined;
+      if (pendingPdf.current?.controller === controller) {
+        pendingPdf.current = undefined;
         setBusy(false);
       }
     }

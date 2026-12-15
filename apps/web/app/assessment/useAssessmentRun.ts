@@ -98,9 +98,14 @@ export type AssessmentRunController = {
 };
 
 function exactRunId(value: Result | null | undefined): string {
-  return String(
-    value?.run_id || value?.record?.identity?.run_id || "",
-  ).trim();
+  const direct = value?.run_id;
+  const nested = value?.record?.identity?.run_id;
+  if ((direct != null && typeof direct !== "string") ||
+      (nested != null && typeof nested !== "string") ||
+      (direct != null && nested != null && direct.trim() !== nested.trim())) {
+    return "";
+  }
+  return (direct ?? nested ?? "").trim();
 }
 
 function validEngagementMetadata(value: unknown): value is EngagementMetadata {
@@ -675,6 +680,11 @@ export function useAssessmentRun(locale: Locale): AssessmentRunController {
                 },
             copy,
           );
+          if (exactRunId(continued) !== continuationRunId) {
+            throw new AssessmentApiError(copy.serviceUnavailableMessage, {
+              status: 0, code: "assessment_intake_outcome_unknown", retryable: false,
+            });
+          }
           current = preserveRunIdentity(continued, {
             runId,
             repository: current.repository,

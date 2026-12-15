@@ -11,6 +11,7 @@ from pathlib import Path
 REPOSITORY = "BoneManTGRM/NICO"
 MAIN_REF = "refs/heads/main"
 OWNED_BRANCHES = {
+    "release/ordinary-private-delivery",
     "release/ordinary-self-serve", "qualification/owned-requester-evidence",
     "release/ordinary-requester-pdf-status",
     "release/ordinary-coverage-reasons",

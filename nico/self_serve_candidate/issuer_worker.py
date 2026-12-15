@@ -42,9 +42,14 @@ async def _read(client, method, path, *, payload=None, language=None, limit=32_7
             data.extend(chunk)
         if language:
             return bytes(data)
-        value = json.loads(data)
+        try:
+            value = json.loads(data)
+        except (ValueError, RecursionError) as exc:
+            # A malformed receipt leaves this run unconfirmed. Keep processing
+            # the other candidates and allow the next sweep to retry it.
+            raise RuntimeError("issuer_receipt_unavailable") from exc
         if not isinstance(value, dict):
-            raise _Ineligible()
+            raise RuntimeError("issuer_receipt_unavailable")
         return value
 
 
@@ -70,7 +75,7 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
             prefix.extend((label, value))
         if (lines[:-1] != prefix + [labels[-1]] or not re.fullmatch("[0-9a-f]{64}", lines[-1])):
             raise _Ineligible()
-        return
+        return lines[-1]
     if locale == "en":
         labels = ("Review mode", "Human reviewed", "Authorizer", "Authorizer role",
                   "Run", "Repository", "Commit", "Approved source PDF SHA-256")
@@ -88,6 +93,13 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
         value = " ".join(lines[positions[index] + 1:positions[index + 1]])
         if value != expected:
             raise _Ineligible()
+    reason = "Authorization reason" if locale == "en" else "Motivo de la autorización"
+    if lines.count(reason) != 1:
+        raise _Ineligible()
+    digest = " ".join(lines[positions[-1] + 1:lines.index(reason)])
+    if not re.fullmatch("[0-9a-f]{64}", digest):
+        raise _Ineligible()
+    return digest
 
 
 async def _process(client, policy, candidate, *, pilot=False):
