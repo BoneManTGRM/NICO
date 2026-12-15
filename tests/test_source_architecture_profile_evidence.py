@@ -50,15 +50,46 @@ def _git_blob_sha(text):
     return hashlib.sha1(b"blob " + str(len(raw)).encode("ascii") + b"\0" + raw).hexdigest()
 
 
+def git_tree_fixture(tmp_path, files):
+    """Ask Git for a real tree and provider-shaped rows, including directories."""
+    checkout = tmp_path / tempfile.mkdtemp(prefix="tree-profile-", dir=tmp_path)
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-C", str(checkout), "-c", "core.hooksPath=/dev/null", *args],
+            env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
+        )
+
+    git("init", "-q")
+    for name, value in files.items():
+        target = checkout / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(value.encode("utf-8") if isinstance(value, str) else value)
+    git("add", "-f", "--", ".")
+    root = git("write-tree").decode("ascii").strip()
+    rows = []
+    for item in git("ls-tree", "-r", "-t", "-l", "-z", root).split(b"\0"):
+        if not item:
+            continue
+        header, name = item.split(b"\t", 1)
+        mode, kind, oid, size = header.decode("ascii").split()
+        row = {"mode": mode, "type": kind, "sha": oid, "path": name.decode("utf-8")}
+        if kind == "blob":
+            row["size"] = int(size)
+        rows.append(row)
+    return root, rows
+
+
 class SnapshotClient:
     access_mode = "authenticated_read_only"
     credential_used = True
     headers = {}
 
-    def __init__(self, files, *, truncated=False, missing=()):
+    def __init__(self, files, *, truncated=False, missing=(), tree=None):
         self.files = files
         self.truncated = truncated
         self.missing = set(missing)
+        self.tree = tree
 
     def repo_url(self, repository, path=""):
         return "https://api.github.test/repos/owner/repository" + path
@@ -66,6 +97,9 @@ class SnapshotClient:
     def get_json(self, url, params=None):
         path = url.split("/repos/owner/repository", 1)[-1]
         if path.startswith("/git/trees/"):
+            if self.tree is not None:
+                root, rows = self.tree
+                return {"sha": root, "truncated": self.truncated, "tree": rows}, None
             return {"sha": "b" * 40, "truncated": self.truncated,
                     "tree": [{"type": "blob", "mode": "100644", "sha": _git_blob_sha(t), "path": p, "size": len(t.encode())}
                              for p, t in self.files.items()]}, None
@@ -113,9 +147,11 @@ def collect(kind, monkeypatch, tmp_path, files=None, *, truncated=False, missing
     context, snapshot = identities()
     store = Store()
     if kind == "snapshot":
+        tree = git_tree_fixture(tmp_path, files)
+        snapshot["tree_sha"] = tree[0]
         repository, complexity = snapshot_collector.collect_snapshot_repository_evidence(
             context, snapshot, store=store,
-            client=SnapshotClient(files, truncated=truncated, missing=missing))
+            client=SnapshotClient(files, truncated=truncated, missing=missing, tree=tree))
     else:
         checkout = tmp_path / tempfile.mkdtemp(prefix="hosted-checkout-", dir=tmp_path)
         for path, value in files.items():

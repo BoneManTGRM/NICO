@@ -13,7 +13,7 @@ import pytest
 from nico import snapshot_repository_evidence as snapshot
 from nico import full_source_archive_profile_v1 as archive
 from test_snapshot_repository_evidence import FakeSnapshotClient, _context, _snapshot
-from test_source_architecture_profile_evidence import Store
+from test_source_architecture_profile_evidence import Store, git_tree_fixture
 
 RAW = b'// original byte: \xff\nint value() { return 7; }\n'
 
@@ -23,15 +23,21 @@ def blob(raw):
 
 
 class RawClient(FakeSnapshotClient):
-    def __init__(self, *, wrong_blob=False, **kwargs):
+    def __init__(self, *, tree=None, wrong_blob=False, **kwargs):
         super().__init__(**kwargs)
         self.files = {'source.cpp': RAW}
         self.wrong_blob = wrong_blob
+        if tree is not None:
+            self.tree_sha, self.tree_rows = tree
+        else:
+            self.tree_rows = None
 
     def get_json(self, url, params=None):
         self.calls.append((url, params))
         suffix = url.split('/repos/BoneManTGRM/NICO', 1)[-1]
         if suffix.startswith('/git/trees/'):
+            if self.tree_rows is not None:
+                return {'sha': self.tree_sha, 'truncated': self.tree_truncated, 'tree': self.tree_rows}, None
             return {'sha': self.tree_sha, 'truncated': self.tree_truncated, 'tree': [
                 {'type': 'blob', 'mode': '100644', 'path': path, 'size': len(raw),
                  'sha': 'c' * 40 if self.wrong_blob else blob(raw)}
@@ -51,17 +57,19 @@ def collect(monkeypatch, client):
     monkeypatch.setattr(snapshot, '_profile', profile)
     context = _context()
     captured = _snapshot(context)
+    captured["tree_sha"] = client.tree_sha
     store = Store()
     repository, _ = snapshot.collect_snapshot_repository_evidence(context, captured, client=client, store=store)
     return repository['execution_input_manifest'], repository, store
 
 
-def test_collector_persists_original_bytes_not_reencoded_report_text(monkeypatch):
-    manifest, repository, store = collect(monkeypatch, RawClient())
+def test_collector_persists_original_bytes_not_reencoded_report_text(monkeypatch, tmp_path):
+    tree = git_tree_fixture(tmp_path, {"source.cpp": RAW})
+    manifest, repository, store = collect(monkeypatch, RawClient(tree=tree))
     row = manifest['members']['source.cpp']
     assert row == {'blob_sha': blob(RAW), 'sha256': hashlib.sha256(RAW).hexdigest(), 'bytes': len(RAW)}
     assert row['sha256'] != hashlib.sha256(RAW.decode('utf-8', errors='replace').encode()).hexdigest()
-    assert manifest['snapshot_commit_sha'] == 'a' * 40 and manifest['snapshot_tree_sha'] == 'b' * 40
+    assert manifest['snapshot_commit_sha'] == 'a' * 40 and manifest['snapshot_tree_sha'] == tree[0]
     assert manifest['selected_population_verified'] is True
     assert manifest['assessment_contract_selected'] is False
     assert manifest['selected_paths'] == ['source.cpp'] and manifest['unverified_paths'] == []
