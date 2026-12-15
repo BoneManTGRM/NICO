@@ -5,8 +5,10 @@ executes a stage. The parent owns the browser cookie jar, including when workers
 """
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
 from functools import partial
-from hashlib import sha256
+import json
 from multiprocessing import get_context
 import os
 from uuid import uuid4
@@ -25,7 +27,7 @@ from nico.comprehensive_run_record import apply_comprehensive_stage_result
 from nico.comprehensive_run_service import ComprehensiveRunService
 from nico.comprehensive_run_store import ComprehensiveRunStore
 from nico.self_serve_candidate import bilingual_seal, oauth_state_store, prefill_store
-from nico.self_serve_candidate.download_binding import Principal
+from nico.self_serve_candidate.download_binding import DownloadUnavailable, Edition, Principal
 from nico.self_serve_candidate.github_oauth_exchange import exchange_github_actor
 from nico.self_serve_candidate.github_target import resolve_target
 from nico.self_serve_candidate.oauth_state import GithubAppFlow
@@ -35,12 +37,13 @@ from nico.self_serve_candidate.prefill_browser_receipt import PrefillBrowserRece
 from nico.self_serve_candidate.prefill_http import PrefillDependencies
 from nico.self_serve_candidate.prefill_session import compose_requester_prefill
 from nico.self_serve_candidate.prefill_store import SqlRequesterPrefill
+from nico.self_serve_candidate.provider_download import RepositoryScope
 from nico.self_serve_candidate.report_store import GRANT_SCHEMA, RequesterReportStore
 from nico.self_serve_candidate.requester_handoff import OrdinaryRequesterHandoff
 from nico.self_serve_candidate.requester_reports import RequesterReports
-from nico.self_serve_candidate.sealed_readback import SealedPdf
 from test_self_serve_requester_handoff import (
-    APP, CALLBACK, FORM, ORIGIN, OWNER, PREFIX, SyntheticGitHub, sample_pdf,
+    APP, CALLBACK, COMMIT, FORM, INSTALLATION, ORIGIN, OWNER, PREFIX, REPOSITORY,
+    SyntheticGitHub, approved_fixture_snapshots, sample_pdf,
 )
 
 
@@ -270,6 +273,55 @@ def test_lost_ack_restart_and_expiry_recover_the_accepted_run_with_a_new_head(wo
         _assert_no_persisted_provider_token(workers.path)
 
 
+def _historical_snapshots(run_id):
+    artifacts = {
+        Edition(run_id, locale): sample_pdf(f"{title} | {run_id} | Human reviewed: No")
+        for locale, title in (("en", "Automated report"), ("es-MX", "Informe automatizado"))
+    }
+    return approved_fixture_snapshots(
+        artifacts, Principal("https://github.com", str(OWNER)),
+        RepositoryScope(REPOSITORY, INSTALLATION, APP), COMMIT,
+    )
+
+
+def _retained_editions(snapshots):
+    return tuple(bilingual_seal.RetainedEdition(key.locale, item.grant.pdf, item.pdf_bytes)
+                 for key, item in snapshots.items())
+
+
+def _restore_active_fixture(workers, record, snapshots, *, expired=False):
+    """Restore the pre-source-policy (#1936) active row only in the workers' disposable SQL fixture."""
+    run_id = record["identity"]["run_id"]
+    reports = RequesterReportStore(partial(_connect, workers.path), dialect=DIALECT)
+    with closing(_connect(workers.path)) as conn, closing(conn.cursor()) as cur:
+        cur.execute("SELECT DISTINCT run_id FROM fixture_dispatch")
+        assert cur.fetchall() == [(run_id,)]
+        run = reports._bound(cur, run_id, lock=True)
+        assert run.terminal and run.status == "review_required" and run.repository == FORM["repository"]
+        assert run.revision == record["revision"] and run.integrity == record["integrity_sha256"]
+        assert run.scope == RepositoryScope(REPOSITORY, INSTALLATION, APP)
+        assert reports._protected_source(cur, run) is None
+        assert set(snapshots) == {Edition(run_id, "en"), Edition(run_id, "es-MX")}
+        for key, snapshot in snapshots.items():
+            grant = snapshot.grant
+            assert snapshot.access_confirmed and grant.edition == key and grant.recipient == run.principal
+            assert grant.repository_id == snapshot.repository_id == str(run.scope.repository_id)
+            assert grant.source_commit == snapshot.source_commit == run.commit
+
+        # Restore both sealed blobs and their existing authority atomically.
+        # No upsert, transition from prepared, or replacement of a revoked grant.
+        editions = _retained_editions(snapshots)
+        seals = {e.locale: {"sha256": e.binding.sha256_hex, "size": e.binding.size} for e in editions}
+        start = datetime.now(UTC) - timedelta(hours=25 if expired else 1)
+        authority = dict(asdict(run), issuer="nico", physical_pair_verified_at_utc=start.isoformat().replace("+00:00", "Z"))
+        bilingual_seal.stage_bilingual(cur, dialect=DIALECT, run_id=run_id, revision=run.revision,
+                                       editions=editions)
+        cur.execute(_statement("""INSERT INTO nico_self_serve_report_grants
+            (run_id, revision, state, authority_json, seals_json) VALUES (?, ?, 'active', ?, ?)"""),
+            (run_id, run.revision, json.dumps(authority), json.dumps(seals)))
+        conn.commit()
+
+
 def test_requester_reads_progress_and_only_active_exact_bilingual_editions(workers):
     first, second = workers.start(), workers.start()
     workers.worker = first
@@ -313,16 +365,20 @@ def test_requester_reads_progress_and_only_active_exact_bilingual_editions(worke
             return browser.post("download", json={"run_id": run_id, "locale": locale})
 
         assert record["terminal"] is True
-        editions = []
-        for locale, title in (("en", "Automated report"), ("es-MX", "Informe automatizado")):
-            content = sample_pdf(f"{title} | {run_id} | Human reviewed: No")
-            seal = SealedPdf(sha256(content).hexdigest(), len(content))
-            editions.append(bilingual_seal.RetainedEdition(locale, seal, content))
+        snapshots = _historical_snapshots(run_id)
+        editions = _retained_editions(snapshots)
         reports = RequesterReportStore(connect, dialect=DIALECT)
         issuer = {"record": record, "recipient": Principal("https://github.com", str(OWNER))}
-        reports.prepare_pair(**issuer, editions=tuple(editions))
+        with pytest.raises(DownloadUnavailable):
+            reports.prepare_pair(**issuer, editions=editions)
         assert download("en").status_code in (403, 404)
-        reports.activate_pair(**issuer, expected={e.locale: e.binding for e in editions})
+        with pytest.raises(DownloadUnavailable):
+            reports.activate_pair(**issuer, expected={e.locale: e.binding for e in editions})
+        with closing(connect()) as db:
+            assert db.execute("SELECT COUNT(*) FROM nico_self_serve_report_grants").fetchone() == (0,)
+            assert db.execute("SELECT COUNT(*) FROM nico_self_serve_retained_editions").fetchone() == (0,)
+
+        _restore_active_fixture(workers, record, snapshots)
         for edition in editions:
             answer = download(edition.locale)
             assert answer.status_code == 200, answer.text[:100]
@@ -330,6 +386,8 @@ def test_requester_reads_progress_and_only_active_exact_bilingual_editions(worke
             assert answer.headers["content-language"] == edition.locale
             assert answer.headers["content-type"] == "application/pdf"
             assert "no-store" in answer.headers["cache-control"]
+            buffered = {"locale": edition.locale, "sha256": edition.binding.sha256_hex}
+            assert browser.post("progress", json={"run_id": run_id, "buffered_pdf": buffered}).status_code == 200
         # Independent worker without an OAuth token must never serve from the shared session alone.
         workers.worker = first
         assert download("en").status_code == 401
@@ -348,6 +406,7 @@ def test_requester_reads_progress_and_only_active_exact_bilingual_editions(worke
         set_bytes(editions[1].content)
         assert _recover(browser, "download", run_id, locale="en").status_code in (403, 404)
         set_bytes(editions[0].content)
+        assert _recover(browser, "download", run_id, locale="en").content == editions[0].content
         workers.worker.submit(_provider_change, revoked=True).result(timeout=45)
         assert _recover(browser, "download", run_id, locale="en").status_code in (403, 404)
         workers.worker.submit(_provider_change).result(timeout=45)
@@ -360,9 +419,36 @@ def test_requester_reads_progress_and_only_active_exact_bilingual_editions(worke
         with closing(connect()) as conn:
             conn.execute(_statement("UPDATE nico_self_serve_report_grants SET revision=revision-1 WHERE run_id=?"), (run_id,))
             conn.commit()
+        assert _recover(browser, "download", run_id, locale="es-MX").content == editions[1].content
         assert reports.revoke_pair(run_id=run_id, revision=record["revision"])
         assert _recover(browser, "download", run_id, locale="es-MX").status_code in (403, 404)
+        assert _recover(browser, "download", run_id, locale="en").status_code in (403, 404)
         assert _durable_counts(workers.path)[:2] == ([(run_id,)], [(run_id, 1)])
+
+
+def test_expired_historical_pair_denies_downloads_and_buffered_progress(workers):
+    workers.worker = workers.start()
+    with _browser(workers) as browser:
+        restored = _sign_in(browser)
+        response = browser.post("accept", json=_accept_payload(restored))
+        assert response.status_code == 200
+        run_id = response.json()["run_id"]
+        canonical = ComprehensiveRunStore(partial(_connect, workers.path), dialect=DIALECT)
+        record = canonical.load(run_id)
+        for stage in COMPREHENSIVE_STAGES:
+            advanced = apply_comprehensive_stage_result(record, stage_id=stage, result={"status": "complete"})
+            record = canonical.save(advanced, expected_revision=record["revision"])
+        snapshots = _historical_snapshots(run_id)
+        _restore_active_fixture(workers, record, snapshots, expired=True)
+
+        # The owner still has a valid session. Only the pair has expired.
+        progress = browser.post("progress", json={"run_id": run_id})
+        assert progress.status_code == 200 and progress.json()["available_locales"] == []
+        for edition, snapshot in snapshots.items():
+            buffered = {"locale": edition.locale, "sha256": snapshot.grant.pdf.sha256_hex}
+            for route, fields in (("download", {"locale": edition.locale}), ("progress", {"buffered_pdf": buffered})):
+                denial = browser.post(route, json={"run_id": run_id, **fields})
+                assert denial.status_code == 404 and denial.json() == {"reason": "report_unavailable"}
 
 
 def test_legacy_schema_preserves_actor_bound_progress_before_pdf_setup(workers):

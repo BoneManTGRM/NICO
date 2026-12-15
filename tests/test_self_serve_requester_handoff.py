@@ -118,6 +118,16 @@ def sample_pdf(text):
     return out.getvalue()
 
 
+def approved_fixture_snapshots(artifacts, recipient, scope, commit):
+    """Already-active synthetic editions for the requester readback tests."""
+    snapshots = {}
+    for edition, content in artifacts.items():
+        seal = SealedPdf(sha256(content).hexdigest(), len(content))
+        grant = Grant(recipient, edition, str(scope.repository_id), commit, seal)
+        snapshots[edition] = DownloadSnapshot(grant, grant.repository_id, grant.source_commit, True, content)
+    return snapshots
+
+
 class RequesterHandoffTest(unittest.TestCase):
     def setUp(self):
         self.now = 100
@@ -677,11 +687,7 @@ class RequesterHandoffTest(unittest.TestCase):
         recipient = Principal("https://github.com", str(binding["actor_id"]))
         artifacts = {Edition(run_id, "en"): sample_pdf("Synthetic English edition"),
                      Edition(run_id, "es-MX"): sample_pdf("Edición sintética en español de México")}
-        snapshots = {}
-        for edition, content in artifacts.items():
-            seal = SealedPdf(sha256(content).hexdigest(), len(content))
-            grant = Grant(recipient, edition, str(scope.repository_id), binding["source_commit"], seal)
-            snapshots[edition] = DownloadSnapshot(grant, grant.repository_id, grant.source_commit, True, content)
+        snapshots = approved_fixture_snapshots(artifacts, recipient, scope, binding["source_commit"])
 
         class ApprovedFixtureEditions:
             def read_active(self, principal, edition):
