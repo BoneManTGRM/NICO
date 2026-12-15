@@ -59,6 +59,57 @@ COPY_ES = {
 }
 
 
+_COMBINED = 'Function complexity conformance — combined descriptive totals'
+_POPULATIONS = {'python / python_ast': 'python', 'javascript-typescript / typescript_compiler_ast': 'javascript-typescript'}
+_RATIOS = {
+    'Function complexity conformance — CC<=20': 'Conformidad de la complejidad de funciones — CC<=20',
+    'Nesting<=4 conformance (separate marginal)': 'Conformidad del anidamiento <=4 (medida marginal separada)',
+}
+_SCOPE_LABELS = {
+    'Status': 'Estado',
+    'Limitations': 'Limitaciones',
+    'Exact source SHA': 'SHA exacto del código fuente',
+    'Supplied eligible source / complete observed files': 'Archivos elegibles proporcionados / observados por completo',
+    'Partial observed / missing / unsupported files': 'Archivos observados parcialmente / faltantes / no compatibles',
+}
+_POPULATION_LABELS = {
+    'Files': 'Archivos',
+    'Functions (enumerated; measured: CC, NESTING, LOC)': 'Funciones enumeradas / medidas (CC, anidamiento, LOC)',
+    'Missing functions (CC, NESTING, LOC)': 'Funciones sin medición de CC, anidamiento y LOC',
+    'Combined descriptive totals': 'Totales descriptivos combinados',
+    'CC>20 absolute violations': 'Número de incumplimientos (CC>20)',
+    'Nesting>4 absolute violations': 'Número de incumplimientos (anidamiento >4)',
+    **_RATIOS,
+}
+
+
+def measurement_table_copy_es(title: str, column: str | None, label: str | None, text: str) -> str | None:
+    """Match only generated table positions. Short labels can also be literal client data."""
+    if column is None and title == text == _COMBINED:
+        return 'Conformidad de la complejidad de funciones — totales descriptivos combinados'
+    if title in ('Function measurement scope', 'Function measurement availability'):
+        return _SCOPE_LABELS.get(text) if column == 'Measure' else None
+    kind, _, population = title.partition(': ')
+    language = _POPULATIONS.get(population)
+    if kind == 'Partial observed population (parser incomplete)' and language:
+        return 'Archivos' if column == 'Measure' and text == 'Files' else None
+    if title != _COMBINED and not (kind == 'Complete observed population' and language):
+        return None
+    if column == 'Measure':
+        return _POPULATION_LABELS.get(text)
+    if column != 'Value':
+        return None
+    if label in _RATIOS:
+        match = re.fullmatch(r'([0-9]+ / [0-9]+) \((unavailable|not applicable)\)', text)
+        if match:
+            state = 'no disponible' if match[2] == 'unavailable' else 'no aplica'
+            return f'{match[1]} ({state})'
+    if language and label == 'Combined descriptive totals':
+        if text == f'Identical to the {language} complete population above; values shown once.':
+            return f'Los totales coinciden con los de la población completa de {language} indicada arriba. Se muestran una sola vez.'
+    return None
+
+
 def translate_function_measurement_copy(value: str) -> str | None:
     if value in COPY_ES:
         return COPY_ES[value]

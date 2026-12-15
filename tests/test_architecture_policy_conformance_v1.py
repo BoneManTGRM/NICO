@@ -227,6 +227,9 @@ def test_partial_nesting_retains_observed_failure_and_population(monkeypatch,tmp
         assert ('Incumplimientos observados' if spanish else 'Observed violations') in normalized
         assert ('no son exhaustivos' if spanish else 'not exhaustive') in normalized
         assert ('Sin porcentaje calificado' if spanish else 'No qualified percentage') in normalized
+        assert ('0 / 1 (no disponible)' if spanish else '0 / 1 (unavailable)') in normalized
+        assert '2 / 2 (100.0%)' in normalized
+        assert ('Totales descriptivos combinados' if spanish else 'Combined descriptive totals') in normalized
     # Bind the displayed observed count and denominator to the same rule row.
     tables=result['evidence']['structured_tables']
     rules=next(t for t in tables if t['title']=='Architecture policy rules')

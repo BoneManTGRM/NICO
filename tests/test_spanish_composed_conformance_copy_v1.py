@@ -29,7 +29,7 @@ def test_final_worker_pdf_localizes_composed_measurement_contract(tmp_path, monk
     root=Path(__file__).resolve().parents[1]
     script=r'''
 from nico.api import final_report_worker_bootstrap
-import base64,copy,io,json,os,sys
+import base64,copy,hashlib,io,json,os,sys
 from pathlib import Path
 from pypdf import PdfReader
 from nico.source_function_measurement_report_v1 import measurement_tables, UNAVAILABLE
@@ -51,15 +51,24 @@ package['json']['stage_summaries'].append({
  'summary':'Repository tests do not establish production user journeys.',
  'evidence':[], 'findings':[], 'unavailable':[],
 })
-original=copy.deepcopy(package)
-result=rebuild_client_artifacts(package)
-assert package==original
-_validate_exact_artifact_hashes(result)
-assert result['human_review_required'] is True and result['client_delivery_allowed'] is False
-pdf=base64.b64decode(result['pdf_base64'],validate=True)
-Path(os.environ['NICO_HOME'],'synthetic-conformance-es.pdf').write_bytes(pdf)
-text=' '.join(' '.join(page.extract_text() or '' for page in PdfReader(io.BytesIO(pdf)).pages).split())
-Path(os.environ['NICO_HOME'],'synthetic-conformance-es.txt').write_text(text)
+def render(package, language):
+    original=copy.deepcopy(package)
+    result=rebuild_client_artifacts(package)
+    assert package==original
+    _validate_exact_artifact_hashes(result)
+    assert result['human_review_required'] is True and result['client_delivery_allowed'] is False
+    pdf=base64.b64decode(result['pdf_base64'],validate=True)
+    entry, = [a for a in result['artifact_manifest']['artifacts'] if a['artifact_type']=='comprehensive_pdf']
+    assert entry['sha256']==hashlib.sha256(pdf).hexdigest() and entry['size_bytes']==len(pdf)
+    Path(os.environ['NICO_HOME'],f'synthetic-conformance-{language}.pdf').write_bytes(pdf)
+    text=' '.join(' '.join(page.extract_text() or '' for page in PdfReader(io.BytesIO(pdf)).pages).split())
+    Path(os.environ['NICO_HOME'],f'synthetic-conformance-{language}.txt').write_text(text)
+    assert any(stage.get('structured_tables')==tables for stage in result['json']['stage_summaries'])
+    return text
+
+text=render(package, 'es')
+assert 'Disponibilidad de las mediciones de funciones' in text
+assert 'Estado Mediciones de funciones no disponibles' in text
 assert 'Mediciones de funciones no disponibles' in text
 assert 'conformidad de complejidad de funciones: no disponible' in text
 assert 'La velocidad de entrega no está establecida.' in text
@@ -75,9 +84,11 @@ for leak in ('Function measurements','function complexity conformance:', 'Confor
 assert 'CC<=20' in text and 'nesting<=4' in text
 assert 'NOT_ASSESSED' not in text
 assert 'NO EVALUADO' in text
-# Full retained canonical structured evidence remains authored source, not translated.
-stages=result['json']['stage_summaries']
-assert any(stage.get('structured_tables')==tables for stage in stages)
+english=_package('en')
+english['json']['stage_summaries']=copy.deepcopy(package['json']['stage_summaries'])
+control=render(english, 'en')
+assert 'Status Function measurements unavailable' in control
+assert value['reason'] in control
 '''
     result=subprocess.run([sys.executable,'-c',script],cwd=root,input=json.dumps(value),
         env=owned_worker_environment(root,tmp_path,os.environ),capture_output=True,text=True,timeout=180)

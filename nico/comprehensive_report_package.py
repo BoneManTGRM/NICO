@@ -582,16 +582,32 @@ def _source_presentation_stages(stages: Any) -> list[dict[str, Any]]:
     return [stage for stage in projected if _source_tables(stage)]
 
 
+def _source_table_text(table: dict[str, Any], value: Any, *, spanish: bool,
+                       column: str | None = None, label: str | None = None) -> str:
+    """Use original column and row labels to distinguish NICO copy from literal evidence."""
+    if column in {"Source", "Target"} or (
+        column == "Value" and label in table.get("literal_value_labels", ()) and value is not None
+    ):
+        return str(value)
+    if spanish and table["columns"] == ["Measure", "Value"] and isinstance(value, str) and isinstance(table["title"], str):
+        from nico.comprehensive_spanish_function_measurement_copy_v1 import measurement_table_copy_es
+        authored = measurement_table_copy_es(table["title"], column, label, value)
+        if authored is not None:
+            return authored
+    return _source_cell(value, spanish=spanish)
+
+
 def _source_markdown(stage: dict[str, Any], *, spanish: bool) -> list[str]:
     lines: list[str] = []
     for table in _source_tables(stage):
         columns = table["columns"]
         rows = table["rows"]
-        def cell(value: Any, literal: bool = False) -> str:
-            return html.escape(str(value) if literal else _source_cell(value, spanish=spanish), quote=False).replace("|", "&#124;").replace("\n", " ")
+        def cell(value: Any, column=None, label=None) -> str:
+            text = _source_table_text(table, value, spanish=spanish, column=column, label=label)
+            return html.escape(text, quote=False).replace("|", "&#124;").replace("\n", " ")
         lines += ["", "#### " + cell(table["title"]), "", "| " + " | ".join(cell(value) for value in columns) + " |",
                   "| " + " | ".join("---" for _ in columns) + " |"]
-        lines += ["| " + " | ".join(cell(value, literal=column in {"Source", "Target"} or (column == "Value" and row[0] in table.get("literal_value_labels", ()) and value is not None)) for column, value in zip(columns, row)) + " |" for row in rows]
+        lines += ["| " + " | ".join(cell(value, column, row[0]) for column, value in zip(columns, row)) + " |" for row in rows]
         lines += [
             (f"Se muestran las {len(rows)} filas completas." if spanish else
              f"Showing all {len(rows)} rows in full.")]
@@ -641,8 +657,9 @@ def _source_pdf_tables(stage: dict[str, Any], *, spanish: bool, width: float, ro
         total_rows = len(rows)
         columns = table["columns"]
         summary = source_table_summary(table) if table_index < structured_count else None
+        title = _source_table_text(table, table["title"], spanish=spanish)
         if summary is not None:
-            flowables.append(cell(table["title"], True))
+            flowables.append(cell(title, True, literal=True))
             row_label = "Filas completas conservadas" if spanish else "Complete retained rows"
             digest_label = "SHA-256 de la tabla completa" if spanish else "Complete table SHA-256"
             flowables.append(cell(f"{row_label}: {summary['row_count']}", literal=True))
@@ -670,23 +687,22 @@ def _source_pdf_tables(stage: dict[str, Any], *, spanish: bool, width: float, ro
         for offset in range(0, max(1, len(rows)), batch_size):
             batch = rows[offset:offset + batch_size]
             end = offset + len(batch)
-            heading = table["title"]
+            heading = title
             if offset:
-                heading = _source_cell(heading, spanish=spanish) + (" (continuación)" if spanish else " (continued)")
-            batch_heading = cell(heading, True) if summary is None or offset else None
-            values = [[cell(value) for value in columns]] + [
-                [cell(value, preview=summary is not None, literal=column in {"Source", "Target"} or (column == "Value" and row[0] in table.get("literal_value_labels", ()) and value is not None)) for column, value in zip(columns, row)]
-                for row in batch
-            ]
+                heading += " (continuación)" if spanish else " (continued)"
+            batch_heading = cell(heading, True, literal=True) if summary is None or offset else None
+            values = [[cell(value) for value in columns]]
             narrative_rows = []
-            if columns == ["Measure", "Value"] and summary is None:
-                for row_index, row in enumerate(batch, 1):
-                    if row[0] in {"Limitations", "Policy scope and limitations"}:
-                        # Keep the complete label and prose together across the full
-                        # table width rather than wasting half the row on its label.
-                        values[row_index] = [cell(_source_cell(row[0], spanish=spanish) + ": " +
-                                                  _source_cell(row[1], spanish=spanish), literal=True), ""]
-                        narrative_rows.append(row_index)
+            for row_index, row in enumerate(batch, 1):
+                display = [_source_table_text(table, value, spanish=spanish, column=column, label=row[0])
+                           for column, value in zip(columns, row)]
+                if (columns == ["Measure", "Value"] and summary is None
+                        and row[0] in {"Limitations", "Policy scope and limitations"}):
+                    # Keep the complete label and prose together across the full table width.
+                    values.append([cell(": ".join(display), literal=True), ""])
+                    narrative_rows.append(row_index)
+                else:
+                    values.append([cell(value, preview=summary is not None, literal=True) for value in display])
             if summary is not None:
                 note_text = (f"Vista previa: filas {offset + 1}–{end}; se muestran {len(rows)} de {total_rows} filas." if spanish else
                              f"Preview: rows {offset + 1}–{end}; showing {len(rows)} of {total_rows} rows.")
