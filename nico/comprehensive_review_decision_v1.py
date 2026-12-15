@@ -33,7 +33,8 @@ def _canonical_hash(payload: Any) -> str:
     ).hexdigest()
 
 
-def report_package_from_record(record: Mapping[str, Any]) -> dict[str, Any]:
+def _report_package_view(record: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Borrow the selected edition for read-only checks against the original stage."""
     stage_results = record.get("stage_results")
     if isinstance(stage_results, Mapping):
         for stage_id in _REPORT_STAGE_IDS:
@@ -42,12 +43,16 @@ def report_package_from_record(record: Mapping[str, Any]) -> dict[str, Any]:
                 continue
             candidate = stage.get("report_package")
             if isinstance(candidate, Mapping):
-                return deepcopy(dict(candidate))
+                return candidate
             candidate = stage.get("reports")
             if isinstance(candidate, Mapping):
-                return deepcopy(dict(candidate))
+                return candidate
     candidate = record.get("reports")
-    return deepcopy(dict(candidate)) if isinstance(candidate, Mapping) else {}
+    return candidate if isinstance(candidate, Mapping) else {}
+
+
+def report_package_from_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    return deepcopy(dict(_report_package_view(record)))
 
 
 def _tree_sha(record: Mapping[str, Any]) -> str:

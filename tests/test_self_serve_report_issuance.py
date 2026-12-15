@@ -44,7 +44,7 @@ def eligible_requester_package(identity, report_id):
     return rebuild_client_artifacts({"json": document, "report_id": report_id})
 
 
-def eligible_requester_record(identity, report_id, *, pilot=False):
+def eligible_requester_record(identity, report_id, *, pilot=False, snapshot=None):
     record = create_comprehensive_run_record(authorized=True, **{k: identity[k] for k in (
         "run_id", "repository", "commit_sha", "evidence_ledger_id", "customer_id", "project_id",
         "assessment_depth", "report_language",
@@ -57,6 +57,8 @@ def eligible_requester_record(identity, report_id, *, pilot=False):
         package = eligible_requester_package(record["identity"], report_id)
     for stage in COMPREHENSIVE_STAGES:
         result = {"status": "complete"}
+        if stage == "immutable_repository_snapshot" and snapshot is not None:
+            result["snapshot"] = snapshot
         if pilot:
             result["requester_pilot_fixture"] = True
         if stage == FINAL_REPORT_STAGE_ID:
@@ -65,12 +67,29 @@ def eligible_requester_record(identity, report_id, *, pilot=False):
     return record
 
 
-def issuer_fixture(tmp_path, monkeypatch, *, automatic=False, pilot=False):
+def issuer_fixture(tmp_path, monkeypatch, *, automatic=False, pilot=False, local_source=None):
     run_id = "comprun_5251" + "e" * 28
     record = _review_ready_record()
     identity = record["identity"]
     identity.update(run_id=run_id, customer_id="github-user-12", project_id="github-repository-78")
-    record = eligible_requester_record(identity, "synthetic-requester-edition", pilot=pilot)
+    snapshot = None
+    if local_source is not None:
+        import subprocess
+        from nico.repository_snapshot import repository_snapshot_id
+
+        # Read one owned Git object. Let the original final-stage write determine
+        # source policy. This supplies neither scoring evidence nor approval.
+        commit, tree = subprocess.check_output(
+            ["git", "-C", str(local_source), "show", "-s", "--format=%H %T", "HEAD"],
+            text=True,
+        ).split()
+        identity["commit_sha"] = commit
+        snapshot = {
+            "status": "attached", "snapshot_id": repository_snapshot_id(run_id, identity["repository"]),
+            "run_id": run_id, "repository": identity["repository"], "commit_sha": commit,
+            "tree_sha": tree, "customer_id": identity["customer_id"], "project_id": identity["project_id"],
+        }
+    record = eligible_requester_record(identity, "synthetic-requester-edition", pilot=pilot, snapshot=snapshot)
 
     def connect():
         return sqlite3.connect(tmp_path / "issuance.sqlite")

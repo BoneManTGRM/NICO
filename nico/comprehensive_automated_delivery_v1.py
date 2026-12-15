@@ -19,8 +19,8 @@ from nico.comprehensive_authorized_report_v1 import (
     build_authorized_report_pdf,
 )
 from nico.comprehensive_review_decision_v1 import (
+    _report_package_view,
     assert_expected_review_artifact_identity,
-    report_package_from_record,
 )
 
 VERSION = "nico.comprehensive_automated_delivery.v1"
@@ -80,7 +80,7 @@ def _prepare_automated_delivery_pdf(
         record,
         expected_artifact_identity,
     )
-    package = report_package_from_record(record)
+    package = _report_package_view(record)
     try:
         source_pdf = base64.b64decode(str(package.get("pdf_base64") or ""), validate=True)
     except Exception as exc:
@@ -111,9 +111,13 @@ def _prepare_automated_delivery_pdf(
     if not pilot:
         from nico.final_score_delivery_v1 import require_final_seven_controls
 
-        # report_package_from_record copies this exact final stage. A localized
-        # issuer context has its own final stage; replay each edition once.
-        scores = require_final_seven_controls(record)
+        # Pass the exact selected JSON. The verifier checks the protected stage
+        # once when it is the same object and compares any distinct projection.
+        scores = require_final_seven_controls(record, canonical=canonical_source)
+        if not isinstance(scores, Mapping):
+            raise ValueError("ordinary_final_seven_controls_required")
+    # No mutable reference to the protected package may escape in the result.
+    package = deepcopy(dict(package))
     timestamp = str(
         authorized_at or datetime.now(UTC).replace(microsecond=0).isoformat()
     ).strip()

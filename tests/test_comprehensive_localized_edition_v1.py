@@ -160,6 +160,22 @@ def test_source_required_no_implicit_approval_and_tampering_rejected(source):
         subject.read_localized_edition(source, run_id, "es-MX")
 
 
+@pytest.mark.parametrize("language,other", [("en", "es-MX"), ("es-MX", "en")])
+def test_unscored_review_cannot_persist_approval_or_a_second_edition(language, other):
+    record = _review_ready_record(report_language=language)
+    service = ComprehensiveRunService(_MemoryStore(record), {})
+    run_id = record["identity"]["run_id"]
+    with pytest.raises(ValueError, match="^ordinary_final_seven_controls_required$"):
+        service.review(run_id, **_review(record))
+    with pytest.raises(ValueError, match="^localized_edition_requires_approved_source$"):
+        subject.prepare_localized_edition(service, run_id, other, {
+            "preparation_authorized": True, "authorization_confirmed": True,
+            "expected_artifact_identity": review_artifact_identity(record),
+        })
+    assert service._store.record == record
+    assert record["client_delivery_allowed"] is False
+
+
 def test_unapproved_source_cannot_prepare():
     record = _review_ready_record()
     service = ComprehensiveRunService(_MemoryStore(record), {})

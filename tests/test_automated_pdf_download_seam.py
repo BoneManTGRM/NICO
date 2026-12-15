@@ -54,18 +54,19 @@ def _fixture(locale):
 
 
 def _prepare_render_fixture(record, **kwargs):
-    """Isolate byte/locale checks on the original synthetic pre-score PDF only."""
+    """Observe the real gate, including on a pre-score PDF that it must deny."""
     from nico import final_score_delivery_v1
 
     assert record["identity"]["run_id"] == "comprun_synthetic_native"
     canonical = record["reports"]["json"]
     assert canonical["report_id"] == "synthetic_native"
     assert "stage_results" not in record
-    with patch.object(final_score_delivery_v1, "require_final_seven_controls",
-                      autospec=True, return_value=None) as gate:
-        prepared = delivery._prepare_automated_delivery_pdf(record, **kwargs)
-        gate.assert_called_once_with(record, canonical=canonical)
-    return prepared
+    with patch.object(final_score_delivery_v1, "require_final_seven_controls", autospec=True,
+                      side_effect=final_score_delivery_v1.require_final_seven_controls) as gate:
+        try:
+            return delivery._prepare_automated_delivery_pdf(record, **kwargs)
+        finally:
+            gate.assert_called_once_with(record, canonical=canonical)
 
 
 @pytest.mark.parametrize("locale", ["en", "es-MX"])
@@ -77,7 +78,7 @@ def test_unscored_pdf_stays_private_before_sealing(locale, native_requester, mon
     monkeypatch.setattr(delivery, "build_authorized_report_pdf",
                         lambda *_a, **_kw: pytest.fail("unscored source reached renderer"))
     with pytest.raises(ValueError, match="^ordinary_final_seven_controls_required$"):
-        delivery._prepare_automated_delivery_pdf(
+        _prepare_render_fixture(
             record, expected_artifact_identity=review_artifact_identity(record),
             authorized_at=TIMESTAMP, native_requester=native_requester,
         )

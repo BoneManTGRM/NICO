@@ -87,6 +87,16 @@ def current(service):
     return service.load_read_only("comprun_review_en")
 
 
+def test_unscored_operator_request_leaves_exact_draft_unchanged(service):
+    before = current(service)
+    with pytest.raises(ValueError, match="^ordinary_final_seven_controls_required$"):
+        subject.approve_operator_report(service, before["identity"]["run_id"], payload(before))
+    retained = current(service)
+    assert retained == before
+    assert subject.validated_operator_edition(retained) is None
+    assert retained["client_delivery_allowed"] is False
+
+
 @pytest.mark.parametrize("metadata", ["", "TEST", "test", " TeSt ", "   "])
 def test_optional_metadata_approves_exact_report_without_completing_specialist_work(service, metadata):
     before = current(service)
