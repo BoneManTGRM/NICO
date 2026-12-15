@@ -7,11 +7,13 @@ from datetime import datetime, timezone
 from urllib.parse import unquote
 from uuid import uuid4
 
+from nico.snapshot_execution_inputs import raw_input_record
 from nico.snapshot_repository_evidence import (
     _public_git_profile,
     _workflows,
     collect_snapshot_repository_evidence,
 )
+from tests.test_source_architecture_profile_evidence import git_tree_fixture
 
 
 class FakeSnapshotClient:
@@ -26,6 +28,7 @@ class FakeSnapshotClient:
         self.calls: list[tuple[str, dict | None]] = []
         self.commit_sha = "a" * 40
         self.tree_sha = "b" * 40
+        self.tree_rows = None
         self.credential_used = credential_used
         self.access_mode = (
             "authenticated_read_only"
@@ -61,7 +64,7 @@ class FakeSnapshotClient:
             return {
                 "sha": self.tree_sha,
                 "truncated": self.tree_truncated,
-                "tree": [
+                "tree": self.tree_rows if self.tree_rows is not None else [
                     {"type": "blob", "mode": "100644", "path": path, "size": len(content.encode()),
                      "sha": hashlib.sha1(f"blob {len(content.encode())}\0".encode() + content.encode()).hexdigest()}
                     for path, content in self.files.items()
@@ -182,10 +185,49 @@ def _snapshot(context: dict) -> dict:
     }
 
 
-def test_code_evidence_uses_exact_commit_ref_and_retains_snapshot_identity():
+def _captured_api_client(tmp_path, snapshot, **kwargs):
+    client = FakeSnapshotClient(**kwargs)
+    client.files[".github/workflows/ci.yml"] = (
+        "on: push\n"
+        "permissions: read-all\n"
+        "jobs:\n"
+        "  test:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    timeout-minutes: 10\n"
+        "    steps:\n"
+        "      - run: pytest\n"
+    )
+    client.tree_sha, client.tree_rows = git_tree_fixture(tmp_path, client.files)
+    snapshot["tree_sha"] = client.tree_sha
+    return client
+
+
+def _captured_public_profile(tmp_path, snapshot):
+    files = {"README.md": "# Exact public snapshot\n", "app.py": "value = 1\n"}
+    tree_sha, rows = git_tree_fixture(tmp_path, files)
+    snapshot.update(tree_sha=tree_sha, repository_visibility="public")
+    return {
+        "files": files,
+        "tree_paths": sorted(files),
+        "root_items": sorted(files),
+        "raw_blob_inventory": {row["path"]: row for row in rows},
+        "raw_input_records": {path: raw_input_record(text.encode()) for path, text in files.items()},
+        "raw_input_selected_paths": sorted(files),
+        "workflow_bytes": {},
+        "unavailable": [],
+        "unavailable_paths": [],
+        "tree_sha": tree_sha,
+        "tree_truncated": False,
+        "tree_collection_succeeded": True,
+        "inventory_complete": True,
+        "public_git_fallback_used": True,
+    }
+
+
+def test_code_evidence_uses_exact_commit_ref_and_retains_snapshot_identity(tmp_path):
     context = _context()
     snapshot = _snapshot(context)
-    client = FakeSnapshotClient()
+    client = _captured_api_client(tmp_path, snapshot)
     snapshot_before = dict(snapshot)
 
     repository, complexity = collect_snapshot_repository_evidence(context, snapshot, client=client)
@@ -265,10 +307,12 @@ def test_operational_history_is_bounded_to_capture_time_and_labeled_separately()
     assert "not exact-commit code evidence" in repository["operational_evidence_scope"]
 
 
-def test_snapshot_workflow_configuration_and_job_evidence_are_distinct():
+def test_snapshot_workflow_configuration_and_job_evidence_are_distinct(tmp_path):
     context = _context()
     snapshot = _snapshot(context)
-    repository, _ = collect_snapshot_repository_evidence(context, snapshot, client=FakeSnapshotClient())
+    client = _captured_api_client(tmp_path, snapshot)
+    repository, _ = collect_snapshot_repository_evidence(context, snapshot, client=client)
+    assert repository["workflow_receipt"]["status"] == "verified"
 
     workflows = repository["workflow_evidence"]
     assert workflows["workflow_file_count"] == 1
@@ -374,13 +418,14 @@ def test_truncated_source_tree_is_not_claimed_as_complete() -> None:
     )
 
 
-def test_rate_limited_optional_capability_is_explicit() -> None:
+def test_rate_limited_optional_capability_is_explicit(tmp_path) -> None:
     context = _context()
     snapshot = _snapshot(context)
     repository, _ = collect_snapshot_repository_evidence(
         context,
         snapshot,
-        client=FakeSnapshotClient(
+        client=_captured_api_client(
+            tmp_path, snapshot,
             pull_error="GitHub returned 429: rate limit reached"
         ),
     )
@@ -396,7 +441,7 @@ def test_rate_limited_optional_capability_is_explicit() -> None:
 
 
 def test_anonymous_required_source_uses_exact_git_when_api_tree_is_rate_limited(
-    monkeypatch,
+    monkeypatch, tmp_path,
 ) -> None:
     context = _context()
     snapshot = _snapshot(context)
@@ -409,16 +454,8 @@ def test_anonymous_required_source_uses_exact_git_when_api_tree_is_rate_limited(
             "credential_used": False,
         }
     )
-    fallback_profile = {
-        "files": {"README.md": "# Exact public snapshot\n", "app.py": "value = 1\n"},
-        "tree_paths": ["README.md", "app.py"],
-        "root_items": ["README.md", "app.py"],
-        "unavailable": [],
-        "tree_sha": snapshot["tree_sha"],
-        "tree_truncated": False,
-        "tree_collection_succeeded": True,
-        "public_git_fallback_used": True,
-    }
+    fallback_profile = _captured_public_profile(tmp_path, snapshot)
+    snapshot_before = dict(snapshot)
     observed: list[tuple[str, str, str]] = []
 
     def public_profile(repository: str, commit_sha: str, tree_sha: str):
@@ -442,6 +479,8 @@ def test_anonymous_required_source_uses_exact_git_when_api_tree_is_rate_limited(
         (context["repository"], snapshot["commit_sha"], snapshot["tree_sha"])
     ]
     assert repository["status"] == "attached"
+    assert snapshot == snapshot_before
+    assert repository["execution_input_manifest"]["selected_population_verified"] is True
     assert repository["required_source_evidence_complete"] is True
     assert repository["provider_access_mode"] == "anonymous_public"
     assert repository["provider_credential_used"] is False
@@ -459,7 +498,7 @@ def test_anonymous_required_source_uses_exact_git_when_api_tree_is_rate_limited(
 
 
 def test_explicit_anonymous_collection_prefers_exact_git_before_api_quota_is_exhausted(
-    monkeypatch,
+    monkeypatch, tmp_path,
 ) -> None:
     context = _context()
     context.update(
@@ -470,16 +509,8 @@ def test_explicit_anonymous_collection_prefers_exact_git_before_api_quota_is_exh
     )
     snapshot = _snapshot(context)
     client = FakeSnapshotClient()
-    fallback_profile = {
-        "files": {"README.md": "# Exact public snapshot\n", "app.py": "value = 1\n"},
-        "tree_paths": ["README.md", "app.py"],
-        "root_items": ["README.md", "app.py"],
-        "unavailable": [],
-        "tree_sha": snapshot["tree_sha"],
-        "tree_truncated": False,
-        "tree_collection_succeeded": True,
-        "public_git_fallback_used": True,
-    }
+    fallback_profile = _captured_public_profile(tmp_path, snapshot)
+    snapshot_before = dict(snapshot)
     observed: list[tuple[str, str, str]] = []
 
     def public_profile(repository: str, commit_sha: str, tree_sha: str):
@@ -504,6 +535,8 @@ def test_explicit_anonymous_collection_prefers_exact_git_before_api_quota_is_exh
         "/git/trees/" not in url and "/contents" not in url
         for url, _params in client.calls
     )
+    assert snapshot == snapshot_before
+    assert repository["execution_input_manifest"]["selected_population_verified"] is True
     assert repository["required_source_evidence_complete"] is True
     assert repository["required_source_acquisition"] == "credential_free_exact_sha_git"
     assert repository["exact_source_locator_count"] == 2
@@ -514,7 +547,7 @@ def test_explicit_anonymous_collection_prefers_exact_git_before_api_quota_is_exh
 
 
 def test_explicit_anonymous_collection_ignores_configured_runtime_credential(
-    monkeypatch,
+    monkeypatch, tmp_path,
 ) -> None:
     context = _context()
     context.update(
@@ -528,16 +561,8 @@ def test_explicit_anonymous_collection_ignores_configured_runtime_credential(
         credential_used=True,
         tree_error="GitHub returned 403: API rate limit exceeded",
     )
-    fallback_profile = {
-        "files": {"README.md": "# Exact public snapshot\n", "app.py": "value = 1\n"},
-        "tree_paths": ["README.md", "app.py"],
-        "root_items": ["README.md", "app.py"],
-        "unavailable": [],
-        "tree_sha": snapshot["tree_sha"],
-        "tree_truncated": False,
-        "tree_collection_succeeded": True,
-        "public_git_fallback_used": True,
-    }
+    fallback_profile = _captured_public_profile(tmp_path, snapshot)
+    snapshot_before = dict(snapshot)
 
     monkeypatch.setattr(
         "nico.snapshot_repository_evidence.GitHubAssessmentClient",
@@ -557,6 +582,8 @@ def test_explicit_anonymous_collection_ignores_configured_runtime_credential(
     )
     assert repository["provider_access_mode"] == "anonymous_public"
     assert repository["provider_credential_used"] is False
+    assert snapshot == snapshot_before
+    assert repository["execution_input_manifest"]["selected_population_verified"] is True
     assert repository["required_source_evidence_complete"] is True
     assert repository["required_source_acquisition"] == "credential_free_exact_sha_git"
 

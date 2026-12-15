@@ -20,21 +20,31 @@ def zip_bytes(files):
     return stream.getvalue()
 
 
-def installed_profile(monkeypatch, files, *, missing=()):
+def installed_profile(monkeypatch, tmp_path, files, *, archive_only, missing=()):
     monkeypatch.setattr(snapshot, "_profile", snapshot._profile)
     archive.install_full_source_archive_profile_v1()
-    monkeypatch.setattr(archive, "_download_archive", lambda *args: zip_bytes(files))
+    monkeypatch.setattr(archive, "_download_archive", lambda *args: zip_bytes({**files, **archive_only}))
     context, captured = fixture.identities()
+    tree = fixture.git_tree_fixture(tmp_path, files)
+    captured["tree_sha"] = tree[0]
     return snapshot.collect_snapshot_repository_evidence(
         context, captured, store=fixture.Store(),
-        client=fixture.SnapshotClient(fixture.FILES, truncated=True, missing=missing),
+        client=fixture.SnapshotClient(files, tree=tree, truncated=True, missing=missing),
     )
 
 
-def test_archive_extends_truncated_inventory_without_losing_run_or_coverage(monkeypatch):
+def test_archive_extends_truncated_inventory_without_losing_run_or_coverage(monkeypatch, tmp_path):
     files = {**fixture.FILES, "additional.py": "def f():\n    return 1\n"}
-    repository, complexity = installed_profile(monkeypatch, files, missing=("app.py",))
+    repository, complexity = installed_profile(
+        monkeypatch, tmp_path, files, missing=("app.py", "additional.py"),
+        archive_only={"archive_only.py": "def extra():\n    return 2\n"},
+    )
+    manifest = repository["execution_input_manifest"]
+    assert "additional.py" in manifest["members"]
+    assert "archive_only.py" in manifest["unverified_paths"]
     coverage = complexity["profile_coverage"]
+    assert "archive_only.py" in coverage["sampled_unanalyzed_source_paths"]
+    assert "archive_only.py" not in coverage["analyzed_source_paths"]
     assert "additional.py" in coverage["analyzed_source_paths"]
     assert "app.py" in coverage["analyzed_source_paths"]
     assert "app.py" not in coverage["unavailable_paths"]

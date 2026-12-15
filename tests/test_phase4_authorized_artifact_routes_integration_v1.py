@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-from copy import deepcopy
 from datetime import UTC, datetime
 
 from fastapi import FastAPI
@@ -18,7 +17,6 @@ from nico.comprehensive_delivery_authorization_v1 import authorize_accepted_edit
 from nico.comprehensive_final_decision_truth_v1 import (
     synchronize_final_decision_truth,
 )
-from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
 from nico.comprehensive_review_decision_v1 import (
     build_reviewed_edition,
     review_artifact_identity,
@@ -26,13 +24,13 @@ from nico.comprehensive_review_decision_v1 import (
 from nico.comprehensive_review_work_safe_v1 import apply_review_work_action
 from nico.comprehensive_run_record import (
     _record_hash,
-    create_comprehensive_run_record,
+    apply_comprehensive_review_decision,
     validate_comprehensive_run_record,
 )
 from nico.comprehensive_same_run_locale_report_v1 import (
     install_same_run_locale_report,
 )
-from tests.test_phase4_approved_delivery_v4 import _record as _phase4_source_record
+from tests.offline_seven_controls_fixture import scored_review_record
 
 
 class _ReadOnlyService:
@@ -46,42 +44,6 @@ class _ReadOnlyService:
     def load_read_only(self, run_id: str) -> dict:
         assert run_id == self.record["identity"]["run_id"]
         return self.record
-
-
-def _authorized_phase4_record() -> dict:
-    """Build a real validated run, approval manifest, and delivery package."""
-
-    source = _phase4_source_record()
-    identity = source["identity"]
-    record = create_comprehensive_run_record(
-        run_id=identity["run_id"],
-        repository=identity["repository"],
-        commit_sha=identity["commit_sha"],
-        evidence_ledger_id=identity["evidence_ledger_id"],
-        customer_id=identity["customer_id"],
-        project_id=identity["project_id"],
-        authorized=True,
-        assessment_depth=identity["assessment_depth"],
-        report_language=identity["report_language"],
-        human_evidence=source["human_evidence"],
-    )
-    record.update(
-        {
-            "status": "review_required",
-            "terminal": True,
-            "current_stage": "client_acceptance_pending",
-            "completed_stages": list(COMPREHENSIVE_STAGES),
-            "progress_percent": 100.0,
-            "stage_results": deepcopy(source["stage_results"]),
-            "generator_versions": deepcopy(source["generator_versions"]),
-        }
-    )
-    record["stage_results"]["final_comprehensive_report_generation"][
-        "status"
-    ] = "complete"
-    record["integrity_sha256"] = _record_hash(record)
-
-    return _authorize_phase4_record(record)
 
 
 def _authorize_phase4_record(record: dict) -> dict:
@@ -124,12 +86,13 @@ def _authorize_phase4_record(record: dict) -> dict:
         ),
         decided_at="2026-08-21T15:00:00+00:00",
     )
-    record["status"] = "approved"
-    record["human_review_completed"] = True
-    record["accepted_edition"] = deepcopy(accepted_edition)
-    record["review_decision"] = deepcopy(accepted_edition)
-    record["review_history"] = [deepcopy(accepted_edition)]
-    record["integrity_sha256"] = _record_hash(record)
+    record = apply_comprehensive_review_decision(
+        record,
+        manifest=accepted_edition,
+        now=datetime(2026, 8, 21, 15, 0, tzinfo=UTC),
+    )
+    assert record["accepted_edition"] == accepted_edition
+    assert record["client_delivery_allowed"] is False
     record["delivery_authorization"] = authorize_accepted_edition(
         record,
         accepted_edition,
@@ -161,8 +124,12 @@ def _app(record: dict) -> FastAPI:
     return app
 
 
-def test_real_phase4_authorization_reaches_generic_and_localized_artifact_routes() -> None:
-    record = _authorized_phase4_record()
+def test_real_phase4_authorization_reaches_generic_and_localized_artifact_routes(
+    monkeypatch, tmp_path,
+) -> None:
+    # Keep the measured snapshot declaration active through both route reads.
+    pending = scored_review_record(monkeypatch, tmp_path, candidates=1)
+    record = _authorize_phase4_record(pending)
     run_id = record["identity"]["run_id"]
     report = record["stage_results"]["final_comprehensive_report_generation"][
         "report_package"
