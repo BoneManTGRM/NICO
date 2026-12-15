@@ -58,8 +58,12 @@ def _check_reader(cur, reader):
                    AND current_setting('transaction_isolation') = 'repeatable read'
                    AND r.oid = %s AND owner.oid = %s AND pub.nspowner = %s AND pin.oid = %s
                    AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolbypassrls OR r.rolreplication)
-                   AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member=r.oid)
-                   AND NOT has_database_privilege(current_database(),'CREATE,TEMP')
+                   AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member=r.oid OR roleid=r.oid)
+                   AND NOT EXISTS (SELECT FROM pg_database WHERE datname=current_database() AND datdba=r.oid)
+                   AND has_database_privilege(current_database(),'CONNECT')
+                   AND NOT has_database_privilege(current_database(),'CREATE,TEMP,CONNECT WITH GRANT OPTION')
+                   AND has_schema_privilege(pub.oid,'USAGE')
+                   AND NOT has_schema_privilege(pub.oid,'USAGE WITH GRANT OPTION')
                    AND NOT EXISTS (SELECT FROM pg_namespace WHERE nspowner=r.oid
                                    OR has_schema_privilege(oid,'CREATE'))
                    AND NOT (owner.rolsuper OR owner.rolcanlogin OR owner.rolbypassrls)
@@ -104,6 +108,8 @@ def _check_reader(cur, reader):
                          AND t.relkind IN ('r','p','v','m','f') AND (
                            t.relowner=r.oid
                            OR has_table_privilege(t.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES')
+                           OR EXISTS (SELECT FROM aclexplode(t.relacl) a
+                                      WHERE a.grantee IN (0,r.oid) AND a.privilege_type='MAINTAIN')
                            OR has_any_column_privilege(t.oid,'INSERT,UPDATE,REFERENCES')
                            OR (t.oid<>v.oid AND has_any_column_privilege(t.oid,'SELECT'))))
                    AND NOT EXISTS (SELECT FROM pg_class WHERE relkind='S'
