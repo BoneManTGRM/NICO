@@ -32,6 +32,18 @@ outside the normal runtime. The existing private host calls
 `_PROFILE` defaults to `None`. Enrollment and signing are mutually exclusive.
 Never source these pins from the browser, the candidate repository or a PR.
 
+For separate private access, the detached profile must include
+`private_only=True` with public prefill disabled and no requester handoff.
+The two signatures also bind `withdrawal_role_oid` and any prior grant for
+fingerprint recovery. The existing private bootstrap still checks the private
+callback, both roles and storage. It uses the review expiry sweep with no
+requester intake, report issuer or study. In this mode the only permissible
+operator grants are the exact verified import during enrollment, then the
+authenticated natural event during signing. Each needs its own two signatures.
+The import must exist before the first enrollment challenge. A recovery-only
+profile cannot issue grants. Missing or expired maintenance readiness denies
+private access.
+
 1. Verify Cody's immutable GitHub ID against the already approved private
    owner slot. Require the existing distinct reviewer. This implementation
    grants neither role. Bind the verified historical package, deployment,
@@ -48,7 +60,11 @@ Never source these pins from the browser, the candidate repository or a PR.
    except withdrawals, delete on unspent enrollment and signing intents,
    and update only on the intent's consumed_at column. No public privileges,
    truncate or changes to originals, candidates, reads or withdrawals.
-   Only the protected withdrawal authority may append deny records. Each
+   Use direct grants to the private runtime role, without grant options,
+   row filters, broad column grants or table ownership. Pin the separate
+   withdrawal writer's PostgreSQL role OID and verify its membership outside
+   NICO. Only that writer may hold a non-owner insert grant on withdrawals.
+   Review the trigger definitions against both migrations. Each
    subject is the grant digest, candidate fingerprint or SHA-256 of the
    stable WebAuthn user handle. An absent authority read must deny access.
 4. The approved private owner and reviewer each sign the exact role-separated
@@ -75,6 +91,10 @@ cannot produce an attestation.
   platform response stages one public credential. None attestation supplies
   no device provenance. Only `candidate_digest()` under the two live private
   roles exposes the fingerprint for a separate reviewed signing grant.
+  If that profile expires first, a fresh countersigned enrollment profile
+  with `recover_enrollment` set to the original grant digest can recover
+  that one fingerprint. No enrollment or signing page is mounted in that
+  mode. The recorded grant and candidate must both remain unwithdrawn.
 - Signing uses `/internal/ordinary-review/natural-source`. The private screen
   shows the evidence above, both Git blobs, signer, purpose, verifier,
   expiry, import receipt and signing digest. **Sign natural source only**

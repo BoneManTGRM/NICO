@@ -139,6 +139,8 @@ class PrivateBrowser:
         """Check the existing operator permission here. Never send it to the browser."""
         require(slot in sessions._SLOTS)
         require(type(natural) is bool and (not natural or (slot == "owner" and self.natural is not None)))
+        if self.host.natural_profile is not None:
+            require(natural == (slot == "owner") and self.natural is not None)
         _, proof, _ = enrollment._permission(token, credential, owner=slot == "owner")
         with db.locked(self.host.store) as cur:
             prior = self.host.predecessor(cur, slot)
@@ -148,7 +150,7 @@ class PrivateBrowser:
         return completion
 
     def arm_delivery(self, receipt):
-        require(enrollment.valid_digest(receipt))
+        require(self.host.natural_profile is None and enrollment.valid_digest(receipt))
         with db.locked(self.host.store) as cur:
             pair = self.host._pair()
             self.host._live(cur, pair)
@@ -157,7 +159,7 @@ class PrivateBrowser:
     def arm_conformance(self, challenge, *, decisions: Path):
         """In-process only. Bind a fresh reviewer return to this exact reveal."""
         self.host._check()
-        require(self.host.app.state.ordinary_review_browser is self
+        require(self.host.natural_profile is None and self.host.app.state.ordinary_review_browser is self
                 and type(challenge) is enrollment._Challenge
                 and challenge.app is self.host.app and challenge.store is self.host.store
                 and challenge.pins is self.host.pins and challenge.purpose == enrollment.binding.PURPOSE

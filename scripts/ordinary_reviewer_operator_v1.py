@@ -99,19 +99,69 @@ def _access_preflight(app):
     storage = _storage(app, release)
     if storage != "verified":
         issues.append(storage)
-    if getattr(app.state, "ordinary_origin_handoff", None) is None:
-        issues.append("private_review_protected_origin_unavailable")
+    standalone = getattr(app.state, "ordinary_origin_handoff", None) is None
+    if standalone:
+        from scripts.ordinary_natural_passkey_v2 import standalone_profile
+
+        if standalone_profile(app) is None:
+            issues.append("private_review_protected_origin_unavailable")
     if not issues and release.direct_policy is not None:
         from scripts.ordinary_direct_policy_release_v1 import activation_ready
 
         if not activation_ready(release):
             issues.append("private_review_direct_policy_or_source_unverified")
-    return tuple(issues) or ("private_review_live_sign_in_required",)
+    if issues:
+        return tuple(issues)
+    return ("private_natural_binding_required",) if standalone else ("private_review_live_sign_in_required",)
+
+
+def _install_natural_only(host):
+    """Called under the private host lock before startup, with no requester handoff."""
+    from nico.ordinary_reviewer_callback_v1 import CallbackBoundary, PrivateBrowser
+    from nico.self_serve_candidate.runtime_mount import _Retention
+    from scripts import ordinary_natural_passkey_v2 as passkey
+
+    class PrivateRetention(_Retention):
+        # Reuse the existing lifespan sweep. No issuer, report or requester maintenance.
+        def prune(self):
+            host.prune()
+
+    app = host.app
+    profile = passkey.standalone_profile(app)
+    require(profile is not None and profile is host.natural_profile
+            and _access_preflight(app) == ("private_natural_binding_required",)
+            and getattr(app.state, "ordinary_review_browser", None) is None
+            and getattr(app.state, "ordinary_review_prune", None) is None
+            and passkey.custody._BINDING is None)
+    host._check()
+    browser = PrivateBrowser(host)
+    app.state.ordinary_review_browser = browser
+    try:
+        # install_if_bound checks the protected profile, signatures, private
+        # store and revocations before exposing either browser ceremony.
+        status = passkey.install_if_bound(app)
+        require(browser.natural is not None and browser.natural.profile is profile)
+        host.private_retention = PrivateRetention(host.pending, None)
+        host.private_retention.attach(app)
+        app.add_middleware(CallbackBoundary, browser=browser)
+        app.state.ordinary_natural_status = status
+    except Exception:
+        browser.stop()
+        app.state.ordinary_review_browser = None
+        passkey.custody._BINDING = None
+        raise
 
 
 def install_private_review(app):
     """Last middleware installed before startup. Nothing is mounted on failed admission."""
     status = operator_preflight(app)
+    if status == ("private_natural_binding_required",):
+        from scripts.ordinary_natural_passkey_v2 import standalone_profile
+
+        profile = standalone_profile(app)
+        require(profile is not None)
+        sessions.open_private_review(app, natural_profile=profile)
+        return ("private_natural_only", app.state.ordinary_natural_status)
     if status != ("private_review_live_sign_in_required",):
         return status
     from nico.ordinary_reviewer_callback_v1 import CallbackBoundary, PrivateBrowser

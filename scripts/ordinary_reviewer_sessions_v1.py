@@ -215,6 +215,8 @@ class _Transaction:
         for login in self.pair:
             self.host._permission(login)
         grant_id, expiry = db.exact(self.cursor, self.pair, purpose, scope)
+        if (purpose, scope) not in self.grants:
+            self.host._scope(self.cursor, purpose, scope, expiry)
         grant = _grant(self.pair, purpose, scope, expiry)
         require(grant.grant_id == grant_id and self.grants.setdefault((purpose, scope), grant) == grant)
         self.limit(expiry)
@@ -246,8 +248,10 @@ class _Transaction:
 
 
 class _Host:
-    def __init__(self, app, release):
+    def __init__(self, app, release, *, natural_profile=None):
         self.app = app
+        self.natural_profile = natural_profile
+        self.private_retention = None
         self.store = enrollment._store(app)
         self.release = release
         self.identity = PrivateIdentity(self.store, release.redirect)
@@ -272,10 +276,24 @@ class _Host:
         require(self is _INSTANCE and self.release is _RELEASE and _session_signing_ready()
                 and enrollment._trust() is self.pins and enrollment._store(self.app) is self.store)
         require_ingress(self.release.redirect)
+        if self.natural_profile is not None:
+            from scripts.ordinary_natural_passkey_v2 import standalone_profile
+
+            require(standalone_profile(self.app) is self.natural_profile
+                    and self.natural_profile.valid_from <= datetime.now(UTC) < self.natural_profile.expires_at
+                    and (self.private_retention is None or self.private_retention.ready()))
+
+    def _scope(self, cur, purpose, scope, expiry):
+        if self.natural_profile is not None:
+            from scripts.ordinary_natural_passkey_v2 import private_scope
+
+            require(expiry <= self.natural_profile.expires_at)
+            private_scope(cur, self, purpose, scope)
 
     @_private("private_review_enrollment_denied")
     def enroll(self):
         """Deliberate private release step. No identities or rights from arguments."""
+        require(self.natural_profile is None)
         self._check()
         with db.locked(self.store) as cur:
             db.enroll_roles(cur, self.bindings)
@@ -366,11 +384,16 @@ class _Host:
 
     def begin_sign_in(self, slot):
         self._check()
+        if self.natural_profile is not None:
+            from scripts.ordinary_natural_passkey_v2 import _available
+
+            with db.locked(self.store) as cur:
+                _available(cur, self, self.natural_profile)
         return self.identity.begin(slot=slot)
 
     def begin_delivery(self, receipt):
         self._check()
-        require(enrollment.valid_digest(receipt))
+        require(self.natural_profile is None and enrollment.valid_digest(receipt))
         return self.identity.begin(receipt=receipt)
 
     def predecessor(self, cur, slot):
@@ -400,6 +423,8 @@ class _Host:
         browser = self.app.state.ordinary_review_browser
         with browser.finalizing(operation), self._changes:
             natural = getattr(operation, "natural", False)
+            if self.natural_profile is not None:
+                require(natural is (slot == "owner"))
             if natural:
                 require(slot == "owner" and browser.natural is not None)
             with db.locked(self.store) as cur:
@@ -409,6 +434,10 @@ class _Host:
                 db.replace(cur, login)
                 if natural:
                     binding, cookie = browser.natural.prepare_cookie(cur, login)
+                elif self.natural_profile is not None:
+                    from scripts.ordinary_natural_passkey_v2 import _available
+
+                    _available(cur, self, self.natural_profile)
                 publisher._withdraw()
                 self._check()
                 self._permission(login)
@@ -464,6 +493,7 @@ class _Host:
         with db.locked(self.store) as cur:
             pair = self._pair()
             self._live(cur, pair)
+            self._scope(cur, purpose, scope, expires_at)
             grant = _grant(pair, purpose, scope, expires_at)
             return {slot: grant.message(slot) for slot in _SLOTS}
 
@@ -478,6 +508,7 @@ class _Host:
                 key = getattr(self.release, slot).verification_key
                 Ed25519PublicKey.from_public_bytes(key).verify(signature, grant.message(slot))
             self._live(cur, pair)
+            self._scope(cur, purpose, scope, expires_at)
             db.authorize(cur, pair, grant)
         return grant.grant_id
 
@@ -500,6 +531,7 @@ class _Host:
     def transaction(self, *, nonblocking=False, report=None, _start_cursor=None):
         """Enrollment and the study writer share this cursor with every live recheck."""
         self._check()
+        require(self.natural_profile is None or (report is None and _start_cursor is None))
         require(getattr(self._local, "transaction", None) is None)
         tx = None
         try:
@@ -599,7 +631,12 @@ class _Host:
         browser = getattr(self.app.state, "ordinary_review_browser", None)
         if browser is not None:
             browser.prune()
-        self.pending.prune_expired(time())
+        if self.natural_profile is None:
+            self.pending.prune_expired(time())
+        else:
+            with self.pending._transaction() as cur:
+                cur.execute("""DELETE FROM nico_self_serve_oauth_pending
+                               WHERE redirect_uri=%s AND expires_at<=%s""", (self.release.redirect, time()))
 
 
 def _invalidate_mount():
@@ -618,23 +655,24 @@ def prepare_storage(app):
 
 
 @_private("private_review_host_unavailable")
-def open_private_review(app):
-    """Compose existing private operator hooks, without registering any route."""
+def open_private_review(app, *, natural_profile=None):
+    """Compose private hooks. Only a bound standalone profile mounts its own boundary here."""
     global _INSTANCE
     with _LOCK:
         if _INSTANCE is not None:
-            require(_INSTANCE.app is app)
+            require(_INSTANCE.app is app and _INSTANCE.natural_profile is natural_profile)
             _INSTANCE._check()
             return _INSTANCE
         require(os.getenv(enrollment._ENABLED) == "1" and type(_RELEASE) is Release
                 and enrollment._CUSTODIANS is None and origin._HOST is None)
         require_ingress(_RELEASE.redirect)
         require(_session_signing_ready())
-        host = _Host(app, _RELEASE)
+        host = _Host(app, _RELEASE, natural_profile=natural_profile)
         with db.locked(host.store) as cur:
             for statement in _SCHEMA_PROBES.values():
                 cur.execute(statement)
         host.handoff = getattr(app.state, "ordinary_origin_handoff", None)
+        require(natural_profile is None or host.handoff is None)
         if host.handoff is not None:
             require(type(host.handoff) is OrdinaryRequesterHandoff and not host.handoff._pilot
                     and host.handoff.reports.delivery_ready is True)
@@ -643,10 +681,16 @@ def open_private_review(app):
             enrollment._trust()
             if host.handoff is not None:
                 origin._HOST = origin.OriginHost(host.handoff.reports, host._requester, host._origin)
-            app.state.ordinary_review_prune = host.prune
             _INSTANCE = host
+            if natural_profile is None:
+                app.state.ordinary_review_prune = host.prune
+            else:
+                from scripts.ordinary_reviewer_operator_v1 import _install_natural_only
+
+                _install_natural_only(host)
             return host
         except Exception:
+            _INSTANCE = None
             enrollment._CUSTODIANS = None
             origin._HOST = None
             raise

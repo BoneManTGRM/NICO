@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+import os
 import re
 import secrets
 from urllib.parse import urlsplit
@@ -39,9 +40,24 @@ class Profile:
     # A new pair of signatures can authorize fingerprint recovery for one
     # prior enrollment. That mode has no browser enrollment or signing action.
     recover_enrollment: str | None = None
+    private_only: bool = False
+    withdrawal_role_oid: int | None = None
 
 
 _PROFILE: Profile | None = None
+
+
+def standalone_profile(app):
+    """Structural prerequisite only. Detached signatures are checked before mounting."""
+    profile = _PROFILE
+    if (type(profile) is Profile and profile.private_only is True
+            and profile.host_release is review._RELEASE
+            and os.getenv("NICO_REQUESTER_PREFILL_ENABLED", "0") == "0"
+            and getattr(app.state, "requester_prefill_enabled", None) is False
+            and getattr(app.state, "requester_handoff_enabled", None) is False
+            and getattr(app.state, "ordinary_origin_handoff", None) is None):
+        return profile
+    return None
 
 
 def _origin(host):
@@ -56,7 +72,8 @@ def _terms(host, profile):
     """Only these fields can be approved. Bind the protected deployment and access path."""
     return dict(version=VERSION, principal=profile.principal, purpose=profile.purpose,
                 scope=custody._CUSTODIAN_SCOPE, previous=custody._PREVIOUS,
-                recover_enrollment=profile.recover_enrollment,
+                recover_enrollment=profile.recover_enrollment, private_only=profile.private_only,
+                withdrawal_role_oid=profile.withdrawal_role_oid,
                 candidate=profile.candidate_sha256, private_action=profile.private_action_sha256,
                 owner=host.bindings["owner"], reviewer=host.bindings["reviewer"],
                 valid_from=c.stamp(profile.valid_from), expires_at=c.stamp(profile.expires_at))
@@ -71,6 +88,7 @@ def _grant(host, profile):
             and host.release.owner.principal == profile.principal
             and profile.principal != host.release.reviewer.principal)
     host._check()
+    require(profile.private_only is (host.natural_profile is not None))
     enroll = profile.purpose == ENROLL
     require(profile.recover_enrollment is None or (enroll and c.identifier(profile.recover_enrollment)))
     require((enroll and profile.candidate_sha256 is None) or
@@ -115,8 +133,11 @@ def _unwithdrawn(cur, subjects):
 def _storage(cur, *, passkey=True):
     """Require the private archive even before enrollment. Never create or grant here."""
     tables = ("intent", "original", "reads")
+    writer = None
     if passkey:
         tables += ("enrollment", "candidate", "withdrawals")
+        writer = _PROFILE.withdrawal_role_oid
+        require(type(writer) is int and 0 < writer < 2**32)
     names = ["nico_review_natural_" + suffix for suffix in tables]
     cur.execute("LOCK TABLE " + ", ".join(names) + " IN ACCESS SHARE MODE")
     # A filtered deny list is not a negative revocation read. Check effective
@@ -131,16 +152,23 @@ def _storage(cur, *, passkey=True):
                    WHERE t.relkind='r' AND t.relpersistence='p' AND NOT t.relrowsecurity
                      AND current_setting('session_replication_role')='origin'
                      AND has_table_privilege(t.oid,'SELECT')
-                     AND NOT has_table_privilege(t.oid,'TRUNCATE,TRIGGER')
+                     AND NOT has_table_privilege(t.oid,'TRUNCATE,TRIGGER,REFERENCES')
                      AND NOT pg_has_role(t.relowner,'MEMBER')
+                     AND (n.name<>'nico_review_natural_withdrawals' OR EXISTS (
+                         SELECT FROM pg_roles w JOIN LATERAL aclexplode(t.relacl) g ON w.oid=g.grantee
+                         WHERE w.oid=%s::oid AND w.oid<>t.relowner AND NOT w.rolsuper
+                           AND NOT pg_has_role(w.oid,'MEMBER') AND g.privilege_type='INSERT'))
                      AND NOT EXISTS (
                          SELECT FROM aclexplode(coalesce(t.relacl,acldefault('r',t.relowner))) g
-                         WHERE g.grantee=0 OR (g.grantee<>t.relowner AND g.grantee<>current_user::regrole
-                           AND NOT (n.name='nico_review_natural_withdrawals' AND g.privilege_type='INSERT')))
+                         WHERE g.grantee<>t.relowner AND (g.is_grantable OR
+                           (g.grantee<>current_user::regrole AND NOT
+                            (n.name='nico_review_natural_withdrawals' AND g.grantee=%s::oid
+                             AND g.privilege_type='INSERT'))))
                      AND NOT EXISTS (
                          SELECT FROM pg_attribute a CROSS JOIN LATERAL aclexplode(a.attacl) g
                          WHERE a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
-                           AND g.grantee<>t.relowner AND g.grantee<>current_user::regrole)""", (names,))
+                           AND g.grantee<>t.relowner AND (g.is_grantable OR g.grantee<>current_user::regrole))""",
+                (names, writer, writer))
     permissions = {name: rest for name, *rest in cur.fetchall()}
     for name, suffix in zip(names, tables, strict=True):
         insert = suffix != "withdrawals"
@@ -356,11 +384,16 @@ def _prepare(enroll):
     with db.locked(host.store) as cur:
         gid = _available(cur, host, profile)
         if enroll:
-            custody._predecessor(cur, pending=True)
             if profile.recover_enrollment is not None:
+                custody._predecessor(cur, pending=True)
                 _candidate(cur, profile)
                 return Access(host, profile)
+            # The two private operators may need to record the pinned import
+            # first. No enrollment challenge can issue until it is committed.
+            if not profile.private_only or release._position(cur, [custody._PREVIOUS]) != 0:
+                custody._predecessor(cur, pending=True)
             return Enrollment(host, profile)
+        custody._predecessor(cur, pending=False)
         archive = Archive(host, profile, _candidate(cur, profile))
     return custody.Binding(host.release, profile.packet, profile.principal, archive.key,
                            gid, VERSION, archive, profile.private_action_sha256, profile.expires_at)
@@ -400,3 +433,17 @@ def install_if_bound(app):
         custody._BINDING = None
         raise
     return "natural_source_only"
+
+
+def private_scope(cur, host, purpose, scope):
+    """Constrain both issuance and first use of a private-only operator grant."""
+    profile = host.natural_profile
+    require(standalone_profile(host.app) is profile and profile.recover_enrollment is None)
+    if profile.purpose == ENROLL:
+        _available(cur, host, profile)
+        require((purpose, scope) == release.grant_scope(release.STEPS[0]))
+    else:
+        bound_host, pin = custody._bound()
+        require(bound_host is host and custody._passkey(pin) and pin.archive.profile is profile)
+        raw, _, _ = custody._archived(cur, pin)
+        require((purpose, scope) == release.grant_scope(custody._PHASE, custody._events(raw)))
