@@ -163,21 +163,33 @@ def install_full_source_archive_profile_v1() -> dict[str, Any]:
             }
             return result
 
+        from nico.snapshot_execution_inputs import matches_tree, raw_input_record
+
         existing = result.get("files") if isinstance(result.get("files"), dict) else {}
+        records = result.setdefault("raw_input_records", {})
+        inventory = result.get("raw_blob_inventory") or {}
         unavailable_content = set(result.get("symlink_paths_not_followed") or []) | {
             row["path"] for row in result.get("submodule_entries") or []} | {
             row["path"] for row in result.get("lfs_pointer_entries") or []} | set(metadata["unavailable_paths"])
         for path in unavailable_content:
             existing.pop(path, None)
             source_files.pop(path, None)
+        # A supplemental archive must not erase already verified API evidence
+        # for an exact regular blob. Preserve only the original measured bytes,
+        # never a lossy text projection or an unverified prior record.
+        for path in set(existing) & source_files.keys():
+            tree_entry = inventory.get(path, {})
+            previous = records.get(path)
+            archive_record = metadata["source_raw_input_records"].get(path)
+            if (isinstance(previous, dict) and matches_tree(previous, tree_entry)
+                    and raw_input_record(existing[path].encode("utf-8")) == previous
+                    and (not isinstance(archive_record, dict) or not matches_tree(archive_record, tree_entry))):
+                source_files.pop(path)
         existing.update(source_files)
         metadata["source_files_loaded"] = len(source_files)
         metadata["source_bytes_loaded"] = sum(metadata["source_file_bytes"][path] for path in source_files)
         metadata["source_file_bytes"] = {path: metadata["source_file_bytes"][path] for path in source_files}
         result["files"] = existing
-        from nico.snapshot_execution_inputs import matches_tree
-        records = result.setdefault('raw_input_records', {})
-        inventory = result.get('raw_blob_inventory') or {}
         # Archive bytes are usable only when they match the exact Git inventory;
         # replacement-decoded report text never supplies execution hashes.
         for path in unavailable_content | set(source_files):
