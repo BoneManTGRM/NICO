@@ -1,6 +1,7 @@
 """Optional private host boundary. The action owns authorization and single-use binding."""
 
 from base64 import b64encode, urlsafe_b64decode, urlsafe_b64encode
+from datetime import datetime
 from hashlib import sha256
 from html import escape
 import json
@@ -34,6 +35,7 @@ _SCRIPT = r"""
   const status = document.querySelector("[role=status]");
   const {options, challenge, consent, path} = button.dataset;
   const enroll = path.endsWith("/enroll");
+  const expires = Number(button.dataset.expires);
   const decode = s => Uint8Array.from(
     atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
   function encode(buffer) {
@@ -66,14 +68,30 @@ _SCRIPT = r"""
     return JSON.stringify({challenge, consent, proof});
   }
   let body;
+  let closed = false;
+  function stop(reason) {
+    closed = true;
+    button.disabled = true;
+    body = null;
+    status.textContent = reason + (enroll
+      ? " Ask the private operator to check enrollment before creating another passkey."
+      : " Ask the private operator to recover the archived response before signing again.");
+  }
+  function isClosed() {
+    if (!closed && !(Date.now() < expires)) stop("Submission window expired.");
+    return closed;
+  }
+  if (!isClosed()) setTimeout(isClosed, expires - Date.now());
   button.addEventListener("click", async event => {
-    if (!event.isTrusted || button.disabled) return;
+    if (!event.isTrusted || button.disabled || isClosed()) return;
     button.disabled = true;
     if (!body) {
       try {
-        body = await capture();
+        const captured = await capture();
+        if (isClosed()) return;
+        body = captured;
       } catch {
-        status.textContent = "Passkey step incomplete. Reload to review again.";
+        if (!isClosed()) stop("Passkey step incomplete.");
         return;
       }
     }
@@ -83,11 +101,14 @@ _SCRIPT = r"""
         method: "POST", mode: "same-origin", credentials: "same-origin",
         cache: "no-store", redirect: "error", headers: {"Content-Type": "application/json"}, body
       });
-      if (result.status !== 200) throw new Error();
+      if (result.status >= 500 || [408, 429].includes(result.status)) throw new Error();
+      if (result.status !== 200) return stop("Submission could not be confirmed.");
+      closed = true;
       body = null;
       status.textContent = enroll ? "Passkey enrolled. No source was signed." :
         "Natural source signed and archived privately.";
     } catch {
+      if (isClosed()) return;
       status.textContent = "Confirmation unavailable. Retry sends the same response without another passkey prompt.";
       button.textContent = "Retry submission";
       button.disabled = false;
@@ -134,9 +155,12 @@ def _preview(fields, challenge, *, path=PATH, options=None):
         consent = _REGISTER
     content = f"<dl>{facts}</dl><p>{notice}</p>"
     if options is not None:
+        expiry = fields["Expires" if path == ENROLL else "Consent expires"]
+        expires_ms = int(datetime.fromisoformat(expiry).timestamp() * 1000)
         encoded = escape(json.dumps(options, allow_nan=False, separators=(",", ":")))
         return _page(title, content + f"""
             <button type="button" data-options="{encoded}" data-path="{path}"
+            data-expires="{expires_ms}"
             data-challenge="{challenge}" data-consent="{consent}">{label}</button>
             <p role="status"></p><noscript>JavaScript is required for passkeys.</noscript>""",
                      passkey=True)
