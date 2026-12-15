@@ -53,10 +53,10 @@ def _scanner_input(context, files, candidates):
                 finding_summary={"by_tool": by_tool}, unavailable_data_notes=[])
 
 
-def produce_scores(monkeypatch, tmp_path, identity, *, candidates=0):
+def produce_scores(monkeypatch, tmp_path, identity, *, candidates=0, requester_schema=None):
     if type(candidates) is not int or candidates not in (0, 1, 3):
         raise ValueError("Expected 0, 1 or 3 synthetic candidates")
-    context, files, tree = declared_inputs(monkeypatch, tmp_path, identity)
+    context, files, tree = declared_inputs(monkeypatch, tmp_path, identity, requester_schema=requester_schema)
     snapshot = dict(context, status="attached", snapshot_id="snapshot_offline",
                     tree_sha=tree[0], captured_at="2026-07-26T01:00:00Z")
 
@@ -110,7 +110,8 @@ def produce_scores(monkeypatch, tmp_path, identity, *, candidates=0):
 
 
 def scored_review_record(monkeypatch, tmp_path, *, candidates=0, language="en",
-                         automated=False, receipt_bound=False, navigation_draft=None, requester_run_id=None):
+                         automated=False, receipt_bound=False, navigation_draft=None,
+                         requester_run_id=None, requester_schema=None):
     from nico.ordinary_first_party_policy_v1 import attach
     from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
     from nico.v2_premium_report_renderer import _stage
@@ -123,7 +124,10 @@ def scored_review_record(monkeypatch, tmp_path, *, candidates=0, language="en",
     if requester_run_id is not None:
         assert automated and candidates == 0
         identity.update(run_id=requester_run_id, customer_id="github-user-12", project_id="github-repository-78")
-    context, published = produce_scores(monkeypatch, tmp_path, identity, candidates=candidates)
+    if requester_schema is not None:
+        assert requester_run_id is not None and navigation_draft is None and not receipt_bound
+    context, published = produce_scores(monkeypatch, tmp_path, identity, candidates=candidates,
+                                        requester_schema=requester_schema)
     if candidates:
         from nico.comprehensive_review_decision_v1 import report_package_from_record
         from tests.test_comprehensive_operator_approval_v1 import _aligned_provenance

@@ -1,5 +1,7 @@
 """Exact #1917 primitives on the existing synthetic loopback fixture only."""
 import os
+import re
+from functools import partial
 from pathlib import Path
 import subprocess
 import sys
@@ -22,9 +24,16 @@ def pin_sources():
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, timeout=5).decode().strip()
     if os.environ.get("GITHUB_ACTIONS") == "true" and revision != os.environ.get("GITHUB_SHA"):
         raise RuntimeError("candidate_checkout_revision_mismatch")
-    for module in (bilingual_seal, oauth_state, oauth_state_store, sealed_readback, run_identity, pending_intake,
-                   issuer_policy, prefill_store, report_store, runtime_mount, requester_report_schema):
-        path = Path(module.__file__).resolve()
+    modules = (bilingual_seal, oauth_state, oauth_state_store, sealed_readback, run_identity, pending_intake,
+               issuer_policy, prefill_store, report_store, runtime_mount, requester_report_schema)
+    paths = [Path(module.__file__).resolve() for module in modules]
+    paths.extend(root / path for path in (
+        "scripts/postgres_self_serve_candidate_proof.py", "tests/requester_postgres_issuance.py",
+        "tests/test_self_serve_report_issuance.py", "tests/offline_seven_controls_fixture.py",
+        "tests/offline_declared_policy_fixture.py", "nico/self_serve_candidate/report_issuance.py",
+        "nico/final_score_delivery_v1.py", "nico/declared_python_policy_v1.py",
+    ))
+    for path in paths:
         relative = path.relative_to(root).as_posix()
         original = subprocess.check_output(["git", "show", f"HEAD:{relative}"], cwd=root, timeout=5)
         if path.read_bytes() != original:
@@ -36,6 +45,18 @@ def connect(schema):
     import psycopg
     return psycopg.connect(FIXTURE, hostaddr="127.0.0.1", sslmode="disable",
                            connect_timeout=3, options=f"-csearch_path={schema} -clock_timeout=5000 -cstatement_timeout=10000")
+
+
+def require_fixture_schema(schema):
+    if (not __debug__ or os.environ.get("NICO_1917_SYNTHETIC_POSTGRES") != "1"
+            or os.environ.get("NICO_TEST_DATABASE_URL") != FIXTURE
+            or not re.fullmatch(r"nico_1917_proof_[0-9a-f]{32}", schema)):
+        raise RuntimeError("expected the opt-in disposable PostgreSQL proof schema")
+
+
+def fixture_report_store(schema):
+    require_fixture_schema(schema)
+    return report_store.RequesterReportStore(partial(connect, schema), dialect="postgres")
 
 
 def fixture():
@@ -57,6 +78,7 @@ def readback(schema):
 class Proof(unittest.TestCase):
     def setUp(self):
         self.schema = "nico_1917_proof_" + uuid4().hex
+        require_fixture_schema(self.schema)
         with connect(self.schema) as conn:
             conn.execute("CREATE SCHEMA " + self.schema)
             conn.execute(oauth_state_store.POSTGRES_SCHEMA)
@@ -101,7 +123,15 @@ class Proof(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT to_regclass('nico_self_serve_report_grants')").fetchone(), (None,))
 
     def test_authorized_issuer_discovery_and_retained_pair_retry(self):
+        import asyncio
+        from tempfile import TemporaryDirectory
+        import pytest
         from psycopg.errors import LockNotAvailable
+        from nico import declared_python_policy_v1 as declared
+        from nico.comprehensive_run_service import ComprehensiveRunService
+        from tests import test_self_serve_report_issuance as issuance
+        from tests.offline_seven_controls_fixture import scored_review_record
+        from tests.requester_postgres_issuance import verify_approved_pair
         from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
         from nico.comprehensive_run_record import apply_comprehensive_stage_result, create_comprehensive_run_record
         from nico.comprehensive_run_store import ComprehensiveRunStore, _public_intake_payload_sha256
@@ -114,22 +144,32 @@ class Proof(unittest.TestCase):
         canonical.ensure_schema()
         with connection() as conn:
             conn.execute(report_store.GRANT_SCHEMA)
-        reports = report_store.RequesterReportStore(connection, dialect="postgres")
-        policy = issuer_policy.IssuerPolicy(policy="ordinary-zero-review-en-es-MX-v1", app_id=2,
-                                           installation_id=3, repository_id=4, recipient_actor_id=1, commit_sha="a" * 40)
+        # Bind this very store before scoring. Both the native router and
+        # final transaction must rejoin the same run and approval instance.
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patch = pytest.MonkeyPatch()
+        self.addCleanup(patch.undo)
+        measured = scored_review_record(patch, Path(tmp.name), automated=True,
+                                        requester_run_id="comprun_5251" + "0" * 28, requester_schema=self.schema)
+        reports = declared._ADOPTED.report_store
+        policy = issuance.issuer_policy(Path(tmp.name), patch, measured)
+        service = ComprehensiveRunService(canonical, {})
+        issuance.reserve_fixture_record(service, measured)
 
-        def reserve(index, *, actor=1, installation=3, terminal=True, accept=True, namespace="5251",
+        def reserve(index, *, actor=policy.recipient_actor_id, installation=policy.installation_id,
+                    terminal=True, accept=True, namespace="5251",
                     commit=policy.commit_sha):
             run_id = f"comprun_{namespace}{index:028x}"
             identity = dict(run_id=run_id, repository="Fixture/Repository", customer_id=f"github-user-{actor}",
-                            project_id="github-repository-4")
+                            project_id=f"github-repository-{policy.repository_id}")
             record = create_comprehensive_run_record(**identity, authorized=True, commit_sha=commit,
                                                      evidence_ledger_id=f"fixture-{index}")
             if terminal:
                 for stage in COMPREHENSIVE_STAGES:
                     record = apply_comprehensive_stage_result(record, stage_id=stage, result={"status": "complete"})
             canonical.create(record)
-            binding = dict(actor_id=actor, app_id=2, installation_id=installation, repository_id=4,
+            binding = dict(actor_id=actor, app_id=policy.app_id, installation_id=installation, repository_id=policy.repository_id,
                            source_commit=commit, request_sha256="sha256:" + "a" * 64)
             payload = dict(**identity, provider="github", requester_binding=binding)
             lease = canonical.reserve_public_intake(run_id=run_id, request_sha256=_public_intake_payload_sha256(payload),
@@ -139,7 +179,7 @@ class Proof(unittest.TestCase):
                                 commit_sha=commit, updated_at=record["updated_at"]))
             return record
 
-        eligible = [reserve(i) for i in range(17)]
+        eligible = [measured] + [reserve(i) for i in range(1, 17)]
         for index in range(17):
             reserve(index, namespace="0000")
         reserve(17, actor=9)
@@ -159,9 +199,10 @@ class Proof(unittest.TestCase):
             return [item["run_id"] for item in items]
 
         self.assertEqual(discover(), run_ids)
-        standing = issuer_policy.IssuerPolicy(policy="ordinary-zero-review-en-es-MX-v2", app_id=2,
-                                              installation_id=3, repository_id=4, recipient_actor_id=1,
-                                              commit_source="accepted_request")
+        standing = issuer_policy.IssuerPolicy(
+            **policy.model_dump(exclude={"policy", "commit_sha", "commit_source"}),
+            policy="ordinary-zero-review-en-es-MX-v2", commit_source="accepted_request",
+        )
         first = reports.candidate_page(standing, None)
         second = reports.candidate_page(standing, first["next_after"])
         self.assertIsNone(second["next_after"])
@@ -169,17 +210,7 @@ class Proof(unittest.TestCase):
                          [(record["identity"]["run_id"], record["identity"]["commit_sha"])
                           for record in [*eligible, later_revision]])
         principal = Principal("https://github.com", str(policy.recipient_actor_id))
-        issuer = dict(record=eligible[0], recipient=principal, policy=policy)
-        editions = fixture()
-        seals = {edition.locale: edition.binding for edition in editions}
-        reports.prepare_pair(**issuer, editions=editions)
-        self.assertEqual(discover(), run_ids)
-        for edition in editions:
-            self.assertEqual(reports.read_prepared(**issuer, locale=edition.locale), edition)
-        with self.assertRaises(DownloadUnavailable):
-            reports.activate_pair(**issuer, expected=seals)
-        with self.assertRaises(DownloadUnavailable):
-            reports.activate_pair(record=eligible[0], recipient=principal, expected=seals)
+        issuer = dict(record=measured, recipient=principal, policy=policy)
 
         def check_policy_while_locked(allowed):
             # A separate transaction cannot acquire the grant row during the
@@ -190,23 +221,43 @@ class Proof(unittest.TestCase):
                               (run_ids[0], eligible[0]["revision"]))
             return allowed
 
-        with self.assertRaises(DownloadUnavailable):
-            reports.activate_pair(**issuer, expected=seals, authorize=lambda: check_policy_while_locked(False))
-        with self.assertRaises(DownloadUnavailable):
-            reports.activate_pair(**issuer, expected=seals, authorize=lambda: 1)
-        self.assertEqual(reports.available_locales(reports.bound_run(run_ids[0], principal)), [])
-        reports.activate_pair(**issuer, expected=seals, authorize=lambda: check_policy_while_locked(True))
-        reports.activate_pair(**issuer, expected=seals, authorize=lambda: True)
+        def pending_checks(seals):
+            self.assertEqual(discover(), run_ids)
+            with self.assertRaises(DownloadUnavailable):
+                reports.activate_pair(**issuer, expected=seals)
+            with self.assertRaises(DownloadUnavailable):
+                reports.activate_pair(record=measured, recipient=principal, expected=seals)
+            for decision in (False, 1):
+                checked = []
+
+                def refuse(value=decision):
+                    checked.append(check_policy_while_locked(value))
+                    return checked[-1]
+
+                with self.assertRaisesRegex(ValueError, "^declared_python_policy_unverified$"):
+                    reports.activate_pair(**issuer, expected=seals, authorize=refuse)
+                self.assertEqual(checked, [decision])
+                self.assertEqual(reports.available_locales(reports.bound_run(run_ids[0], principal)), [])
+
+        def active_checks(seals):
+            # Idempotent retry under the original delegation and row lock.
+            reports.activate_pair(**issuer, expected=seals, authorize=lambda: check_policy_while_locked(
+                issuer_policy.current_native_policy() == policy))
+            self.assertEqual(discover(), run_ids[1:])
+
+        asyncio.run(verify_approved_pair(
+            self.schema, service, reports, policy, measured, pending_checks, active_checks,
+        ))
         self.assertEqual(discover(), run_ids[1:])
-        self.assertTrue(reports.revoke_pair(run_id=run_ids[0], revision=eligible[0]["revision"]))
-        self.assertEqual(discover(), run_ids[1:])
+        # A legacy unscored record can neither create a new grant nor make
+        # the native issuer accept its candidate bytes.
+        editions = fixture()
         with self.assertRaises(DownloadUnavailable):
-            reports.activate_pair(**issuer, expected=seals, authorize=lambda: True)
-        # A native issuer must not adopt a pair prepared under the legacy authority.
-        reports.prepare_pair(record=eligible[1], recipient=principal, editions=editions)
+            reports.prepare_pair(record=eligible[1], recipient=principal, editions=editions)
         with self.assertRaises(DownloadUnavailable):
             reports.activate_pair(record=eligible[1], recipient=principal, policy=policy,
-                                  expected=seals, authorize=lambda: True)
+                                  expected={e.locale: e.binding for e in editions},
+                                  authorize=lambda: issuer_policy.current_native_policy() == policy)
 
     def test_bilingual_rollback_restart_readback_and_duplicate(self):
         def stage(conn):
@@ -317,9 +368,7 @@ if __name__ == "__main__":
           or os.environ.get("NICO_TEST_DATABASE_URL") != FIXTURE):
         raise SystemExit("Select the existing loopback synthetic fixture explicitly; no connection attempted")
     elif len(sys.argv) == 3 and sys.argv[1] == "--read":
-        import re
-        if not re.fullmatch(r"nico_1917_proof_[0-9a-f]{32}", sys.argv[2]):
-            raise SystemExit("Invalid synthetic schema")
+        require_fixture_schema(sys.argv[2])
         readback(sys.argv[2])
     else:
         unittest.main()

@@ -13,7 +13,7 @@ from reportlab.pdfgen import canvas
 from nico.self_serve_candidate import issuer_worker as worker
 from nico.self_serve_candidate.issuer_policy import IssuerPolicy, current_native_policy
 from nico.self_serve_candidate.report_store import GRANT_SCHEMA, RequesterReportStore
-from tests.test_self_serve_report_issuance import issuer_fixture
+from tests.test_self_serve_report_issuance import issuer_fixture, unscored_source
 
 
 def policy_for(commit):
@@ -40,19 +40,11 @@ def test_worker_requires_separate_commissioning(tmp_path, monkeypatch):
 
 
 def test_worker_refuses_new_ordinary_grant_without_seven_controls(tmp_path, monkeypatch):
-    import subprocess
     from nico.comprehensive_run_record import FINAL_REPORT_STAGE_ID, REQUESTER_SOURCE_POLICY
 
     # A legacy record without a snapshot is denied before scoring. Exercise
     # the actual score boundary with a disposable, local-only source instead.
-    source = tmp_path / "source"
-    source.mkdir()
-    git = ["git", "-C", str(source), "-c", "core.hooksPath=/dev/null"]
-    subprocess.run([*git, "init", "-q"], check=True)
-    (source / "README.md").write_text("NICO offline denial fixture\n", encoding="utf-8")
-    subprocess.run([*git, "add", "README.md"], check=True)
-    subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                    "commit", "-qm", "Owned input for the unscored report check"], check=True)
+    source = unscored_source(tmp_path)
     app, store, record, _, _, _, recipient = issuer_fixture(
         tmp_path, monkeypatch, automatic=True, local_source=source,
     )

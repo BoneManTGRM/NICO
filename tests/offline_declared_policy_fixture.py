@@ -1,4 +1,4 @@
-"""Process-local declared Python v1 test data. No requester issuance or release."""
+"""Process-local declared Python v1 data. No production approval or release."""
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -96,8 +96,13 @@ def _qualification(directory, files, rules):
     return policy.Qualification(freeze, pin, validation, sha256(validation).hexdigest())
 
 
-def declared_inputs(monkeypatch, tmp_path, identity):
-    """Bind offline fixture data for one pytest scope. Never install a report store."""
+def declared_inputs(monkeypatch, tmp_path, identity, *, requester_schema=None):
+    """Only the opt-in PostgreSQL proof may bind a disposable report store."""
+    report_store = None
+    if requester_schema is not None:
+        from scripts.postgres_self_serve_candidate_proof import fixture_report_store
+        report_store = fixture_report_store(requester_schema)
+
     assert policy._ADOPTED is None and policy._QUALIFIED is None
     components, rules = scope._local_scan_scope()
     witness = Path(__file__).resolve().parents[1] / scope._WITNESS
@@ -122,8 +127,11 @@ def declared_inputs(monkeypatch, tmp_path, identity):
     declaration = b"\n".join(git._encode(row) for row in (header, *rules))
     pins = dict(declaration_sha256=sha256(declaration).hexdigest(), inventory_sha256=git.inventory_digest(inventory),
                 source_sha256=sha256(files[measure.SOURCE].encode()).hexdigest(), qualification_sha256=qualification)
-    decision = git._digest(["offline-test-only", asdict(run), _TEST_OWNER, expires.isoformat(), pins])
-    selected = policy.Adoption(run=run, git_store=store, report_store=None, owner=_TEST_OWNER,
+    scope_fields = ["offline-test-only", asdict(run), _TEST_OWNER, expires.isoformat(), pins]
+    if report_store is not None:
+        scope_fields.append(["nico_1917_proof", requester_schema])
+    decision = git._digest(scope_fields)
+    selected = policy.Adoption(run=run, git_store=store, report_store=report_store, owner=_TEST_OWNER,
                                declaration=declaration, decision_sha256=decision, expires_at=expires, **pins)
     monkeypatch.setattr(policy, "_QUALIFIED", support)
     monkeypatch.setattr(policy, "_ADOPTED", selected)
