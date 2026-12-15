@@ -54,6 +54,7 @@ def standalone_profile(app):
     """Structural prerequisite only. Detached signatures are checked before mounting."""
     profile = _PROFILE
     if (type(profile) is Profile and profile.private_only is True
+            and type(review._RELEASE) is review.Release
             and profile.host_release is review._RELEASE
             and os.getenv("NICO_REQUESTER_PREFILL_ENABLED", "0") == "0"
             and getattr(app.state, "requester_prefill_enabled", None) is False
@@ -61,10 +62,6 @@ def standalone_profile(app):
             and getattr(app.state, "ordinary_origin_handoff", None) is None):
         return profile
     return None
-
-
-def _origin(host):
-    return "https://" + urlsplit(host.release.redirect).netloc
 
 
 def _user(profile):
@@ -92,11 +89,11 @@ def _terms(host, profile):
     bindings = {slot: review._binding(profile.host_release, slot) for slot in review._SLOTS}
     if host is not None:
         require(host.release is profile.host_release and host.bindings == bindings)
-    workflow = {}
-    if _private_signing(profile):
-        workflow = dict(workflow="natural-record-on-exact-grant.v1",
-                        permanent_https_origin=_private_origin(profile), passkey_rp_id=profile.passkey_rp_id)
-    return dict(**workflow, version=VERSION, principal=profile.principal, purpose=profile.purpose,
+    workflow = ("natural-enroll-candidate.v1" if profile.purpose == ENROLL
+                else "natural-record-on-exact-grant.v1")
+    return dict(workflow=workflow, permanent_https_origin=_private_origin(profile),
+                passkey_rp_id=profile.passkey_rp_id,
+                version=VERSION, principal=profile.principal, purpose=profile.purpose,
                 scope=custody._CUSTODIAN_SCOPE, previous=custody._PREVIOUS,
                 recover_enrollment=profile.recover_enrollment, private_only=profile.private_only,
                 withdrawal_role_oid=profile.withdrawal_role_oid,
@@ -122,12 +119,13 @@ def _signed_grant(profile, *, host=None):
             and trusted is profile.host_release and trusted.controlled_release_root == release.ROOT
             and trusted.owner.principal == profile.principal != trusted.reviewer.principal)
     enroll = profile.purpose == ENROLL
-    if not enroll:
-        require(_private_signing(profile) and profile.principal == "github:235159333"
-                and trusted.owner.github_id == 235159333)
+    # Enrollment determines which passkey can later sign. It must use this
+    # custodian and the reviewed private origin, even for fingerprint recovery.
+    require(profile.private_only is True and (enroll or _private_signing(profile))
+            and profile.principal == "github:235159333" and trusted.owner.github_id == 235159333)
     require(profile.recover_enrollment is None or (enroll and c.identifier(profile.recover_enrollment)))
     require(profile.candidate_sha256 is None if enroll else c.identifier(profile.candidate_sha256))
-    url = "https://" + urlsplit(trusted.redirect).netloc + (page.ENROLL if enroll else page.PATH)
+    url = _private_origin(profile) + (page.ENROLL if enroll else page.PATH)
     boundary = dict(deployment=ingress._deployment(), url=url, methods=["GET", "POST"],
                     controls=ingress._CONTROLS, verifier=VERSION, purpose=profile.purpose,
                     expires=c.stamp(profile.expires_at))
@@ -276,13 +274,14 @@ class Access:
 
     def __init__(self, host, profile):
         self.host, self.profile = host, profile
-        self.origin = _origin(host)
+        self.origin = _private_origin(profile)
         self._browser = None
 
     def prepare_cookie(self, cur, login):
         # The callback clears its OAuth cookie independently. Only a hash of
         # this short-lived browser binding remains, never the operator handle.
-        require(login.slot == "owner" and self.host.app.state.ordinary_review_browser.natural is self)
+        require(login.slot == "owner" and self.host.app.state.ordinary_review_browser.natural is self
+                and self.host.private_retention is not None and self.host.private_retention.ready())
         db.session(cur, login)
         _available(cur, self.host, self.profile)
         until = min(custody._now(cur) + timedelta(minutes=5), self.profile.expires_at, login.expiry)
@@ -310,6 +309,7 @@ class Access:
         browser = self.host.app.state.ordinary_review_browser
         login = self.host._logins["owner"]
         require(browser.natural is self and not browser._stopped
+                and self.host.private_retention is not None and self.host.private_retention.ready()
                 and self._browser == (session.binding_sha256, login.session_id, session.expires_at)
                 and session.principal == self.profile.principal and session.handle is login.handle)
         self.host._permission(login)
@@ -428,7 +428,7 @@ def _prepare(enroll):
                 return Access(host, profile)
             # The two private operators may need to record the pinned import
             # first. No enrollment challenge can issue until it is committed.
-            if not profile.private_only or release._position(cur, [custody._PREVIOUS]) != 0:
+            if release._position(cur, [custody._PREVIOUS]) != 0:
                 custody._predecessor(cur, pending=True)
             return Enrollment(host, profile)
         custody._predecessor(cur, pending=False)

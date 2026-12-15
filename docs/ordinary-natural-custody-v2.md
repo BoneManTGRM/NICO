@@ -175,9 +175,12 @@ owner binding to `github:235159333` in the same protected release. On a
 missing or conflicting binding, stop for the administrator. Never write
 roles from the proposal.
 
-For standalone signing the two detached approvals must cover
-`natural-record-on-exact-grant.v1`, `permanent_https_origin` and
-`passkey_rp_id`. Leave both pins unset until the private ingress owner
+For each ceremony both detached approvals must cover the exact owner,
+`permanent_https_origin` and `passkey_rp_id`. Enrollment and fingerprint
+recovery use `natural-enroll-candidate.v1`. The latter must also name
+the original enrollment grant. Signing uses `natural-record-on-exact-grant.v1`.
+Older enrollment profiles without those pins cannot mount. Leave both pins
+unset until the private ingress owner
 confirms a permanent origin. Use its exact DNS host for the RP, with
 the registered private callback and consent paths on that origin.
 The offline proposal cannot supply trust. Earlier approvals cannot turn
@@ -234,7 +237,10 @@ Use the existing detached two-person decision below. The private host
 attempts recording after that grant commits. Its grant ID alone establishes
 no recording result. Call `advance(app)` to recover or read back the result
 with current standing. It reuses the same receipt and issues no new grant.
-If a session was replaced, the old session grant cannot be carried forward.
+An expired or revoked grant still occupies its session pair's unique slot.
+On `fresh_operator_sessions_required`, stop using that pair. Any new
+operator sessions require a separate exact grant. Reuse the retained
+original without another signature.
 
 Only `freeze_ready=True` means the exact natural event was verified and
 recorded and the next required artifact is a separately signed freeze.

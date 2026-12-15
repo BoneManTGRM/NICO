@@ -129,9 +129,17 @@ def advance(app):
                 grant_id, expiry = db.exact(cur, pair, purpose, scope)
             except PermissionError as error:
                 if error.args == ("private_review_exact_grant_missing",):
+                    # Expired and revoked grants still occupy the unique slot
+                    # for this session pair. Never invite a duplicate issuance.
+                    cur.execute("""SELECT 1 FROM nico_review_grants
+                                   WHERE owner_id=%s AND reviewer_id=%s
+                                     AND purpose=%s AND scope_sha256=%s""",
+                                (pair[0].session_id, pair[1].session_id, purpose, scope))
+                    if cur.fetchone() is not None:
+                        return Progress("fresh_operator_sessions_required")
                     return Progress(missing, scope)
                 if error.args == ("private_review_grant_expired",):
-                    return Progress(missing)
+                    return Progress("fresh_operator_sessions_required")
                 return Progress("current_owner_and_reviewer_sessions_required")
             require(review._grant(pair, purpose, scope, expiry).grant_id == grant_id)
         # A preflight read confers no authority. The transition reacquires standing
