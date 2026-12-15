@@ -54,11 +54,17 @@ _SOURCE_PINS = (
 
 @dataclass(frozen=True, slots=True, repr=False)
 class OwnerStatusReader:
-    """Private release pins for an existing SELECT-only libpq service."""
+    """Detached approval of one private, verdict-only installation."""
     service: str
     database: str
     role: str
     view_sha256: str
+    reader_oid: int
+    owner_oid: int
+    schema_owner_oid: int
+    pin_table_oid: int
+    function_sha256: str
+    pin_sha256: str
 
 
 @dataclass(frozen=True, slots=True, repr=False)

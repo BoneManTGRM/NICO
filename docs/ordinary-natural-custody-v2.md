@@ -81,41 +81,83 @@ private access.
 
 ## Administrator readback only
 
-The private operator process can call
-`scripts.ordinary_natural_owner_status_v2.owner_status` with its existing
-authenticated administrator credential in memory. There is no CLI or HTTP
-endpoint. Never copy credentials to a command line, log or chat. The
-administrator check identifies the caller only. The owner must independently
-match `github:235159333` and the protected release binding.
+`scripts.ordinary_natural_owner_status_v2.owner_status` runs in the existing
+private administrator process. No HTTP or CLI entry point exists. The
+administrator credential stays in memory. The default
+`Release.owner_status_reader=None` disables the lookup. The administrator
+and the store reader are separate identities.
 
-The detached release defaults to `owner_status_reader=None`. Live use needs
-separate approval from the release and private store owners for the exact
-build, existing primary store and the following readback boundary.
+### Release and store approval
 
-1. Review the unapplied `scripts/ordinary_natural_owner_status_v2.sql`
-   definition against the private store. Use the existing trusted owner,
-   an owner-only default ACL and a trusted schema search path. The view
-   projects comparison tags and denial flags. NICO reads only aggregate
-   counts and the store time from the lookup. The signing checks reject
-   direct archive grants to an additional reader.
-2. The existing non-owner reader needs database `CONNECT`, schema `USAGE`,
-   ordinary PostgreSQL catalog visibility and only `SELECT` on
-   `public.nico_review_owner_status_v2` without grant option. Require a
-   private, authenticated libpq profile for that single primary. No PUBLIC
-   access to the view, role switching, table access or write privileges.
-3. Pin its service name, database, reader role and the independently reviewed
-   SHA-256 of the UTF-8 output of `pg_get_viewdef(view_oid, false)` with
-   `search_path=pg_catalog` in `Release.owner_status_reader`. The definition
-   hash is specific to the server rendering. Never learn a pin on first use.
+1. Obtain the authenticated inventory linking this protected release to
+   exactly one existing primary service ID, database, private authenticated
+   libpq service and non-owner reader name and OID. Verify the public schema
+   owner and the existing protected non-login archive owner by OID. Stop on
+   drift, ambiguity, default PUBLIC privileges that violate the boundary,
+   or a missing eligible reader. Never use the archive writer for a lookup.
+2. Review `scripts/ordinary_natural_owner_status_v2.sql` as an **unapplied**
+   fresh installation. Use the protected archive owner and owner-only
+   defaults. Block installation if the old view or private schema exists.
+   An empty pin cannot match. The helper uses only fixed names and a
+   hardened search path. Its private implementation keeps intermediate
+   rows out of the caller's plan. No comparison values are embedded in
+   view text, function definitions, session settings or reader arguments.
+3. Before granting any access, require independent approval and private
+   readback of a single installation pin. The protected store owner must
+   verify it against the same detached release as the application. Neither
+   this migration nor the administrator lookup provisions a pin. Never
+   derive expectations from stored role rows. Require both signatures
+   verified by `_signed_grant` on the private signing profile for
+   `github:235159333`, `natural_source_only` and the historical capture
+   above. Enrollment and operator recording grants do not qualify.
+4. The pin commitment is SHA-256 of `declared_python_comparison_v2.encode`
+   of the ordered array in `_check_release_pin`. Its fields are the numeric
+   reader OID, principal, purpose, exact capture, release root, custody
+   scope, release-derived owner and reviewer bindings, candidate fingerprint,
+   detached signing grant ID, digest of the signer handle and both UTC
+   endpoints with six fractional digits and a final Z. Set the singleton
+   marker true. Use private provisioning with log and trace capture
+   excluded. Verify the approved commitment against the actual row in
+   protected custody. Seal it by removing INSERT, UPDATE, DELETE and
+   TRUNCATE even from the owner, including column write privileges. No
+   other role may read or modify the pin. Changing the profile requires
+   a new independently verified installation, never an in-place repin.
+5. Bind that receipt's pin commitment and table OID together with the
+   database, service, reader, owner OIDs and independently approved server
+   definitions in `OwnerStatusReader`. Hash the UTF-8 output of
+   `pg_get_viewdef(view_oid, false)` and `pg_get_functiondef(function_oid)`
+   with `search_path=pg_catalog`. The migration checksum cannot substitute
+   for either value. The installation readback is essential. The SQL
+   self-check detects inconsistent fields but cannot authenticate its own
+   issuer. Never learn any pin on first use.
 
-The bounded transaction always rolls back. `ABSENT` requires a verified
-empty owner or candidate lookup. `CONFLICT` requires reconciliation.
-`UNVERIFIED` covers missing access or unauthenticated evidence. `MATCH`
-is a snapshot of the binding and detached signing grant. All locked
-prechecks, explicit enrollment, consent and separate operator approvals
-still apply. To roll back, remove only the reader binding and withdraw
-its view access under the approved change record. Preserve the underlying
-records, role bindings and withdrawals.
+### Smallest reader permission set
+
+- Database CONNECT, public schema USAGE and SELECT on
+  `public.nico_review_owner_status_v2` without grant option.
+- PostgreSQL checks function execution as the view caller. The only
+  application routine needed is EXECUTE on
+  `nico_owner_status_private_v2.read_status()` with no grant option.
+  No USAGE on the private schema. If this specific right is outside the
+  reviewed scope, leave the lookup off.
+- Check effective rights including PUBLIC and inherited or switchable
+  memberships. No PUBLIC view or helper access, CREATE, TEMP, ownership,
+  role switching, elevation, archive or pin access, writes, row locks or
+  other privileged routines. Never relax database-wide defaults here.
+  Keep the original archive ACLs and independent withdrawal writer intact.
+
+The database emits one verdict and one fixed reason. The operator rejects
+extra rows and unknown pairs. `ABSENT` requires verified absence of the
+owner or candidate. `CONFLICT` requires reconciliation. Missing authority,
+ambiguous evidence, read failures and failed cleanup yield `UNVERIFIED`.
+`MATCH` is advisory. The bounded read-only snapshot always rolls back.
+The live signing and recording paths still recheck authority under lock.
+
+For rollback first unset the reader binding and stop reads. Under separate
+change control withdraw only the new view and helper permissions. Retire
+only the reviewed new objects after preserving the approval and audit
+record. Do not restore access to the former tag projection. Leave all
+roles, signed originals, withdrawals and recording grants unchanged.
 
 ## Private automation
 
