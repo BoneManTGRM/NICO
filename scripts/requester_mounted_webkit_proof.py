@@ -87,6 +87,20 @@ def _receipt_name(commissioned):
     return "__Host-nico_requester_session" if commissioned else "__Host-nico_requester_prefill"
 
 
+def _record_render(directory, identity):
+    # prepare_pair already holds SQLite's write lock. Keep the observer
+    # independent so it also counts a render whose transaction rolls back.
+    with (directory / "render-events").open("a", encoding="ascii") as trace:
+        trace.write(json.dumps([identity["run_id"], identity["report_language"]]) + "\n")
+
+
+def _require_render_pairs(directory, expected_jobs):
+    with (directory / "render-events").open(encoding="ascii") as trace:
+        renders = [json.loads(line) for line in trace]
+    expected = [[run_id, lang] for run_id, _, _ in expected_jobs for lang in ("en", "es-MX")]
+    assert sorted(renders) == sorted(expected), "expected exactly one render per run and edition"
+
+
 def _backend(directory, port):
     db = directory / "synthetic.sqlite"
     with closing(sqlite3.connect(db)) as cn:
@@ -154,7 +168,6 @@ def _backend(directory, port):
             connection.execute(EDITIONS)
             connection.execute(GRANT_SCHEMA)
             connection.execute("CREATE TABLE fixture_jobs(run_id TEXT PRIMARY KEY, actor INTEGER, locale TEXT)")
-            connection.execute("CREATE TABLE fixture_renders(run_id TEXT, locale TEXT)")
 
         render_pdf = report_issuance._prepare_automated_delivery_pdf
 
@@ -162,9 +175,7 @@ def _backend(directory, port):
             assert native_requester is True
             result = render_pdf(record, expected_artifact_identity=expected_artifact_identity,
                                 native_requester=native_requester, pilot=pilot)
-            identity = record["identity"]
-            with closing(connect()) as connection, connection:
-                connection.execute("INSERT INTO fixture_renders VALUES (?, ?)", (identity["run_id"], identity["report_language"]))
+            _record_render(directory, record["identity"])
             return result
 
         report_issuance._prepare_automated_delivery_pdf = counted_render
@@ -887,9 +898,7 @@ def _mounted_proof(root, web, browser, commissioned):
                 expected_jobs.append((run_id, OWNER, locale))
                 with closing(sqlite3.connect(directory / "synthetic.sqlite")) as connection:
                     jobs = connection.execute("SELECT run_id, actor, locale FROM fixture_jobs").fetchall()
-                    renders = connection.execute("SELECT locale FROM fixture_renders WHERE run_id=? ORDER BY locale",
-                                                 (run_id,)).fetchall()
-                assert renders == [("en",), ("es-MX",)], "downloads must not render PDFs"
+                _require_render_pairs(directory, expected_jobs)
                 assert sorted(jobs) == sorted(expected_jobs), "expected_one_inert_job_per_intake"
 
 
