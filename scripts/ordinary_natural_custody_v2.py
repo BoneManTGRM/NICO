@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import secrets
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlsplit
 
 from nico import declared_python_comparison_v2 as c
@@ -19,6 +19,9 @@ from nico import ordinary_review_sessions_v1 as db
 from nico.ordinary_review_sessions_v1 import require
 from scripts import ordinary_reviewer_ingress_v1 as ingress
 from scripts import ordinary_reviewer_sessions_v1 as review
+
+if TYPE_CHECKING:
+    from scripts.ordinary_natural_passkey_v2 import Archive
 
 
 _PHASE = release.STEPS[1]
@@ -100,12 +103,20 @@ class Binding:
     key: bytes  # Existing, independently authorized custodian public verification key.
     grant_id: str
     verifier_id: str
-    archive: RecognizedArchive
+    archive: RecognizedArchive | Archive
     private_action_sha256: str
     action_until: datetime
 
 
 _BINDING: Binding | None = None
+
+
+def _passkey(pin):
+    from scripts.ordinary_natural_passkey_v2 import Archive, VERSION
+
+    enabled = type(pin.archive) is Archive
+    require((pin.verifier_id == VERSION) == enabled)
+    return enabled
 
 
 def _bound():
@@ -117,9 +128,15 @@ def _bound():
     trusted = host.release
     require(all(type(s) is str and s.strip() == s and s.isprintable() and 0 < len(s) <= 256
                 for s in (pin.principal, pin.grant_id, pin.verifier_id)))
-    require(all(callable(getattr(pin.archive, method, None)) for method in (
-        "session", "current", "signing_input", "sign_once", "authenticate_original", "retrieve")))
-    require(type(pin.key) is bytes and len(pin.key) == 32 and any(pin.key)
+    if _passkey(pin):
+        archive = pin.archive
+        require(archive.host is host and pin.key == archive.key and pin.packet is archive.profile.packet
+                and pin.principal == archive.profile.principal and pin.action_until == archive.profile.expires_at
+                and pin.private_action_sha256 == archive.profile.private_action_sha256)
+    else:
+        require(len(pin.key) == 32 and all(callable(getattr(pin.archive, method, None)) for method in (
+            "session", "current", "signing_input", "sign_once", "authenticate_original", "retrieve")))
+    require(type(pin.key) is bytes and any(pin.key)
             and pin.key not in (trusted.issuer_key, trusted.owner.verification_key,
                                 trusted.reviewer.verification_key)
             and (trusted.direct_policy is None or pin.key != trusted.direct_policy.verification_key))
@@ -215,31 +232,42 @@ def _intent(cur, pin, facts):
     return intent, operation, consumed
 
 
-def _verify(cur, pin, raw):
-    """Authenticate the native bytes AND the detached consent over the exact pending intent."""
+def _native(pin, raw, intent, facts, message):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-    require(type(raw) is bytes and 0 < len(raw) <= 262144)
-    facts = _facts(pin)
-    previous = _predecessor(cur, pending=False)
-    intent, operation, consumed = _intent(cur, pin, facts)
-    require(consumed is not None)
     proof = pin.archive.authenticate_original(raw)
     require(type(proof) is Original and proof.archive_sha256 == c.digest(raw)
             and proof.principal == pin.principal and proof.grant_id == pin.grant_id
             and proof.consent_sha256 == c.digest(intent.projection(pin, facts))
             and type(proof.consent_signature) is bytes and len(proof.consent_signature) == 64)
+    Ed25519PublicKey.from_public_bytes(pin.key).verify(proof.consent_signature, message)
+    return proof.signed_at, proof.valid_until
+
+
+def _verify(cur, pin, raw):
+    """Only original signed bytes and the server's committed intent establish consent."""
+    require(type(raw) is bytes and 0 < len(raw) <= 262144)
+    facts = _facts(pin)
+    previous = _predecessor(cur, pending=False)
+    intent, operation, consumed = _intent(cur, pin, facts)
+    require(consumed is not None)
     message = intent.message(pin, facts)
     require(c.digest(message) == operation)
-    Ed25519PublicKey.from_public_bytes(pin.key).verify(proof.consent_signature, message)
+    if _passkey(pin):
+        pin.archive.verify(raw, operation)
+        # WebAuthn has no trusted device clock. Only the protected first
+        # receipt of an authenticated assertion is the event's recorded_at.
+        recorded, valid_until = consumed.astimezone(UTC), pin.action_until
+    else:
+        recorded, valid_until = _native(pin, raw, intent, facts, message)
     grant = _standing(cur, pin, facts)
     now = _now(cur)
     require(datetime.fromisoformat(facts["capture_utc"]) <= previous <= intent.issued
-            and grant.valid_from <= intent.issued <= consumed <= proof.signed_at < intent.expires
-            and proof.signed_at <= now < min(grant.expires_at, proof.valid_until)
-            and c.stamp(proof.signed_at) and c.stamp(proof.valid_until) and _bound()[1] is pin)
-    return (q.VerifiedEvent(pin.principal, proof.signed_at, facts["claims"]),
-            operation, min(grant.expires_at, proof.valid_until))
+            and grant.valid_from <= intent.issued <= consumed <= recorded < intent.expires
+            and recorded <= now < min(grant.expires_at, valid_until)
+            and c.stamp(recorded) and c.stamp(valid_until) and _bound()[1] is pin)
+    return (q.VerifiedEvent(pin.principal, recorded, facts["claims"]),
+            operation, min(grant.expires_at, valid_until))
 
 
 def _events(raw):
@@ -330,6 +358,7 @@ def _retain(cur, pin, original, operation):
 class _Action:
     def __init__(self, host, pin):
         self.host, self.pin = host, pin
+        self.passkey = _passkey(pin)
         self.origin = _action_origin(host, pin)
 
     def _check(self):
@@ -337,6 +366,8 @@ class _Action:
         require(host is self.host and pin is self.pin and self.origin == _action_origin(host, pin))
 
     def preview(self, headers):
+        from scripts.ordinary_natural_passkey_v2 import _storage
+
         self._check()
         pin = self.pin
         session = _session(pin, headers)
@@ -345,6 +376,10 @@ class _Action:
         challenge = secrets.token_hex(32)
         with db.locked(self.host.store) as cur:
             previous = _predecessor(cur, pending=True)
+            if self.passkey:
+                pin.archive.check(cur, session)
+            else:
+                _storage(cur, passkey=False)
             grant = _standing(cur, pin, facts)
             now = _now(cur)
             expires = min(now + _WINDOW, session.expires_at, grant.expires_at, pin.action_until)
@@ -362,19 +397,38 @@ class _Action:
                          now, expires, operation))
             require(cur.rowcount == 1)
             self._check()
-        return _display(facts, pin, intent, operation), challenge
+        fields = _display(facts, pin, intent, operation)
+        if self.passkey:
+            return fields, challenge, pin.archive.options(operation)
+        return fields, challenge
 
-    def consent(self, headers, challenge):
+    def consent(self, headers, challenge, proof=None):
+        from scripts.ordinary_natural_passkey_v2 import _storage
+
         self._check()
         pin = self.pin
+        require((self.passkey and type(proof) is bytes and 0 < len(proof) <= 65536)
+                or (not self.passkey and proof is None))
         session = _session(pin, headers)
         facts = _facts(pin)
         with db.locked(self.host.store) as cur:
-            _predecessor(cur, pending=True)
+            _predecessor(cur, pending=not self.passkey)
             intent, operation, consumed = _intent(cur, pin, facts)
-            require(consumed is None and c.identifier(challenge)
+            require(c.identifier(challenge)
                     and secrets.compare_digest(intent.challenge_sha256, c.digest(challenge.encode("ascii")))
                     and intent.session_sha256 == session.binding_sha256)
+            if self.passkey:
+                pin.archive.check(cur, session)
+                require(_now(cur) < intent.expires)
+                if consumed is not None:
+                    # Lost acknowledgement only. Never create or replace an event on retry.
+                    saved, _, deadline = _archived(cur, pin)
+                    require(secrets.compare_digest(saved, proof) and _now(cur) < deadline)
+                    return
+                _predecessor(cur, pending=True)
+            else:
+                _storage(cur, passkey=False)
+            require(consumed is None)
             grant = _standing(cur, pin, facts)
             require(grant.valid_from <= intent.issued and intent.expires <= min(
                 session.expires_at, grant.expires_at, pin.action_until))
@@ -386,7 +440,14 @@ class _Action:
                         (operation,))
             require(cur.rowcount == 1)
             self._check()
-        # Commit the single-use claim BEFORE asking the authorized signer.
+            if self.passkey:
+                # Verification, compare-and-set and byte retention commit together.
+                # No transport, signer call or second signing after this point.
+                _retain(cur, pin, proof, operation)
+                pin.archive.check(cur, session)
+                require(_now(cur) < intent.expires)
+                return
+        # Native archive only. Commit the claim BEFORE asking its signer.
         # Never hold the review lock during a user gesture or external signing.
         self._check()
         require(datetime.now(UTC) < intent.expires)
@@ -400,15 +461,18 @@ class _Action:
 def install_private_consent(app):
     """Optional private release bootstrap after install_private_review. No router or boot DDL."""
     from nico.declared_python_consent_v2 import ConsentBoundary
+    from scripts.ordinary_natural_passkey_v2 import _storage
 
     host, pin = _bound()
     require(host.app is app and app.state.ordinary_review_browser.host is host)
     release._verify(pin.packet)
     with db.locked(host.store) as cur:
-        cur.execute("""SELECT i.operation,a.original,r.receipt FROM nico_review_natural_intent i
-                       JOIN nico_review_natural_original a ON a.operation=i.operation
-                       JOIN nico_review_natural_reads r ON r.receipt=a.scope_sha256 LIMIT 0""")
+        _storage(cur, passkey=_passkey(pin))
+    browser = app.state.ordinary_review_browser
+    require(browser.natural is None)
     app.add_middleware(ConsentBoundary, action=_Action(host, pin))
+    if _passkey(pin):
+        browser.natural = pin.archive
 
 
 def _pending(host, pin):
@@ -426,6 +490,11 @@ def _pending(host, pin):
 def recover_original():
     """Private operator only. Recover a lost signing response, never retry signing."""
     host, pin = _bound()
+    if _passkey(pin):
+        # The archive is the transaction log of the original browser response.
+        # No provider or browser lookup can recreate a missing assertion.
+        _pending(host, pin)
+        return
     pair = host._pair()
     with db.locked(host.store) as cur:
         host._live(cur, pair)

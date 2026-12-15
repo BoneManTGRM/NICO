@@ -399,16 +399,25 @@ class _Host:
                        monotonic() + (expiry - datetime.now(UTC)).total_seconds())
         browser = self.app.state.ordinary_review_browser
         with browser.finalizing(operation), self._changes:
+            natural = getattr(operation, "natural", False)
+            if natural:
+                require(slot == "owner" and browser.natural is not None)
             with db.locked(self.store) as cur:
                 self._check()
                 require(self.predecessor(cur, slot) == operation.predecessor)
                 self._permission(login)
                 db.replace(cur, login)
+                if natural:
+                    binding, cookie = browser.natural.prepare_cookie(cur, login)
                 publisher._withdraw()
                 self._check()
                 self._permission(login)
                 require(monotonic() < operation.deadline)
             self._logins[slot] = login
+            if natural:
+                # Publish both browser and operator bindings only after commit.
+                browser.natural.commit_cookie(binding)
+                operation.natural_cookie = cookie
         return login.handle
 
     def _permission(self, login):

@@ -128,6 +128,12 @@ def install_private_review(app):
         app.state.ordinary_architecture_study = intake.open_study(host)
     except Exception:
         app.state.ordinary_architecture_study = "architecture_study_binding_unavailable"
+    try:
+        from scripts.ordinary_natural_passkey_v2 import install_if_bound
+
+        app.state.ordinary_natural_status = install_if_bound(app)
+    except Exception:
+        app.state.ordinary_natural_status = "private_natural_custody_unavailable"
     return status
 
 

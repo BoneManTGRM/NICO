@@ -26,64 +26,85 @@ signature is authenticated.
 
 ## Release wiring
 
-1. Supply a detached `scripts.ordinary_natural_custody_v2.Binding` to that module's
-   `_BINDING` and its singleton `VERIFIER` to `declared_python_qualification_v2._CUSTODY`
-   only through reviewed release code. Bind the actual private host release,
-   verified package and release root. Never replace another active verifier.
-   Do not read a verifier, principal, grant or public key from the request.
-2. Require a compatible, recognized archive. Its local session reader validates
-   the dedicated private cookie and current signing session. Its authority reader
-   authenticates the nonce, purpose, unsigned scope, principal, key, grant,
-   UTC validity, withdrawal and revocation under the review withdrawal lock.
-   Its deterministic native signing input must commit to the entire consent
-   projection. Its signer must enforce the session, deadline, live authority and
-   at most one original per operation, even across crashes. Its verifier must
-   authenticate the unchanged envelope, consent digest, trusted signing time,
-   validity and identity. The adapter independently checks the detached Ed25519
-   signature against the pinned custodian key. If the recognized system cannot
-   supply those guarantees, leave the binding absent. Use no operator, policy
-   or session key for custody.
-3. Review the private GET and POST ingress, signer egress and archive separately.
-   Pin the exact deployment, URL, methods, collection exclusions, expiry and
-   verifier via `_action_origin` only after confirming them. Exclude bodies,
-   cookies, SQL parameters, exception locals and signing material from all
-   telemetry and exports. Require protected storage and private backups. The
-   GitHub callback receipt alone does not cover this page.
-4. The private store owner reviews and applies `scripts/ordinary_natural_archive_v2.sql`
-   separately on the existing review PostgreSQL store. Restrict access to the
-   protected host. Use a non-owner runtime role with select and insert, plus
-   delete and update of consumed_at on intents only. Deny truncate, DDL and
-   modification of originals or read history. Verify effective privileges and
-   retention before mounting. Use `install_private_consent(app)` after existing
-   private review initialization and before startup. No requester route changes.
+The optional `private-custody` dependencies support WebAuthn ES256. They are
+outside the normal runtime. The existing private host calls
+`scripts.ordinary_natural_passkey_v2.install_if_bound`. Its detached
+`_PROFILE` defaults to `None`. Enrollment and signing are mutually exclusive.
+Never source these pins from the browser, the candidate repository or a PR.
 
-## One action and private recording
+1. Verify Cody's immutable GitHub ID against the already approved private
+   owner slot. Require the existing distinct reviewer. This implementation
+   grants neither role. Bind the verified historical package, deployment,
+   verifier version, private route and exact UTC validity in the signed
+   profile. The existing callback approval covers only the callback.
+2. The private store owner must review the separate migrations
+   `scripts/ordinary_natural_archive_v2.sql` and
+   `scripts/ordinary_natural_passkey_v2.sql` in that order. Neither runs at
+   startup. Use the existing private review store and withdrawal lock. Verify
+   that only the private host and authorized custodians can access the
+   tables and backups. Exclude request data, SQL parameters, cookies and
+   exception locals from logs, traces and exports, including failures.
+3. The non-owner host role needs select on all six tables, insert on all
+   except withdrawals, delete on unspent enrollment and signing intents,
+   and update only on the intent's consumed_at column. No public privileges,
+   truncate or changes to originals, candidates, reads or withdrawals.
+   Only the protected withdrawal authority may append deny records. Each
+   subject is the grant digest, candidate fingerprint or SHA-256 of the
+   stable WebAuthn user handle. An absent authority read must deny access.
+4. The approved private owner and reviewer each sign the exact role-separated
+   bytes specified by `_grant` over `_terms`. These are separate authorizations
+   for `enroll_candidate_only` with no candidate, then `natural_source_only`
+   with one specific candidate fingerprint. A new deployment, URL, purpose,
+   identity or validity interval needs a new authorization. The release must
+   separately pin `declared_python_qualification_v2._CUSTODY` to
+   `ordinary_natural_custody_v2.VERIFIER` for signing only. The archived
+   Ed25519 mechanism remains separate and cannot accept a passkey response.
 
-In the approved private session on iPhone, open
-`/internal/ordinary-review/natural-source` on the verified private host. Check
-the principal, purpose, historical commit, capture, source and witness above.
-Tap **Sign natural source only** once before expiry (at most two minutes).
-Do not copy any credentials or event into chat. The confirmation means the
-signed original is privately archived. Recording still requires both operators.
+## Private browser path
 
-Under the existing `host.reviewing(reviewer_handle)` boundary, use
-`recording_scope()` for the original digest and exact purpose/scope. Use
-`host.grant_messages` and `host.authorize` with the separate owner and reviewer
-signatures. `record()` rechecks live standing and the grant through the existing
-release transition. A retry returns the same receipt. Only `read_original()`
-returns bytes, after recorded-chain and current authorization checks and a
-committed read audit. Keep all three operations in process.
+The protected operator arms the existing private browser's owner login
+with `natural=True`. Its distinct `/internal/ordinary-review/github-callback`
+must already be privately registered, protected and verified. The requester
+callback and ordinary specialist cookie cannot enter this path. Require
+the exact private browser headers on the target Safari version. Keep access
+closed if unsupported. A successful callback binds a five-minute maximum
+HttpOnly cookie to that worker's current private owner session. Login alone
+cannot produce an attestation.
 
-If the connection breaks after consent, use `recover_original()` under both
-live operator sessions. It can only retrieve the same original. If the signer
-cannot establish the outcome, keep the operation locked. Even a crash before
-dispatch requires authoritative confirmation of non-signing and a separately
-reviewed recovery decision before any new consent. Never clear a claim to retry.
+- Enrollment uses `/internal/ordinary-review/natural-source/enroll`. The
+  platform response stages one public credential. None attestation supplies
+  no device provenance. Only `candidate_digest()` under the two live private
+  roles exposes the fingerprint for a separate reviewed signing grant.
+- Signing uses `/internal/ordinary-review/natural-source`. The private screen
+  shows the evidence above, both Git blobs, signer, purpose, verifier,
+  expiry, import receipt and signing digest. **Sign natural source only**
+  requests a user-verified passkey assertion. The WebAuthn challenge is the
+  digest of the exact consent projection with domain separation, session and
+  single-use challenge commitments. The exact origin and relying party must
+  match the private host.
+- PostgreSQL timestamps receipt and consumes the two-minute intent in the
+  same transaction that verifies and retains the original response bytes.
+  The recorded time is the protected receipt time. WebAuthn supplies no
+  trusted device signing time. A lost response can retry the same bytes from
+  page memory during the original window. It cannot create a second event.
+  After interruption use protected recovery first. Never assume a missing
+  acknowledgement means the signature needs repeating.
 
-## Rollback and boundaries
+## Operator recording and recovery
 
-Withdraw the private action and binding through the release owner, preserve all
-records and revert this additive commit. Do not delete a consumed intent or
-restore a revoked grant. No freeze, reserved release, qualification, scoring,
-requester authorization or assessment is implemented by this adapter. Protected
-review and callback privacy still have their own gates.
+Under `host.reviewing(reviewer_handle)`, use `recording_scope()` to obtain
+the authenticated original digest and the exact purpose and scope derived
+from the signed bytes and predecessor. Use the existing `host.grant_messages`
+and `host.authorize` with separate signatures for this decision. The signer
+grant cannot satisfy this step. `record()` rechecks standing, expiry,
+withdrawal, custody and the chain inside the protected transaction. Repeating
+it returns the same receipt. `read_original()` releases the original only
+in process with current authority, a matching decision and a committed read
+audit. Keep signed bytes out of chat and public downloads.
+
+For passkeys `recover_original()` checks the committed archive without a new
+signature. For the original native archive it can only retrieve the identical
+operation. Keep unresolved operations locked pending authoritative recovery.
+Rollback removes the private binding and reverts the additive changes while
+preserving the private records and withdrawals. No action authorizes a freeze,
+reserved case, qualification, assessment, score change or release.

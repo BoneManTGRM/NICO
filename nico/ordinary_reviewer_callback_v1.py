@@ -78,6 +78,8 @@ class _Pending:
     challenge: enrollment._Challenge | None = None
     decisions: Path | None = None
     recipient: object = None
+    natural: bool = False
+    natural_cookie: str | None = None
 
     def __reduce_ex__(self, protocol):
         raise TypeError("private_review_operation_not_serializable")
@@ -109,6 +111,7 @@ class PrivateBrowser:
         self._lock = Lock()
         self._pending = None
         self._stopped = False
+        self.natural = None
         self._authority = urlsplit(host.release.redirect).netloc.encode("ascii")
 
     def _discard(self):
@@ -132,14 +135,16 @@ class PrivateBrowser:
             self._discard()
             self._pending = item
 
-    def arm_login(self, *, slot, token, credential):
+    def arm_login(self, *, slot, token, credential, natural=False):
         """Check the existing operator permission here. Never send it to the browser."""
         require(slot in sessions._SLOTS)
+        require(type(natural) is bool and (not natural or (slot == "owner" and self.natural is not None)))
         _, proof, _ = enrollment._permission(token, credential, owner=slot == "owner")
         with db.locked(self.host.store) as cur:
             prior = self.host.predecessor(cur, slot)
         completion = _Completion()
-        self._arm(_Pending(monotonic() + TTL_SECONDS, slot, token, proof, completion, predecessor=prior))
+        self._arm(_Pending(monotonic() + TTL_SECONDS, slot, token, proof, completion,
+                           predecessor=prior, natural=natural))
         return completion
 
     def arm_delivery(self, receipt):
@@ -284,9 +289,14 @@ class PrivateBrowser:
             require(compare_digest(proof, item.proof))
             handle = self.host.sign_in(**callback, operation=item, token=item.token,
                                        credential=credential)
+            response = _response(204)
+            if item.natural:
+                require(item.slot == "owner" and item.natural_cookie is not None)
+                response.headers.append("set-cookie", item.natural_cookie)
+                item.natural_cookie = None
             with item.completion._lock:
                 item.completion._handle = handle
-            return _response(204)
+            return response
         with self.host.reviewing(item.reviewer):
             if item.challenge is not None:
                 return self._conformance(item, callback)

@@ -2,6 +2,23 @@
 -- No grants. The review role needs read/insert/delete for unspent enrollment
 -- challenges, read/insert for candidates and read-only access to withdrawals.
 BEGIN;
+-- The host may request consumption, but cannot backdate the trusted
+-- WebAuthn receipt or insert an already-consumed intent.
+CREATE FUNCTION nico_review_natural_receipt_time() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.consumed_at IS NOT NULL THEN
+            RAISE EXCEPTION 'unissued natural challenge';
+        END IF;
+    ELSIF NEW.consumed_at IS NOT NULL THEN
+        NEW.consumed_at := clock_timestamp();
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER nico_review_natural_receipt_time
+BEFORE INSERT OR UPDATE ON nico_review_natural_intent
+FOR EACH ROW EXECUTE FUNCTION nico_review_natural_receipt_time();
 CREATE TABLE nico_review_natural_enrollment (
     root TEXT PRIMARY KEY REFERENCES nico_review_heads(root),
     grant_id TEXT NOT NULL,
