@@ -29,7 +29,7 @@ from nico.phase4_client_delivery_runtime_v1 import (
 )
 from tests.test_phase4_authorized_artifact_routes_integration_v1 import (
     _app,
-    _authorized_phase4_record,
+    _authorize_phase4_record,
 )
 from tests.test_v2_premium_report_renderer import _package
 
@@ -51,17 +51,22 @@ class _Store:
 
 
 @pytest.fixture(scope="module")
-def authorized_record() -> dict:
+def authorized_record(tmp_path_factory):
+    from tests.offline_seven_controls_fixture import scored_review_record
+
     install_comprehensive_review_work_runtime_v1()
     install_phase4_client_delivery_runtime_v1(FastAPI())
-    record = _authorized_phase4_record()
-    assert validate_comprehensive_run_record(record)["status"] == "valid"
-    assert _final_report_package_integrity_bound(
-        record["stage_results"]["final_comprehensive_report_generation"][
-            "report_package"
-        ]
-    )
-    return record
+    # Keep the exact test declaration in scope through delivery and readback.
+    with pytest.MonkeyPatch.context() as local:
+        source = scored_review_record(local, tmp_path_factory.mktemp("review"), candidates=1)
+        record = _authorize_phase4_record(source)
+        assert validate_comprehensive_run_record(record)["status"] == "valid"
+        assert _final_report_package_integrity_bound(
+            record["stage_results"]["final_comprehensive_report_generation"][
+                "report_package"
+            ]
+        )
+        yield record
 
 
 @pytest.fixture(scope="module")
@@ -208,6 +213,8 @@ def test_invalid_final_package_blocks_every_human_authority_transition(
     authorized_record: dict,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    package = authorized_record["stage_results"]["final_comprehensive_report_generation"]["report_package"]
+    candidate, = package["json"]["assessment"]["canonical_scanner_finding_register"]["findings"]
     review_ready = _corrupt_canonical_truth_hash(_review_ready(authorized_record))
     projected = ComprehensiveApiController._response(
         review_ready,
@@ -240,7 +247,7 @@ def test_invalid_final_package_blocks_every_human_authority_transition(
             review_ready["identity"]["run_id"],
             {
                 "action": "disposition_candidate",
-                "candidate_id": "candidate-phase4-1",
+                "candidate_id": candidate["candidate_id"],
                 "disposition": "false_positive",
                 "rationale": "Exact retained evidence supports this disposition.",
                 "reviewer": "Authorized Security Reviewer",
@@ -595,7 +602,7 @@ def test_strict_queue_and_review_work_reject_legacy_stage_candidate_fallback(
             record["identity"]["run_id"],
             {
                 "action": "disposition_candidate",
-                "candidate_id": "candidate-phase4-1",
+                "candidate_id": legacy_register["findings"][0]["candidate_id"],
                 "disposition": "false_positive",
                 "rationale": (
                     "A legacy-stage candidate must not become review authority."

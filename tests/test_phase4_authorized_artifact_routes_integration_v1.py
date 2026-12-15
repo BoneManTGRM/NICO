@@ -81,11 +81,17 @@ def _authorized_phase4_record() -> dict:
     ] = "complete"
     record["integrity_sha256"] = _record_hash(record)
 
+    return _authorize_phase4_record(record)
+
+
+def _authorize_phase4_record(record: dict) -> dict:
+    package = record["stage_results"]["final_comprehensive_report_generation"]["report_package"]
+    candidate, = package["json"]["assessment"]["canonical_scanner_finding_register"]["findings"]
     record["review_work_ledger"] = apply_review_work_action(
         record,
         {
             "action": "disposition_candidate",
-            "candidate_id": "candidate-phase4-1",
+            "candidate_id": candidate["candidate_id"],
             "disposition": "false_positive",
             "rationale": (
                 "Exact retained evidence supports a non-actionable human disposition."

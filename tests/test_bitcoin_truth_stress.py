@@ -443,7 +443,7 @@ def test_public_report_builder_retains_limited_truth_across_artifacts(monkeypatc
 
 
 @pytest.mark.parametrize("alignment", ["aligned", "mismatch", "unknown", "legacy_unknown", "legacy_missing_native_identities"])
-def test_new_report_operator_approval_requires_verified_aligned_release(alignment):
+def test_new_report_operator_approval_requires_verified_aligned_release(alignment, monkeypatch, tmp_path):
     """Synthetic approval boundary; never an owner's production decision."""
     import base64, hashlib, json
     from copy import deepcopy
@@ -453,7 +453,13 @@ def test_new_report_operator_approval_requires_verified_aligned_release(alignmen
     from nico.comprehensive_run_record import _record_hash
     from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
     from nico.report_execution_provenance_e6 import FRONTEND_URL
-    record = deepcopy(fixture_record())
+    # Only the aligned case may advance to score admission. Preserve the
+    # legacy provenance inputs for the negative release-identity cases.
+    if alignment == "aligned":
+        from tests.offline_seven_controls_fixture import scored_review_record
+        record = scored_review_record(monkeypatch, tmp_path, candidates=3)
+    else:
+        record = deepcopy(fixture_record())
     package = report_package_from_record(record)
     provenance = package['json']['assessment']['nico_release_provenance']
     frontend = provenance['backend_build_commit'] if alignment == 'aligned' else 'f' * 40
