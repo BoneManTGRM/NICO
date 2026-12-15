@@ -264,7 +264,8 @@ def ledger_for_record(record: Mapping[str, Any], register: Mapping[str, Any] | N
     for field in ("run_id", "repository", "commit_sha", "evidence_ledger_id"):
         if _text(ledger.get(field)) != _text(expected.get(field)):
             raise ValueError(f"review_work_ledger_identity_mismatch:{field}")
-    if int(ledger.get("candidate_count") or -1) != expected["candidate_count"]:
+    count = ledger.get("candidate_count")
+    if type(count) is not int or count != expected["candidate_count"]:
         # The final report compiler can legitimately collapse or remove machine-only
         # candidates after a preliminary review ledger has been initialized. Rebuild
         # that untouched ledger against the final canonical register. Once any human
