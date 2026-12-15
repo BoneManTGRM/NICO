@@ -160,6 +160,8 @@ def test_complete_capture_record_contract(tmp_path, case):
      "d829e01aaae071ec92bf29d73dc77cb66afe7b8b86f82d928b216bab110ece28", "approved_nonsecret_receipt_filename"),
     ("cbcecb5d9ee98d74c53f52db9e1ab5bf9132f7f0", ".github/workflows/provider-live-acceptance.yml", 112,
      "054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760", "approved_nonsecret_secret_reference_name"),
+    ("ba20c3cac42538edddeb49497f4e25db089187fd", ".github/workflows/provider-live-acceptance.yml", 118,
+     "054aa6d3a6bfe51b0e3d991fdcf2029a256c19eceed8c90b5408143bde630760", "approved_nonsecret_secret_reference_name"),
 ])
 def test_only_exact_historical_nonsecret_is_approved(tmp_path, field, value, commit, path, line, digest, disposition):
     git = {"commit": commit, "file": path, "line": line}
