@@ -98,6 +98,8 @@ and the store reader are separate identities.
 2. Review `scripts/ordinary_natural_owner_status_v2.sql` as an **unapplied**
    fresh installation. Use the protected archive owner and owner-only
    defaults. Block installation if the old view or private schema exists.
+   The installation transaction aborts on unexpected source ownership or
+   named default grants, including privileges left after PUBLIC revocation.
    An empty pin cannot match. The helper uses only fixed names and a
    hardened search path. Its private implementation keeps intermediate
    rows out of the caller's plan. No comparison values are embedded in
@@ -122,12 +124,17 @@ and the store reader are separate identities.
    TRUNCATE even from the owner, including column write privileges. No
    other role may read or modify the pin. Changing the profile requires
    a new independently verified installation, never an in-place repin.
+   The always-enabled statement trigger `keep_pin` rejects UPDATE, DELETE
+   and TRUNCATE, including replacement attempts after a privilege change.
+   Deny reader access to the trigger function. The initial pin remains
+   subject to independent approval before reader access.
 5. Bind that receipt's pin commitment and table OID together with the
    database, service, reader, owner OIDs and independently approved server
    definitions in `OwnerStatusReader`. Hash the UTF-8 output of
    `pg_get_viewdef(view_oid, false)` and `pg_get_functiondef(function_oid)`
-   with `search_path=pg_catalog`. The migration checksum cannot substitute
-   for either value. The installation readback is essential. The SQL
+   for both `read_status()` and `keep_pin()` with `search_path=pg_catalog`.
+   Pin the latter as `pin_guard_sha256`. The migration checksum cannot
+   substitute for these values. The installation readback is essential. The SQL
    self-check detects inconsistent fields but cannot authenticate its own
    issuer. Never learn any pin on first use.
 

@@ -31,6 +31,20 @@ CREATE TABLE nico_owner_status_private_v2.pin (
 );
 REVOKE ALL ON nico_owner_status_private_v2.pin FROM PUBLIC;
 
+-- The independent readback attests this table OID and its one row. A
+-- replacement must get a new OID, even if someone later restores DML.
+CREATE FUNCTION nico_owner_status_private_v2.keep_pin()
+RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $body$
+BEGIN
+    RAISE EXCEPTION 'owner status installation is immutable';
+END;
+$body$;
+REVOKE ALL ON FUNCTION nico_owner_status_private_v2.keep_pin() FROM PUBLIC;
+CREATE TRIGGER keep_pin BEFORE UPDATE OR DELETE OR TRUNCATE
+ON nico_owner_status_private_v2.pin FOR EACH STATEMENT
+EXECUTE FUNCTION nico_owner_status_private_v2.keep_pin();
+ALTER TABLE nico_owner_status_private_v2.pin ENABLE ALWAYS TRIGGER keep_pin;
+
 -- Do not inline private relations into the reader's query plan. No arguments,
 -- dynamic SQL, session-selected comparison values, or row locks. Even a
 -- direct invocation yields only the same two bounded fields.
@@ -53,6 +67,11 @@ BEGIN
     SELECT * INTO STRICT p FROM ONLY nico_owner_status_private_v2.pin;
     IF pg_is_in_recovery() OR current_setting('transaction_read_only') <> 'on'
        OR current_setting('transaction_isolation') <> 'repeatable read'
+       OR NOT EXISTS (SELECT FROM pg_trigger
+                      WHERE tgrelid = 'nico_owner_status_private_v2.pin'::regclass
+                        AND tgfoid = 'nico_owner_status_private_v2.keep_pin()'::regprocedure
+                        AND tgname = 'keep_pin' AND tgenabled = 'A' AND tgtype = 58
+                        AND tgqual IS NULL AND cardinality(tgattr) = 0)
        OR has_table_privilege('nico_owner_status_private_v2.pin', 'INSERT,UPDATE,DELETE,TRUNCATE')
        OR has_any_column_privilege('nico_owner_status_private_v2.pin', 'INSERT,UPDATE')
        OR NOT EXISTS (SELECT FROM pg_roles WHERE rolname = session_user AND oid = p.reader_oid
@@ -145,4 +164,35 @@ REVOKE ALL ON FUNCTION nico_owner_status_private_v2.read_status() FROM PUBLIC;
 CREATE VIEW public.nico_review_owner_status_v2 WITH (security_barrier=true) AS
 SELECT verdict, reason FROM nico_owner_status_private_v2.read_status();
 REVOKE ALL ON public.nico_review_owner_status_v2 FROM PUBLIC;
+
+-- REVOKE FROM PUBLIC does not undo named default privileges. No grant,
+-- including a grant to a future reader, may survive this installation.
+DO $install$
+DECLARE
+    installer oid;
+    private_schema oid := 'nico_owner_status_private_v2'::regnamespace;
+BEGIN
+    SELECT oid INTO STRICT installer FROM pg_roles
+    WHERE rolname = current_user AND NOT (rolcanlogin OR rolsuper OR rolbypassrls);
+    IF (SELECT count(*) FROM pg_class
+        WHERE oid IN ('public.nico_review_roles'::regclass,
+                      'public.nico_review_natural_candidate'::regclass,
+                      'public.nico_review_natural_enrollment'::regclass,
+                      'public.nico_review_natural_withdrawals'::regclass)
+          AND relkind = 'r' AND relowner = installer AND relpersistence = 'p'
+          AND NOT relrowsecurity) <> 4
+       OR EXISTS (SELECT FROM pg_namespace n, LATERAL aclexplode(n.nspacl) a
+                  WHERE n.oid = private_schema AND a.grantee <> installer)
+       OR EXISTS (SELECT FROM pg_class t, LATERAL aclexplode(t.relacl) a
+                  WHERE t.oid IN ('nico_owner_status_private_v2.pin'::regclass,
+                                  'public.nico_review_owner_status_v2'::regclass)
+                    AND a.grantee <> installer)
+       OR EXISTS (SELECT FROM pg_proc f,
+                         LATERAL aclexplode(coalesce(f.proacl, acldefault('f', f.proowner))) a
+                  WHERE f.pronamespace = private_schema AND a.grantee <> installer)
+    THEN
+        RAISE EXCEPTION 'owner status installation requires protected ownership and owner-only defaults';
+    END IF;
+END;
+$install$;
 COMMIT;

@@ -64,6 +64,7 @@ class OwnerStatusReader:
     schema_owner_oid: int
     pin_table_oid: int
     function_sha256: str
+    pin_guard_sha256: str
     pin_sha256: str
 
 

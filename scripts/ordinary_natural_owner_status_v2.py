@@ -83,6 +83,15 @@ def _check_reader(cur, reader):
                    AND NOT EXISTS (SELECT FROM aclexplode(coalesce(f.proacl,acldefault('f',owner.oid))) a
                                    WHERE a.grantee<>owner.oid AND (a.grantee<>r.oid OR a.is_grantable))
                    AND encode(sha256(convert_to(pg_get_functiondef(f.oid),'UTF8')),'hex') = %s
+                   AND EXISTS (
+                       SELECT FROM pg_trigger t JOIN pg_proc guard ON guard.oid=t.tgfoid
+                       WHERE t.tgrelid=pin.oid AND t.tgname='keep_pin' AND t.tgenabled='A'
+                         AND t.tgtype=58 AND t.tgqual IS NULL AND cardinality(t.tgattr)=0
+                         AND guard.pronamespace=priv.oid AND guard.proowner=owner.oid
+                         AND guard.proname='keep_pin' AND NOT guard.prosecdef
+                         AND NOT EXISTS (SELECT FROM aclexplode(coalesce(guard.proacl,acldefault('f',owner.oid))) a
+                                         WHERE a.grantee<>owner.oid)
+                         AND encode(sha256(convert_to(pg_get_functiondef(guard.oid),'UTF8')),'hex') = %s)
                    AND (SELECT count(*) = 4 FROM pg_class b
                         WHERE b.relnamespace=pub.oid AND b.relkind='r'
                           AND b.relpersistence='p' AND NOT b.relrowsecurity AND b.relowner=owner.oid
@@ -112,7 +121,8 @@ def _check_reader(cur, reader):
                      AND pin.relnamespace=priv.oid AND pin.relname='pin'
                      AND f.pronamespace=priv.oid AND f.proname='read_status' AND f.pronargs=0""",
                 (reader.database, reader.role, reader.reader_oid, reader.owner_oid,
-                 reader.schema_owner_oid, reader.pin_table_oid, reader.view_sha256, reader.function_sha256))
+                 reader.schema_owner_oid, reader.pin_table_oid, reader.view_sha256, reader.function_sha256,
+                 reader.pin_guard_sha256))
     require(cur.fetchmany(2) == [(True,)])
 
 
@@ -138,7 +148,7 @@ def owner_status(*, admin_credential: str | None = None) -> tuple[str, str]:
         reader = trusted.owner_status_reader
         require(type(reader) is review.OwnerStatusReader
                 and all(c.identifier(value) for value in
-                        (reader.view_sha256, reader.function_sha256, reader.pin_sha256))
+                        (reader.view_sha256, reader.function_sha256, reader.pin_guard_sha256, reader.pin_sha256))
                 and all(type(oid) is int and 0 < oid < 2**32 for oid in
                         (reader.reader_oid, reader.owner_oid, reader.schema_owner_oid, reader.pin_table_oid))
                 and reader.reader_oid not in (reader.owner_oid, reader.schema_owner_oid)
