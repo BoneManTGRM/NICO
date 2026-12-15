@@ -1,5 +1,4 @@
 """Synthetic software checks, never evidence of an owner's production approval."""
-from unittest.mock import patch
 import base64
 import hashlib
 import io
@@ -41,9 +40,16 @@ def fixture_record(receipt_bound=False):
                           "material": 0, "review_required": 3, "exact_source": 0,
                           "source_path": 3, "payload_without_source": 0, "count_only": 0}
     package["json"]["assessment"]["canonical_scanner_finding_register"] = register
+    package["json"]["assessment"]["nico_release_provenance"] = _aligned_provenance(record["identity"], assessment)
+    record["stage_results"]["final_comprehensive_report_generation"]["report_package"] = rebuild_client_artifacts({"json": package["json"]})
+    record["integrity_sha256"] = _record_hash(record)
+    return record
+
+
+def _aligned_provenance(identity, assessment):
     provenance = deepcopy(assessment["nico_release_provenance"])
-    provenance["assessment_run_id"] = record["identity"]["run_id"]
-    provenance["assessed_repository_commit"] = record["identity"]["commit_sha"]
+    provenance["assessment_run_id"] = identity["run_id"]
+    provenance["assessed_repository_commit"] = identity["commit_sha"]
     # New-transition positive control has native aligned release evidence.
     # Legacy retrieval cases retain their own historical fixtures separately.
     observed = {
@@ -61,15 +67,23 @@ def fixture_record(receipt_bound=False):
         "observation_bytes_base64": base64.b64encode(raw).decode(),
         "observation_sha256": hashlib.sha256(raw).hexdigest(), "observation_size_bytes": len(raw),
     }
-    package["json"]["assessment"]["nico_release_provenance"] = provenance
-    record["stage_results"]["final_comprehensive_report_generation"]["report_package"] = rebuild_client_artifacts({"json": package["json"]})
-    record["integrity_sha256"] = _record_hash(record)
-    return record
+    return provenance
 
 
 @pytest.fixture
-def service(tmp_path, request):
-    record = deepcopy(fixture_record(getattr(request, "param", False)))
+def service(tmp_path, request, monkeypatch):
+    from tests.offline_seven_controls_fixture import scored_review_record
+    record = scored_review_record(monkeypatch, tmp_path, candidates=3,
+                                  receipt_bound=getattr(request, "param", False))
+    return _service(tmp_path, record)
+
+
+@pytest.fixture
+def unscored_service(tmp_path):
+    return _service(tmp_path, deepcopy(fixture_record()))
+
+
+def _service(tmp_path, record):
     store = ComprehensiveRunStore(lambda: sqlite3.connect(tmp_path / "runs.db"), dialect="sqlite")
     store.ensure_schema()
     store.create(record)
@@ -87,7 +101,8 @@ def current(service):
     return service.load_read_only("comprun_review_en")
 
 
-def test_unscored_operator_request_leaves_exact_draft_unchanged(service):
+def test_unscored_operator_request_leaves_exact_draft_unchanged(unscored_service):
+    service = unscored_service
     before = current(service)
     with pytest.raises(ValueError, match="^ordinary_final_seven_controls_required$"):
         subject.approve_operator_report(service, before["identity"]["run_id"], payload(before))
@@ -152,7 +167,8 @@ def test_optional_metadata_approves_exact_report_without_completing_specialist_w
 
 
 @pytest.mark.parametrize("change", ["ack", "authorization", "revision", "run", "digest", "missing_pdf", "corrupt_pdf"])
-def test_invalid_transitions_leave_no_approval(service, change):
+def test_invalid_transitions_leave_no_approval(unscored_service, change):
+    service = unscored_service
     record = current(service)
     request = payload(record)
     if change == "ack": request["exact_report_acknowledged"] = False
@@ -163,7 +179,14 @@ def test_invalid_transitions_leave_no_approval(service, change):
     else:
         record["stage_results"]["final_comprehensive_report_generation"]["report_package"]["pdf_base64"] = "" if change == "missing_pdf" else base64.b64encode(b"corrupt").decode()
         record["integrity_sha256"] = _record_hash(record)
-    with pytest.raises(ValueError): subject.build_operator_edition(record, request)
+    if change in {"ack", "authorization"}:
+        error = "explicit_exact_report_operator_approval_required"
+    elif change in {"revision", "run", "digest"}:
+        error = "stale_review_artifact_identity"
+    else:
+        error = "comprehensive_report_artifact_integrity_invalid"
+    with pytest.raises(ValueError, match=f"^{error}$"):
+        subject.build_operator_edition(record, request)
     assert "operator_approved_edition" not in current(service)
 
 
@@ -222,12 +245,10 @@ def test_operator_source_and_localized_edition_have_independent_receipts(service
     run_id = source["identity"]["run_id"]
     approved = subject.approve_operator_report(service, run_id, payload(source))
     source_edition = subject.validated_operator_edition(approved)
-    # Build an owned historical edition; keep approval/delivery validators real.
-    with patch("nico.ordinary_report_language_release_v1.require_new_report_language"):
-        _, entry, draft = localized.prepare_localized_edition(service, run_id, "es-MX", {
-            "preparation_authorized": True, "authorization_confirmed": True,
-            "expected_artifact_identity": subject.presented_operator_identity(approved, source_edition),
-        })
+    _, entry, draft = localized.prepare_localized_edition(service, run_id, "es-MX", {
+        "preparation_authorized": True, "authorization_confirmed": True,
+        "expected_artifact_identity": subject.presented_operator_identity(approved, source_edition),
+    })
     assert "operator_approved_edition" not in draft
     assert "source_operator_approval_sha256" in entry["parent_binding"]
     _, _, approved_locale = localized.mutate_localized_edition(service, run_id, "es-MX", payload(draft, "test"))

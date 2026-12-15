@@ -316,6 +316,10 @@ def apply_candidate_lineage(register: Mapping[str, Any], *, baseline: Mapping[st
         source = dict(baseline or load_default_baseline())
         prior = _baseline_rows(source)
     except Exception as exc:
+        # Reprocessing an already versioned register cannot leave the old
+        # success proof attached to a failed migration.
+        if any(row.get("candidate_lineage_version") or row.get("lineage") for row in current):
+            raise ValueError("candidate_lineage_replay_unavailable") from exc
         output["candidate_lineage"] = {"artifact_schema": VERSION, "status": "unavailable", "reason": type(exc).__name__, "prior_register_available": False, "human_approval_carried_forward": False, "client_delivery_allowed": False}
         return output
 
@@ -347,6 +351,9 @@ def apply_candidate_lineage(register: Mapping[str, Any], *, baseline: Mapping[st
             status = "carried_forward_evidence_changed"
         record["candidate_id"] = record.get("candidate_id") or record.get("finding_id")
         record["lineage_id"] = f"NICO-LINEAGE-{keys['group'].upper()}-{keys['exact'][:8].upper()}"
+        # Final delivery checks the lineage schema on each retained candidate.
+        # Bind it before computing the finding digest, only after successful migration.
+        record["candidate_lineage_version"] = VERSION
         record["lineage_status"] = status if prior_row else "newly_observed"
         record["evidence_changed"] = status == "carried_forward_evidence_changed" if prior_row else False
         record["human_approval_status"] = "pending"
@@ -381,6 +388,7 @@ def apply_candidate_lineage(register: Mapping[str, Any], *, baseline: Mapping[st
     )
     counts["no_longer_observed"] = len(tombstones)
     output["findings"] = current
+    output["candidate_lineage_version"] = VERSION
     output["candidate_lineage"] = {
         "artifact_schema": VERSION,
         "status": "complete",

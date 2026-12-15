@@ -61,14 +61,17 @@ def _review_ready_record(
     *,
     report_language: str = "en",
     omit_strategic_report_identity: bool = False,
+    context=None,
+    report_builder=None,
 ) -> dict:
+    context = context or {}
     record = create_comprehensive_run_record(
-        run_id=f"comprun_review_{report_language}",
-        repository="owner/repo",
-        commit_sha="a" * 40,
-        evidence_ledger_id="ledger-review-1",
-        customer_id="customer-1",
-        project_id="project-1",
+        run_id=context.get("run_id", f"comprun_review_{report_language}"),
+        repository=context.get("repository", "owner/repo"),
+        commit_sha=context.get("commit_sha", "a" * 40),
+        evidence_ledger_id=context.get("evidence_ledger_id", "ledger-review-1"),
+        customer_id=context.get("customer_id", "customer-1"),
+        project_id=context.get("project_id", "project-1"),
         authorized=True,
         assessment_depth="strategic",
         report_language=report_language,
@@ -79,7 +82,7 @@ def _review_ready_record(
                         "engagement_mode": ["client"],
                         "client_identity": ["Test Client"],
                         "project_identity": ["Approved report finalization"],
-                        "repository_identity": ["owner/repo"],
+                        "repository_identity": [context.get("repository", "owner/repo")],
                         "primary_technical_contact": ["security@example.test"],
                         "access_method": ["GitHub App read-only access"],
                         "authorized_scope": ["Entire repository at immutable commit"],
@@ -90,19 +93,19 @@ def _review_ready_record(
         },
         now=datetime(2026, 7, 26, 1, 0, tzinfo=UTC),
     )
-    package = _exact_report(
-        record,
-        omit_strategic_identity=omit_strategic_report_identity,
-    )
+    package = (report_builder(record["identity"]) if report_builder else
+               _exact_report(record, omit_strategic_identity=omit_strategic_report_identity))
     for stage_id in COMPREHENSIVE_STAGES:
         result: dict = {"status": "complete", "summary": stage_id}
         if stage_id == "immutable_repository_snapshot":
             result["snapshot"] = {"tree_sha": "b" * 40}
         if stage_id == "dependency_security_static_analysis":
             result["scan_id"] = "scan-review-1"
+        if stage_id in context.get("prior_stage_results", {}):
+            result = context["prior_stage_results"][stage_id]
         if stage_id == "final_comprehensive_report_generation":
             result["report_package"] = deepcopy(package)
-            result["assessment"] = {"status": "complete"}
+            result["assessment"] = deepcopy(package["json"]["assessment"]) if report_builder else {"status": "complete"}
         if stage_id == "client_acceptance_pending":
             result["status"] = "review_required"
         record = apply_comprehensive_stage_result(

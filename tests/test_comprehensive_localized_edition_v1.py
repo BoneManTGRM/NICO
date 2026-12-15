@@ -4,7 +4,6 @@ import base64
 import hashlib
 import io
 import json
-from unittest.mock import patch
 from pypdf import PdfReader
 
 import pytest
@@ -24,27 +23,19 @@ def _review(record):
 
 
 @pytest.fixture
-def source(monkeypatch):
+def source(monkeypatch, tmp_path):
     from nico import comprehensive_run_service as service_module, comprehensive_api_routes as routes
     from nico.comprehensive_approved_delivery_v4 import attach_approved_delivery_package, validate_approved_delivery_package
-    from tests.test_phase4_approved_delivery_v4 import _record as provenance_fixture
-    from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
-    record = _review_ready_record()
+    from tests.offline_seven_controls_fixture import scored_review_record
+    record = scored_review_record(monkeypatch, tmp_path, candidates=1)
     package = report_package_from_record(record)
-    phase4_assessment = report_package_from_record(provenance_fixture())["json"]["assessment"]
-    provenance = deepcopy(phase4_assessment["nico_release_provenance"])
-    provenance["assessment_run_id"] = record["identity"]["run_id"]
-    provenance["assessed_repository_commit"] = record["identity"]["commit_sha"]
-    package["json"]["assessment"]["nico_release_provenance"] = provenance
-    package["json"]["assessment"]["canonical_scanner_finding_register"] = deepcopy(phase4_assessment["canonical_scanner_finding_register"])
-    record["stage_results"]["final_comprehensive_report_generation"]["report_package"] = rebuild_client_artifacts({"json": package["json"]})
-    record["integrity_sha256"] = _record_hash(record)
+    candidate, = package["json"]["assessment"]["canonical_scanner_finding_register"]["findings"]
     # Bind the same v4 builder/validator pair installed by production bootstrap.
     monkeypatch.setattr(service_module, "attach_approved_delivery_package", attach_approved_delivery_package)
     monkeypatch.setattr(routes, "validate_approved_delivery_package", validate_approved_delivery_package)
     service = ComprehensiveRunService(_MemoryStore(record), {})
     record = service.review_work(record["identity"]["run_id"], {
-        "action": "disposition_candidate", "candidate_id": "candidate-phase4-1",
+        "action": "disposition_candidate", "candidate_id": candidate["candidate_id"],
         "disposition": "false_positive", "rationale": "SYNTHETIC SOFTWARE-TEST INFORMATION — fixture non-actionable candidate; NOT PROFESSIONAL JUDGMENT",
         "reviewer": "SYNTHETIC SOFTWARE-TEST reviewer", "reviewer_role": "Security reviewer",
         "review_authorized": True, "authorization_confirmed": True,
@@ -55,12 +46,10 @@ def source(monkeypatch):
 
 def _prepare(service):
     root = deepcopy(service._store.record)
-    # Construct a historical edition offline; release admission is tested separately.
-    with patch("nico.ordinary_report_language_release_v1.require_new_report_language"):
-        return subject.prepare_localized_edition(service, root["identity"]["run_id"], "es-MX", {
-            "preparation_authorized": True, "authorization_confirmed": True,
-            "expected_artifact_identity": review_artifact_identity(root),
-        })
+    return subject.prepare_localized_edition(service, root["identity"]["run_id"], "es-MX", {
+        "preparation_authorized": True, "authorization_confirmed": True,
+        "expected_artifact_identity": review_artifact_identity(root),
+    })
 
 
 def test_separate_retained_locale_approval_preserves_source_and_delivery_boundary(source):
@@ -203,22 +192,12 @@ def test_every_localized_route_authorizes_before_access(monkeypatch):
         assert client.request(method, path).status_code == 403
 
 
-def test_completed_product_review_and_qc_carry_into_localized_approval():
-    from tests.test_phase2_final_decision_delivery_truth_v3 import _record as candidate_fixture
-    from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
+def test_completed_product_review_and_qc_carry_into_localized_approval(monkeypatch, tmp_path):
     from nico.comprehensive_review_work_safe_v1 import review_work_projection
-    record = _review_ready_record()
+    from tests.offline_seven_controls_fixture import scored_review_record
+    record = scored_review_record(monkeypatch, tmp_path, candidates=1)
     package = report_package_from_record(record)
-    fixture_package = report_package_from_record(candidate_fixture())
-    package["json"]["assessment"]["canonical_scanner_finding_register"] = deepcopy(
-        fixture_package["json"]["assessment"]["canonical_scanner_finding_register"]
-    )
-    register = package["json"]["assessment"]["canonical_scanner_finding_register"]
-    register["totals"] = {"raw": 1, "review_required": 1, "source_path": 1}
-    register["summary_by_category"] = {"security": deepcopy(register["totals"])}
-    package = rebuild_client_artifacts({"json": package["json"]})
-    record["stage_results"]["final_comprehensive_report_generation"]["report_package"] = package
-    record["integrity_sha256"] = _record_hash(record)
+    candidate, = package["json"]["assessment"]["canonical_scanner_finding_register"]["findings"]
     service = ComprehensiveRunService(_MemoryStore(record), {})
     run_id = record["identity"]["run_id"]
     def action(kind, **fields):
@@ -228,23 +207,23 @@ def test_completed_product_review_and_qc_carry_into_localized_approval():
             "authorization_confirmed": True, **fields,
         })
     current = action("configure_qc_sampling", sampling_strategy="risk_weighted", sample_size=1)
-    current = action("disposition_candidate", candidate_id="candidate-final-1", disposition="false_positive",
+    current = action("disposition_candidate", candidate_id=candidate["candidate_id"], disposition="false_positive",
                      rationale="SYNTHETIC SOFTWARE-TEST INFORMATION — fixture non-actionable retained candidate; NOT PROFESSIONAL JUDGMENT")
     assert review_work_projection(current)["ready_for_final_approval"] is False
     with pytest.raises(ValueError):
         service.review(run_id, **_review(current))
     current = action("quality_control", reviewer="SYNTHETIC SOFTWARE-TEST QC B",
-                     candidate_id="candidate-final-1", qc_outcome="agree",
+                     candidate_id=candidate["candidate_id"], qc_outcome="agree",
                      qc_note="SYNTHETIC SOFTWARE-TEST QC — NOT INDEPENDENT PROFESSIONAL QC; fixture evidence/disposition consistent")
     assert review_work_projection(current)["ready_for_final_approval"] is True
     # A subsequent supported disposition changes its binding and makes old QC stale.
-    current = action("disposition_candidate", candidate_id="candidate-final-1", disposition="not_applicable",
+    current = action("disposition_candidate", candidate_id=candidate["candidate_id"], disposition="not_applicable",
                      rationale="SYNTHETIC SOFTWARE-TEST revised fixture disposition; NOT PROFESSIONAL JUDGMENT")
     assert review_work_projection(current)["ready_for_final_approval"] is False
     with pytest.raises(ValueError):
         service.review(run_id, **_review(current))
     current = action("quality_control", reviewer="SYNTHETIC SOFTWARE-TEST QC B",
-                     candidate_id="candidate-final-1", qc_outcome="agree",
+                     candidate_id=candidate["candidate_id"], qc_outcome="agree",
                      qc_note="SYNTHETIC SOFTWARE-TEST QC — NOT INDEPENDENT PROFESSIONAL QC; agrees with revised fixture disposition")
     approved_source = service.review(run_id, **_review(current))
     _, _, draft = _prepare(service)
@@ -261,18 +240,9 @@ def test_completed_product_review_and_qc_carry_into_localized_approval():
     assert service._store.record["stage_results"] == approved_source["stage_results"]
 
 
-def test_zero_candidate_source_ledger_remains_numeric_and_bound():
-    from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
-    record = _review_ready_record()
-    package = report_package_from_record(record)
-    package["json"]["assessment"]["canonical_scanner_finding_register"] = {
-        "artifact_schema": "nico.canonical_scanner_finding_register.v1",
-        "candidate_record_count": 0, "findings": [], "review_workload_clusters": [],
-        "totals": {"raw": 0}, "summary_by_category": {},
-        "technical_triage": {"total_candidates": 0, "triaged_candidates": 0},
-    }
-    record["stage_results"]["final_comprehensive_report_generation"]["report_package"] = rebuild_client_artifacts({"json": package["json"]})
-    record["integrity_sha256"] = _record_hash(record)
+def test_zero_candidate_source_ledger_remains_numeric_and_bound(monkeypatch, tmp_path):
+    from tests.offline_seven_controls_fixture import scored_review_record
+    record = scored_review_record(monkeypatch, tmp_path, candidates=0)
     service = ComprehensiveRunService(_MemoryStore(record), {})
     run_id = record["identity"]["run_id"]
     approved_source = service.review(run_id, **_review(record))

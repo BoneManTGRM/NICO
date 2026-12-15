@@ -6,7 +6,6 @@ import hashlib
 import io
 import zipfile
 from copy import deepcopy
-from unittest.mock import patch
 
 import pytest
 from pypdf import PdfReader
@@ -23,11 +22,14 @@ LABELS = {"en": ("Technical evidence", "Measured results"),
           "es-MX": ("Evidencia técnica", "Resultados medidos")}
 
 
-def _fixture(locale):
+def _fixture(locale, *, measured=None):
     identity = {"run_id": "comprun_synthetic_native", "repository": "Example/Fixture",
                 "commit_sha": "a" * 40, "evidence_ledger_id": "ledger_synthetic_native",
                 "report_language": locale}
     canonical = {"report_id": "synthetic_native", "identity": identity, "assessment": {}}
+    if measured is not None:
+        canonical = measured
+        identity = canonical["identity"]
     buffer = io.BytesIO()
     composer = canvas.Canvas(buffer, invariant=1)
     for index, title in enumerate(LABELS[locale]):
@@ -37,10 +39,14 @@ def _fixture(locale):
         composer.addOutlineEntry(title, f"fixture-{index}", level=index)
         if index == 0:
             composer.linkRect("", "fixture-1", (25, 30, 225, 50))
+            if measured is not None:
+                _draw_score_summary(composer, canonical, locale)
         composer.drawString(37, 600, title)
         composer.showPage()
     composer.save()
     pdf = buffer.getvalue()
+    if measured is not None:
+        pdf = _append_evidence(pdf, canonical, locale)
     source = {"report_id": canonical["report_id"], "json": canonical,
               "canonical_truth_sha256": canonical_sha256(canonical),
               "pdf_base64": base64.b64encode(pdf).decode(),
@@ -53,26 +59,87 @@ def _fixture(locale):
     return record, status
 
 
+def _draw_score_summary(composer, canonical, locale):
+    # The navigation probe uses lifecycle-neutral text. The native cases below
+    # exercise the actual branded draft and its intentional banner rewrites.
+    from nico.report_score_explanation import report_score_population
+    from nico.v2_dark_branded_cover import _score_pair
+
+    assessment = canonical["assessment"]
+    scored, total = report_score_population(assessment, canonical["identity"])
+    spanish = locale == "es-MX"
+    technical, adjusted = _score_pair(assessment, spanish=spanish)
+    lines = (("MADUREZ TÉCNICA", technical, "AJUSTE POR EVIDENCIA", adjusted,
+              f"Controles técnicos puntuados: {scored} de {total}") if spanish else
+             ("TECHNICAL MATURITY", technical, "EVIDENCE-ADJUSTED", adjusted,
+              f"Scored technical controls: {scored} of {total}"))
+    for index, line in enumerate(lines):
+        composer.drawString(37, 550 - 20 * index, line)
+
+
+def _append_evidence(pdf, canonical, locale):
+    from pypdf import PdfWriter
+    from reportlab.platypus import SimpleDocTemplate
+    from nico.comprehensive_report_package import _source_pdf_tables
+    from nico.v2_localized_report_quality_repairs import _spanish_scorecard_page
+    from nico.v2_report_quality_repairs import _scorecard_page
+
+    spanish = locale == "es-MX"
+    writer = PdfWriter(clone_from=io.BytesIO(pdf))
+    scorecard = (_spanish_scorecard_page if spanish else _scorecard_page)(canonical)
+    writer.append(io.BytesIO(scorecard))
+    evidence = io.BytesIO()
+    document = SimpleDocTemplate(evidence, invariant=1)
+    document.build(_source_pdf_tables(canonical["stage_summaries"][0], spanish=spanish,
+                                      width=document.width - 12))
+    writer.append(io.BytesIO(evidence.getvalue()))
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def _scored_fixture(locale, monkeypatch, tmp_path, *, navigation=False):
+    from nico.comprehensive_review_decision_v1 import report_package_from_record
+    from tests.offline_seven_controls_fixture import scored_review_record
+
+    def navigation_draft(canonical):
+        return _fixture(locale, measured=canonical)[1]["reports"]
+
+    record = scored_review_record(monkeypatch, tmp_path, language=locale, automated=True,
+                                  navigation_draft=navigation_draft if navigation else None)
+    return record, {**record["identity"], "record": record,
+                    "reports": report_package_from_record(record), "terminal": True}
+
+
 def _prepare_render_fixture(record, **kwargs):
-    """Observe the real gate, including on a pre-score PDF that it must deny."""
-    from nico import final_score_delivery_v1
+    import sys
+    from nico.comprehensive_review_decision_v1 import _report_package_view
+    from nico.final_score_delivery_v1 import require_final_seven_controls
 
     assert record["identity"]["run_id"] == "comprun_synthetic_native"
-    canonical = record["reports"]["json"]
+    canonical = _report_package_view(record)["json"]
     assert canonical["report_id"] == "synthetic_native"
-    assert "stage_results" not in record
-    with patch.object(final_score_delivery_v1, "require_final_seven_controls", autospec=True,
-                      side_effect=final_score_delivery_v1.require_final_seven_controls) as gate:
-        try:
-            return delivery._prepare_automated_delivery_pdf(record, **kwargs)
-        finally:
-            gate.assert_called_once_with(record, canonical=canonical)
+    # Observe entry without replacing the admission function or its result.
+    calls = []
+    previous = sys.getprofile()
+
+    def observe(frame, event, arg):
+        if event == "call" and frame.f_code is require_final_seven_controls.__code__:
+            calls.append((frame.f_locals["record"] is record, frame.f_locals["canonical"] is canonical))
+
+    try:
+        sys.setprofile(observe)
+        return delivery._prepare_automated_delivery_pdf(record, **kwargs)
+    finally:
+        sys.setprofile(previous)
+        assert calls == [(True, True)]
 
 
 @pytest.mark.parametrize("locale", ["en", "es-MX"])
 @pytest.mark.parametrize("native_requester", [False, True])
 def test_unscored_pdf_stays_private_before_sealing(locale, native_requester, monkeypatch):
     record, status = _fixture(locale)
+    assert "stage_results" not in record
     pending = build_same_run_locale_pdf_response(status, locale)
     assert pending.headers["x-nico-client-delivery-allowed"] == "false"
     monkeypatch.setattr(delivery, "build_authorized_report_pdf",
@@ -85,8 +152,8 @@ def test_unscored_pdf_stays_private_before_sealing(locale, native_requester, mon
 
 
 @pytest.mark.parametrize("locale", ["en", "es-MX"])
-def test_one_exact_pdf_for_authorized_zip_and_direct_response_candidate(locale, monkeypatch):
-    record, status = _fixture(locale)
+def test_one_exact_pdf_for_authorized_zip_and_direct_response_candidate(locale, monkeypatch, tmp_path):
+    record, status = _scored_fixture(locale, monkeypatch, tmp_path, navigation=True)
     original = deepcopy(record)
     identity = review_artifact_identity(record)
     pending = build_same_run_locale_pdf_response(status, locale)
@@ -96,9 +163,6 @@ def test_one_exact_pdf_for_authorized_zip_and_direct_response_candidate(locale, 
     prepared = _prepare_render_fixture(
         record, expected_artifact_identity=identity, authorized_at=TIMESTAMP,
     )
-    # If future attachment plumbing reuses this sealed artifact, ZIP assembly may
-    # consume it without asking the report renderer to build an independent copy.
-    monkeypatch.setattr(delivery, "_prepare_automated_delivery_pdf", lambda *_a, **_kw: prepared)
     archive = delivery.build_automated_delivery_package(
         record, expected_artifact_identity=identity, authorized_at=TIMESTAMP,
     )
@@ -134,10 +198,11 @@ def test_one_exact_pdf_for_authorized_zip_and_direct_response_candidate(locale, 
     assert authorized.get_destination_page_number(authorized.outline[1][0]) == 2
     internal = authorized.pages[1]["/Annots"][0].get_object()["/Dest"]
     assert internal[0].idnum == authorized.pages[2].indirect_reference.idnum
+    for i, label in enumerate(LABELS[locale]):
+        assert label in authorized.pages[i + 1].extract_text()
     for i, page in enumerate(source.pages):
         after = authorized.pages[i + 1]
         assert tuple(page.mediabox) == tuple(after.mediabox)
-        assert LABELS[locale][i] in after.extract_text()
         assert page.get_contents().get_data() == after.get_contents().get_data()
     assert record == original
 
@@ -180,23 +245,24 @@ def test_automated_certificate_rejects_inconsistent_retained_language(boundary, 
     ("en", "Human reviewed NO", "NICO authorizes delivery"),
     ("es-MX", "Revisión humana NO", "NICO autoriza la entrega"),
 ])
-def test_native_requester_certificate_names_its_own_issuer(locale, disclosure, purpose):
-    from nico.v2_dark_branded_cover import apply_dark_branded_cover
-
-    record, _ = _fixture(locale)
-    record["reports"] = apply_dark_branded_cover(record["reports"])
+def test_native_requester_certificate_names_its_own_issuer(locale, disclosure, purpose, monkeypatch, tmp_path):
+    record, _ = _scored_fixture(locale, monkeypatch, tmp_path)
     prepared = _prepare_render_fixture(
         record, expected_artifact_identity=review_artifact_identity(record),
         authorized_at=TIMESTAMP, native_requester=True,
     )
-    cover = " ".join(PdfReader(io.BytesIO(prepared.pdf_bytes)).pages[0].extract_text().split())
+    from nico.ordinary_delivery_scores import verify_issued_scores
+    reader = PdfReader(io.BytesIO(prepared.pdf_bytes), strict=True)
+    cover = " ".join(reader.pages[0].extract_text().split())
+    rows = [line.strip() for line in reader.pages[1].extract_text().splitlines() if line.strip()]
+    verify_issued_scores(reader, rows, locale, prepared.source_package["json"]["assessment"])
     assert prepared.authorization["authorizer_identity"] == "NICO"
     assert prepared.authorization["human_reviewed"] is False
     assert disclosure in cover and purpose in cover and "SARA" not in cover
 
 
-def test_untrusted_language_preference_does_not_translate_english_edition():
-    record, _ = _fixture("en")
+def test_untrusted_language_preference_does_not_translate_english_edition(monkeypatch, tmp_path):
+    record, _ = _scored_fixture("en", monkeypatch, tmp_path)
     record["report_language"] = "es-MX"  # cannot overrule native signed report identity
     prepared = _prepare_render_fixture(
         record, expected_artifact_identity=review_artifact_identity(record),

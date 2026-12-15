@@ -320,15 +320,7 @@ def complete_ci_operational_health(repo: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _augment_provider_result(result: dict[str, Any]) -> dict[str, Any]:
-    output = deepcopy(result)
-    assessment = (
-        deepcopy(dict(output.get("assessment") or {}))
-        if isinstance(output.get("assessment"), Mapping)
-        else {}
-    )
-    if not assessment:
-        return output
+def _apply_legacy_score_contract(assessment: dict[str, Any], evidence: dict[str, Any]) -> None:
     contract = (
         deepcopy(dict(assessment.get("score_contract") or {}))
         if isinstance(assessment.get("score_contract"), Mapping)
@@ -351,20 +343,6 @@ def _augment_provider_result(result: dict[str, Any]) -> dict[str, Any]:
         f"{technical} - {candidate_penalty} - {payload_penalty} - "
         f"{analyzer_penalty} - {other_penalty} = {evidence_adjusted}"
     )
-    unavailable_notes = assessment.get("unavailable_data_notes")
-    if not isinstance(unavailable_notes, list):
-        unavailable_notes = output.get("unavailable_data_notes")
-    unavailable_notes = unavailable_notes if isinstance(unavailable_notes, list) else []
-    stages = assessment.get("stage_summaries")
-    stages = stages if isinstance(stages, list) else output.get("stage_summaries")
-    stages = stages if isinstance(stages, list) else []
-    limited_stage_count = sum(
-        1
-        for item in stages
-        if isinstance(item, Mapping)
-        and _token(item.get("status")) in {"unavailable", "limited", "review-required"}
-    )
-    unavailable_count = max(len(unavailable_notes), limited_stage_count)
     contract.update(
         {
             "scoring_model_version": SCORING_MODEL,
@@ -385,6 +363,55 @@ def _augment_provider_result(result: dict[str, Any]) -> dict[str, Any]:
     assessment["canonical_technical_score"] = technical
     assessment["evidence_adjusted_score"] = evidence_adjusted
     assessment["canonical_evidence_adjusted_score"] = evidence_adjusted
+    evidence.update(
+        {
+            "score_formula": formula,
+            "scoring_model_version": SCORING_MODEL,
+            "technical_score": technical,
+            "evidence_adjusted_score": evidence_adjusted,
+            "candidate_volume_penalty": candidate_penalty,
+            "missing_raw_payload_penalty": payload_penalty,
+            "incomplete_analyzer_penalty": analyzer_penalty,
+            "other_assurance_penalty_total": other_penalty,
+        }
+    )
+
+
+def _augment_provider_result(result: dict[str, Any]) -> dict[str, Any]:
+    output = deepcopy(result)
+    assessment = (
+        deepcopy(dict(output.get("assessment") or {}))
+        if isinstance(output.get("assessment"), Mapping)
+        else {}
+    )
+    if not assessment:
+        return output
+    evidence = (
+        deepcopy(dict(output.get("evidence") or {}))
+        if isinstance(output.get("evidence"), Mapping)
+        else {}
+    )
+    from nico.ordinary_scoring_ledgers import LEDGER
+
+    # The native provider has already retained its exact control inputs and
+    # completeness deductions. Never replace that formula with the older
+    # named-penalty model or repair a malformed ledger during enrichment.
+    if LEDGER not in assessment:
+        _apply_legacy_score_contract(assessment, evidence)
+    unavailable_notes = assessment.get("unavailable_data_notes")
+    if not isinstance(unavailable_notes, list):
+        unavailable_notes = output.get("unavailable_data_notes")
+    unavailable_notes = unavailable_notes if isinstance(unavailable_notes, list) else []
+    stages = assessment.get("stage_summaries")
+    stages = stages if isinstance(stages, list) else output.get("stage_summaries")
+    stages = stages if isinstance(stages, list) else []
+    limited_stage_count = sum(
+        1
+        for item in stages
+        if isinstance(item, Mapping)
+        and _token(item.get("status")) in {"unavailable", "limited", "review-required"}
+    )
+    unavailable_count = max(len(unavailable_notes), limited_stage_count)
     assessment["unavailable_note_count"] = unavailable_count
     assessment["source_loc"] = assessment.get("source_loc") or "not_available"
     operational = assessment.get("ci_cd_operational_health")
@@ -405,25 +432,8 @@ def _augment_provider_result(result: dict[str, Any]) -> dict[str, Any]:
         "model_version": DISPOSITION_MODEL,
     }
     output["assessment"] = assessment
-    evidence = (
-        deepcopy(dict(output.get("evidence") or {}))
-        if isinstance(output.get("evidence"), Mapping)
-        else {}
-    )
-    evidence.update(
-        {
-            "score_formula": formula,
-            "scoring_model_version": SCORING_MODEL,
-            "technical_score": technical,
-            "evidence_adjusted_score": evidence_adjusted,
-            "candidate_volume_penalty": candidate_penalty,
-            "missing_raw_payload_penalty": payload_penalty,
-            "incomplete_analyzer_penalty": analyzer_penalty,
-            "other_assurance_penalty_total": other_penalty,
-            "unavailable_note_count": unavailable_count,
-            "candidate_disposition": deepcopy(assessment["candidate_disposition"]),
-        }
-    )
+    evidence["unavailable_note_count"] = unavailable_count
+    evidence["candidate_disposition"] = deepcopy(assessment["candidate_disposition"])
     output["evidence"] = evidence
     return output
 
