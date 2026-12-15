@@ -12,6 +12,7 @@ from nico.comprehensive_report_review_integrity_v1 import (
 from nico.comprehensive_review_work_runtime_v1 import (
     GET_ROUTE,
     POST_ROUTE,
+    _review_action_record,
     install_comprehensive_review_work_runtime_v1,
 )
 from nico.comprehensive_review_work_safe_v1 import review_work_projection
@@ -30,17 +31,6 @@ def _route_count(target: FastAPI, method: str, path: str) -> int:
         and expected
         in {str(item).upper() for item in (getattr(route, "methods", set()) or set())}
     )
-
-
-def _review_action_record(record: dict[str, Any]) -> dict[str, Any]:
-    existing = record.get("review_work_ledger")
-    if not isinstance(existing, dict) or existing.get("candidate_count") != 0:
-        return record
-    compatible = dict(record)
-    ledger = dict(existing)
-    ledger["candidate_count"] = "0"
-    compatible["review_work_ledger"] = ledger
-    return compatible
 
 
 def install_comprehensive_review_work_existing_app_v1(target: FastAPI) -> dict[str, Any]:

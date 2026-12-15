@@ -32,10 +32,17 @@ _ORIGINAL_REGISTER: Callable[..., Any] | None = None
 
 
 def _review_action_record(record: dict[str, Any]) -> dict[str, Any]:
-    """Preserve a legitimate persisted zero-candidate ledger during validation."""
+    """Keep the legacy string view confined to standalone, unbound ledgers."""
 
+    # Run-bound review, operator disclosure and localized editions must validate
+    # the retained count's original type and hash the same numeric ledger.
+    if "identity" in record:
+        return record
     existing = record.get("review_work_ledger")
-    if not isinstance(existing, Mapping) or existing.get("candidate_count") != 0:
+    if not isinstance(existing, Mapping):
+        return record
+    count = existing.get("candidate_count")
+    if type(count) is not int or count != 0:
         return record
     compatible = dict(record)
     ledger = deepcopy(dict(existing))
