@@ -110,7 +110,7 @@ def produce_scores(monkeypatch, tmp_path, identity, *, candidates=0):
 
 
 def scored_review_record(monkeypatch, tmp_path, *, candidates=0, language="en",
-                         automated=False, receipt_bound=False, navigation_draft=None):
+                         automated=False, receipt_bound=False, navigation_draft=None, requester_run_id=None):
     from nico.ordinary_first_party_policy_v1 import attach
     from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
     from nico.v2_premium_report_renderer import _stage
@@ -120,6 +120,9 @@ def scored_review_record(monkeypatch, tmp_path, *, candidates=0, language="en",
     identity = dict(run_id="comprun_synthetic_native" if automated else "comprun_review_en",
                     evidence_ledger_id="ledger_synthetic_native" if automated else "ledger-review-1",
                     customer_id="customer-1", project_id="project-1")
+    if requester_run_id is not None:
+        assert automated and candidates == 0
+        identity.update(run_id=requester_run_id, customer_id="github-user-12", project_id="github-repository-78")
     context, published = produce_scores(monkeypatch, tmp_path, identity, candidates=candidates)
     if candidates:
         from nico.comprehensive_review_decision_v1 import report_package_from_record
@@ -143,6 +146,9 @@ def scored_review_record(monkeypatch, tmp_path, *, candidates=0, language="en",
         attach(canonical, context)
         if navigation_draft:
             return navigation_draft(canonical)
-        return rebuild_client_artifacts({"json": canonical})
+        package = {"json": canonical}
+        if requester_run_id is not None:
+            package["report_id"] = canonical["report_id"]
+        return rebuild_client_artifacts(package)
 
     return _review_ready_record(report_language=language, context=context, report_builder=build)

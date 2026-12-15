@@ -91,6 +91,13 @@ def issuer_fixture(tmp_path, monkeypatch, *, automatic=False, pilot=False, local
         }
     record = eligible_requester_record(identity, "synthetic-requester-edition", pilot=pilot, snapshot=snapshot)
 
+    return _issuer_for_record(tmp_path, monkeypatch, record, automatic=automatic, pilot=pilot)
+
+
+def _issuer_for_record(tmp_path, monkeypatch, record, *, automatic, pilot=False):
+    identity = record["identity"]
+    run_id = identity["run_id"]
+
     def connect():
         return sqlite3.connect(tmp_path / "issuance.sqlite")
 
@@ -145,9 +152,24 @@ def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
 
 def _exercise_requester_pair(tmp_path, monkeypatch, *, check_score_gate):
     import pytest
-    from nico import final_score_delivery_v1
+    from nico import declared_python_policy_v1, final_score_delivery_v1
 
-    app, reports, record, url, _, _, principal = issuer_fixture(tmp_path, monkeypatch, automatic=True)
+    from tests.offline_seven_controls_fixture import scored_review_record
+
+    record = scored_review_record(
+        monkeypatch, tmp_path, automated=True, requester_run_id="comprun_5251" + "e" * 28,
+    )
+    app, reports, record, url, _, _, principal = _issuer_for_record(tmp_path, monkeypatch, record, automatic=True)
+    if check_score_gate:
+        # Preserve a genuinely unscored draft on the same source. Keep the two
+        # stores isolated so a denied request cannot inherit a measured grant.
+        draft = eligible_requester_record(
+            record["identity"], "synthetic-requester-edition",
+            snapshot=record["stage_results"]["immutable_repository_snapshot"]["snapshot"],
+        )
+        drafts = tmp_path / "unscored"
+        drafts.mkdir()
+        draft_app, draft_store, _, _, _, _, _ = _issuer_for_record(drafts, monkeypatch, draft, automatic=True)
     for name in ("NICO_SARA_OPERATOR_PASSWORD", "NICO_COMPREHENSIVE_OPERATOR_PASSWORD", "NICO_ADMIN_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     run_id = record["identity"]["run_id"]
@@ -158,41 +180,54 @@ def _exercise_requester_pair(tmp_path, monkeypatch, *, check_score_gate):
     monkeypatch.setenv("NICO_REQUESTER_ISSUER_POLICY_FILE", str(policy_file))
     monkeypatch.setenv("NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED", "1")
 
+    def intent_for(selected):
+        approved = {key: selected.json()[key] for key in ("recipient_actor_id", "expected_artifact_identity")}
+        return {**approved, "policy_scope": policy, "automated_authorization_confirmed": True,
+                "exact_artifact_confirmed": True, "automated_disclosure_confirmed": True}
+
     async def scenario():
+        if check_score_gate:
+            async with native_issuer_client(draft_app) as client:
+                selected = await client.get(url + "inspect")
+                assert selected.status_code == 200
+                draft_intent = intent_for(selected)
+                ordinary.require_automated_delivery_authorization(draft, draft_intent)
+                with pytest.raises(ValueError, match="^ordinary_final_seven_controls_required$"):
+                    final_score_delivery_v1.require_final_seven_controls(draft)
+                assert (await client.post(url + "prepare", json=draft_intent)).status_code == 409
+                assert not draft_store.available_locales(draft_store.bound_run(run_id, principal))
+
         async with native_issuer_client(app) as client:
             selected = await client.get(url + "inspect")
             assert selected.status_code == 200
-            approved_input = {key: selected.json()[key] for key in ("recipient_actor_id", "expected_artifact_identity")}
-            intent = {**approved_input, "policy_scope": policy, "automated_authorization_confirmed": True,
-                      "exact_artifact_confirmed": True, "automated_disclosure_confirmed": True}
+            intent = intent_for(selected)
             for changed in ({"recipient_actor_id": 99}, {"exact_artifact_confirmed": False},
                             {"expected_artifact_identity": {"revision": 0}}):
                 assert (await client.post(url + "prepare", json=intent | changed)).status_code == 409
             bound = reports.bound_run(run_id, principal)
-            if check_score_gate:
-                with pytest.raises(ValueError, match="^ordinary_final_seven_controls_required$"):
-                    final_score_delivery_v1.require_final_seven_controls(record)
-                assert (await client.post(url + "prepare", json=intent)).status_code == 409
-                assert not reports.available_locales(bound)
-
-            # Model preparation before the seven-control rule. Only the score
-            # check is scoped out; all authorization and seal checks stay real.
-            with monkeypatch.context() as prior:
-                prior.setattr(final_score_delivery_v1, "require_final_seven_controls", lambda record, *, canonical=None: None)
-                prepared = await client.post(url + "prepare", json=intent)
-                assert prepared.status_code == 200, prepared.text
-                seals = prepared.json()["editions"]
-                assert set(seals) == {"en", "es-MX"}
+            ordinary.require_automated_delivery_authorization(record, intent)
+            final_score_delivery_v1.require_final_seven_controls(record)
+            prepared = await client.post(url + "prepare", json=intent)
+            if prepared.status_code != 200:
+                # A rejected final write must roll back both languages and the grant.
+                with sqlite3.connect(tmp_path / "issuance.sqlite") as db:
+                    assert db.execute("SELECT COUNT(*) FROM nico_self_serve_report_grants").fetchone() == (0,)
+                    assert db.execute("SELECT COUNT(*) FROM nico_self_serve_retained_editions").fetchone() == (0,)
+            assert prepared.status_code == 200, prepared.text
+            seals = prepared.json()["editions"]
+            assert set(seals) == {"en", "es-MX"}
             assert not reports.available_locales(bound)
             if check_score_gate:
-                # An unactivated historical pair must not grandfather a new grant.
-                assert (await client.post(url + "prepare", json=intent)).status_code == 409
-                assert (await client.post(url + "activate", json=intent | {"editions": seals})).status_code == 409
-                assert not reports.available_locales(bound)
+                # Neither previously prepared edition can outlive its approval.
+                with monkeypatch.context() as unavailable:
+                    unavailable.setattr(declared_python_policy_v1, "_ADOPTED", None)
+                    with pytest.raises(ValueError, match="^ordinary_final_seven_controls_required$"):
+                        final_score_delivery_v1.require_final_seven_controls(record)
+                    assert (await client.post(url + "prepare", json=intent)).status_code == 409
+                    assert (await client.post(url + "activate", json=intent | {"editions": seals})).status_code == 409
+                    assert not reports.available_locales(bound)
                 return
-            # Isolate the historical seal contract from score eligibility.
             with monkeypatch.context() as prior:
-                prior.setattr(final_score_delivery_v1, "require_final_seven_controls", lambda record, *, canonical=None: None)
                 with monkeypatch.context() as blocked:
                     blocked.setattr(ordinary, "_canonical_review_queue_register", lambda _: ({}, {}))
                     assert (await client.post(url + "activate", json=intent | {"editions": seals})).status_code == 409
