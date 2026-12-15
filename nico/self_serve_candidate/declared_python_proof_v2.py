@@ -6,7 +6,8 @@ import json
 
 from nico import declared_python_policy_v2 as policy
 from nico import ordinary_score_inputs as inputs
-from nico.controlled_intake_v2 import Approval, Hold, start_scope
+from nico.controlled_intake_v2 import Approval, Hold
+from nico.controlled_start_receipt_v2 import require_committed_start
 from nico.final_score_delivery_v1 import require_final_seven_controls
 
 from .download_binding import DownloadUnavailable
@@ -74,9 +75,7 @@ def _admission(hold, store):
     approval = Approval(hold, selected.decision_sha256, selected.deployed_commit_sha,
                         selected.deployed_tree_sha, selected.expires_at)
     row = selected.intake_store.load_public_intake(hold.run_id)
-    start = row["payload"]["_v2_start"]
-    _require(start["scope"] == start_scope(approval) and inputs._hash(start["grant_id"])
-             and inputs._hash(start["qualification_receipt"]), "start receipt unavailable")
+    require_committed_start(selected, approval, row["payload"]["_v2_start"])
     return selected.decision_sha256
 
 

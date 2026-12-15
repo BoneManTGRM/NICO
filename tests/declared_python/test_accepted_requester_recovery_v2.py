@@ -40,7 +40,10 @@ class RecoverAccepted(TestCase):
                                        self.pins.deployment_tree, expiry)
         identity = {key: getattr(hold, key) for key in (
             "run_id", "commit_sha", "repository", "evidence_ledger_id", "customer_id", "project_id")}
-        service.load_read_only.return_value = {"identity": identity}
+        service.load_capture_diagnostics_record.return_value = {"identity": {
+            **identity, "report_language": prepared["report_language"],
+            "assessment_depth": prepared["assessment_depth"],
+        }}
         terminal = controlled._terminal_public_intake_payload(prepared)
         terminal["_controlled_v2"] = {**asdict(approval), "expires_at": expiry.isoformat()}
         terminal["_v2_start"] = dict(scope=controlled.start_scope(approval), grant_id="a"*64,
@@ -63,6 +66,7 @@ class RecoverAccepted(TestCase):
                 raise ValueError("uncommitted")
 
         self.check = self.enterContext(patch.object(policy, "current", side_effect=check_committed))
+        self.receipt = self.enterContext(patch("nico.controlled_start_receipt_v2.require_committed_start"))
         self.enterContext(patch.object(routes, "_intake", side_effect=AssertionError("second intake")))
         self.enterContext(patch.object(routes, "dispatch_browser_continuation", side_effect=AssertionError))
         state = SimpleNamespace(comprehensive_api_controller=ComprehensiveApiController(service))
@@ -76,8 +80,28 @@ class RecoverAccepted(TestCase):
         self.assertEqual(self.accept(), self.run_id)
         self.assertEqual(self.accept(), self.run_id)
         self.assertEqual(self.check.call_count, 2)
+        self.assertEqual(self.receipt.call_count, 2)
         self.service.start.assert_not_called()
         self.service.reserve_public_intake.assert_not_called()
+        self.service.load_read_only.assert_not_called()
+
+    def test_missing_history_commitment_cannot_be_initialized_on_retry(self):
+        self.service.load_capture_diagnostics_record.side_effect = ValueError("missing commitment")
+        with self.assertRaises(OrdinaryIntakeDenied):
+            self.accept()
+        self.service.load_read_only.assert_not_called()
+
+    def test_unverified_start_cannot_restore_browser_receipt(self):
+        self.receipt.side_effect = ValueError("missing start decision")
+        with self.assertRaises(OrdinaryIntakeDenied):
+            self.accept()
+
+    def test_compacted_reservation_and_canonical_scope_must_agree_with_intent(self):
+        identity = self.service.load_capture_diagnostics_record.return_value["identity"]
+        for target in (self.row["payload"], identity):
+            for change in (dict(report_language="en"), dict(assessment_depth="other")):
+                with patch.dict(target, change), self.assertRaises(OrdinaryIntakeDenied):
+                    self.accept()
 
     def test_disabled_and_unrelated_intents_use_normal_intake(self):
         class NormalIntake(Exception):
@@ -117,7 +141,7 @@ class RecoverAccepted(TestCase):
         for change in (dict(full_name="Other"), dict(locale="en"), dict(terms_shown="v2")):
             with self.assertRaises(OrdinaryIntakeDenied):
                 self.accept(replace(self.intake, **change))
-        identity = self.service.load_read_only.return_value["identity"]
+        identity = self.service.load_capture_diagnostics_record.return_value["identity"]
         with patch.dict(identity, evidence_ledger_id="other"), self.assertRaises(OrdinaryIntakeDenied):
             self.accept()
         self.check.side_effect = ValueError("expired")

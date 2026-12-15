@@ -171,6 +171,14 @@ def _prepare(payload, verified, pins):
     return prepared
 
 
+def _accepted_payload(payload, approval, grant, expiry, receipt):
+    terminal = _terminal_public_intake_payload(payload)
+    terminal["_v2_start"] = dict(scope=start_scope(approval), grant_id=grant,
+                                  qualification_receipt=receipt, expires_at=expiry.isoformat())
+    terminal[_FIELD] = {**asdict(approval), "expires_at": approval.expires_at.isoformat()}
+    return terminal
+
+
 def recover_committed(service, verified, payload):
     """Repair the browser receipt only. Never claim a lease, start or dispatch here."""
     from nico import declared_python_policy_v2 as policy
@@ -180,13 +188,16 @@ def recover_committed(service, verified, payload):
     run_id = verified.binding.run_id
     if selected is None or selected.run.run_id != run_id:
         return False
+    from nico.controlled_start_receipt_v2 import require_committed_start
+
     try:
         _require(type(selected) is policy.Adoption and selected.intake_store is service._store
                  and verified.pilot is False)
         hold = policy._hold(selected)
         # Rebuild the *original* reservation hash including the release pins.
         # Browser input cannot supply those pins or the committed start grant.
-        _require(_binding(_prepare(payload, verified, hold.pins)) == hold)
+        prepared = _prepare(payload, verified, hold.pins)
+        _require(_binding(prepared) == hold)
         row = service.load_public_intake(run_id)
         _require(row and row["status"] == "accepted" and row["attempt_count"] == 1
                  and row["request_sha256"] == hold.request_sha256
@@ -195,14 +206,25 @@ def recover_committed(service, verified, payload):
         approval = Approval(hold, selected.decision_sha256, selected.deployed_commit_sha,
                             selected.deployed_tree_sha, selected.expires_at)
         start = row["payload"]["_v2_start"]
-        _require(start["scope"] == start_scope(approval) and _digest(start["grant_id"])
+        # The start grant is historical. Its expiry must be recorded, but
+        # recovery neither renews the grant nor authorizes another start.
+        expiry = datetime.fromisoformat(start["expires_at"])
+        _require(expiry.tzinfo is not None and _digest(start["grant_id"])
                  and _digest(start["qualification_receipt"]))
-        record = service.load_read_only(run_id)
-        _require(all(record["identity"][key] == getattr(hold, key) for key in (
-            "run_id", "evidence_ledger_id", "repository", "customer_id", "project_id", "commit_sha")))
+        expected = _accepted_payload(prepared, approval, start["grant_id"], expiry,
+                                     start["qualification_receipt"])
+        _require(_public_intake_payload_json(row["payload"]) == _public_intake_payload_json(expected))
+        # Every controlled start creates its history commitment atomically.
+        # Never initialize a missing commitment while recovering a receipt.
+        record = service.load_capture_diagnostics_record(run_id)
+        _require(record["identity"]["commit_sha"] == hold.commit_sha
+                 and all(record["identity"][key] == prepared[key] for key in (
+                     "run_id", "evidence_ledger_id", "repository", "customer_id",
+                     "project_id", "assessment_depth", "report_language")))
         # Includes the signed decision, qualification, deployed revision and
         # committed approval. A missing or stale record must never fall through.
         policy.current(selected)
+        require_committed_start(selected, approval, start)
     except (ComprehensiveRunConflict, KeyError, TypeError, ValueError, AttributeError):
         raise OrdinaryIntakeDenied("controlled_intake_unverified") from None
     return True
@@ -323,10 +345,12 @@ def commit_start(cursor, p, identity, start, store):
             _require(not binding or (binding[0] != "held"
                      and _FIELD not in _decode_json_object_payload(binding[1])))
     where = f"run_id={p} AND status='held'"
-    cursor.execute(f"SELECT request_sha256,payload FROM {table} WHERE {where}", (run,))
+    cursor.execute(f"SELECT request_sha256,payload,status FROM {table} WHERE run_id={p}", (run,))
     row = cursor.fetchone()
-    if row is None:
-        _require(start is None)
+    if row is None or row[2] != "held":
+        # A compacted controlled reservation still owns the run ID even
+        # when the canonical run is missing. Direct creation cannot repair it.
+        _require(start is None and (row is None or _FIELD not in _decode_json_object_payload(row[1])))
         return
     _require(type(start) is _Start and type(start.requester) is Requester)
     payload = _decode_json_object_payload(row[1])
@@ -350,10 +374,7 @@ def commit_start(cursor, p, identity, start, store):
              and datetime.now(UTC) < approval.expires_at)
     _require(start.requester.check().reservation_payload(payload) == payload)
     grant, expiry, receipt = _commission(cursor, store, start.pair, approval)
-    terminal = _terminal_public_intake_payload(payload)
-    terminal["_v2_start"] = dict(scope=start_scope(approval), grant_id=grant,
-                                  qualification_receipt=receipt, expires_at=expiry.isoformat())
-    terminal[_FIELD] = {**asdict(approval), "expires_at": approval.expires_at.isoformat()}
+    terminal = _accepted_payload(payload, approval, grant, expiry, receipt)
     cursor.execute(f"""
         UPDATE {table}
         SET status='accepted', accepted_commit_sha={p}, attempt_count=1, payload={p}, updated_at={p}

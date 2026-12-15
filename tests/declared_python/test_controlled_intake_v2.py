@@ -68,6 +68,12 @@ class HeldIntake(unittest.TestCase):
         self.assertEqual(payload["_v2_start"]["grant_id"], "a"*64)
         self.assertNotIn("human_evidence", payload)
 
+    def test_compacted_reservation_still_owns_run_id(self):
+        record = self.operator.start(self.hold)
+        # Check the reservation guard independently of run-table uniqueness.
+        with self.store._connection() as connection, self.assertRaises(ComprehensiveRunConflict):
+            controlled.commit_start(connection.cursor(), "?", record["identity"], None, self.store)
+
     def test_approval_without_exact_start_grant_rolls_back(self):
         self.commission.side_effect = PermissionError("missing grant")
         with self.assertRaises(PermissionError):
