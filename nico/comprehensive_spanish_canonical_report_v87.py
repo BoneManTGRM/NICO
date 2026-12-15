@@ -37,6 +37,7 @@ _CANONICAL_PARITY_EXACT = {
     "Unscored controls are excluded from maturity; any resulting mean change is not evidence of improved source quality.": "Los controles sin puntuación se excluyen de la madurez; cualquier cambio resultante en la media no demuestra una mejora de la calidad del código fuente.",
     "Architecture is not scored because a valid exact-source score input is unavailable; measured complexity evidence remains retained.": "La arquitectura no se puntúa porque no se dispone de una entrada de puntuación válida vinculada a la fuente exacta; se conservan las mediciones de complejidad.",
     "Delivery capacity is not scored because architecture has no valid exact-source score input.": "La capacidad de entrega no se puntúa porque la arquitectura no tiene una entrada de puntuación válida vinculada a la fuente exacta.",
+    "Immutable CI configuration score: not scored.": "Puntuación de la configuración inmutable de CI: sin puntuación.",
     "Architecture and technical-debt score: not scored.": "Puntuación de arquitectura y deuda técnica: sin puntuación.",
     "Status record retention does not establish raw execution evidence.": (
         "La conservación del registro de estado no acredita evidencia sin procesar de la ejecución."
@@ -115,6 +116,15 @@ _CANONICAL_PARITY_EXACT = {
         "La evidencia de analizadores no está lista para el cliente hasta que se "
         "completen todos los analizadores requeridos y se conserve cada artefacto "
         "sin procesar redactado."
+    ),
+    "The direct workflow inventory exceeded the inspection limit.": (
+        "El inventario de flujos de trabajo superó el límite de inspección."
+    ),
+    "A workflow entry was outside the regular Git blob scope.": (
+        "Una entrada de flujo de trabajo no cumplió los requisitos para inspeccionar archivos regulares de Git."
+    ),
+    "A direct workflow could not be verified against its Git blob.": (
+        "No se pudo verificar un archivo de flujo de trabajo contra su objeto de Git."
     ),
     "No workflow files were present in the captured repository snapshot.": (
         "No había archivos de flujos de trabajo en la instantánea capturada del "
@@ -1631,6 +1641,10 @@ _PRESENTATION_REPLACEMENTS += (
         "Candidato de analizador conservado sin un mensaje legible para personas.",
     ),
     (
+        "The complete workflow configuration could not be verified at the assessed commit. Historical workflow outcomes do not affect the score.",
+        "No se pudo verificar la configuración completa de los flujos de trabajo en el commit evaluado. Los resultados históricos de los flujos de trabajo no afectan la puntuación.",
+    ),
+    (
         "CI/CD configuration maturity is exact-SHA technical evidence. Observed workflow outcomes are reported separately as mutable operational health.",
         "La madurez de la configuración de CI/CD es evidencia técnica con SHA exacto. Los resultados observados de los flujos de trabajo se informan por separado como salud operativa mutable.",
     ),
@@ -1861,6 +1875,10 @@ _PRESENTATION_PROSE_FIELDS = {
     "why_it_matters",
 }
 _RAW_CANONICAL_SUBTREES = {
+    "ordinary_provider_ledger",
+    "ordinary_score_inputs",
+    "score_input_provenance",
+    "scored_population",
     "supplied_human_evidence",
     "source_function_conformance_v1",
     "architecture_policy_conformance_v1",
@@ -3505,6 +3523,11 @@ def _localize_tree(
     preserve_engagement_literals: bool = False,
     preserve_client_literal_lines: bool = False,
 ) -> Any:
+    # Replay compares the CI contract, including objective states and
+    # the versioned formula. Localize the accompanying prose, never those inputs.
+    if (key == "score_contract" and isinstance(value, Mapping)
+            and value.get("version") in ("nico.immutable-ci-score.v1", "nico.provider-control-objective-parity.v1")):
+        return deepcopy(value)
     if any(segment in _RAW_CANONICAL_SUBTREES for segment in path):
         return deepcopy(value)
     if key in _PROTECTED_FIELDS:

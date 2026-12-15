@@ -159,6 +159,9 @@ def normalize_phase1_scoring_result(payload: Mapping[str, Any]) -> dict[str, Any
         "technical-triage routing, clustering, and human-review workload are reported separately "
         "and have no numeric score effect."
     )
+    if "canonical_scanner_finding_register" in assessment and "ordinary_score_inputs" in assessment:
+        from nico.ordinary_scoring_ledgers import retain_provider_ledger
+        retain_provider_ledger(assessment)
     output["assessment"] = assessment
 
     evidence = deepcopy(

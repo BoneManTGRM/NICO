@@ -25,19 +25,6 @@ LIMITATIONS = (
 )
 
 
-_QUALIFICATION_REASONS = {
-    'persisted_witness_unavailable': 'The persisted exact-source collection could not be independently verified.',
-    'exact_measurements_unavailable': 'Exact-source function measurements are missing or could not be bound to this assessment.',
-    'eligible_acquisition_incomplete': 'Some eligible source was not acquired; repository-wide function conformance remains unavailable.',
-    'parser_population_incomplete': 'Some eligible source lacks a complete verified parser measurement; repository-wide function conformance remains unavailable.',
-    'source_inventory_incomplete': 'The exact source inventory was not complete; repository-wide function conformance remains unavailable.',
-}
-
-
-class _QualificationUnavailable(ValueError):
-    """Carry only a fixed reason code across the report boundary."""
-
-
 def _paths(value: Any) -> set[str]:
     if not isinstance(value, list) or any(not isinstance(p, str) or not p for p in value) or len(set(value)) != len(value):
         raise ValueError('invalid coverage paths')
@@ -49,12 +36,8 @@ def _qualified_coverage(repository: dict, complexity: dict, value: dict) -> dict
     independent = repository.get('file_evidence', {}).get('profile_coverage')
     if not isinstance(coverage, dict) or _json(coverage) != _json(independent):
         raise ValueError('coverage binding mismatch')
-    complete = coverage.get('inventory_complete')
-    if coverage.get('version') != 'nico.repository_profile_coverage.v1' or type(complete) is not bool:
-        raise ValueError('unverified coverage schema or inventory status')
-    expected_scope = 'complete_source_inventory' if complete else 'observed_paths_only'
-    if coverage.get('coverage_denominator_scope') != expected_scope:
-        raise ValueError('contradictory coverage scope')
+    if coverage.get('version') != 'nico.repository_profile_coverage.v1' or coverage.get('inventory_complete') is not True or coverage.get('coverage_denominator_scope') != 'complete_source_inventory':
+        raise ValueError('complete source inventory required')
     files = value['files']
     paths = {row['path'] for row in files}
     supported = {row['path'] for row in files if row['path'].lower().endswith(SUPPORTED)}
@@ -65,11 +48,7 @@ def _qualified_coverage(repository: dict, complexity: dict, value: dict) -> dict
     if sampled != observed or not paths <= sampled or not supported <= analyzed or not analyzed <= paths:
         raise ValueError('coverage membership mismatch')
     _external_coverage(coverage)
-    unsampled = _coverage_counts(coverage, paths, sampled, analyzed)
-    if not complete:
-        raise _QualificationUnavailable('source_inventory_incomplete')
-    if unsampled:
-        raise _QualificationUnavailable('eligible_acquisition_incomplete')
+    _coverage_counts(coverage, paths, sampled, analyzed)
     _parser_population(coverage, files, supported)
     return deepcopy(coverage)
 
@@ -99,34 +78,32 @@ def _external_coverage(coverage: dict) -> None:
                 raise ValueError('invalid external object identity')
 
 
-def _coverage_counts(coverage: dict, paths: set[str], sampled: set[str], analyzed: set[str]) -> int:
-    unsampled = _integer(coverage.get('unsampled_eligible_source_files'))
-    eligible = len(paths) + unsampled
-    for key, expected in (('eligible_source_files',eligible), ('sampled_eligible_source_files',len(paths)),
-                          ('analyzed_source_files',len(analyzed)), ('profiled_text_files',len(sampled))):
+def _coverage_counts(coverage: dict, paths: set[str], sampled: set[str], analyzed: set[str]) -> None:
+    for key, expected in (('eligible_source_files',len(paths)), ('sampled_eligible_source_files',len(paths)),
+                          ('unsampled_eligible_source_files',0), ('analyzed_source_files',len(analyzed)),
+                          ('profiled_text_files',len(sampled))):
         if _integer(coverage.get(key)) != expected:
             raise ValueError('incomplete acquisition or contradictory coverage')
     excluded = _paths(coverage.get('complexity_excluded_paths'))
     if excluded & paths or any(_is_source_path(p) for p in excluded):
         raise ValueError('invalid excluded membership')
-    if _integer(coverage.get('complexity_excluded_source_files')) != len(excluded) or _integer(coverage.get('observed_source_files')) != eligible + len(excluded):
+    if _integer(coverage.get('complexity_excluded_source_files')) != len(excluded) or _integer(coverage.get('observed_source_files')) != len(paths) + len(excluded):
         raise ValueError('source population mismatch')
     if _paths(coverage.get('sampled_unanalyzed_source_paths')) != paths - analyzed:
         raise ValueError('unanalyzed population mismatch')
-    return unsampled
 
 
 def _parser_population(coverage: dict, files: list[dict], supported: set[str]) -> None:
     for key in ('unavailable_paths', 'size_excluded_paths', 'symlink_paths_not_followed'):
         if any(_is_source_path(p) and p.lower().endswith(SUPPORTED) for p in _paths(coverage.get(key))):
-            raise _QualificationUnavailable('eligible_acquisition_incomplete')
+            raise ValueError('eligible source acquisition incomplete')
     if any(row['path'] in supported for row in coverage['lfs_pointer_entries']):
-        raise _QualificationUnavailable('eligible_acquisition_incomplete')
+        raise ValueError('eligible source is an unacquired LFS object')
     for row in files:
         if row['path'] in supported:
             method = 'python_ast' if row['path'].lower().endswith('.py') else 'typescript_compiler_ast'
             if row['status'] != 'measured' or row['method'] != method:
-                raise _QualificationUnavailable('parser_population_incomplete')
+                raise ValueError('complete measured parser population required')
         elif row.get('metrics') is not None:
             raise ValueError('unsupported language cannot receive conformance credit')
 
@@ -163,18 +140,12 @@ def build_conformance(context: dict, repository: dict, complexity: dict, *, witn
     try:
         from nico.source_function_witness_v1 import valid_witness
         if not valid_witness(witness, context, repository, complexity):
-            raise _QualificationUnavailable('persisted_witness_unavailable')
+            raise ValueError('independent persisted collection witness required')
         value = _bound(context, repository, complexity)
         if value is None:
-            raise _QualificationUnavailable('exact_measurements_unavailable')
+            raise ValueError('measurements absent, invalid or independently unbound')
         coverage = _qualified_coverage(repository, complexity, value)
-    except _QualificationUnavailable as exc:
-        # No raw exception, source, or identifiers are copied into the report.
-        result['reason_code'] = str(exc)
-        result['reason'] = _QUALIFICATION_REASONS[result['reason_code']]
-        return result
     except (ValueError, TypeError, KeyError, AttributeError):
-        result['reason_code'] = 'source_evidence_binding_unverified'
         result['reason'] = 'A verified collection contract from trusted server persistence, complete bound acquisition and measured function histograms are required.'
         return result
     files = [row for row in value['files'] if row['path'].lower().endswith(SUPPORTED)]

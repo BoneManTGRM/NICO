@@ -575,6 +575,43 @@ def _truth_records(canonical: Mapping[str, Any], identity_field: str) -> tuple[A
     return tuple(sorted(output))
 
 
+def _ordinary_score_projection(
+    assessment: Mapping[str, Any], identity: Mapping[str, Any], maturity: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Compare the same inputs used by the final covers and scorecards in either locale."""
+    from nico.ordinary_score_inputs import MARKER
+    if MARKER not in assessment:
+        return {}
+    from nico.report_score_explanation import report_score_population, weighted_evidence_projection
+    from nico.v2_authoritative_premium_report import _score_pair as publication_scores
+    from nico.v2_dark_branded_cover import _score_pair as cover_scores
+
+    counts = report_score_population(assessment, identity)
+    weighted = weighted_evidence_projection(assessment)
+    if weighted is not None and weighted.get("matches") is not True:
+        raise ValueError("ordinary_weighted_score_mismatch")
+    evidence = assessment.get("canonical_evidence_score_contract")
+    # The final weighted result and the provider's deduction model may differ.
+    # Compare each across editions, never one against the other. Omit translated
+    # labels and whether an equivalent factor was explicit or derived.
+    return {
+        "population": counts,
+        "controls": tuple((row["id"], row["presented_score"]) for row in assessment["sections"]),
+        "weighted_scores": (
+            (weighted["canonical_technical_score"], weighted["canonical_evidence_adjusted_score"])
+            if weighted else None
+        ),
+        "inputs_sha256": assessment[MARKER]["inputs_sha256"],
+        "provider_ledger": assessment.get("ordinary_provider_ledger"),
+        "publication_scores": publication_scores(assessment),
+        "cover_scores": cover_scores(assessment),
+        "scoring_method": maturity.get("scoring_method"),
+        "evidence_version": evidence.get("version") if isinstance(evidence, Mapping) else None,
+        "deduction_model": assessment["score_contract"].get("scoring_model_version"),
+        "weighted_controls": weighted["weighted_controls"] if weighted else [],
+    }
+
+
 @report_delivery_phase("truth_parity_projection")
 def _assessment_truth_projection(canonical: Mapping[str, Any]) -> dict[str, Any]:
     identity = (
@@ -617,7 +654,17 @@ def _assessment_truth_projection(canonical: Mapping[str, Any]) -> dict[str, Any]
     scanners = scanner_canonical.get("scanner_execution_records")
     if not isinstance(scanners, list):
         scanners = scanner_assessment.get("scanner_execution_records") or []
+    ordinary = _ordinary_score_projection(assessment, identity, maturity)
+    presented = maturity.get("presented_score")
+    if ordinary:
+        # normalize_assessment uses the adjusted value in this temporary
+        # alias. The final premium projection stamps it with the technical
+        # value. Compare the two independent final numbers in both editions.
+        technical, adjusted = ordinary["publication_scores"]
+        if technical is not None and adjusted is not None and presented == adjusted:
+            presented = technical
     return {
+        "ordinary_scores": ordinary,
         "identity": tuple(
             str(identity.get(field) or "")
             for field in ("repository", "commit_sha", "run_id", "evidence_ledger_id")
@@ -626,7 +673,7 @@ def _assessment_truth_projection(canonical: Mapping[str, Any]) -> dict[str, Any]
             assessment.get("technical_score"),
             assessment.get("canonical_evidence_adjusted_score"),
             maturity.get("score"),
-            maturity.get("presented_score"),
+            presented,
         ),
         "scanners": tuple(
             sorted(

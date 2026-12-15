@@ -153,7 +153,25 @@ def prepare_localized_edition(service: Any, run_id: str, language: str, payload:
     from nico.ordinary_report_language_release_v1 import require_new_report_language
     require_new_report_language(language)
     from nico.comprehensive_same_run_locale_report_v1 import _assemble_target
-    package = _assemble_target(report_package_from_record(root)["json"], language)
+    from nico.self_serve_candidate.ordinary_issuer_coverage_proof_v1 import protected_coverage
+
+    source = report_package_from_record(root)
+    coverage = protected_coverage(root)
+    if coverage is None:
+        package = _assemble_target(source["json"], language)
+    else:
+        from base64 import b64decode
+        from nico.generated_coverage_pdf_boundary_v1 import _validated_range
+        from nico.generated_coverage_render_scope_v1 import generated_coverage_authority
+
+        primary = _validated_range(
+            b64decode(source["pdf_base64"], validate=True), coverage.request,
+            expected_page=coverage.primary.first_page, expected_count=source["pdf_page_count"],
+        )
+        if primary != coverage.primary:
+            raise ValueError("ordinary_coverage_source_changed")
+        with generated_coverage_authority(coverage.request.generated_export) as authority:
+            package = _assemble_target(source["json"], language)
     entry = {
         "artifact_schema": VERSION, "report_language": language,
         "parent_binding": binding,
@@ -173,6 +191,16 @@ def prepare_localized_edition(service: Any, run_id: str, language: str, payload:
         context = synchronize_review_truth(_review_action_record(context))
         context["review_work_ledger"] = retained_ledger
         context["integrity_sha256"] = _record_hash(context)
+    if coverage is not None:
+        from nico.generated_coverage_export_binding_v1 import _KEY
+        from nico.self_serve_candidate.report_issuance import _localized_coverage_anchor
+        from nico.source_table_export_binding import _encoded
+
+        # Review synchronization can rewrite the PDF. Verify the edition that _save will retain.
+        sibling = context["stage_results"][FINAL_REPORT_STAGE_ID]["report_package"]
+        if _encoded(sibling["json"].get(_KEY)) != _encoded(coverage.request.generated_export.payload()):
+            raise ValueError("ordinary_coverage_localized_projection_mismatch")
+        _localized_coverage_anchor(sibling, coverage.for_locale(language), authority)
     return _save(service, root, entry, context)
 
 

@@ -313,7 +313,10 @@ def test_deployment_only_runtime_uses_platform_source_without_inventing_runtime_
     assert bound["frontend_runtime_observation"]["release_sha"] == "unknown"
     assert len(calls) == (1 if change == "configured_id" else 2)  # Retrieval never re-observes current deployments.
     if change is None:
-        require_new_report_release_readiness(record)
+        # Exact deployed identity clears the provenance check, not the
+        # independent score requirement for a new final edition.
+        with pytest.raises(ValueError, match="^ordinary_final_seven_controls_required$"):
+            require_new_report_release_readiness(record)
         assert observation["observed_identity_type"] == "deployment_id"
         assert observation["native_provider_record_verified_by_this_code"] is True
         mapping = observation["deployment_source_mapping"]

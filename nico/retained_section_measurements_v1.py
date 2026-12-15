@@ -4,8 +4,12 @@ from collections.abc import Mapping
 import math
 import re
 from nico.source_function_measurement_report_v1 import _bound
+from nico.ordinary_score_inputs import (
+    ARCHITECTURE, DECLARED_VERSIONS, DELIVERY, LEGACY_DELIVERY, MARKER, REASONS as ORDINARY_REASONS, reason_text, witnessed_workflows,
+)
 
 VERSION = 'nico.retained-section-measurements.v1'
+WORKFLOW_LOCATOR = 'assessment.sections.velocity_complexity.score_input_provenance'
 SCOPE_KEYS = ('run_id', 'repository', 'commit_sha', 'customer_id', 'project_id')
 LABELS = {
     'files_analyzed': ('Files analyzed for complexity', 'Archivos analizados para complejidad', 'files'),
@@ -33,6 +37,14 @@ REASONS = frozenset({'measured_score_missing', 'measured_score_invalid', 'score_
 def score_reason(value):
     """Do not transport arbitrary provider provenance or narrative."""
     reason = value.get('reason') if isinstance(value, Mapping) else None
+    if isinstance(value, Mapping) and value.get('version') in (ARCHITECTURE, *DECLARED_VERSIONS, DELIVERY, LEGACY_DELIVERY):
+        reasons = value.get('reasons')
+        if (value.get('status') == 'not_scored' and value.get('accepted_score') is None
+                and isinstance(reasons, list) and 0 < len(reasons) <= len(ORDINARY_REASONS)
+                and reason == reasons[0] and all(isinstance(code, str) and code in ORDINARY_REASONS for code in reasons)
+                and len(set(reasons)) == len(reasons)):
+            return {'reason': reason, 'reasons': list(reasons)}
+        return {}
     return {'reason': reason, 'source_field': 'complexity_evidence.complexity_score'} if isinstance(reason, str) and reason in REASONS else {}
 
 
@@ -108,10 +120,24 @@ def build_section_measurements(context, repository, complexity, sections):
             add(metric, None, 'function_observations', 'unavailable', 'source_function_measurements')
     architecture = {'artifact_schema': VERSION, 'identity': {k: context.get(k) for k in SCOPE_KEYS}, 'records': records, 'delivery_performance_measured': False}
     records = []
-    workflow = repository.get('workflow_evidence') if isinstance(repository, Mapping) else None
-    ci = next((s for s in sections if s.get('id') == 'ci_cd'), {})
-    ci_bound = _scope(context, repository) and isinstance(workflow, Mapping) and workflow.get('workflow_configuration_snapshot_sha') == context.get('commit_sha')
-    add('ci_configuration_score', ci.get('configuration_maturity_score') if ci_bound else None, 'workflow_configuration', 'scope_bound', 'assessment.sections.ci_cd')
+    capacity = next((s for s in sections if s.get('id') == 'velocity_complexity'), {})
+    source = capacity.get('score_input_provenance')
+    architecture_source = next((s.get('score_input_provenance') for s in sections if s.get('id') == 'architecture_debt'), None)
+    if 'score_input_provenance' in capacity or (
+            isinstance(architecture_source, Mapping) and architecture_source.get('version') in (ARCHITECTURE, *DECLARED_VERSIONS)):
+        receipt = witnessed_workflows(context, repository)
+        ci_bound = (receipt is not None and receipt['status'] == 'verified'
+                    and isinstance(source, Mapping) and source.get('version') == DELIVERY
+                    and source.get('receipt_status') == 'verified' and source.get('receipt_sha256') == receipt['digest'])
+        score = source.get('ci_score') if ci_bound else None
+        locator = WORKFLOW_LOCATOR
+    else:
+        workflow = repository.get('workflow_evidence') if isinstance(repository, Mapping) else None
+        ci = next((s for s in sections if s.get('id') == 'ci_cd'), {})
+        ci_bound = _scope(context, repository) and isinstance(workflow, Mapping) and workflow.get('workflow_configuration_snapshot_sha') == context.get('commit_sha')
+        score = ci.get('configuration_maturity_score')
+        locator = 'assessment.sections.ci_cd'
+    add('ci_configuration_score', score if ci_bound else None, 'workflow_configuration', 'scope_bound', locator)
     delivery = {'artifact_schema': VERSION, 'identity': {k: context.get(k) for k in SCOPE_KEYS}, 'records': records, 'delivery_performance_measured': False}
     return {'architecture_debt': architecture, 'velocity_complexity': delivery}
 
@@ -143,7 +169,7 @@ def project_measurements(value, expected_identity=None):
         if not isinstance(population, str) or population not in POPULATIONS:
             population = 'unavailable'; number = None
         provenance = row.get('provenance')
-        if not isinstance(provenance, str) or provenance not in {'complexity_evidence', 'complexity_evidence.profile_coverage', 'source_function_measurements', 'assessment.sections.ci_cd'}:
+        if not isinstance(provenance, str) or provenance not in {'complexity_evidence', 'complexity_evidence.profile_coverage', 'source_function_measurements', 'assessment.sections.ci_cd', WORKFLOW_LOCATOR}:
             provenance = 'unavailable'; number = None
         records.append({'metric': metric, 'value': number, 'unit': LABELS[metric][2],
             'label_en': LABELS[metric][0], 'label_es': LABELS[metric][1],
@@ -183,6 +209,10 @@ def report_measurement_identity(canonical):
 
 def report_tables(assessment, *, spanish=False, expected_identity=None):
     """Reuse the existing technical-analysis stage; no new report or score."""
+    ordinary = MARKER in assessment
+    if ordinary:
+        from nico.report_score_explanation import LABELS_ES, capacity_explanation, report_score_population
+        report_score_population(assessment, expected_identity)
     tables = []
     for section in assessment.get('sections') or []:
         if not isinstance(section, Mapping) or section.get('id') not in {'architecture_debt', 'velocity_complexity'}:
@@ -193,6 +223,12 @@ def report_tables(assessment, *, spanish=False, expected_identity=None):
         architecture = section['id'] == 'architecture_debt'
         rows = []
         for record in projected['records']:
+            if ordinary and record['metric'] == 'ci_configuration_score' and (
+                    architecture or record['value'] is None or record['value'] != section['score_input_provenance'].get('ci_score')
+                    or record['provenance'] != WORKFLOW_LOCATOR):
+                record['value'] = None
+                record['validation'] = 'unavailable'
+                record['provenance'] = 'unavailable'
             display = (f"{record['value']} {record['unit']}" if record['value'] is not None else 'No disponible' if spanish else 'Unavailable')
             states = {'scope_bound': ('scope-bound', 'vinculada al alcance'), 'measured': ('complete observed population', 'población observada completa'),
                       'partial': ('partial observed population', 'población observada parcial'), 'pending_review': ('pending review; not a confirmed defect', 'revisión pendiente; no es un defecto confirmado'),
@@ -203,20 +239,49 @@ def report_tables(assessment, *, spanish=False, expected_identity=None):
                 'complexity_evidence.profile_coverage': ('Bound source inventory', 'Inventario de código vinculado'),
                 'source_function_measurements': ('Validated function observations', 'Observaciones de funciones validadas'),
                 'assessment.sections.ci_cd': ('Exact-source CI configuration assessment', 'Evaluación de configuración de CI del código exacto'),
+                WORKFLOW_LOCATOR: ('Verified workflow configuration', 'Configuración verificada de flujos de trabajo'),
                 'unavailable': ('Unavailable provenance', 'Procedencia no disponible'),
             }
             provenance = provenance_labels[record['provenance']][1 if spanish else 0]
             rows.append([record['label_es' if spanish else 'label_en'], display,
                          f"{record['population']}; {state}; {provenance}; SHA {record['commit_sha'] or '-'}"])
 
-        missing = ('Required calibrated architecture-score input is missing or invalid; code measurements are not a calibrated architecture-quality score.' if architecture else
-                   'Delivery performance is not measured: linked events, verified timestamps, observation window and sample size are not established. CI configuration and complexity are not delivery velocity.')
-        if spanish:
-            missing = ('Falta el dato válido requerido de puntuación calibrada de arquitectura; las mediciones de código no son una puntuación calibrada de calidad arquitectónica.' if architecture else
-                       'El rendimiento de entrega no está medido: no se han establecido eventos vinculados, fechas verificadas, período ni tamaño de muestra. La configuración de CI y la complejidad no son velocidad de entrega.')
-        if architecture and section.get('score') is not None:
-            missing = 'Retained measurements do not change the existing scoring contract.' if not spanish else 'Las mediciones conservadas no cambian el contrato de puntuación existente.'
-        rows.append(['Limitaciones' if spanish else 'Limitations', missing, ''])
+        if ordinary:
+            source = section['score_input_provenance']
+            scope = source['scope']
+            if source['receipt_status'] in ('verified', 'empty', 'incomplete'):
+                if architecture and source['version'] in DECLARED_VERSIONS:
+                    label = 'Archivos elegibles del inventario' if spanish else 'Eligible inventory files'
+                elif architecture:
+                    label = 'Archivos elegibles de Arquitectura' if spanish else 'Eligible Architecture files'
+                else:
+                    label = 'Flujos de CI identificados' if spanish else 'Known CI workflow entries'
+                detail = (f"Observados {scope['observed']}, faltantes {scope['missing']}, no compatibles {scope['unsupported']}"
+                          if spanish else
+                          f"Observed {scope['observed']}, missing {scope['missing']}, unsupported {scope['unsupported']}")
+                rows.append([label, str(scope['eligible']), detail])
+            limitations = [reason_text(code, spanish=spanish) for code in source['reasons']]
+            if architecture and source['version'] in DECLARED_VERSIONS:
+                from nico.report_score_explanation import IMPORT_SCOPE
+                limitations.append(LABELS_ES[IMPORT_SCOPE] if spanish else IMPORT_SCOPE)
+            if not architecture:
+                calculation = capacity_explanation(assessment, lambda text: LABELS_ES[text] if spanish else text)
+                if calculation:
+                    rows.append(['Cálculo' if spanish else 'Calculation', calculation, ''])
+                else:
+                    limitations.append('El rendimiento de entrega no está medido. La configuración de CI no mide la velocidad de entrega.'
+                                       if spanish else 'Delivery performance is not measured. CI configuration does not measure delivery speed.')
+        else:
+            missing = ('Required calibrated architecture-score input is missing or invalid; code measurements are not a calibrated architecture-quality score.' if architecture else
+                       'Delivery performance is not measured: linked events, verified timestamps, observation window and sample size are not established. CI configuration and complexity are not delivery velocity.')
+            if spanish:
+                missing = ('Falta el dato válido requerido de puntuación calibrada de arquitectura; las mediciones de código no son una puntuación calibrada de calidad arquitectónica.' if architecture else
+                           'El rendimiento de entrega no está medido: no se han establecido eventos vinculados, fechas verificadas, período ni tamaño de muestra. La configuración de CI y la complejidad no son velocidad de entrega.')
+            if architecture and section.get('score') is not None:
+                missing = 'Retained measurements do not change the existing scoring contract.' if not spanish else 'Las mediciones conservadas no cambian el contrato de puntuación existente.'
+            limitations = [missing]
+        for limitation in limitations:
+            rows.append(['Limitaciones' if spanish else 'Limitations', limitation, ''])
         tables.append({'measurement_contract': VERSION, 'title': ('Mediciones de arquitectura conservadas' if architecture else 'Configuración de CI y evidencia de entrega') if spanish else
                        ('Retained architecture measurements' if architecture else 'CI configuration and delivery evidence'),
                        'columns': ['Medida', 'Valor y unidad', 'Población, validación y procedencia'] if spanish else ['Measure', 'Value and unit', 'Population, validation and provenance'], 'rows': rows})

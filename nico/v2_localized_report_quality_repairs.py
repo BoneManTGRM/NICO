@@ -71,11 +71,8 @@ def _spanish_scorecard_page(canonical: Mapping[str, Any]) -> bytes:
     from nico.comprehensive_spanish_presentation_parity_v1 import _safe_es
 
     assessment = canonical.get("assessment") if isinstance(canonical.get("assessment"), Mapping) else {}
-    sections = [
-        item
-        for item in assessment.get("sections") or []
-        if isinstance(item, Mapping)
-    ]
+    from nico.report_score_explanation import scorecard_sections
+    sections = scorecard_sections(assessment, canonical.get("identity") or {})
     if not sections:
         raise ValueError("localized scorecard replacement requires canonical section rows")
 
@@ -123,7 +120,7 @@ def _spanish_scorecard_page(canonical: Mapping[str, Any]) -> bytes:
         bottomMargin=0.62 * inch,
         invariant=1,
     )
-    from nico.report_score_explanation import LABELS_ES, score_explanation
+    from nico.report_score_explanation import LABELS_ES, terminal_score_explanation
     from nico.comprehensive_engagement_metadata_v1 import reportlab_literal_markup
 
     localize = lambda value: LABELS_ES.get(value, value)
@@ -131,8 +128,7 @@ def _spanish_scorecard_page(canonical: Mapping[str, Any]) -> bytes:
         "LocalizedQualityScoreExplanation", parent=styles["BodyText"],
         fontName="Helvetica", fontSize=9.2, leading=13.5, spaceAfter=6,
     )
-    explanation = [localize("Technical-to-adjusted score explanation"),
-                   *score_explanation(assessment, localize)]
+    explanation = terminal_score_explanation(assessment, localize)
     document.build(
         [
             Spacer(1, 0.05 * inch),
@@ -169,11 +165,8 @@ def _replace_spanish_scorecard(
     from pypdf import PdfReader, PdfWriter
 
     assessment = canonical.get("assessment") if isinstance(canonical.get("assessment"), Mapping) else {}
-    sections = [
-        item
-        for item in assessment.get("sections") or []
-        if isinstance(item, Mapping)
-    ]
+    from nico.report_score_explanation import scorecard_sections
+    sections = scorecard_sections(assessment, canonical.get("identity") or {})
     if not sections:
         return pdf, False, sections
 

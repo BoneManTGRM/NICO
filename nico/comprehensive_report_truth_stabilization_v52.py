@@ -375,6 +375,8 @@ def _repair_contract_state(node: dict[str, Any]) -> None:
 
 
 def _repair_tree(node: Any, *, key_hint: str = "") -> Any:
+    if key_hint in {"architecture_receipt", "source_observation"}:
+        return deepcopy(node)  # Never edit digest-bound source identifiers as display prose.
     if isinstance(node, str):
         return _repair_text(node)
     if isinstance(node, list):

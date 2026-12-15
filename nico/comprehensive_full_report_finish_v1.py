@@ -348,6 +348,13 @@ def _sections(canonical: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return [item for item in _assessment(canonical).get("sections") or [] if isinstance(item, Mapping)]
 
 
+def _scored_control_count(canonical: Mapping[str, Any]) -> int | None:
+    from nico.canonical_section_status_v1 import scored_control_counts
+
+    counts = scored_control_counts(_assessment(canonical))
+    return counts[0] if counts is not None else None
+
+
 def _scanners(canonical: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     values = canonical.get("scanner_execution_records")
     if not isinstance(values, list):
@@ -456,7 +463,7 @@ def assert_full_data_parity(
         raise ValueError("full-data manifest silently degraded the generation timestamp")
     return {
         "proof_kind": "full_comprehensive",
-        "scored_control_count": len(sections),
+        "scored_control_count": _scored_control_count(canonical),
         "scanner_execution_count": len(scanners),
         "candidate_count": candidates,
         "exact_source_finding_count": len(findings),

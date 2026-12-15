@@ -6,6 +6,7 @@ import io
 from copy import deepcopy
 from typing import Any, Mapping
 
+from nico.canonical_section_status_v1 import scored_control_counts as _scored_control_count  # noqa: F401 - legacy callers
 from nico.comprehensive_client_ready_projection_v1 import (
     EN_BOUNDARY,
     ES_BOUNDARY,
@@ -67,28 +68,6 @@ def _executive_posture(canonical: Mapping[str, Any], technical: str, adjusted: s
     )
 
 
-def _scored_control_count(assessment: Mapping[str, Any]) -> tuple[int, int] | None:
-    sections = assessment.get("sections")
-    if not isinstance(sections, list) or not sections:
-        return None
-    ids: set[str] = set()
-    scored = 0
-    for section in sections:
-        if not isinstance(section, Mapping):
-            return None
-        control = section.get("id")
-        if not isinstance(control, str) or not control.strip() or control in ids:
-            return None
-        ids.add(control)
-        value = section.get("presented_score", section.get("score"))
-        if value is None:
-            continue
-        if type(value) not in (int, float) or not 0 <= value <= 100:
-            return None
-        scored += 1
-    return scored, len(ids)
-
-
 def _fit_line(value: str, font: str, size: float, width: float) -> str:
     """Abbreviate a display-only field using the same metrics used to draw it."""
     from reportlab.pdfbase.pdfmetrics import stringWidth
@@ -113,9 +92,11 @@ def _cover(canonical: Mapping[str, Any], *, spanish: bool) -> bytes:
     from reportlab.lib.pagesizes import letter
     from reportlab.pdfbase.pdfmetrics import stringWidth
     from reportlab.pdfgen import canvas
+    from nico.report_score_explanation import report_score_population
 
     identity = canonical.get("identity") if isinstance(canonical.get("identity"), Mapping) else {}
     assessment = canonical.get("assessment") if isinstance(canonical.get("assessment"), Mapping) else {}
+    scope_count = report_score_population(assessment, identity)
     technical, adjusted = _score_pair(assessment, spanish=spanish)
     priorities = _priority_titles(canonical, spanish=spanish)
     width, height = letter
@@ -248,7 +229,6 @@ def _cover(canonical: Mapping[str, Any], *, spanish: bool) -> bytes:
         pdf.setFont("Helvetica", 8)
         pdf.drawString(left + 34, cy, _fit_line(title, "Helvetica", 8, width - 84 - 34 - 13))
 
-    scope_count = _scored_control_count(assessment)
     if scope_count is not None:
         scored, total = scope_count
         pdf.setFillColor(muted)

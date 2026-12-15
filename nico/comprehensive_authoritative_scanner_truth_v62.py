@@ -748,12 +748,16 @@ def reconcile_authoritative_scanner_truth(
             _nonnegative_int(evidence_coverage.get("missing_raw_payload_penalty")),
         )
         execution_penalty = min(12, len(incomplete) * 4)
-        output = _synchronize_evidence_score_aliases(
-            output,
-            technical_score=technical_score,
-            payload_penalty=payload_penalty,
-            execution_penalty=execution_penalty,
-        )
+        # Applicability still updates scanner coverage below. The deduction
+        # formula cannot replace an independently normalized weighted score.
+        from nico.report_score_explanation import uses_weighted_assurance
+        if not uses_weighted_assurance(assessment_for_penalty):
+            output = _synchronize_evidence_score_aliases(
+                output,
+                technical_score=technical_score,
+                payload_penalty=payload_penalty,
+                execution_penalty=execution_penalty,
+            )
         assessment_output = deepcopy(dict(_mapping(output.get("assessment"))))
         coverage_output = deepcopy(
             dict(_mapping(assessment_output.get("evidence_coverage")))

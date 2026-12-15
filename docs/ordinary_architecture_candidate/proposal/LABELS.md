@@ -1,0 +1,56 @@
+# Blind labeling instructions
+
+**Give labelers this guide, their blank worksheet and independently sourced private review material only.** Withhold predictions, evidence projections, other reviewers’ labels, split manifests, the other cohort and score targets. The custodian authenticates the source snapshot, permissions and retention window. Include independently verified root declarations and artifact manifests where available. Withhold evaluator classifications. Do not execute the assessed code.
+
+## Inventory before labels
+
+The custodian assigns an opaque case ID to a whole snapshot and a shared family ID to related snapshots. Enumerate source paths independently of the projection. Distinguish eligible modules, unsupported paths and genuinely unavailable evidence. Include empty sources, isolated modules, tests, modules with no apparent imports and paths missing from the projection. Record the reason when the independent inventory is empty. A case with no usable projection still has review opportunities.
+
+For each calibration or holdout case the tool creates **four snapshot opportunities plus three per inventoried path**. Even with zero paths there are four. Each row fixes `opportunity_id`, `case_id`, `criterion` and `path`. Keep these unchanged. A null path means the whole snapshot. Each labeler works separately. Enumerate the reference sets from the permitted source, including empty sets, before comparing anything to a prediction.
+
+| Criterion | Whole snapshot | Each source path |
+| --- | --- | --- |
+| `module_markers` | List expected modules, languages, manifests, unsupported paths and omissions. Reconcile all counts and membership. | Record eligibility, language and the exact same-directory marker path and digest if present. Check `__init__.py` for Python or `package.json` for JS/TS. Mark a known absence explicitly. |
+| `python_import_classification` | Reconcile all static observations by source, line, base and multiplicity. Count each classification. List detected and potentially missed dynamic locations separately. | List every static site and every dynamic loading opportunity, including empty lists. Record classification, exact internal target or origin and clearance evidence, or the specific uncertainty. Preserve relative dots and repeated aliases. |
+| `python_import_base_cycles` | Build the independent directed graph. Record strongly connected components, uncertainty sources, qualifying pair counts, numerator, denominator and expected integer or abstention reason. | List **every** outgoing target and its supporting sites once per target. Include self matches, targets the evaluator may miss and sources with no edges. For each non-self pair record a return witness, reachable uncertainty witness or independent traversal showing neither. |
+| `declared_infrastructure` | Independently inventory eligible declaration paths and hashes. Record the count, including zero, and scope limits. Primary declarations can be compared in aggregate. | No per-path worksheet row. |
+
+## Separate excluded NICO worksheet
+
+Only the designated development reviewers receive `boundary.blind.json` for the excluded NICO cases. Keep these materials away from calibration and holdout labelers. For each applicable case retain all four frozen rows for `nico/local_scan_service.py`, even if the source is unavailable or contains no imports. No other source or language enters this check. No exceptions apply.
+
+1. Independently confirm the snapshot and the authority for `nico.scan-service-cli-boundary.v1` in `tests/test_local_governance_service.py:161–172` (file SHA-256 `c05d17684f9f420a78dae95047c232395348dbf5dd7a29406eb74fd8efabca4e`). Inspect only the scan source import assertions at lines 165–169. The custodian independently reconciles the protected v2 projection and v4 receipt to that exact Git snapshot without exposing predictions.
+2. Record one prohibition on the absolute base `nico.cli` in either import form. Record three separate required absolute from-imports, pairing `nico.local_governance_service` with `decide_action`, `nico.local_store` with `LocalStore` and `nico.local_runtime_config` with `DB_PATH`. Keep the two CLI assertions together. Exclude the constructor count and governance source assertions.
+3. For each row record the exact syntax matches and lines, including an explicitly verified empty set. Independently record the literal substring result from the test. A comment or longer prefix can change the literal result without proving an import. Record pass or violation only when both readings agree and the evidence is complete. Verified absence passes the prohibition and violates a requirement. Record unresolved with reasons for disagreement, relevant ambiguous alternatives, dynamic uncertainty or missing evidence.
+4. Bind the private findings and evidence references to the frozen opportunity before reveal. Keep these decisions separate from all study rates, including reviewer disagreement. They carry no score.
+
+### Report bootstrap source
+
+For the separate `nico.report-bootstrap-source.v1` worksheet, independently confirm `tests/test_final_report_worker_bootstrap_and_diagnostics_v2.py` at SHA-256 `7c8d2aee4ba4343195455844aaae22b306a159602680b226a876ec0ea12139dd`. Retain every opportunity, including absent names. Use the exact authorized snapshot without executing it.
+
+- Lines 88–90 require three installer names in `nico/api/spanish_final_report_bootstrap.py`. Record literal locations separately from the direct imports and module-level calls. Require a verified internal from-import and a subsequent same-name call without an intervening competing binding to corroborate presence. A comment, import alone or ambiguous binding leaves the positive observation unresolved. Confirmed literal absence violates the authored requirement.
+- Lines 30–32 forbid those names in `nico/api/final_report_worker_bootstrap.py`. Line 92 forbids the child module marker in the web source. Record each forbidden literal, even in a comment, as a source-text violation only. For absent markers retain any dynamic or wildcard uncertainty. Record unresolved if the snapshot, membership or policy cannot be verified.
+- Keep the seven decisions outside the study and all score calculations. These observations cannot establish execution, process ownership, runtime target selection, or compatibility-route behavior. The worker's default target and its other declarations are outside this worksheet.
+
+## Reference conventions
+
+- Inventory regular Python, JS/JSX and TS/TSX source including tests. Exclude minified JS/JSX, verified Qt XML and the skipped directory components listed in the source scope below. Record unsupported languages, symlinks and submodules separately. Include `package.json` and the supported infrastructure filenames at any eligible depth.
+- Match a Python base to a single `.py` file or a package’s `__init__.py`. Check explicit ancestor package markers and exclude file/package ambiguity. With no proven roots, use the repository root for explicit package matches and leave bare top-level files unresolved. Under authenticated roots require a unique target for an absolute base and check inventory conflicts. A relative base needs a named suffix, one containing root and a complete package chain through every ascent. Never traverse above that root.
+- The recognized dynamic loaders are `__import__`, `builtins.__import__`, `import_module` and `importlib.import_module`, including directly imported aliases and simple qualification through module aliases. Record line multiplicity. Independently flag potentially shadowed names, computed calls and unrecognized aliases. Do not execute or assume the target of a dynamic call.
+- Keep one observation per alias with its statement line. A from-import gives its base, including relative dots. Do not infer a submodule from a symbol. Keep Python internal targets only for unambiguous explicit matches. External classifications need separately proven origin and absence of local shadowing at that exact site. Mark other cases unresolved. JS/TS lexical sites use an empty base and are outside Python resolution.
+- Record static imports under conditionals, type checks and local scopes. Distinguish dynamic loading, aliases, re-exports and possible unsupported behavior from static sites. Flag limitations outside the construct separately from failures to detect an in-scope relationship.
+- Start reachability at the target. A witnessed return between different modules takes precedence over uncertainty. Otherwise an unresolved import, dynamic site or self match at any reachable module, including the target, makes the pair indeterminate. A self match has no weight. Count each ordered non-self pair once.
+- Withhold the reference scalar for invalid or incomplete evidence, no Python modules, no non-self pairs or any indeterminate return path. Otherwise round the exact percentage of pairs with no observed return path once to nearest integer with ties to even.
+
+**Source scope.** Skip case-insensitive components `.git`, `.venv`, `venv`, `node_modules`, `.next`, `dist`, `build`, `vendor`, `coverage`, `coverage_html` and `__pycache__`. The infrastructure names are `Dockerfile`, `Procfile`, `railway.toml`, `fly.toml`, `render.yaml`, `vercel.json` and `railway.json`.
+
+## Private decision records
+
+Use [the blank decision record](decision-record.template.json) as a working aid. It stays outside the four-document packet. Never put source text, secrets, personal identifiers or predictions in the worksheet.
+
+1. Copy the four immutable worksheet fields. Bind the record to the independently confirmed inventory digest, exact case commitment and evidence references. A case commitment is `case_sha256` from its frozen manifest. The custodian can attach those bindings after blind labeling without exposing other cases.
+2. Preserve the initial independent labels and their private commitments. Each must distinguish a verified empty set (`[]`) from unknown or outside scope. For an unknown give the reason and any available evidence. Never use null to mean a negative. Resolve a disagreement with cited lines, digests and a recorded rationale. Retain the original disagreement even when resolved. No unresolved adjudication may pass as a completed decision.
+3. In `reference`, store the applicable findings from the table. For sites use path, line, base, multiplicity, classification, target and proof references. For outgoing pairs use source, target, sites, disposition and witness. At snapshot level include the reconciled counts and, for cycles, the expected scalar or abstention reason. Keep outcomes outside each criterion out of its record.
+4. The adjudicator records identity by private role reference and the actual timezone-aware decision time. Hash the completed canonical private record. On a copy of the tool-generated worksheet fill **only** `decision_sha256` with this unique digest. Bind each decision to its own opportunity even when several answers are empty. Retain the independent timestamp and SHA-256 of the completed worksheet before any reveal of that cohort.
+
+The tool checks completeness and digest shape. The custodian must also authenticate the records behind the digests, their chronology and the participants’ independence.

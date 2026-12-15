@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from functools import wraps
 from typing import Any, Callable, Mapping
 
@@ -127,7 +128,43 @@ def _install_durable_explicit_sha_intake() -> dict[str, Any]:
         prepared = routes._prepare_public_intake_reservation_payload(payload)
         if prepared.get("provider") != "github":
             return current(request, payload)
-        reservation = routes._reserve_prepared_public_intake(request, prepared)
+        if requested_sha == "0" * 40:
+            raise ValueError("invalid_expected_commit_sha")
+        from nico.ordinary_continuity_witness_v1 import admission
+        observation = admission(request, prepared, payload.get("expected_commit_sha"))
+        reservation = routes._reserve_prepared_public_intake(request, prepared, observation=observation)
+        return start_pinned(request, prepared, reservation)
+
+    execute = routes._execute_public_intake_reservation
+
+    @wraps(execute)
+    def execute_reserved(request: Any, reservation: Mapping[str, Any]) -> dict[str, Any]:
+        # A status GET can reclaim the lease before the POST created its run.
+        # Use the persisted request and lease, without reserving again or
+        # caching a commit-only deployment lookup as the repository snapshot.
+        prepared = reservation.get("payload") or {}
+        if (
+            prepared.get("provider") == "github"
+            and prepared.get("requested_access_mode") == "anonymous_public"
+            and prepared.get("expected_commit_sha")
+        ):
+            return start_pinned(request, prepared, reservation)
+        return execute(request, reservation)
+
+    def start_pinned(
+        request: Any, prepared: Mapping[str, Any], reservation: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        requested_sha = str(prepared["expected_commit_sha"])
+        run_id = str(prepared.get("run_id") or "")
+        if (
+            not _SHA_RE.fullmatch(requested_sha)
+            or requested_sha == "0" * 40
+            or prepared.get("authorized") is not True
+            or prepared.get("authorization_confirmed") is not True
+            or not run_id or run_id != reservation.get("run_id")
+            or routes.public_intake_identity(prepared) != (run_id, prepared.get("evidence_ledger_id"))
+        ):
+            raise routes.ComprehensiveRunConflict("public_intake_idempotency_conflict")
 
         def project(response: dict[str, Any]) -> dict[str, Any]:
             projected = routes._with_runtime_truth(request, response)
@@ -145,24 +182,26 @@ def _install_durable_explicit_sha_intake() -> dict[str, Any]:
 
         if reservation.get("lease_owner") is not True:
             if reservation.get("status") == "accepted":
+                if reservation.get("accepted_commit_sha") != requested_sha:
+                    raise routes.ComprehensiveRunConflict("public_intake_idempotency_conflict")
                 return project(routes._accepted_public_intake_response(request, reservation))
             return routes._public_intake_reservation_projection(request, reservation)
 
         controller = routes._controller(request)
         service = getattr(controller, "_service", None)
-        run_id = str(prepared["run_id"])
         lease_id = str(reservation.get("lease_id") or "")
         canonical_started = False
         try:
             if service is not None and not service.heartbeat_public_intake(
                 run_id=run_id,
                 lease_id=lease_id,
-                lease_until_epoch=__import__("time").time() + routes._PUBLIC_INTAKE_LEASE_SECONDS,
+                lease_until_epoch=time.time() + routes._PUBLIC_INTAKE_LEASE_SECONDS,
             ):
                 raise routes.ComprehensiveRunConflict("public_intake_reservation_lease_lost")
             try:
-                response = controller.start(
-                    {
+                from nico.ordinary_continuity_witness_v1 import completion, starting
+                with starting(request, reservation):
+                    response = controller.start({
                         "repository": prepared["repository"],
                         "commit_sha": requested_sha,
                         "run_id": run_id,
@@ -180,8 +219,8 @@ def _install_durable_explicit_sha_intake() -> dict[str, Any]:
                         "provider_credential_used": False,
                         "authorized": True,
                         "authorization_confirmed": True,
-                    }
-                )
+                    })
+                reused = False
                 canonical_started = True
             except routes.ComprehensiveRunConflict:
                 response = routes._matching_public_intake_response(
@@ -191,14 +230,19 @@ def _install_durable_explicit_sha_intake() -> dict[str, Any]:
                 )
                 if response is None:
                     raise
+                reused = True
                 canonical_started = True
             if service is not None and not service.complete_public_intake(
                 run_id=run_id,
                 lease_id=lease_id,
                 commit_sha=requested_sha,
+                **completion(request, reservation, reused=reused),
             ):
                 completed = service.load_public_intake(run_id)
-                if not completed or completed.get("status") != "accepted":
+                if (
+                    not completed or completed.get("status") != "accepted"
+                    or completed.get("accepted_commit_sha") != requested_sha
+                ):
                     raise routes.ComprehensiveRunConflict(
                         "public_intake_reservation_completion_conflict"
                     )
@@ -218,10 +262,11 @@ def _install_durable_explicit_sha_intake() -> dict[str, Any]:
 
     setattr(intake, _DURABLE_INTAKE_MARKER, True)
     setattr(intake, "_nico_previous", current)
+    routes._execute_public_intake_reservation = execute_reserved
     routes._intake = intake
     return {
         "status": "installed",
-        "bound": routes._intake is intake,
+        "bound": routes._intake is intake and routes._execute_public_intake_reservation is execute_reserved,
         "snapshot_verification_deferred_only_for_explicit_sha": True,
         "immutable_snapshot_stage_still_required": True,
         "repository_processing_before_snapshot_verification": False,
@@ -245,6 +290,10 @@ def install_runtime_deployment_commit_resolution() -> dict[str, Any]:
 
     @wraps(current)
     def resolve(context: dict[str, Any], *, client: Any | None = None) -> dict[str, Any]:
+        # Deployment metadata anchors intake to a commit, but has no Git
+        # tree. The required evidence stage must observe the exact object.
+        if repository_snapshot._requires_snapshot_tree(context):
+            return current(context, client=client)
         runtime = runtime_deployment_resolution(context)
         if runtime is not None:
             return runtime

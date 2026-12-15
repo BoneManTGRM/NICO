@@ -322,7 +322,7 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
     scored = [
         int(item.get("presented_score"))
         for item in updated_sections
-        if isinstance(item.get("presented_score"), int)
+        if type(item.get("presented_score")) is int
         and item.get("exclude_from_maturity") is not True
     ]
     technical_score = round(sum(scored) / len(scored)) if scored else 0
@@ -395,6 +395,7 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
             "assurance_penalty": assurance_penalty,
         }
     )
+    score_contract["scored_population"] = v2._score_population(updated_sections)
     assessment["score_contract"] = score_contract
     assessment["executive_summary"] = (
         f"Exact-SHA technical evidence for {context['repository']} produced an evidence-bound {level} maturity signal "
@@ -408,6 +409,7 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
     evidence.update(
         {
             "maturity_level": level,
+            "scored_sections": len(scored),
             "technical_score": technical_score,
             "canonical_technical_score": technical_score,
             "evidence_adjusted_score": evidence_adjusted,
@@ -645,7 +647,14 @@ def repair_score_truth(canonical: dict[str, Any]) -> int:
     if scores is None:
         return _BASE_SCORE_REPAIR(canonical)
     technical, adjusted = scores
-    touched = sum(_sync_score_container(item, technical, adjusted) for item in _iter_mappings(canonical))
+    # Section scores and weighted rows are inputs, never aggregate aliases.
+    assessment = canonical.get("assessment", canonical)
+    marked = isinstance(assessment, Mapping) and "ordinary_score_inputs" in assessment
+    touched = sum(
+        _sync_score_container(item, technical, adjusted)
+        for item in _iter_mappings(canonical)
+        if not marked or ("section_id" not in item and "presented_status" not in item)
+    )
     repaired = _BASE_SCORE_REPAIR(canonical)
     consistency = getattr(hardening, "_score_consistency", None)
     consistent = True

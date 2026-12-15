@@ -108,6 +108,12 @@ def _prepare_automated_delivery_pdf(
     for declaration in (identity.get("locale"), package.get("report_language"), package.get("locale")):
         if declaration not in (None, "") and _normalize_report_language(declaration) != report_language:
             raise ValueError("automated_delivery_retained_language_mismatch")
+    if not pilot:
+        from nico.final_score_delivery_v1 import require_final_seven_controls
+
+        # report_package_from_record copies this exact final stage. A localized
+        # issuer context has its own final stage; replay each edition once.
+        scores = require_final_seven_controls(record)
     timestamp = str(
         authorized_at or datetime.now(UTC).replace(microsecond=0).isoformat()
     ).strip()
@@ -144,6 +150,18 @@ def _prepare_automated_delivery_pdf(
         report_language=report_language,
     )
 
+    from nico.ordinary_first_party_policy_v1 import verify_printed
+    verify_printed(authorized_pdf, canonical_source, report_language)
+
+    # Requester grants check both retained editions against one protected
+    # revision in the store transaction, including retries of prepared grants.
+    if not native_requester:
+        from pypdf import PdfReader
+        from nico.ordinary_delivery_scores import require_current_delivery_approval, verify_issued_scores
+        reader = PdfReader(io.BytesIO(authorized_pdf), strict=True)
+        cover = [line.strip() for line in reader.pages[1].extract_text().splitlines() if line.strip()]
+        verify_issued_scores(reader, cover, report_language, scores)
+        require_current_delivery_approval(record)
     return _PreparedAutomatedPdf(authorized_pdf, authorization, package, identity.get("run_id"))
 
 

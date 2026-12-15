@@ -10,14 +10,19 @@ import signal
 import subprocess
 import tempfile
 import time
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TYPE_CHECKING
 from urllib.parse import quote
 
+if TYPE_CHECKING:
+    from nico.ordinary_coverage_collector_v1 import OrdinaryCoverageCall
+
+from nico import ordinary_architecture_approval, ordinary_architecture_receipt, ordinary_workflow_receipt
 from nico import repository_snapshot as snapshot_capture
 from nico.full_assessment_ci_evidence import collect_ci_runtime_evidence
-from nico.full_assessment_complexity_evidence import SOURCE_SUFFIXES, collect_complexity_evidence
+from nico.full_assessment_complexity_evidence import SOURCE_SUFFIXES, _is_source_path, collect_complexity_evidence
 from nico.hosted_assessment import (
     KNOWN_FILE_PATHS,
     MAX_FILE_BYTES,
@@ -32,6 +37,7 @@ from nico.repository_profile_coverage_v1 import profile_coverage
 from nico.storage import STORE, StorageAdapter
 
 DEFAULT_TIMEFRAME_DAYS = 180
+_EMPTY_GIT_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 DEPENDENCY_MANIFEST_NAMES = {
     "requirements.txt", "pyproject.toml", "Pipfile", "Pipfile.lock", "poetry.lock",
     "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
@@ -41,15 +47,32 @@ DEPLOYMENT_NAMES = {"Dockerfile", "Procfile", "render.yaml", "railway.json", "ra
 WORKFLOW_COMMANDS = ["pytest", "npm test", "npm run lint", "npm run build", "next build", "eslint", "mypy", "ruff", "semgrep", "bandit"]
 
 
-def _bounded_git_bytes(git_dir, environment, arguments, *, limit, deadline, data=None, checkpoint=None):
+def _bounded_git_bytes(git_dir, environment, arguments, *, limit, deadline, data=None,
+                       checkpoint=None, local_cat_file_only=False, local_tree_only=False):
     """Read trusted Git output with a byte ceiling and one aggregate deadline."""
     if checkpoint is not None:
         checkpoint()
     if time.monotonic() >= deadline:
         raise ValueError("input_acquisition_timed_out")
+    if local_cat_file_only or local_tree_only:
+        args = tuple(arguments)
+        if local_cat_file_only:
+            if local_tree_only or args != ("cat-file", "--batch"):
+                raise ValueError("local_git_overflow_command_mismatch")
+        elif (len(args) != 5 or args[:4] != ("ls-tree", "-r", "-z", "-l")
+              or type(args[4]) is not str or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", args[4])):
+            raise ValueError("local_git_inventory_command_mismatch")
+        # Git 2.39 understands the transport allowlist but not the 2.45
+        # --no-lazy-fetch CLI flag. No transport is allowed, even if an older
+        # Git ignores the lazy-fetch environment option.
+        command = ["git", "--no-replace-objects", *args]
+        command_env = {**environment, "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1"}
+    else:
+        command = ["git", "--no-replace-objects", "--no-lazy-fetch", *arguments]
+        command_env = environment
     process = subprocess.Popen(
-        ["git", "--no-replace-objects", "--no-lazy-fetch", *arguments], cwd=str(git_dir),
-        env=environment, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+        command, cwd=str(git_dir), env=command_env,
+        stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
         shell=False, bufsize=0,
     )
@@ -404,9 +427,9 @@ def _raw_file(client: Any, repository: str, path: str, ref: str) -> tuple[bytes 
         return None, error
     if not isinstance(value, dict) or value.get("type") != "file":
         return None, f"{path} is not a file at the captured commit."
-    if int(value.get("size") or 0) > MAX_FILE_BYTES:
-        return None, f"{path} exceeds the hosted text-inspection limit."
     try:
+        if int(value.get("size") or 0) > MAX_FILE_BYTES:
+            return None, f"{path} exceeds the hosted text-inspection limit."
         raw = base64.b64decode(''.join((value.get("content") or "").split()), validate=True)
         if len(raw) > MAX_FILE_BYTES:
             return None, f"{path} exceeds the hosted text-inspection limit."
@@ -418,6 +441,46 @@ def _raw_file(client: Any, repository: str, path: str, ref: str) -> tuple[bytes 
 def _text_file(client: Any, repository: str, path: str, ref: str) -> tuple[str | None, str | None]:
     raw, error = _raw_file(client, repository, path, ref)
     return (raw.decode('utf-8', errors='replace') if raw is not None else None), error
+
+
+def _matches_recursive_tree(entries: dict[str, dict], root_sha: str) -> bool:
+    """Check the provider's complete listing against the captured Git tree object.
+
+    Each directory must be present and its immediate children must reproduce
+    its object ID. A copied root SHA cannot hide an omitted workflow or subtree.
+    """
+    directories = {"": root_sha}
+    directories.update({path: row["sha"] for path, row in entries.items() if row["type"] == "tree"})
+    children: dict[str, list[tuple[bytes, bytes]]] = {path: [] for path in directories}
+    for path, row in entries.items():
+        parent, _, name = path.rpartition("/")
+        if parent not in directories:
+            return False
+        try:
+            raw = name.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        # Git sorts a directory as if its name had a trailing slash.
+        key = raw + (b"/" if row["type"] == "tree" else b"")
+        mode = row["mode"].lstrip("0").encode("ascii")
+        children[parent].append((key, mode + b" " + raw + b"\0" + bytes.fromhex(row["sha"])))
+    for path, oid in directories.items():
+        content = b"".join(record for _, record in sorted(children[path]))
+        header = b"tree " + str(len(content)).encode("ascii") + b"\0"
+        if hashlib.sha1(header + content, usedforsecurity=False).hexdigest() != oid:
+            return False
+    return True
+
+
+def _complete_api_inventory(value, error, entries, valid, snapshot) -> bool:
+    return (
+        error is None and valid and isinstance(value, dict)
+        and isinstance(value.get("tree"), list) and value.get("truncated") is False
+        and bool(snapshot.get("tree_sha")) and value.get("sha") == snapshot["tree_sha"]
+        and all(snapshot_capture._EXACT_SHA_RE.fullmatch(row["sha"]) and row["sha"].strip("0")
+                for row in entries.values())
+        and _matches_recursive_tree(entries, snapshot["tree_sha"])
+    )
 
 
 def _profile(client: Any, repository: str, snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -467,18 +530,33 @@ def _profile(client: Any, repository: str, snapshot: dict[str, Any]) -> dict[str
     sizes = {str(item["path"]): int(item.get("size") or 0) for item in blobs}
     from nico.full_source_archive_profile_v1 import _eligible
     candidates = [path for path in KNOWN_FILE_PATHS if path in sizes]
-    candidates.extend(path for path in sorted(sizes) if path not in candidates
-                      and (should_fetch_path(path, sizes[path]) or (_eligible(path) and sizes[path] <= MAX_FILE_BYTES)))
+    inventory_complete = _complete_api_inventory(tree_value, tree_error, valid_entries, inventory_valid, snapshot)
+    if inventory_complete:
+        candidates.extend(path for path in sorted(sizes.keys() - set(candidates) - symlink_paths)
+                          if sizes[path] <= MAX_FILE_BYTES
+                          and ordinary_architecture_receipt.is_architecture_manifest(path))
+    priority = set(candidates)
+    candidates.extend(path for path in sorted(sizes.keys() - priority)
+                      if (should_fetch_path(path, sizes[path]) or (_eligible(path) and sizes[path] <= MAX_FILE_BYTES)))
     files: dict[str, str] = {}
     raw_records: dict[str, dict] = {}
     from nico.snapshot_execution_inputs import raw_input_record, matches_tree
     unavailable_paths: list[str] = sorted(invalid_paths | symlink_paths | {row["path"] for row in submodules})
     from nico.full_source_archive_profile_v1 import lfs_pointer_entry
+    workflow_bytes = {}
     for path in candidates[:MAX_TEXT_FILES]:
         if path in symlink_paths:
             continue
-        raw, error = _raw_file(client, repository, path, commit_sha)
+        if ordinary_workflow_receipt.workflow_path(path):
+            from nico.assessment_network_budget import _snapshot_verified_file
+
+            verified, error = _snapshot_verified_file(client, repository, path, commit_sha, valid_entries[path])
+            raw = verified[0] if verified is not None else None
+        else:
+            raw, error = _raw_file(client, repository, path, commit_sha)
         if raw is not None:
+            if ordinary_workflow_receipt.workflow_path(path):
+                workflow_bytes[path] = raw
             text = raw.decode('utf-8', errors='replace')
             pointer = lfs_pointer_entry(path, text)
             if pointer is not None:
@@ -497,6 +575,9 @@ def _profile(client: Any, repository: str, snapshot: dict[str, Any]) -> dict[str
         "raw_input_records": raw_records,
         "raw_input_selected_paths": sorted(candidates[:MAX_TEXT_FILES]),
         "raw_blob_inventory": valid_entries,
+        "workflow_bytes": workflow_bytes,
+        # Absence of the provider's truncation flag is not proof of completeness.
+        "inventory_complete": inventory_complete,
         "tree_paths": sorted(inventory_paths),
         "root_items": root_items,
         "unavailable": sorted(set(unavailable)),
@@ -524,10 +605,58 @@ def _profile(client: Any, repository: str, snapshot: dict[str, Any]) -> dict[str
     }
 
 
+def _extra_local_workflows(git_dir, environment, inventory, selected, spare, deadline):
+    """Read receipt-only blobs from spare primary time and bytes, never from a remote."""
+    import io
+
+    if spare <= 0 or time.monotonic() >= deadline:
+        return {}
+    direct = sorted(p for p in inventory if ordinary_workflow_receipt.workflow_path(p))
+    planned = []
+    limit = 0
+    for path in direct[:ordinary_workflow_receipt.MAX_WORKFLOW_FILES]:
+        row = inventory[path]
+        if path in selected or row["type"] != "blob" or row["mode"] not in ("100644", "100755"):
+            continue
+        size = row["size"]
+        if size > ordinary_workflow_receipt.MAX_WORKFLOW_BYTES or limit + size + 128 > spare:
+            continue
+        planned.append((path, row["sha"].encode("ascii"), size))
+        limit += size + 128
+    if not planned:
+        return {}
+    try:
+        stream = io.BytesIO(_bounded_git_bytes(
+            git_dir, environment, ("cat-file", "--batch"), limit=limit, deadline=deadline,
+            data=b"".join(oid + b"\n" for _, oid, _ in planned), local_cat_file_only=True,
+        ))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    result = {}
+    for path, oid, size in planned:
+        if time.monotonic() >= deadline:
+            return {}
+        header = stream.readline()
+        if header == oid + b" missing\n":
+            continue
+        if header != oid + b" blob " + str(size).encode("ascii") + b"\n":
+            return {}
+        content = stream.read(size)
+        if len(content) != size or stream.read(1) != b"\n":
+            return {}
+        if ordinary_workflow_receipt.verified_text(content, inventory[path]["sha"]) is not None:
+            result[path] = content
+    return {} if stream.read(1) or time.monotonic() >= deadline else result
+
+
 def _public_git_profile(
     repository: str,
     commit_sha: str,
     expected_tree_sha: str,
+    *,
+    stage_capture_client: object | None = None,
+    allow_local_coverage_overflow: bool = False,
+    architecture: ordinary_architecture_receipt.ArchitectureOverflow | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Read bounded exact-revision source evidence without API quota or credentials."""
 
@@ -537,6 +666,24 @@ def _public_git_profile(
         return None, "public_git_invalid_commit_sha"
     if expected_tree_sha and not snapshot_capture._SHA_RE.fullmatch(expected_tree_sha):
         return None, "public_git_invalid_tree_sha"
+
+    # Only the admitted anonymous stage may opt in, using the same client
+    # object as its live stage-local authority gate. Never infer authority
+    # from a public checkout, its report, or the supplied repository name.
+    sidecar = None
+    if stage_capture_client is not None and expected_tree_sha and repository.casefold() == "bonemantgrm/nico":
+        from nico.stage_local_snapshot_capture_v1 import current_capture
+        from nico.exact_source_python_measurement_v1 import _MAX_ENTRIES
+        sidecar = current_capture()
+    from nico.ordinary_requester_capture_lease_v1 import remaining_ordinary_capture_seconds
+
+    def run_git(*args, timeout, **kwargs):
+        remaining = remaining_ordinary_capture_seconds()
+        if remaining is not None:
+            timeout = min(timeout, remaining)
+        if timeout <= 0:
+            raise TimeoutError("ordinary_capture_claim_expired")
+        return subprocess.run(*args, timeout=timeout, **kwargs)
 
     repository_url = f"https://github.com/{repository}.git"
     try:
@@ -549,7 +696,7 @@ def _public_git_profile(
             initialized = snapshot_capture._git_init_bare(
                 git_dir,
                 environment,
-                runner=subprocess.run,
+                runner=run_git,
             )
             if initialized.returncode != 0:
                 return None, "public_git_initialize_failed"
@@ -558,7 +705,7 @@ def _public_git_profile(
                 git_dir,
                 commit_sha,
                 environment,
-                runner=subprocess.run,
+                runner=run_git,
             )
             if fetched.returncode != 0:
                 return None, "public_git_exact_sha_fetch_failed"
@@ -570,7 +717,7 @@ def _public_git_profile(
             if not history_observation["inventory_complete"]:
                 return None, "public_git_history_size_unverified"
 
-            identity = subprocess.run(
+            identity = run_git(
                 ["git", "show", "-s", "--format=%H%x00%T", "FETCH_HEAD"],
                 cwd=str(git_dir),
                 capture_output=True,
@@ -594,8 +741,9 @@ def _public_git_profile(
             if expected_tree_sha and actual_tree != expected_tree_sha.lower():
                 return None, "public_git_tree_mismatch"
 
-            listing = subprocess.run(
-                ["git", "ls-tree", "-r", "-z", "-l", "FETCH_HEAD"],
+            include_trees = sidecar is not None
+            listing = run_git(
+                ["git", "ls-tree", "-r", *(["-t"] if include_trees else []), "-z", "-l", "FETCH_HEAD"],
                 cwd=str(git_dir),
                 capture_output=True,
                 timeout=30,
@@ -608,10 +756,19 @@ def _public_git_profile(
 
             sizes: dict[str, int] = {}
             blob_ids: dict[str, str] = {}
+            inventory: dict[str, dict[str, Any]] = {}
             symlink_paths: set[str] = set()
             submodules: list[dict[str, str]] = []
             inventory_paths: set[str] = set()
-            inventory_complete = True
+            directories = {}
+            inventory_complete = (
+                not listing.stdout if actual_tree == _EMPTY_GIT_TREE else
+                listing.stdout.endswith(b"\x00") and not listing.stdout.startswith(b"\x00")
+                and b"\x00\x00" not in listing.stdout
+            )
+            sidecar_entries: dict[str, dict[str, object]] = {}
+            sidecar_complete = (sidecar is not None and listing.stdout.endswith(b"\x00")
+                                and b"\x00\x00" not in listing.stdout)
             for raw_record in listing.stdout.split(b"\x00"):
                 if not raw_record:
                     continue
@@ -629,11 +786,16 @@ def _public_git_profile(
                 except (UnicodeDecodeError, ValueError):
                     inventory_complete = False
                     continue
-                if not path or path in inventory_paths or not snapshot_capture._SHA_RE.fullmatch(object_id):
+                if (any(part in {"", ".", ".."} for part in path.split("/")) or path in inventory_paths or path in directories
+                        or not snapshot_capture._EXACT_SHA_RE.fullmatch(object_id) or not object_id.strip("0")):
                     inventory_complete = False
+                    continue
+                if include_trees and fields[:2] == [b"040000", b"tree"] and fields[3] == b"-":
+                    directories[path] = {"type": "tree", "mode": "040000", "sha": object_id}
                     continue
                 inventory_paths.add(path)
                 if fields[0] == b"160000" and fields[1] == b"commit":
+                    inventory[path] = {"type": "commit", "mode": "160000", "sha": object_id}
                     submodules.append({"path": path, "commit_sha": object_id})
                     continue
                 if fields[1] != b"blob" or fields[0] not in {b"100644", b"100755", b"120000"}:
@@ -647,16 +809,50 @@ def _public_git_profile(
                 if path and "\x00" not in path and size >= 0:
                     sizes[path] = size
                     blob_ids[path] = object_id
+                    inventory[path] = {
+                        "type": "blob", "mode": fields[0].decode("ascii"),
+                        "sha": object_id, "size": size,
+                    }
+                    if sidecar is not None and sidecar_complete and (
+                        path == ".github/workflows/nico-ci.yml" or path.lower().endswith(SOURCE_SUFFIXES)
+                    ):
+                        if len(sidecar_entries) >= _MAX_ENTRIES + 1:
+                            sidecar_complete = False
+                        else:
+                            sidecar_entries[path] = {
+                                "type": "blob", "mode": fields[0].decode("ascii"),
+                                "sha": object_id, "size": size,
+                            }
                     if fields[0] == b'120000':
                         symlink_paths.add(path)
                 else:
                     inventory_complete = False
 
-            candidates = [path for path in KNOWN_FILE_PATHS if path in sizes]
+            if include_trees:
+                # Even a record-aligned truncation must not reduce the denominator.
+                inventory_complete = inventory_complete and _matches_recursive_tree(
+                    {**inventory, **directories}, actual_tree,
+                )
+            if sidecar is not None:
+                sidecar.declare_tree(
+                    client=stage_capture_client, repository=repository, commit_sha=actual_commit,
+                    tree_sha=actual_tree, complete=inventory_complete and sidecar_complete,
+                    entries=sidecar_entries,
+                )
+                sidecar_entries.clear()
+            candidates = [
+                path for path in KNOWN_FILE_PATHS
+                if path in sizes and sizes[path] <= MAX_FILE_BYTES and path not in symlink_paths
+            ]
+            if inventory_complete and actual_tree == expected_tree_sha:
+                candidates.extend(
+                    path for path in sorted(sizes.keys() - set(candidates) - symlink_paths)
+                    if sizes[path] <= MAX_FILE_BYTES
+                    and ordinary_architecture_receipt.is_architecture_manifest(path)
+                )
             candidates.extend(
-                path
-                for path in sorted(sizes)
-                if path not in candidates and should_fetch_path(path, sizes[path])
+                path for path in sorted(sizes.keys() - set(candidates) - symlink_paths)
+                if should_fetch_path(path, sizes[path])
             )
             files: dict[str, str] = {}
             raw_records: dict[str, dict] = {}
@@ -665,13 +861,20 @@ def _public_git_profile(
             unavailable_paths: list[str] = []
             from nico import full_source_archive_profile_v1 as source_policy
             lfs_entries: list[dict[str, Any]] = []
-            selected = {path for path in candidates[:MAX_TEXT_FILES]
-                        if sizes[path] <= MAX_FILE_BYTES and path not in symlink_paths}
+            selected = set(candidates[:MAX_TEXT_FILES])
             source_paths: list[str] = []
             source_bytes = 0
             size_excluded: list[str] = []
             limit_excluded: list[str] = []
-            for path in sorted(sizes):
+            # The separate Python capture can only recover excluded cohorts.
+            # Reserve the bounded primary batch for production first, including
+            # paths that sort after tests/. Preserve path order within each group.
+            paths_to_measure = (
+                sorted(sizes, key=lambda name: (not _is_source_path(name), name))
+                if sidecar is not None and sidecar.has_admitted_tree()
+                else sorted(sizes)
+            )
+            for path in paths_to_measure:
                 if not source_policy._eligible(path) or path in symlink_paths:
                     continue
                 if sizes[path] > source_policy.MAX_SOURCE_FILE_BYTES:
@@ -683,40 +886,154 @@ def _public_git_profile(
                 source_paths.append(path)
                 source_bytes += sizes[path]
             selected.update(source_paths)
+            promoted = deferred = ()
+            overflow_paths = []
+            admitted = (architecture is not None and include_trees and inventory_complete
+                        and allow_local_coverage_overflow is True and actual_tree == expected_tree_sha
+                        and sidecar.has_admitted_tree() and architecture.live())
+            if admitted:
+                from nico.anonymous_git_overflow_v1 import balance_text_selection
+
+                overflow_paths = ordinary_architecture_receipt.overflow_paths(inventory, selected)
+                promoted, deferred = balance_text_selection(
+                    candidates=candidates, source_paths=source_paths, selected=selected, overflow=overflow_paths,
+                    inventory=inventory, total_source_bytes=source_policy.MAX_TOTAL_SOURCE_BYTES,
+                )
+                selected.difference_update(deferred)
+                selected.update(promoted)
+                overflow_paths = [p for p in overflow_paths if p not in selected]
             ordered = sorted(selected)
+            workflow_bytes = {}
+            now = time.monotonic()
+            remaining = remaining_ordinary_capture_seconds()
+            deadline = now + (90 if remaining is None else min(90, remaining))
+            spare = source_policy.MAX_TOTAL_SOURCE_BYTES - sum(sizes[path] for path in ordered)
+            reuse_ids = {blob_ids[path] for path in overflow_paths}
+            primary_objects = {}
+            overflow_diagnostic = None
+            if sidecar is not None:
+                overflow_diagnostic = {"status": (
+                    "disabled" if allow_local_coverage_overflow is not True
+                    else "empty_primary" if not ordered else "primary_incomplete"
+                ), "planned_coverage_frames": 0, "offered_coverage_frames": 0}
             if ordered:
                 # Object IDs from the verified tree avoid newline/path ambiguity
                 # and process-per-file overhead; requested byte sizes are bounded.
-                batch = subprocess.run(['git', 'cat-file', '--batch'], cwd=str(git_dir),
-                    input=('\n'.join(blob_ids[path] for path in ordered) + '\n').encode('ascii'),
-                    capture_output=True, timeout=90, check=False, shell=False, env=environment)
-                import io
-                stream = io.BytesIO(batch.stdout if batch.returncode == 0 else b'')
+                if admitted:
+                    from nico.anonymous_git_overflow_v1 import _read_objects
+
+                    def require_active():
+                        if not architecture.live():
+                            raise ValueError("ordinary_capture_expired")
+
+                    def read_primary(arguments, *, limit, deadline, data):
+                        return _bounded_git_bytes(
+                            git_dir, environment, arguments, limit=limit, deadline=deadline, data=data,
+                            local_cat_file_only=True, checkpoint=require_active,
+                        )
+
+                    # Charge paths separately, request identical Git objects once.
+                    requested = {blob_ids[p]: sizes[p] for p in ordered}
+                    try:
+                        if spare < 0:
+                            raise ValueError("ordinary_primary_byte_limit")
+                        bodies = _read_objects(requested, deadline, read_primary)
+                    except (OSError, TimeoutError, ValueError, subprocess.SubprocessError):
+                        bodies = {}
+                else:
+                    batch = run_git(['git', 'cat-file', '--batch'], cwd=str(git_dir),
+                        input=('\n'.join(blob_ids[path] for path in ordered) + '\n').encode('ascii'),
+                        capture_output=True, timeout=90, check=False, shell=False, env=environment)
+                    import io
+                    stream = io.BytesIO(batch.stdout if batch.returncode == 0 else b'')
+                original_frames = 0
                 for path in ordered:
-                    header = stream.readline().split()
-                    if header != [blob_ids[path].encode('ascii'), b'blob', str(sizes[path]).encode('ascii')]:
-                        break
-                    content = stream.read(sizes[path])
-                    if len(content) != sizes[path] or stream.read(1) != b'\n':
-                        break
+                    if admitted:
+                        content = bodies.get(blob_ids[path])
+                        if content is None or len(content) != sizes[path]:
+                            continue
+                    else:
+                        header = stream.readline().split()
+                        if header != [blob_ids[path].encode('ascii'), b'blob', str(sizes[path]).encode('ascii')]:
+                            break
+                        content = stream.read(sizes[path])
+                        if len(content) != sizes[path] or stream.read(1) != b'\n':
+                            break
+                    if blob_ids[path] in reuse_ids:
+                        primary_objects[blob_ids[path]] = content
+                    if ordinary_workflow_receipt.workflow_path(path):
+                        workflow_bytes[path] = content
                     text = content.decode('utf-8', errors='replace')
                     pointer = source_policy.lfs_pointer_entry(path, text)
                     if pointer is not None:
                         lfs_entries.append(pointer)
                     else:
-                        files[path] = text
                         record = raw_input_record(content)
-                        if record['blob_sha'] == blob_ids[path]:
-                            raw_records[path] = record
+                        if record['blob_sha'] != blob_ids[path]:
+                            continue
+                        original_frames += 1
+                        raw_records[path] = record
+                        files[path] = text
+                        if sidecar is not None:
+                            # This is the same verified frame consumed by the
+                            # existing text profile; no resampling or second
+                            # object read. The stage owns its byte lifetime.
+                            sidecar.offer(client=stage_capture_client, path=path, data=content)
+                if admitted:
+                    bodies.clear()
+                primary_complete = admitted and original_frames == len(ordered)
+                live_overflow = primary_complete and (architecture is None or architecture.live())
+                if primary_complete and not live_overflow:
+                    overflow_diagnostic["status"] = "scope_unavailable"
+                if live_overflow:
+                    from nico.anonymous_git_overflow_v1 import offer_existing_git_overflow
+
+                    def read_local(arguments, *, limit, deadline, data):
+                        nonlocal spare
+                        spare -= limit
+                        return _bounded_git_bytes(
+                            git_dir, environment, arguments, limit=limit, deadline=deadline, data=data,
+                            local_cat_file_only=True, checkpoint=require_active,
+                        )
+
+                    # No retry of primary holes, new fetch, or change to the
+                    # original profile. LFS in the primary also disables this.
+                    overflow_diagnostic = offer_existing_git_overflow(
+                        capture=sidecar, client=stage_capture_client,
+                        paths=(path for path in limit_excluded if path not in selected),
+                        blob_ids=blob_ids, sizes=sizes,
+                        primary_bytes=sum(sizes[path] for path in ordered),
+                        total_source_bytes=source_policy.MAX_TOTAL_SOURCE_BYTES,
+                        read_bounded_local_git=read_local, primary_objects=primary_objects,
+                        acquisition_deadline=deadline,
+                        architecture_paths=overflow_paths,
+                        observe_architecture=(
+                            (lambda bodies, failed: architecture.observe(inventory, bodies, failed))
+                            if overflow_paths else None
+                        ),
+                    )
                 unavailable_paths = sorted(selected - set(files))
                 unavailable = [f'Exact public Git snapshot file {path} could not be read.' for path in unavailable_paths]
 
+            if remaining_ordinary_capture_seconds() == 0 or (remaining is None and sidecar is not None):
+                deadline = 0.0
+            workflow_bytes.update(_extra_local_workflows(
+                git_dir, environment, inventory, selected, spare, deadline,
+            ))
+            if overflow_diagnostic is not None:
+                overflow_diagnostic.update(
+                    promoted_text_paths=len(promoted), deferred_workflows=len(deferred),
+                    planned_architecture_paths=len(overflow_paths),
+                )
             unavailable_paths = sorted(set(unavailable_paths) | symlink_paths | {row["path"] for row in submodules})
             paths = sorted(inventory_paths)
             return {
                 "files": files,
                 "raw_input_records": raw_records,
                 "raw_input_selected_paths": ordered,
+                "raw_blob_inventory": inventory,
+                "workflow_bytes": workflow_bytes,
+                "inventory_complete": inventory_complete and actual_tree == expected_tree_sha,
                 "tree_paths": paths,
                 "root_items": sorted({path.split("/", 1)[0] for path in paths}),
                 "unavailable": unavailable,
@@ -725,21 +1042,32 @@ def _public_git_profile(
                 "symlink_paths_not_followed": sorted(symlink_paths),
                 "lfs_pointer_entries": lfs_entries,
                 "git_history_observation": history_observation,
-                "size_excluded_paths": sorted(set(size_excluded) | {path for path in candidates[:MAX_TEXT_FILES] if sizes[path] > MAX_FILE_BYTES and path not in files}),
+                "size_excluded_paths": sorted(set(size_excluded) | {
+                    path for path in KNOWN_FILE_PATHS
+                    if path in sizes and sizes[path] > MAX_FILE_BYTES and path not in files
+                }),
                 "source_profile": {"source_files_loaded": len(set(source_paths) & set(files)),
                     "source_bytes_loaded": sum(sizes[path] for path in source_paths if path in files),
-                    "limit_excluded_paths": limit_excluded, "size_excluded_paths": size_excluded,
+                    "limit_excluded_paths": [p for p in limit_excluded if p not in promoted],
+                    "size_excluded_paths": size_excluded,
                     "symlink_paths_not_followed": sorted(symlink_paths), "snapshot_commit_sha": actual_commit,
                     "acquisition_method": "exact_tree_git_blob_batch"},
                 "profile_limits": {"file_limit": MAX_TEXT_FILES + source_policy.MAX_SOURCE_FILES,
                     "per_file_byte_limit": max(MAX_FILE_BYTES, source_policy.MAX_SOURCE_FILE_BYTES),
                     "source_total_byte_limit": source_policy.MAX_TOTAL_SOURCE_BYTES,
                     "source_file_limit": source_policy.MAX_SOURCE_FILES,
-                    "selection_method": "Bounded priority metadata and sorted exact-revision source blobs within the existing full-source file and byte budgets."},
+                    "selection_method": (
+                        "Production first, then sorted source. Priority text shares slots with CI Python. "
+                        "Deferred workflows use the local workflow budget. Only verified measurements count."
+                        if promoted else
+                        "Bounded priority metadata and sorted exact-revision source blobs within the existing full-source file and byte budgets."
+                    )},
                 "tree_sha": actual_tree,
                 "tree_truncated": False,
                 "tree_collection_succeeded": inventory_complete,
                 "public_git_fallback_used": True,
+                "_ordinary_overflow_diagnostic": overflow_diagnostic,
+                "_ordinary_text_selection": (promoted, deferred),
             }, ""
     except (OSError, subprocess.SubprocessError, ValueError):
         return None, "public_git_execution_failed"
@@ -751,13 +1079,44 @@ def _workflows(
     snapshot: dict[str, Any],
     paths: list[str],
     retained_files: dict[str, str] | None = None,
+    *,
+    inventory: dict | None = None,
+    raw_files: dict[str, bytes] | None = None,
+    local_only: bool = False,
+    attempted: frozenset[str] | None = None,
 ) -> tuple[dict[str, str], list[str]]:
     commit_sha = str(snapshot.get("commit_sha") or "")
-    workflow_paths = [path for path in paths if path.startswith(".github/workflows/") and path.endswith((".yml", ".yaml"))]
+    strict = local_only or attempted is not None or inventory is not None or raw_files is not None
+    if strict and (not isinstance(inventory, dict) or not isinstance(raw_files, dict)):
+        return {}, ["Direct workflow inventory or captured bytes were unavailable."]
+    attempted = attempted or frozenset()
+    workflow_paths = sorted(path for path in paths if ordinary_workflow_receipt.workflow_path(path))
     retained = retained_files or {}
     values: dict[str, str] = {}
     unavailable: list[str] = []
-    for path in workflow_paths:
+    if len(workflow_paths) > ordinary_workflow_receipt.MAX_WORKFLOW_FILES:
+        unavailable.append("The direct workflow inventory exceeded the inspection limit.")
+    for path in workflow_paths[:ordinary_workflow_receipt.MAX_WORKFLOW_FILES]:
+        if inventory is not None and raw_files is not None:
+            row = inventory.get(path, {})
+            if (row.get("mode") not in ("100644", "100755") or row.get("type") != "blob"
+                    or type(row.get("size")) is not int or not 0 <= row["size"] <= MAX_FILE_BYTES):
+                unavailable.append("A workflow entry was outside the regular Git blob scope.")
+                continue
+            if not local_only and path not in attempted and path not in raw_files and path not in retained:
+                from nico.assessment_network_budget import _snapshot_verified_file
+
+                verified, error = _snapshot_verified_file(client, repository, path, commit_sha, row)
+                if verified is not None and not error:
+                    raw_files[path] = verified[0]
+            raw = raw_files.get(path)
+            text = (ordinary_workflow_receipt.verified_text(raw, row["sha"])
+                    if raw is not None and len(raw) == row["size"] else None)
+            if text is None:
+                unavailable.append("A direct workflow could not be verified against its Git blob.")
+            else:
+                values[path] = text
+            continue
         if path in retained:
             values[path] = retained[path]
             continue
@@ -766,7 +1125,7 @@ def _workflows(
             unavailable.append(_safe_note(f"Captured-commit workflow {path}", error))
         else:
             values[path] = text
-    if not workflow_paths:
+    if not workflow_paths and inventory is None:
         unavailable.append("No workflow files were present in the captured repository snapshot.")
     return values, unavailable
 
@@ -789,6 +1148,29 @@ def _bounded_pulls(pulls: list[dict[str, Any]], captured_at: datetime) -> list[d
         if updated and updated <= captured_at:
             result.append(item)
     return result
+
+
+def _verified_inventory(profile: dict, snapshot: dict) -> bool:
+    """A successful listing alone does not establish the assessed denominator."""
+    inventory = profile.get("receipt_inventory", profile.get("raw_blob_inventory"))
+    if (profile.get("inventory_complete") is not True or not isinstance(inventory, dict)
+            or profile.get("tree_collection_succeeded") is not True
+            or profile.get("tree_truncated") is not False
+            or not snapshot.get("tree_sha") or profile.get("tree_sha") != snapshot["tree_sha"]):
+        return False
+    # The bounded API lists submodules separately. An archive can contribute
+    # observations, but cannot add to or remove from the verified Git tree.
+    paths = set(profile["tree_paths"]) | {row["path"] for row in profile.get("submodule_entries") or []}
+    return paths == {path for path, entry in inventory.items() if entry["type"] != "tree"}
+
+
+def _measurement_files(files: dict[str, str], manifest: dict) -> dict[str, str]:
+    """Exclude unverified bytes from measurement without shrinking the population."""
+    from nico.snapshot_execution_inputs import raw_input_record
+
+    members = manifest["members"] if manifest["snapshot_identity_verified"] is True else {}
+    return {path: text for path, text in files.items()
+            if path in members and members[path] == raw_input_record(text.encode("utf-8"))}
 
 
 def _workflow_summary(workflows: dict[str, str], runs: list[dict[str, Any]], ci: dict[str, Any], snapshot_sha: str) -> dict[str, Any]:
@@ -838,20 +1220,46 @@ def _persist(bundle: dict[str, Any], store: StorageAdapter, filename: str) -> No
 def collect_snapshot_repository_evidence(
     context: dict[str, Any], snapshot: dict[str, Any], *,
     client: GitHubAssessmentClient | None = None, store: StorageAdapter | None = None,
+    ordinary_coverage: OrdinaryCoverageCall | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Collect code evidence from one commit and label operational history separately."""
+    with ExitStack() as stage_resources:
+        return _collect_snapshot_repository_evidence(
+            context, snapshot, client=client, store=store,
+            ordinary_coverage=ordinary_coverage, stage_resources=stage_resources,
+        )
+
+
+def _collect_snapshot_repository_evidence(
+    context, snapshot, *, client, store, ordinary_coverage, stage_resources,
+) -> tuple[dict[str, Any], dict[str, Any]]:
 
     active_store = _store(store)
     run_id, repository = str(context.get("run_id") or ""), str(context.get("repository") or "")
     snapshot_id = str(snapshot.get("snapshot_id") or "")
-    evidence_id = _id("snapshot_repo", run_id, repository, snapshot_id)
-    complexity_id = _id("snapshot_complexity", run_id, repository, snapshot_id)
-    existing = active_store.get("evidence_items", evidence_id)
-    existing_complexity = active_store.get("evidence_items", complexity_id)
-    if isinstance(existing, dict) and isinstance(existing.get("evidence"), dict) and isinstance(existing_complexity, dict) and isinstance(existing_complexity.get("evidence"), dict):
-        bundle, complexity = dict(existing["evidence"]), dict(existing_complexity["evidence"])
-        bundle["idempotent_reuse"] = complexity["idempotent_reuse"] = True
-        return bundle, complexity
+
+    def check_claim():
+        if ordinary_coverage is not None and not still_owns_stage(ordinary_coverage):
+            raise TimeoutError("ordinary_capture_claim_expired")
+
+    # A fresh detached claim cannot reconstruct the live observer or its
+    # mailbox from a prior attempt. Isolate pre-CAS writes so even a late
+    # worker cannot replace evidence referenced by the winning claim.
+    scope = snapshot_id
+    if ordinary_coverage is not None:
+        from nico.ordinary_coverage_collector_v1 import still_owns_stage
+
+        check_claim()
+        scope = f"{snapshot_id}|{ordinary_coverage.lease.integrity}"
+    evidence_id = _id("snapshot_repo", run_id, repository, scope)
+    complexity_id = _id("snapshot_complexity", run_id, repository, scope)
+    if ordinary_coverage is None:
+        existing = active_store.get("evidence_items", evidence_id)
+        existing_complexity = active_store.get("evidence_items", complexity_id)
+        if isinstance(existing, dict) and isinstance(existing.get("evidence"), dict) and isinstance(existing_complexity, dict) and isinstance(existing_complexity.get("evidence"), dict):
+            bundle, complexity = dict(existing["evidence"]), dict(existing_complexity["evidence"])
+            bundle["idempotent_reuse"] = complexity["idempotent_reuse"] = True
+            return bundle, complexity
 
     if not (snapshot.get("status") == "attached" and snapshot.get("run_id") == run_id and snapshot.get("repository") == repository and snapshot.get("commit_sha")):
         unavailable = {
@@ -928,12 +1336,48 @@ def collect_snapshot_repository_evidence(
     )
     public_profile = None
     public_profile_error = ""
+    stage_capture = None
+    architecture = None
+    stage_coverage_measurement = None
+    if ordinary_coverage is not None:
+        if not explicit_anonymous_binding or access_mode != "anonymous_public" or credential_used is not False:
+            raise ValueError("ordinary_capture_access_mismatch")
+        from nico.ordinary_coverage_collector_v1 import (
+            admitted_binding, supports_analyzed_input_observer,
+        )
+        from nico.stage_local_snapshot_capture_v1 import capture_for_stage
+
+        binding = admitted_binding(ordinary_coverage, context=context, snapshot=snapshot, client=github)
+        if binding is None:
+            raise ValueError("ordinary_capture_binding_mismatch")
+        if supports_analyzed_input_observer(collect_complexity_evidence):
+            stage_capture = stage_resources.enter_context(capture_for_stage(
+                verify_authorized_source_stage=lambda: binding, client=github,
+                existing_deadline=ordinary_coverage.existing_deadline,
+            ))
+            if stage_capture is not None and ordinary_coverage.allow_local_overflow is True:
+                def live():
+                    return (stage_capture is not None and stage_capture.has_admitted_tree()
+                            and admitted_binding(ordinary_coverage, context=context, snapshot=snapshot,
+                                                 client=github) == binding)
+
+                architecture = ordinary_architecture_receipt.ArchitectureOverflow(
+                    {k: snapshot[k] for k in ("run_id", "repository", "customer_id", "project_id",
+                                              "snapshot_id", "commit_sha", "tree_sha")}, live,
+                )
     if explicit_anonymous_binding:
         public_profile, public_profile_error = _public_git_profile(
             repository,
             str(snapshot.get("commit_sha") or "").strip().lower(),
             str(snapshot.get("tree_sha") or "").strip().lower(),
+            **({"stage_capture_client": github, "architecture": architecture,
+                "allow_local_coverage_overflow": ordinary_coverage.allow_local_overflow is True}
+               if stage_capture is not None else {}),
         )
+    check_claim()
+    if public_profile is None and stage_capture is not None:
+        stage_resources.close()
+        stage_capture = None
     profile = public_profile or _profile(github, repository, snapshot)
     api_profile_notes = list(profile.get("unavailable") or [])
     if (
@@ -979,20 +1423,50 @@ def collect_snapshot_repository_evidence(
             }
         )
     files = profile["files"]
+    verified_inventory = _verified_inventory(profile, snapshot)
+    # Keep provider availability separate from completeness for coverage,
+    # the execution manifest and both assessment receipts.
+    profile["inventory_complete"] = verified_inventory
+    workflow_bytes = profile.pop("workflow_bytes", None)
+    overflow_diagnostic = profile.pop("_ordinary_overflow_diagnostic", None)
+    if ordinary_coverage is not None and overflow_diagnostic is None:
+        overflow_diagnostic = {"status": (
+            "disabled" if ordinary_coverage.allow_local_overflow is not True
+            else "scope_or_collection_unavailable"
+        ), "planned_coverage_frames": 0, "offered_coverage_frames": 0}
+    inventory = profile.get("raw_blob_inventory")
     workflows, workflow_unavailable = _workflows(
         github,
         repository,
         snapshot,
         profile["tree_paths"],
-        files,
+        files, inventory=inventory, raw_files=workflow_bytes,
+        attempted=frozenset(profile.get("raw_input_selected_paths") or ()),
+        local_only=profile.get("public_git_fallback_used") is True,
     )
+    if (inventory is not None and profile.get("inventory_complete") is True
+            and not any(ordinary_workflow_receipt.workflow_path(path) for path in profile["tree_paths"])):
+        workflow_unavailable.append("No workflow files were present in the captured repository snapshot.")
+    check_claim()
     commits, commit_error = github.get_commits(repository, _iso(since))
+    check_claim()
     pulls, pull_error = github.get_pulls(repository, since)
+    check_claim()
     runs, run_error = github.get_workflow_runs(repository, _iso(since))
+    check_claim()
     bounded_commits, bounded_pulls = _bounded_commits(commits, captured_at), _bounded_pulls(pulls, captured_at)
     bounded_runs = [item for item in runs if (_parse_iso(item.get("created_at")) or captured_at) <= captured_at]
     ci = collect_ci_runtime_evidence(github, repository, workflows, bounded_runs)
-    file_scan, dependencies = analyze_source_signals(files), collect_dependencies(files)
+    check_claim()
+    # Preserve the priority scan population even when a workflow moved to the
+    # local receipt batch. The promoted test inputs serve Architecture and
+    # measurement only. A failed deferred read must remain a visible gap.
+    promoted, deferred = profile.pop("_ordinary_text_selection", ((), ()))
+    signal_files = files
+    if promoted:
+        signal_files = {p: files[p] if p in files else workflows[p]
+                        for p in sorted((files.keys() - set(promoted)) | (set(deferred) & workflows.keys()))}
+    file_scan, dependencies = analyze_source_signals(signal_files), collect_dependencies(files)
     paths = profile["tree_paths"]
     source_paths = [path for path in paths if path.lower().endswith(SOURCE_SUFFIXES) and not path.startswith("tests/") and "test" not in path.rsplit("/", 1)[-1].lower()]
     notes = list(profile["unavailable"]) + workflow_unavailable + list(ci.get("unavailable_data_notes") or [])
@@ -1018,8 +1492,8 @@ def collect_snapshot_repository_evidence(
         and paths
         and source_fingerprint
         and exact_source_locators
-        and profile.get("tree_collection_succeeded") is True
-        and profile.get("tree_truncated") is not True
+        and verified_inventory
+        and set(deferred) <= workflows.keys()
     )
     pagination_limitation = (
         "GitHub operational collections are bounded to one provider page; "
@@ -1111,6 +1585,11 @@ def collect_snapshot_repository_evidence(
             "tree",
             "supported_limited",
             "The provider returned a truncated recursive source tree.",
+        )
+    elif not verified_inventory:
+        tree_capability = _capability(
+            "tree", "supported_limited",
+            "The complete source inventory could not be verified against the captured Git tree.",
         )
     elif paths:
         tree_capability = _capability("tree", "supported")
@@ -1227,14 +1706,128 @@ def collect_snapshot_repository_evidence(
         "idempotent_reuse": False, "human_review_required": True,
     }
     from nico.snapshot_execution_inputs import execution_input_manifest
-    bundle['execution_input_manifest'] = execution_input_manifest(profile, snapshot)
+    measurement_profile = {**profile, "tree_collection_succeeded": verified_inventory}
+    bundle['execution_input_manifest'] = execution_input_manifest(measurement_profile, snapshot)
+    reviewed_tree = profile.get("tree_sha")
     bundle["architecture_evidence"]["source_observation"] = analyze_source_architecture(
         files, run_id=run_id, repository=repository, commit_sha=snapshot_sha, snapshot_id=snapshot_id,
+        reviewed_tree_sha=reviewed_tree if verified_inventory else "",
+        raw_blob_inventory=(
+            profile.get("reviewed_source_blob_inventory", profile.get("raw_blob_inventory"))
+            if verified_inventory else None
+        ),
     )
+    receipt_identity = {
+        **{key: bundle[key] for key in ("run_id", "repository", "customer_id", "project_id", "snapshot_id")},
+        "commit_sha": snapshot_sha, "tree_sha": snapshot.get("tree_sha"),
+    }
+    # The bounded provider keeps links out of executable and file-read scope.
+    # Include them in the receipt inventory so they cannot disappear as absent.
+    receipt_profile = profile
+    if "receipt_inventory" in profile:
+        inventory = profile.pop("receipt_inventory")
+        paths_for_receipt = sorted(set(paths) | {row["path"] for row in profile["submodule_entries"]})
+        receipt_profile = {**profile, "raw_blob_inventory": inventory, "tree_paths": paths_for_receipt}
+    bundle["architecture_receipt"] = ordinary_architecture_receipt.build_receipt(
+        receipt_identity, receipt_profile, bundle["architecture_evidence"]["source_observation"],
+        overflow=architecture if profile is public_profile else None,
+    )
+    if stage_capture is not None and still_owns_stage(ordinary_coverage):
+        from nico.cli_facade_capture_mailbox_v1 import current_cli_facade_recorder
+
+        record_cli = current_cli_facade_recorder()
+        if record_cli is not None:
+            record_cli(snapshot=snapshot, protected_profile=profile,
+                       receipt=bundle["architecture_receipt"])
+    application = ordinary_architecture_approval.bind_approval(
+        bundle["architecture_receipt"], context.get("evidence_ledger_id"),
+    )
+    if application is not None:
+        bundle["architecture_approval"] = application
+    workflow_entries = [
+        {**row, "path": path} for path, row in (inventory or {}).items()
+        if ordinary_workflow_receipt.workflow_path(path) and row.get("type") != "tree"
+    ]
+    bundle["workflow_receipt"] = ordinary_workflow_receipt.build_receipt(
+        receipt_identity, workflow_entries,
+        verified_inventory and isinstance(inventory, dict)
+        and {row["path"] for row in workflow_entries} == {
+            path for path in receipt_profile["tree_paths"] if ordinary_workflow_receipt.workflow_path(path)
+        },
+        workflow_bytes,
+    )
+    # Scope configuration claims to the same parsed evidence as Ordinary
+    # scoring. A partial capture must not fall back to lexical command hits.
+    workflow_proof = bundle["workflow_receipt"]
+    bundle["workflow_evidence"].update(
+        configuration_controls=dict(workflow_proof["configuration_controls"]),
+        explicit_permissions_present=workflow_proof["explicit_permissions_present"],
+    )
+    if workflow_proof["status"] in ("unavailable", "incomplete"):
+        # A readable subset can show that files exist, but not that the full
+        # workflow configuration matches this commit.
+        bundle["workflow_evidence"]["workflow_configuration_snapshot_sha"] = None
+        bundle["workflow_evidence"]["ci_runtime_guardrail"] = (
+            "Workflow configuration was not fully verified at the captured commit. "
+            "Runs, jobs and deployments are historical operational evidence and can include other commits."
+        )
+        bundle["code_evidence_scope"] = (
+            "The captured commit identifies the requested revision. Workflow configuration is incomplete. "
+            "Only verified source files contribute to measured coverage."
+        )
+        if not workflows:
+            bundle["workflow_evidence"]["workflow_configuration_assessed"] = False
+    if isinstance(workflow_bytes, dict):
+        workflow_bytes.clear()
     # Candidate source capture belongs to the verified scanner workspace, after
     # its candidate inventory exists. Do not spend a second capture budget here.
-    measured = collect_complexity_evidence(files)
-    coverage = profile_coverage(profile, measured)
+    check_claim()
+    complexity_files = _measurement_files(files, bundle["execution_input_manifest"])
+    if stage_capture is None:
+        measured = collect_complexity_evidence(complexity_files)
+        coverage = profile_coverage(measurement_profile, measured)
+    else:
+        analyzed_inputs: dict[str, str] = {}
+
+        def observe_analyzed(path, content_sha256):
+            if path in analyzed_inputs:
+                # An invalid duplicate must not interfere with baseline output.
+                analyzed_inputs[path] = ""
+            else:
+                analyzed_inputs[path] = content_sha256
+
+        measured = collect_complexity_evidence(complexity_files, record_analyzed_input=observe_analyzed)
+
+        def same_call_python_parse(path: str, text: str) -> bool:
+            digest = analyzed_inputs.get(path)
+            if not digest or type(text) is not str or complexity_files.get(path) != text:
+                return False
+            return hashlib.sha256(text.encode("utf-8", errors="strict")).hexdigest() == digest
+
+        # Only the trusted in-process observer from this exact analysis call
+        # can avoid a second Python parse. Persisted paths never confer trust.
+        coverage = profile_coverage(
+            measurement_profile, measured, _same_call_python_parse=(
+                same_call_python_parse
+                if measured.get("analyzer_version") == "nico.typescript_ast_complexity.v1" else None
+            ),
+        )
+    from nico.typescript_ast_complexity_v1 import PROTECTED_COMPILER_DIAGNOSTIC_KEY
+
+    compiler_diagnostic = measured.pop(PROTECTED_COMPILER_DIAGNOSTIC_KEY, None)
+    if stage_capture is not None:
+        from nico.ordinary_coverage_collector_v1 import build_stage_measurement
+
+        def stage_measured(captured_input):
+            nonlocal stage_coverage_measurement
+            stage_coverage_measurement = build_stage_measurement(
+                ordinary_coverage, captured_input, files=complexity_files, measured=measured,
+                coverage=coverage, observed_inputs=analyzed_inputs,
+            )
+
+        stage_capture.consume(stage_measured)
+        analyzed_inputs.clear()
+        stage_resources.close()
     bundle["file_evidence"]["profile_coverage"] = coverage
     complexity = {
         **measured, "profile_coverage": coverage, "evidence_id": complexity_id, "run_id": run_id, "repository": repository,
@@ -1250,7 +1843,19 @@ def collect_snapshot_repository_evidence(
     bind_collection(complexity)
     if profile["unavailable"]:
         complexity["unavailable_data_notes"] = sorted(set(list(complexity.get("unavailable_data_notes") or []) + [f"{len(profile['unavailable'])} captured-commit profile item(s) were unavailable; complexity coverage is limited to readable sampled files."]))
+    check_claim()
     _persist(bundle, active_store, "snapshot-repository-evidence.json")
     _persist(complexity, active_store, "snapshot-complexity-evidence.json")
-    active_store.audit("assessment.snapshot_repository_evidence_collected", {"run_id": run_id, "repository": repository, "snapshot_id": snapshot_id, "snapshot_commit_sha": snapshot_sha, "files_profiled": len(files), "workflow_files": len(workflows), "complexity_files": complexity.get("files_analyzed") or 0}, customer_id=bundle["customer_id"], project_id=bundle["project_id"])
+    audit_details = {"run_id": run_id, "repository": repository, "snapshot_id": snapshot_id,
+                     "snapshot_commit_sha": snapshot_sha, "files_profiled": len(files),
+                     "workflow_files": len(workflows), "complexity_files": complexity.get("files_analyzed") or 0}
+    if overflow_diagnostic is not None:
+        # Audit only. Offered frames aren't admitted or measured coverage.
+        audit_details["ordinary_overflow"] = overflow_diagnostic
+    if compiler_diagnostic is not None:
+        audit_details["ordinary_compiler"] = compiler_diagnostic
+    active_store.audit("assessment.snapshot_repository_evidence_collected", audit_details,
+                       customer_id=bundle["customer_id"], project_id=bundle["project_id"])
+    if stage_coverage_measurement is not None and still_owns_stage(ordinary_coverage):
+        ordinary_coverage.record(stage_coverage_measurement)
     return bundle, complexity

@@ -21,7 +21,7 @@ def policy_for(commit):
             "repository_id": 78, "recipient_actor_id": 12, "commit_sha": commit}
 
 
-async def _disabled_tick(app, **kwargs):
+async def _issuer_tick(app, **kwargs):
     async with worker.native_issuer_client(app) as client:
         return await worker.reconcile_requester_reports(client, **kwargs)
 
@@ -33,14 +33,37 @@ def test_worker_requires_separate_commissioning(tmp_path, monkeypatch):
         assert client.post("/internal/requester-reports/candidates", headers={"x-nico-admin-token": sara},
                            json={"policy_scope": policy}).status_code == 404
         with pytest.raises(RuntimeError, match="issuer_backend_unavailable"):
-            asyncio.run(_disabled_tick(app, policy=policy))
+            asyncio.run(_issuer_tick(app, policy=policy))
     with pytest.raises(ValueError):
         IssuerPolicy.model_validate({**policy, "commit_sha": "HEAD"})
     assert not store.available_locales(store.bound_run(record["identity"]["run_id"], recipient))
 
 
+def test_worker_refuses_new_ordinary_grant_without_seven_controls(tmp_path, monkeypatch):
+    app, store, record, _, _, _, recipient = issuer_fixture(tmp_path, monkeypatch, automatic=True)
+    bound = store.bound_run(record["identity"]["run_id"], recipient)
+    policy = policy_for(bound.commit)
+    policy_file = tmp_path / "native-policy.json"
+    policy_file.write_text(json.dumps(policy))
+    monkeypatch.setenv("NICO_REQUESTER_ISSUER_POLICY_FILE", str(policy_file))
+    monkeypatch.setenv("NICO_REQUESTER_AUTOMATED_ISSUANCE_ENABLED", "1")
+
+    # Prove this refusal came from the protected score check, not a generic 409.
+    with pytest.raises(ValueError, match="^ordinary_final_seven_controls_required$"):
+        store.prepared_pair(record=record, recipient=recipient, policy=IssuerPolicy.model_validate(policy))
+    assert asyncio.run(_issuer_tick(app, policy=policy)) == {"activated": 0, "blocked": 1, "next_after": None}
+    assert not store.available_locales(bound)
+    with sqlite3.connect(tmp_path / "issuance.sqlite") as db:
+        assert db.execute("SELECT COUNT(*) FROM nico_self_serve_report_grants").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM nico_self_serve_retained_editions").fetchone() == (0,)
+
+
 def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, monkeypatch):
-    app, store, record, url, sara, generic, recipient = issuer_fixture(tmp_path, monkeypatch, automatic=True)
+    # Exercise real transactions on explicitly labelled private receipts,
+    # without granting a synthetic assessment authority for Ordinary delivery.
+    app, store, record, url, sara, generic, recipient = issuer_fixture(
+        tmp_path, monkeypatch, automatic=True, pilot=True,
+    )
     run_id = record["identity"]["run_id"]
     bound = store.bound_run(run_id, recipient)
     policy = policy_for(bound.commit)
@@ -101,7 +124,7 @@ def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, mo
             async with httpx.AsyncClient(base_url="https://backend.example.test",
                                          transport=httpx.MockTransport(transport)) as client:
                 async def tick(**changes):
-                    return await worker.reconcile_requester_reports(client, policy={**policy, **changes})
+                    return await worker.reconcile_requester_reports(client, policy={**policy, **changes}, pilot=True)
 
                 for changes in ({"recipient_actor_id": 99}, {"repository_id": 80}, {"app_id": 8},
                                 {"installation_id": 35}, {"commit_sha": "f" * 40}):
@@ -112,6 +135,9 @@ def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, mo
                     assert await tick() == {"activated": 0, "blocked": 1, "next_after": None}
                     assert not store.available_locales(bound)
                     assert url + "activate" not in attempts
+                delegated = IssuerPolicy.model_validate(policy)
+                prepared = store.prepared_pair(record=record, recipient=recipient, policy=delegated)
+                assert {edition.locale for edition in prepared} == {"en", "es-MX"}
                 mode = "withdraw"
                 try:
                     result = await tick()
@@ -123,6 +149,8 @@ def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, mo
                 from nico.self_serve_candidate.download_binding import DownloadUnavailable
                 with pytest.raises(DownloadUnavailable):
                     store.prepared_pair(record=record, recipient=recipient)
+                assert not policy_file.exists()
+                assert store.prepared_pair(record=record, recipient=recipient, policy=delegated) == prepared
                 mode = "lost"
                 policy_file.write_text(json.dumps(policy))
                 # Both workers see the same durable prepared pair. A commit can

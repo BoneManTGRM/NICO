@@ -380,6 +380,18 @@ def _canonical_scanner_register_truth(canonical: dict[str, Any]) -> dict[str, bo
         and _nonnegative_int(contract.get("evidence_completeness_penalty"))
         == evidence_completeness_penalty
     )
+    # The provider records an unweighted mean and named deductions. Final
+    # publication independently weights the controls and their assurance.
+    # Validate both retained computations without substituting one for the other.
+    from nico.ordinary_scoring_ledgers import LEDGER, valid_provider_ledger
+    from nico.report_score_explanation import uses_weighted_assurance, weighted_evidence_projection
+    if LEDGER in assessment and uses_weighted_assurance(assessment):
+        weighted = weighted_evidence_projection(assessment)
+        penalty_recomputes = bool(
+            valid_provider_ledger(assessment) and weighted and weighted.get("matches") is True
+            and technical == weighted.get("canonical_technical_score")
+            and adjusted == weighted.get("canonical_evidence_adjusted_score")
+        )
     candidate_flags = (
         volume_penalty == 0
         and contract.get("candidate_volume_affects_technical_score") is False

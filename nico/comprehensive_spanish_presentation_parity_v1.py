@@ -191,6 +191,9 @@ def _safe_es(value: Any) -> str:
         return ""
     if _looks_like_source_atom(text):
         return text
+    from nico.report_score_explanation import DECLARED_COPY_ES
+    if text in DECLARED_COPY_ES:
+        return DECLARED_COPY_ES[text]
     if text in _ES_EXTRA_EXACT:
         return _ES_EXTRA_EXACT[text]
     if text in spanish_text.ES_EXACT:
@@ -623,7 +626,7 @@ def _assert_spanish_full_data_parity(
         raise ValueError("el manifiesto con datos completos degradó silenciosamente la marca de tiempo de generación")
     return {
         "proof_kind": "full_comprehensive",
-        "scored_control_count": len(sections),
+        "scored_control_count": finish._scored_control_count(canonical),
         "scanner_execution_count": len(scanners),
         "candidate_count": candidates,
         "exact_source_finding_count": len(findings),

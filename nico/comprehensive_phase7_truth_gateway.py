@@ -4,6 +4,7 @@ from typing import Any, Mapping
 
 from nico.assessment_truth_integration_v1 import calculate_score_ledger, freeze_assessment
 from nico.comprehensive_decision_grade_assessment_v6 import build_decision_grade_assessment
+from nico.comprehensive_decision_grade_model_v5 import _score_band
 from nico.phase8_report_quality_v1 import harden_report_findings
 
 VERSION = "nico.comprehensive_phase8_truth_gateway.v2"
@@ -13,10 +14,12 @@ def _section_weight(section_count: int) -> float:
     return 0.0 if section_count <= 0 else 1.0 / section_count
 
 
-def _is_evidence_complete(section: Mapping[str, Any]) -> bool:
+def _is_eligible_for_scoring(section: Mapping[str, Any]) -> bool:
     unavailable = section.get("unavailable") or []
     evidence = section.get("evidence") or []
-    return not unavailable and bool(evidence)
+    score = section.get("presented_score")
+    return (not unavailable and bool(evidence) and section.get("exclude_from_maturity") is not True
+            and type(score) in (int, float) and 0 <= score <= 100)
 
 
 def _penalties(assessment: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -33,10 +36,10 @@ def _penalties(assessment: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 def _ceilings(assessment: Mapping[str, Any]) -> list[dict[str, Any]]:
     sections = assessment.get("sections") or []
-    missing = [str(section.get("section_id") or section.get("id") or "unknown") for section in sections if not _is_evidence_complete(section)]
+    missing = [str(section.get("section_id") or section.get("id") or "unknown") for section in sections if not _is_eligible_for_scoring(section)]
     ceilings: list[dict[str, Any]] = []
     if missing:
-        ceilings.append({"reason": "one or more controls lack complete evidence", "maximum": 79.0, "applies": True, "controls": missing})
+        ceilings.append({"reason": "one or more controls are not eligible for scoring", "maximum": 79.0, "applies": True, "controls": missing})
     return ceilings
 
 
@@ -59,9 +62,16 @@ def build_truth_bound_comprehensive_assessment(
     )
     sections = assessment.get("sections") or []
     weight = _section_weight(len(sections))
-    scored_sections = [section for section in sections if _is_evidence_complete(section)]
+    scored_sections = []
+    for section in sections:
+        if _is_eligible_for_scoring(section):
+            scored_sections.append(section)
+        else:
+            # Both covers count the same denominator but must omit rows the
+            # ledger did not score, even when a review observation is numeric.
+            section["exclude_from_maturity"] = True
     scored_weight = weight * len(scored_sections)
-    scored_contribution = sum(float(section.get("presented_score") or 0.0) * weight for section in scored_sections)
+    scored_contribution = sum(float(section["presented_score"]) * weight for section in scored_sections)
     ledger = calculate_score_ledger(
         scored_contribution=scored_contribution,
         scored_weight=scored_weight,
@@ -69,6 +79,22 @@ def build_truth_bound_comprehensive_assessment(
         penalties=_penalties(assessment),
         ceilings=_ceilings(assessment),
     )
+    adjusted = ledger.as_dict()["coverage_adjusted_maturity"]
+    level = "Senior" if adjusted >= 82 else "Mid" if adjusted >= 58 else "Junior"
+    band = _score_band(adjusted)
+    assessment["executive_summary"] = (
+        f"Core technical evidence for {repository} at {commit_sha} produced a "
+        f"coverage-adjusted {level} maturity signal ({adjusted:g}/100). "
+        "Technical score, evidence assurance, and client-delivery authorization are reported independently."
+    )
+    assessment["maturity_signal"] = {
+        **dict(assessment.get("maturity_signal") or {}),
+        "level": level,
+        "score": adjusted,
+        "presented_score": adjusted,
+        "score_band": band["score_band"],
+        "score_band_label": band["score_band_label"],
+    }
     assessment["assessment_identity"] = {
         "provider": "github",
         "repository": repository,
@@ -90,7 +116,7 @@ def build_truth_bound_comprehensive_assessment(
     frozen["ranked_risks"] = [item.get("finding_id") for item in canonical_findings]
 
     frozen["maturity_signal"] = {
-        **dict(assessment.get("maturity_signal") or {}),
+        **dict(frozen.get("maturity_signal") or {}),
         "observed_performance": frozen["observed_performance"],
         "coverage_adjusted_maturity": frozen["coverage_adjusted_maturity"],
         "evidence_adjusted_readiness": frozen["evidence_adjusted_readiness"],

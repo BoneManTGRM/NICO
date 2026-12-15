@@ -73,7 +73,10 @@ function localizedSectionPresentation(section: Section, copy: Copy, locale: Loca
       summary: rawSummary || copy.sectionSummaryUnavailable,
     };
   }
-  const label = ES_SECTION_LABELS[sectionId] || localizeExactSpanishText(rawLabel);
+  const declaredLabel = (sectionId === "architecture_debt" && rawLabel === "Python import conformance")
+    || (sectionId === "velocity_complexity" && rawLabel === "Delivery capacity proxy");
+  const label = declaredLabel ? localizeExactSpanishText(rawLabel)
+    : ES_SECTION_LABELS[sectionId] || localizeExactSpanishText(rawLabel);
   const summary = localizeExactSpanishText(rawSummary);
   return {
     label: label || copy.unknownSection,

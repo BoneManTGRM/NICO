@@ -27,6 +27,7 @@ from nico.strategic_human_evidence_v1 import (
 VERSION = "nico.comprehensive_run_record.v5"
 LEGACY_VERSION = "nico.comprehensive_run_record.v2"
 FINAL_REPORT_STAGE_ID = "final_comprehensive_report_generation"
+REQUESTER_SOURCE_POLICY = "nico.requester-pdf-sources.v1"
 TERMINAL_STATUSES = {"review_required", "approved", "rejected", "failed", "blocked"}
 ACTIVE_STAGE_STATUSES = {"queued", "running", "pending", "planned", "in_progress"}
 SUCCESS_STAGE_STATUSES = {"complete", "completed", "passed", "review_required"}
@@ -565,6 +566,9 @@ def apply_comprehensive_stage_result(
     stage_id: str,
     result: dict[str, Any],
     now: datetime | None = None,
+    _ordinary_coverage_commit: object | None = None,
+    _cli_source_proposal: object | None = None,
+    _ordinary_final_authority: object | None = None,
 ) -> dict[str, Any]:
     validation = validate_comprehensive_run_record(record)
     if validation["status"] != "valid":
@@ -584,8 +588,20 @@ def apply_comprehensive_stage_result(
         if supplied != identity[field]:
             raise ValueError(f"{stage_id}:{field}_identity_drift")
     status = str(result.get("status") or "complete").strip().lower()
+    if stage_id == FINAL_REPORT_STAGE_ID:
+        # Only the owner of the current publication claim may install a
+        # coverage receipt. Other stage writers cannot supply one in JSON.
+        from nico.comprehensive_final_report_background_v1 import _bind_final_coverage_result, _marker_lease
+
+        result = _bind_final_coverage_result(
+            result, current=record, lease_id=_marker_lease(record), authority=_ordinary_final_authority,
+        )
+    # Do not deepcopy or trust a provider-supplied value in the reserved slot.
+    reserved = {"ordinary_verified_coverage_commit_v1", "ordinary_cli_facade_proof_v1",
+                "ordinary_specialist_measurement_v1"}
+    provided = {k: v for k, v in result.items() if k not in reserved} if reserved.intersection(result) else result
     normalized = {
-        **_copy_stage_result(stage_id, result),
+        **_copy_stage_result(stage_id, provided),
         "stage_id": stage_id,
         "status": status,
     }
@@ -595,14 +611,54 @@ def apply_comprehensive_stage_result(
     normalized["report_language"] = identity["report_language"]
     normalized["human_review_required"] = True
     normalized["client_delivery_allowed"] = False
+    if stage_id == "repository_and_delivery_evidence":
+        updated.pop("ordinary_specialist_measurement_v1", None)
+    # Only a live, exact detached-stage mailbox can propose this metadata.
+    if _ordinary_coverage_commit is not None:
+        from nico.ordinary_coverage_stage_commit_v1 import (
+            SPECIALIST_KEY, STAGE_COMMIT_KEY, ordinary_coverage_commit_metadata,
+        )
+
+        metadata = ordinary_coverage_commit_metadata(
+            _ordinary_coverage_commit, record=record, stage_id=stage_id, result=result,
+        )
+        if metadata is not None and metadata["schema"] == SPECIALIST_KEY:
+            # Private evidence only. The isolated coverage composer and CLI
+            # proof require requester standing and cannot accept this marker.
+            updated[SPECIALIST_KEY] = metadata
+        elif metadata is not None:
+            normalized[STAGE_COMMIT_KEY] = metadata
+            if _cli_source_proposal is not None:
+                from nico.cli_facade_capture_mailbox_v1 import CliFacadeProposal
+
+                if type(_cli_source_proposal) is CliFacadeProposal:
+                    snapshot = record["stage_results"]["immutable_repository_snapshot"]["snapshot"]
+                    proof = _cli_source_proposal.for_commit(
+                        parent=record, snapshot=snapshot, result=normalized,
+                    )
+                    if proof is not None:
+                        # Persist the private receipt with the record, not the
+                        # stage payload sent to downstream workers or report builders.
+                        updated["ordinary_cli_facade_proof_v1"] = proof
     if stage_id == FINAL_REPORT_STAGE_ID:
         # Only the original final-stage write records these counts. A later
         # localization, restoration or read cannot qualify an older report.
         from nico.review_workload_truth_v1 import canonical_review_work_counts
+        from nico.self_serve_candidate.run_identity import is_requester_run_id
 
+        normalized.pop("requester_source_policy", None)
         normalized.pop("automated_review_workload", None)
         package = normalized.get("report_package")
         if status in SUCCESS_STAGE_STATUSES and isinstance(package, Mapping):
+            # Mark source-backed reports on first publication. This decision
+            # belongs to the protected run, independently of any later grant.
+            stages = updated["stage_results"]
+            acquisition = stages.get("immutable_repository_snapshot", {})
+            evidence = stages.get("repository_and_delivery_evidence", {})
+            if is_requester_run_id(identity["run_id"]) and (
+                    "snapshot" in acquisition or "complexity_evidence" in evidence
+                    or "repository_evidence" in evidence):
+                normalized["requester_source_policy"] = REQUESTER_SOURCE_POLICY
             measured = canonical_review_work_counts(package.get("json"))
             if measured is not None:
                 normalized["automated_review_workload"] = measured

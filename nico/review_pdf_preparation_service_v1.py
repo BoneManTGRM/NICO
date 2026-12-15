@@ -11,7 +11,7 @@ from nico.review_pdf_preparation_deadline_v1 import CommitOutcomeUnknown, Deadli
 
 from nico.review_pdf_preparation_jobs_v1 import PreparationConflict, PostgresReviewPdfPreparationJobs
 from nico.review_pdf_preparation_worker_v1 import run_worker, validate_result
-from nico.review_pdf_artifact_policy_v1 import artifact_mode
+from nico.review_pdf_artifact_policy_v1 import LOCALIZED, artifact_mode
 
 
 def _fingerprint(value):
@@ -23,6 +23,32 @@ def _fingerprint(value):
 class CapturedSource:
     status: dict
     storage_sha256: str
+    verified_coverage: object | None = None
+
+
+def _captured_coverage_projection(record, status, identity):
+    """Read only within the existing protected restore and exact draft scope."""
+    if identity.artifact_mode != LOCALIZED:
+        return None
+    from nico.generated_coverage_export_binding_v1 import _KEY
+    from nico.self_serve_candidate.ordinary_issuer_coverage_proof_v1 import protected_coverage
+    from nico.source_table_export_binding import _encoded
+
+    try:
+        coverage = protected_coverage(record)
+        canonical = status["reports"]["json"]
+        if coverage is None:
+            if _KEY in canonical:
+                raise PreparationConflict("review_pdf_coverage_source_proof_missing")
+            return None
+        projection = coverage.request.generated_export
+        if (coverage.primary.artifact_sha256 != identity.source_artifact_sha256
+                or coverage.primary.locale != canonical.get("report_language")
+                or _encoded(canonical.get(_KEY)) != _encoded(projection.payload())):
+            raise PreparationConflict("review_pdf_coverage_canonical_source_mismatch")
+        return projection
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        raise PreparationConflict("review_pdf_coverage_final_source_binding_invalid") from None
 
 
 class RetainedSourceAuthority:
@@ -60,7 +86,8 @@ class RetainedSourceAuthority:
             if (reports.get('canonical_truth_sha256') != identity.canonical_truth_sha256
                     or reports.get('pdf_sha256') != identity.source_artifact_sha256):
                 raise PreparationConflict('preparation_source_artifact_changed')
-            return CapturedSource(status, _fingerprint([row[0], row[1], row[2]]))
+            coverage = _captured_coverage_projection(record, status, identity)
+            return CapturedSource(status, _fingerprint([row[0], row[1], row[2]]), coverage)
         return self.store._consume_read_snapshot(identity.run_id, consume)
 
     def lock_and_recheck(self, connection, identity, *, postgres, storage_sha256):
@@ -122,8 +149,10 @@ class ReviewPdfPreparationService:
             remaining = guard.call(remaining_budget, timeout=5)
             remaining -= guard.clock() - budget_read_started
             guard.check()
+            coverage_args = ({"verified_coverage": captured.verified_coverage}
+                             if captured.verified_coverage is not None else {})
             result = guard.call(self.worker, status, identity, stop=guard.stop,
-                heartbeat=lambda **kwargs: (guard.check(), phase.update(kwargs)), state=state,
+                **coverage_args, heartbeat=lambda **kwargs: (guard.check(), phase.update(kwargs)), state=state,
                 max_seconds=min(guard.remaining(), remaining))
             if not state.get('physical_worker_exit_confirmed') or stop.is_set():
                 raise PreparationConflict('preparation_worker_not_finished')

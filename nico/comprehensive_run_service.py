@@ -170,6 +170,9 @@ def _build_reviewed_run(
     normalized_decision = str(decision or "").strip().casefold()
     decision_record = record
     if normalized_decision == "approved":
+        from nico.final_score_delivery_v1 import require_final_seven_controls
+
+        require_final_seven_controls(record)
         source_manifest = build_reviewed_edition(
             record,
             reviewer=reviewer,
@@ -375,6 +378,7 @@ class ComprehensiveRunService:
         repository_provider: str = "",
         provider_access_mode: str = "",
         provider_credential_used: bool | None = None,
+        _controlled_start=None,
     ) -> dict[str, Any]:
         record = create_comprehensive_run_record(
             run_id=run_id,
@@ -397,6 +401,8 @@ class ComprehensiveRunService:
         if normalized_engagement:
             record["engagement_metadata"] = normalized_engagement
             record["integrity_sha256"] = _record_hash(record)
+        if _controlled_start is not None:
+            return self._store.create(record, _controlled_start=_controlled_start)
         return self._store.create(record)
 
     def load(self, run_id: str) -> dict[str, Any]:
@@ -434,6 +440,7 @@ class ComprehensiveRunService:
         run_id: str,
         request_sha256: str,
         payload: Mapping[str, Any],
+        observation: dict | None = None,
         now_epoch: float | None = None,
         lease_seconds: float = 300.0,
     ) -> dict[str, Any]:
@@ -441,6 +448,7 @@ class ComprehensiveRunService:
             run_id=run_id,
             request_sha256=request_sha256,
             payload=payload,
+            **({"observation": observation} if observation is not None else {}),
             now_epoch=now_epoch,
             lease_seconds=lease_seconds,
             updated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
@@ -469,11 +477,13 @@ class ComprehensiveRunService:
         run_id: str,
         lease_id: str,
         commit_sha: str,
+        observed_completion: dict | None = None,
     ) -> bool:
         return self._store.complete_public_intake(
             run_id=run_id,
             lease_id=lease_id,
             commit_sha=commit_sha,
+            **({"observed_completion": observed_completion} if observed_completion is not None else {}),
             updated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         )
 
@@ -483,11 +493,13 @@ class ComprehensiveRunService:
         run_id: str,
         request_sha256: str,
         commit_sha: str,
+        observed_completion: dict | None = None,
     ) -> bool:
         return self._store.reconcile_public_intake_accepted(
             run_id=run_id,
             request_sha256=request_sha256,
             commit_sha=commit_sha,
+            **({"observed_completion": observed_completion} if observed_completion is not None else {}),
             updated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         )
 
@@ -512,7 +524,7 @@ class ComprehensiveRunService:
 
         projection = self._store.load_browser_projection(run_id)
         from nico.complete_assessment_gate_v1 import SCANNER_SUMMARY_POLICY
-        from nico.comprehensive_api_controller import SECTION_ASSURANCE_POLICY
+        from nico.comprehensive_api_controller import SECTION_ASSURANCE_POLICY, _bounded_value
 
         summary = (projection or {}).get("scanner_execution_summary")
         summary_is_current = isinstance(summary, dict) and summary.get("evaluation_policy") == SCANNER_SUMMARY_POLICY
@@ -527,7 +539,21 @@ class ComprehensiveRunService:
             # Legacy terminal projections are valid historical transport data.
             # Refresh only that derived row, once, from the validated exact run.
             # Do not call load()/resume(), regenerate reports, or advance revision.
-            return self._store.refresh_browser_projection(run_id, projection)
+            projection = self._store.refresh_browser_projection(run_id, projection)
+        # The store checked the full ledger ID against the canonical row.
+        # Each exposed summary must agree under the controller's text bound.
+        if projection:
+            record = projection.get("record", {})
+            if not isinstance(record, Mapping) or not isinstance(record.get("stage_results", {}), Mapping):
+                raise ValueError("browser_projection_identity_mismatch:evidence_ledger_id")
+            identity = record.get("identity", {})
+            if not isinstance(identity, Mapping):
+                raise ValueError("browser_projection_identity_mismatch:evidence_ledger_id")
+            key = "evidence_ledger_id"
+            ledger = _bounded_value(projection.get(key, identity.get(key)))
+            for summary in (identity, *record.get("stage_results", {}).values()):
+                if isinstance(summary, Mapping) and key in summary and summary[key] != ledger:
+                    raise ValueError("browser_projection_identity_mismatch:evidence_ledger_id")
         return projection
 
     def resume(

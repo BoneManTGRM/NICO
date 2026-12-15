@@ -61,16 +61,17 @@ def stage_bilingual(cursor, *, dialect, run_id, revision, editions):
                    f"VALUES {record}, {record}", tuple(rows))
 
 
-def read_edition(cursor, *, dialect, run_id, revision, locale, expected):
+def read_edition(cursor, *, dialect, run_id, revision, locale, expected, lock=False):
     """Read only the granted revision and independently bound original bytes."""
     p = _marker(dialect)
     if (not _valid_revision(run_id, revision) or type(locale) is not str or locale not in _LOCALES
             or type(expected) is not SealedPdf or type(expected.size) is not int
             or not 5 <= expected.size <= _MAX_BYTES):
         return None
+    suffix = " FOR SHARE" if lock and dialect == "postgres" else ""
     cursor.execute(f"SELECT digest, size, content FROM {_TABLE} "
-                         f"WHERE run_id = {p} AND revision = {p} AND locale = {p}",
-                         (run_id, revision, locale))
+                   f"WHERE run_id = {p} AND revision = {p} AND locale = {p}{suffix}",
+                   (run_id, revision, locale))
     # DB-API cursor.execute may return None; consume from the original cursor.
     row = cursor.fetchone()
     if (row is None or type(row[0]) is not str or type(expected.sha256_hex) is not str

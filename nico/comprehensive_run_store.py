@@ -17,6 +17,7 @@ from nico.comprehensive_run_record import (
     validate_comprehensive_run_record,
 )
 from nico.comprehensive_run_storage_codec_v1 import decode_run_storage, encode_run_storage
+from nico.ordinary_continuity_witness_v1 import FIELD as _CONTINUITY, current_start as _current_start
 
 VERSION = "nico.comprehensive_run_store.v6"
 MAX_PUBLIC_INTAKE_RESERVATION_BYTES = 128 * 1024
@@ -78,7 +79,35 @@ def _public_intake_payload_sha256(payload: Mapping[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
-def _terminal_public_intake_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+def _record_creation(cursor, placeholder, record):
+    """Commit with the run INSERT. No retrofit on conflict or expired ownership."""
+    current = _current_start()
+    if current is None or record["identity"]["run_id"] != current.run_id:
+        return
+    p = placeholder
+    key = (current.run_id, current.request_sha256, current.lease)
+    where = (f"run_id={p} AND request_sha256={p} AND lease_id={p} AND status='acquiring' "
+             f"AND lease_until_epoch>{p}")
+    table = "nico_comprehensive_intake_reservations"
+    cursor.execute(f"SELECT payload,attempt_count FROM {table} WHERE {where}", (*key, time.time()))
+    row = cursor.fetchone()
+    if row is None:
+        return
+    payload = dict(_decode_json_object_payload(row[0]))
+    fact = payload.pop(_CONTINUITY, None)
+    if type(fact) is not dict or _public_intake_payload_sha256(payload) != current.request_sha256:
+        return
+    fact["created"] = {
+        "attempt": int(row[1]), "method": current.method, "role": current.role,
+        "identity_sha256": _public_intake_payload_sha256(record["identity"]),
+        "revision": record["revision"], "integrity": record["integrity_sha256"],
+    }
+    encoded = _public_intake_payload_json({**payload, _CONTINUITY: fact})
+    if len(encoded.encode()) <= MAX_PUBLIC_INTAKE_RESERVATION_BYTES:
+        cursor.execute(f"UPDATE {table} SET payload={p} WHERE {where}", (encoded, *key, time.time()))
+
+
+def _terminal_public_intake_payload(payload: Mapping[str, Any], *, completion=None) -> dict[str, Any]:
     """Retain bounded identity and authorization bindings after acquisition."""
 
     safe_fields = (
@@ -106,6 +135,11 @@ def _terminal_public_intake_payload(payload: Mapping[str, Any]) -> dict[str, Any
             terminal["engagement_metadata"] = {
                 "engagement_metadata_sha256": engagement_sha256,
             }
+    if completion and type(payload.get(_CONTINUITY)) is dict:
+        terminal[_CONTINUITY] = {
+            **payload[_CONTINUITY],
+            "completion": {k: completion.get(k) for k in ("path", "method", "role", "reused")},
+        }
     return terminal
 
 
@@ -346,9 +380,12 @@ class ComprehensiveRunStore:
         *,
         lease_owner: bool = False,
     ) -> dict[str, Any]:
-        payload = _decode_json_object_payload(row[10])
+        payload = dict(_decode_json_object_payload(row[10]))
+        # The input hash and retries cover exactly the original request.
+        # Only the private reader sees the separate server observation.
+        witnessed = payload.pop(_CONTINUITY, None) is not None
         status = str(row[2])
-        if status == "acquiring" and _public_intake_payload_sha256(payload) != str(
+        if status in {"acquiring", "held"} and _public_intake_payload_sha256(payload) != str(
             row[1]
         ).strip().casefold():
             raise ValueError("public_intake_reservation_payload_hash_mismatch")
@@ -365,6 +402,7 @@ class ComprehensiveRunStore:
             "updated_at": str(row[9]),
             "payload": payload,
             "lease_owner": lease_owner,
+            **({_CONTINUITY: True} if witnessed else {}),
         }
 
     def reserve_public_intake(
@@ -373,6 +411,7 @@ class ComprehensiveRunStore:
         run_id: str,
         request_sha256: str,
         payload: Mapping[str, Any],
+        observation: dict | None = None,
         now_epoch: float | None = None,
         lease_seconds: float = 300.0,
         updated_at: str,
@@ -394,6 +433,16 @@ class ComprehensiveRunStore:
         normalized_hash = _public_intake_payload_sha256(payload)
         if supplied_hash != normalized_hash:
             raise ValueError("public_intake_reservation_payload_hash_mismatch")
+        if _CONTINUITY in payload:
+            raise ValueError("reserved_intake_field")
+        if observation is not None and "requester_binding" not in payload:
+            # INSERT only. An idempotent retry can never enroll an older run.
+            fact = {key: observation[key] for key in ("run_id", "ledger", "pin", "role")}
+            candidate = _public_intake_payload_json({
+                **payload, _CONTINUITY: {**fact, "request_sha256": normalized_hash},
+            })
+            if len(candidate.encode()) <= MAX_PUBLIC_INTAKE_RESERVATION_BYTES:
+                serialized = candidate
         now = float(time.time() if now_epoch is None else now_epoch)
         lease_until = now + lease_duration
         lease_id = uuid4().hex
@@ -535,6 +584,7 @@ class ComprehensiveRunStore:
         run_id: str,
         lease_id: str,
         commit_sha: str,
+        observed_completion: dict | None = None,
         updated_at: str,
     ) -> bool:
         p = self.placeholder
@@ -550,7 +600,8 @@ class ComprehensiveRunStore:
             existing = cursor.fetchone()
             terminal_payload = _public_intake_payload_json(
                 _terminal_public_intake_payload(
-                    _decode_json_object_payload(existing[0]) if existing is not None else {}
+                    _decode_json_object_payload(existing[0]) if existing is not None else {},
+                    completion={**(observed_completion or {}), "path": "lease_owner"},
                 )
             )
             cursor.execute(
@@ -585,6 +636,7 @@ class ComprehensiveRunStore:
         run_id: str,
         request_sha256: str,
         commit_sha: str,
+        observed_completion: dict | None = None,
         updated_at: str,
     ) -> bool:
         """Close the crash window after the canonical run was durably created."""
@@ -605,7 +657,10 @@ class ComprehensiveRunStore:
                 connection.commit()
                 return False
             terminal_payload = _public_intake_payload_json(
-                _terminal_public_intake_payload(_decode_json_object_payload(existing[0]))
+                _terminal_public_intake_payload(
+                    _decode_json_object_payload(existing[0]),
+                    completion={**(observed_completion or {}), "path": "canonical_reconciliation"},
+                )
             )
             cursor.execute(
                 f"""
@@ -683,7 +738,7 @@ class ComprehensiveRunStore:
             connection.commit()
         return changed
 
-    def create(self, record: dict[str, Any]) -> dict[str, Any]:
+    def create(self, record: dict[str, Any], *, _controlled_start=None) -> dict[str, Any]:
         canonical = self._validated_copy(record)
         browser_projection = self._build_browser_projection(canonical)
         identity = canonical["identity"]
@@ -699,8 +754,11 @@ class ComprehensiveRunStore:
         history = _review_history(canonical)
         with self._connection() as connection:
             cursor = connection.cursor()
+            from nico.controlled_intake_v2 import commit_start, require_transaction
+            require_transaction(connection, cursor, p)
             try:
                 cursor.execute(statement, values)
+                _record_creation(cursor, self.placeholder, canonical)
                 p = self.placeholder
                 cursor.execute(
                     """
@@ -723,6 +781,7 @@ class ComprehensiveRunStore:
             except Exception as exc:
                 connection.rollback()
                 raise ComprehensiveRunConflict(f"run_already_exists:{identity['run_id']}") from exc
+            commit_start(cursor, p, identity, _controlled_start, self)
             connection.commit()
         return _copy_record_for_store(canonical)
 
@@ -830,7 +889,8 @@ class ComprehensiveRunStore:
                        runs.status,
                        runs.revision,
                        runs.terminal,
-                       runs.integrity_sha256
+                       runs.integrity_sha256,
+                       runs.evidence_ledger_id
                 FROM nico_comprehensive_browser_projections AS projections
                 INNER JOIN nico_comprehensive_runs AS runs
                     ON runs.run_id = projections.run_id
@@ -887,6 +947,10 @@ class ComprehensiveRunStore:
             ).strip()
             if observed != expected:
                 raise ValueError(f"browser_projection_identity_mismatch:{field}")
+        # Bind the full ledger ID to this same canonical row. A valid cache
+        # digest alone cannot establish which ledger produced the response.
+        if not row[12] or projection.get("evidence_ledger_id", identity.get("evidence_ledger_id")) != row[12]:
+            raise ValueError("browser_projection_identity_mismatch:evidence_ledger_id")
         if int(projection.get("revision") or -1) != run_revision:
             raise ValueError("browser_projection_response_revision_mismatch")
         if (
@@ -975,9 +1039,11 @@ class ComprehensiveRunStore:
             customer_id = {p}, project_id = {p}, repository = {p}, commit_sha = {p},
             evidence_ledger_id = {p}, status = {p}, revision = {p}, terminal = {p},
             integrity_sha256 = {p}, updated_at = {p}, payload = {p}
-        WHERE run_id = {p} AND revision = {p}
+        WHERE run_id = {p} AND revision = {p} AND evidence_ledger_id = {p}
         """
-        values = self._row_values(canonical)[1:] + (identity["run_id"], int(expected_revision))
+        values = self._row_values(canonical)[1:] + (
+            identity["run_id"], int(expected_revision), identity["evidence_ledger_id"],
+        )
         with self._connection() as connection:
             cursor = connection.cursor()
             cursor.execute(

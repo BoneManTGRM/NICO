@@ -5,6 +5,7 @@ import hashlib
 import math
 import re
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from statistics import mean, median
 from typing import Any
 
@@ -116,26 +117,29 @@ class _FunctionComplexityVisitor(ast.NodeVisitor):
         self.current_nesting -= 1
 
 
+def _collect_python_import(node: ast.AST, imports: set[str], internal: set[str]) -> None:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            name = str(alias.name or "")
+            if name:
+                imports.add(name)
+                if name.startswith(("nico", "apps")):
+                    internal.add(name)
+    elif isinstance(node, ast.ImportFrom):
+        module = str(node.module or "")
+        name = "." * int(node.level or 0) + module
+        if name:
+            imports.add(name)
+        if int(node.level or 0) > 0 or module.startswith(("nico", "apps")):
+            internal.add(name or ".")
+
+
 def _python_imports(tree: ast.AST) -> tuple[set[str], set[str]]:
     imports: set[str] = set()
     internal: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                name = str(alias.name or "")
-                if name:
-                    imports.add(name)
-                    if name.startswith(("nico", "apps")):
-                        internal.add(name)
-        elif isinstance(node, ast.ImportFrom):
-            module = str(node.module or "")
-            name = "." * int(node.level or 0) + module
-            if name:
-                imports.add(name)
-            if int(node.level or 0) > 0 or module.startswith(("nico", "apps")):
-                internal.add(name or ".")
+        _collect_python_import(node, imports, internal)
     return imports, internal
-
 
 
 def _residual_function_loc(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[int, int]:
@@ -182,7 +186,13 @@ def _analyze_python(path: str, text: str) -> dict[str, Any]:
 
     functions: list[dict[str, Any]] = []
     classes = 0
+    imports: set[str] = set()
+    internal_imports: set[str] = set()
+    # Collect imports from the same walk used to enumerate functions/classes.
     for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            _collect_python_import(node, imports, internal_imports)
+            continue
         if isinstance(node, ast.ClassDef):
             classes += 1
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -208,7 +218,6 @@ def _analyze_python(path: str, text: str) -> dict[str, Any]:
             }
         )
 
-    imports, internal_imports = _python_imports(tree)
     source_loc = sum(1 for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#"))
     return {
         "status": "analyzed",
@@ -407,8 +416,17 @@ def _analyze_cpp(path: str, text: str) -> dict[str, Any]:
                 "language": "c-cpp", "method": "lizard_token_function_analysis"} for item in measured.function_list]}
 
 
-def collect_complexity_evidence(files: dict[str, str]) -> dict[str, Any]:
-    """Measure bounded source complexity from the authorized repository sample."""
+def collect_complexity_evidence(
+    files: dict[str, str],
+    *,
+    record_analyzed_input: Callable[[str, str], None] | None = None,
+) -> dict[str, Any]:
+    """Measure bounded source complexity from the authorized repository sample.
+
+    The optional stage-local observer receives only the path and digest of the
+    actual UTF-8 analyzer input, never source bytes. The caller must separately
+    match the digest to validated Git bytes from this run before using it.
+    """
 
     source_files = {path: text for path, text in files.items() if _is_source_path(path)}
     analyses: list[dict[str, Any]] = []
@@ -418,10 +436,14 @@ def collect_complexity_evidence(files: dict[str, str]) -> dict[str, Any]:
             analysis = _analyze_cpp(path, text)
         else:
             analysis = _analyze_python(path, text) if path.lower().endswith(".py") else _analyze_javascript(path, text)
-        if analysis.get("status") == "parse_failed":
+        if analysis.get("status") != "analyzed" or analysis.get("path") != path:
             parse_notes.append(str(analysis.get("note") or f"Could not parse {path}."))
             continue
         analyses.append(analysis)
+        if record_analyzed_input is not None and (
+                path.lower().endswith(".py") and analysis.get("method") == "python_ast"
+                or path.lower().endswith(CPP_SOURCE_SUFFIXES) and analysis.get("method") == "lizard_token_function_analysis"):
+            record_analyzed_input(path, hashlib.sha256(text.encode("utf-8")).hexdigest())
 
     functions = [item for analysis in analyses for item in analysis.get("functions") or [] if isinstance(item, dict)]
     complexities = [int(item.get("cyclomatic_complexity") or 0) for item in functions]

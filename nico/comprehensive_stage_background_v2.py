@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -19,6 +20,7 @@ from nico.comprehensive_stage_watchdog_v1 import apply_stage_watchdog
 VERSION = "nico.comprehensive_stage_background.v3"
 DEFAULT_ORPHAN_SECONDS = 270.0
 _RUNNING_REASON = "comprehensive_stage_background_execution_in_progress"
+_ORDINARY_COVERAGE_OPT_IN = "NICO_ORDINARY_VERIFIED_COVERAGE_ENABLED"
 _LOCAL_TASKS: dict[str, dict[str, Any]] = {}
 _LOCAL_TASKS_LOCK = threading.RLock()
 
@@ -70,15 +72,16 @@ def _marker_lease(record: Mapping[str, Any], stage_id: str) -> str:
     return _text(execution.get("lease_id"))
 
 
-def _marker_started_epoch(record: Mapping[str, Any], stage_id: str) -> float:
-    marker = _stage_marker(record, stage_id)
-    execution = marker.get("stage_execution")
-    if not isinstance(execution, Mapping):
-        return 0.0
-    try:
-        return float(execution.get("started_epoch") or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
+def _claim_time_remaining(execution: Mapping[str, Any]) -> float:
+    """A restart or configuration change must not alter an outstanding lease."""
+    start = execution.get("started_epoch")
+    duration = execution.get("orphan_after_seconds")
+    now = time.time()
+    if (type(start) not in (int, float) or not 0 < start <= now
+            or type(duration) not in (int, float) or not 30 <= duration <= 900
+            or not math.isfinite(now)):
+        raise ValueError("detached_stage_claim_timing_invalid")
+    return duration - (now - start)
 
 
 def _running_result(
@@ -198,9 +201,8 @@ class ComprehensiveStagePublicationCoordinator:
 
         lease_id = _marker_lease(record, stage_id)
         if lease_id:
-            started_epoch = _marker_started_epoch(record, stage_id)
-            age = max(0.0, time.time() - started_epoch) if started_epoch else 0.0
-            if started_epoch and age < _orphan_seconds():
+            execution = _stage_marker(record, stage_id)["stage_execution"]
+            if _claim_time_remaining(execution) > 0:
                 return record
 
             latest = self._store.load(run_id)
@@ -243,11 +245,30 @@ class ComprehensiveStagePublicationCoordinator:
         except ComprehensiveRunConflict:
             return self._store.load(run_id)
 
+        coverage_lease = None
+        if (stage_id == "repository_and_delivery_evidence"
+                and os.getenv(_ORDINARY_COVERAGE_OPT_IN) == "1"):
+            from nico.comprehensive_browser_continuation_dispatch_v1 import _current_requester_authority
+
+            admission = _current_requester_authority(run_id)
+            if admission is not None:
+                from nico.ordinary_requester_capture_lease_v1 import resolve_capture_lease
+
+                coverage_lease = resolve_capture_lease(
+                    authorized_requester_run=admission, canonical_before_claim=record,
+                    canonical_committed_claim=claimed, worker_ticket_id=lease_id,
+                )
+            else:
+                from nico.ordinary_specialist_capture_v1 import resolve_specialist_lease
+
+                coverage_lease = resolve_specialist_lease(self._store, record, claimed, lease_id)
+        optional = {"coverage_claim": (coverage_lease, claimed)} if coverage_lease is not None else {}
         self._start_worker(
             lease_id=lease_id,
             stage_id=stage_id,
             executor=executor,
             context=dict(context),
+            **optional,
         )
         return claimed
 
@@ -258,6 +279,7 @@ class ComprehensiveStagePublicationCoordinator:
         stage_id: str,
         executor,
         context: Mapping[str, Any],
+        coverage_claim: tuple[Any, Mapping[str, Any]] | None = None,
     ) -> None:
         state = {"stage_id": stage_id, "started_epoch": time.time()}
         with _LOCAL_TASKS_LOCK:
@@ -265,6 +287,9 @@ class ComprehensiveStagePublicationCoordinator:
 
         def invoke() -> None:
             report_runtime_rebound = False
+            coverage_mailbox = None
+            cli_mailbox = None
+            specialist = None
             try:
                 if report_stage(stage_id):
                     installation = install_report_worker_runtime_v90()
@@ -276,11 +301,40 @@ class ComprehensiveStagePublicationCoordinator:
                     if not report_runtime_rebound:
                         raise RuntimeError("detached report worker v90 runtime guard not authoritative")
 
-                raw = execute_stage_with_timeout(
-                    executor,
-                    context,
-                    stage_id=stage_id,
-                )
+                if coverage_claim is None or os.getenv(_ORDINARY_COVERAGE_OPT_IN) != "1":
+                    raw = execute_stage_with_timeout(executor, context, stage_id=stage_id)
+                else:
+                    from nico.comprehensive_stage_execution_timeout_v1 import _timeout_seconds
+                    from contextlib import nullcontext
+                    from nico.ordinary_requester_capture_lease_v1 import (
+                        OrdinaryCaptureLease, SpecialistCaptureLease, execute_with_ordinary_capture_claim,
+                    )
+                    from nico.ordinary_coverage_stage_commit_v1 import (
+                        StageCoverageMailbox, scoped_stage_coverage_mailbox,
+                    )
+
+                    from nico.cli_facade_capture_mailbox_v1 import (
+                        CliFacadeMailbox, scoped_cli_facade_mailbox,
+                    )
+
+                    limit = _timeout_seconds()
+                    lease, canonical_claim = coverage_claim
+                    coverage_mailbox = StageCoverageMailbox(lease)
+                    if type(lease) is OrdinaryCaptureLease:
+                        cli_mailbox = CliFacadeMailbox(lease)
+                    elif type(lease) is SpecialistCaptureLease:
+                        specialist = lease
+
+                    def collect_in_owned_scope(stage_context):
+                        cli_scope = scoped_cli_facade_mailbox(cli_mailbox) if cli_mailbox is not None else nullcontext()
+                        with scoped_stage_coverage_mailbox(coverage_mailbox), cli_scope:
+                            return executor(stage_context)
+
+                    raw = execute_with_ordinary_capture_claim(
+                        executor=collect_in_owned_scope, context=context, lease=lease, worker_ticket_id=lease_id,
+                        canonical_claim=canonical_claim, timeout_seconds=limit,
+                        execute_stage=execute_stage_with_timeout,
+                    )
                 source_record = self._store.load(_text(context.get("run_id")))
                 result = apply_stage_watchdog(
                     source_record,
@@ -296,11 +350,20 @@ class ComprehensiveStagePublicationCoordinator:
                     report_runtime_rebound=report_runtime_rebound,
                 )
             try:
+                staged = coverage_mailbox.finish() if coverage_mailbox is not None else None
+                extra = {"ordinary_coverage_commit": staged} if staged is not None else {}
+                if specialist is not None:
+                    extra["specialist_lease"] = specialist
+                if cli_mailbox is not None:
+                    cli_proposal = cli_mailbox.finish()
+                    if cli_proposal is not None and staged is not None and result.get("status") == "complete":
+                        extra["cli_source_proposal"] = cli_proposal
                 self._publish_result(
                     lease_id=lease_id,
                     stage_id=stage_id,
                     run_id=_text(context.get("run_id")),
                     result=result,
+                    **extra,
                 )
             finally:
                 with _LOCAL_TASKS_LOCK:
@@ -319,6 +382,9 @@ class ComprehensiveStagePublicationCoordinator:
         stage_id: str,
         run_id: str,
         result: Mapping[str, Any],
+        ordinary_coverage_commit: object | None = None,
+        cli_source_proposal: object | None = None,
+        specialist_lease: object | None = None,
     ) -> str:
         for _ in range(4):
             current = self._store.load(run_id)
@@ -328,11 +394,32 @@ class ComprehensiveStagePublicationCoordinator:
                 return "superseded"
 
             expected_revision = int(current["revision"])
+            optional = ({"_ordinary_coverage_commit": ordinary_coverage_commit}
+                        if ordinary_coverage_commit is not None else {})
+            if cli_source_proposal is not None:
+                optional["_cli_source_proposal"] = cli_source_proposal
             updated = apply_comprehensive_stage_result(
                 current,
                 stage_id=stage_id,
                 result=dict(result),
+                **optional,
             )
+            if specialist_lease is not None:
+                from nico.ordinary_committed_coverage_readback_v1 import specialist_measurement
+                from nico.ordinary_specialist_capture_v1 import still_authorized
+
+                # Verify any proposed count against the exact post-update
+                # profile. A missing measurement supplies no percentage.
+                try:
+                    specialist_measurement(updated, trusted_scope=specialist_lease.binding)
+                    accepted = still_authorized(specialist_lease, self._store, current)
+                except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+                    accepted = False
+                if not accepted:
+                    blocked = _failure_result(current["identity"], stage_id=stage_id,
+                                              message="specialist_capture_not_verified")
+                    updated = apply_comprehensive_stage_result(current, stage_id=stage_id, result=blocked)
+                    result = blocked
             try:
                 self._store.save(updated, expected_revision=expected_revision)
             except ComprehensiveRunConflict:

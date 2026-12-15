@@ -18,7 +18,7 @@ MAX_ARCHIVE_BYTES = int(os.getenv("NICO_MAX_SOURCE_ARCHIVE_BYTES", str(120 * 102
 MAX_SOURCE_FILES = int(os.getenv("NICO_MAX_ARCHIVE_SOURCE_FILES", "2500"))
 MAX_SOURCE_FILE_BYTES = int(os.getenv("NICO_MAX_ARCHIVE_SOURCE_FILE_BYTES", str(600_000)))
 MAX_TOTAL_SOURCE_BYTES = int(os.getenv("NICO_MAX_ARCHIVE_SOURCE_TOTAL_BYTES", str(90 * 1024 * 1024)))
-from nico.full_assessment_complexity_evidence import SOURCE_SUFFIXES as _SOURCE_SUFFIXES
+from nico.full_assessment_complexity_evidence import SOURCE_SUFFIXES as _SOURCE_SUFFIXES, _is_source_path
 SOURCE_SUFFIXES = set(_SOURCE_SUFFIXES)
 SKIP_PARTS = {".git", ".venv", "venv", "node_modules", ".next", "dist", "build", "vendor", "coverage", "coverage_html", "__pycache__"}
 
@@ -75,7 +75,12 @@ def _archive_sources(data: bytes) -> tuple[dict[str, str], dict[str, Any]]:
     inspected_files = inspected_bytes = 0
     source_file_bytes: dict[str, int] = {}
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        members = sorted((item for item in archive.infolist() if not item.is_dir()), key=lambda item: item.filename)
+        def selection_key(member):
+            parts = PurePosixPath(member.filename).parts
+            relative = PurePosixPath(*parts[1:]).as_posix() if len(parts) > 1 else ""
+            return not _is_source_path(relative), member.filename
+
+        members = sorted((item for item in archive.infolist() if not item.is_dir()), key=selection_key)
         for member in members:
             parts = PurePosixPath(member.filename).parts
             relative = PurePosixPath(*parts[1:]).as_posix() if len(parts) > 1 else ""
@@ -198,7 +203,7 @@ def install_full_source_archive_profile_v1() -> dict[str, Any]:
             "bounded_api": {"file_limit": MAX_TEXT_FILES, "per_file_byte_limit": MAX_FILE_BYTES},
             "exact_sha_archive": {"file_limit": MAX_SOURCE_FILES, "per_file_byte_limit": MAX_SOURCE_FILE_BYTES,
                                   "total_byte_limit": MAX_TOTAL_SOURCE_BYTES, "archive_byte_limit": MAX_ARCHIVE_BYTES},
-            "selection_method": "Bounded API priority paths followed by sorted eligible paths; exact-SHA archive sources in sorted path order within existing archive file and byte limits. Overlapping paths are counted once.",
+            "selection_method": "Bounded API priority paths followed by sorted eligible paths; exact-SHA archive sources in complexity-eligible-first order, sorted by path within each group within existing archive file and byte limits. Overlapping paths are counted once.",
         }
         result["archive_source_profile"] = {
             "status": "attached",

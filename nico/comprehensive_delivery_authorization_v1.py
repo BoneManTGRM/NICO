@@ -191,6 +191,9 @@ def authorize_accepted_edition(
     accepted_manifest_sha = _accepted_manifest_hash(manifest)
     _assert_current_accepted_edition(record, manifest)
     exact_identity = assert_expected_review_artifact_identity(record, expected_artifact_identity)
+    from nico.final_score_delivery_v1 import require_final_seven_controls
+
+    require_final_seven_controls(record)
     human = reviewer_binding(
         reviewer=authorizer,
         reviewer_role=authorizer_role,

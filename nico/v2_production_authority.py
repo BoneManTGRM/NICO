@@ -301,8 +301,20 @@ def _canonical_source(
     from nico.comprehensive_final_report_execution_v1 import (
         _canonical_final_report_context,
     )
+    from nico.ordinary_score_inputs import MARKER
+    from nico.ordinary_scoring_ledgers import publication_scoring_stage
 
     started = time.perf_counter()
+    # Canonical publication skips the legacy builder that applies v53. Reconcile
+    # before alias synchronization and hashing, on a report-only copy. Retain
+    # the original provider stage for independent replay at issuance.
+    stages = context.get("prior_stage_results")
+    key = "evidence_reconciliation_and_scoring"
+    scoring = stages.get(key) if isinstance(stages, dict) else None
+    assessment = scoring.get("assessment") if isinstance(scoring, dict) else None
+    if isinstance(assessment, dict) and MARKER in assessment:
+        projected = publication_scoring_stage(stages)
+        context = {**context, "prior_stage_results": {**stages, key: projected}}
     report_context, score_truth = _canonical_final_report_context(context)
     source = build_canonical_report_source(report_context)
     elapsed = round(time.perf_counter() - started, 3)

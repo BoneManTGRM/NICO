@@ -213,6 +213,9 @@ def require_new_report_release_readiness(record: Mapping[str, Any]) -> None:
         and version_truth(record)["deployment_identity_established"] is True
         and observed_source == provenance.get("backend_build_commit"),
         "report_release_provenance_unverified")
+    from nico.final_score_delivery_v1 import require_final_seven_controls
+
+    require_final_seven_controls(record)
 
 
 def _version_identity(record: Mapping[str, Any]) -> dict[str, Any]:

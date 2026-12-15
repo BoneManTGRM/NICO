@@ -35,6 +35,87 @@ def score_band(value: Any) -> str:
     return "CRITICAL"
 
 
+def scored_control_counts(assessment: Mapping[str, Any]) -> tuple[int, int] | None:
+    """Use the same scored population on both covers and in parity receipts."""
+    from nico.ordinary_score_inputs import MARKER, valid_score_population
+
+    if not valid_score_population(assessment):
+        return None
+    ordinary = MARKER in assessment
+    sections = assessment.get("sections")
+    if not isinstance(sections, list) or not sections:
+        return None
+    # Some older scorecards predate the weighting ledger. When the ledger
+    # exists, only explicitly included rows can provide scoring credit.
+    weights = assessment.get("scoring_weights")
+    included: dict[str, int | float] = {}
+    if weights is not None:
+        if not isinstance(weights, list):
+            return None
+        seen: set[str] = set()
+        for row in weights:
+            if not isinstance(row, Mapping):
+                return None
+            control = row.get("section_id")
+            if not isinstance(control, str) or not control.strip() or control in seen:
+                return None
+            seen.add(control)
+            if ordinary and (type(row.get("included")) is not bool
+                             or (row["included"] is False and row.get("technical_score") is not None)):
+                return None
+            if row.get("included") is True:
+                weight, score = row.get("weight"), row.get("technical_score")
+                if type(weight) not in (int, float) or not weight > 0:
+                    return None
+                if type(score) not in (int, float) or not 0 <= score <= 100:
+                    return None
+                included[control] = score
+    ids: set[str] = set()
+    scored = 0
+    for section in sections:
+        if not isinstance(section, Mapping):
+            return None
+        control = section.get("id")
+        if not isinstance(control, str) or not control.strip() or control in ids:
+            return None
+        ids.add(control)
+        value = section.get("presented_score", section.get("score_value", section.get("score")))
+        if ordinary:
+            # A number in a scorecard cell must count in the same population.
+            # Missing rows and fallback aliases cannot supply scoring credit.
+            if ("presented_score" not in section or (value is not None and type(value) is not int)
+                    or any(key in section and (type(section[key]) is not type(value) or section[key] != value)
+                           for key in ("score", "source_score", "score_value"))
+                    or (value is None) != (section.get("exclude_from_maturity") is True)):
+                return None
+        if (value is None or section.get("exclude_from_maturity") is True
+                or section.get("directly_scored") is False or section.get("supplemental") is True
+                or _text(section.get("score_status")).upper() in {"NOT_SCORED", "NOT SCORED", "SIN PUNTUACIÓN"}
+                or weights is not None and control not in included):
+            if ordinary and value is not None:
+                return None
+            continue
+        if type(value) not in (int, float) or not 0 <= value <= 100:
+            return None
+        if weights is not None and value != included[control]:
+            return None
+        scored += 1
+    if weights is not None and scored != len(included):
+        return None  # An included weight must match one eligible section.
+    if ordinary:
+        contract = assessment.get("score_contract")
+        ledger = contract.get("scored_population") if isinstance(contract, Mapping) else None
+        excluded = [s["id"] for s in sections if s.get("exclude_from_maturity") is True]
+        if (weights is not None and seen != ids or not isinstance(ledger, Mapping)
+                or type(ledger.get("scored_section_count")) is not int
+                or type(ledger.get("total_section_count")) is not int
+                or ledger.get("scored_section_count") != scored
+                or ledger.get("total_section_count") != len(ids)
+                or ledger.get("excluded_section_ids") != excluded):
+            return None
+    return scored, len(ids)
+
+
 def normalize_scored_sections(assessment: Mapping[str, Any]) -> dict[str, Any]:
     """Give every numeric section one score band while preserving assurance limits.
 
@@ -195,6 +276,7 @@ def assessment_semantic_sha256(assessment: Mapping[str, Any]) -> str:
 
 
 __all__ = [
+    "scored_control_counts",
     "VERSION",
     "assessment_semantic_payload",
     "assessment_semantic_sha256",

@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from nico import comprehensive_native_providers as providers
+from nico.canonical_section_status_v1 import scored_control_counts
 from nico.comprehensive_decision_grade_model_v5 import (
     VERSION,
     _bounded_int,
@@ -214,8 +215,6 @@ def _ci_control(workflow: dict[str, Any], successful: int, non_success: int) -> 
 
 
 def _architecture_control(complexity: dict[str, Any]) -> dict[str, Any]:
-    measured = complexity.get("complexity_score")
-    score = int(measured) if isinstance(measured, (int, float)) else 78
     functions = _bounded_int(complexity.get("functions_measured"))
     high = _bounded_int(complexity.get("high_complexity_functions"))
     ratio = complexity.get("high_complexity_ratio")
@@ -236,7 +235,8 @@ def _architecture_control(complexity: dict[str, Any]) -> dict[str, Any]:
                 f"measured complexity {_bounded_int(hotspot.get('cyclomatic_complexity'))}."
             )
     return {
-        "score": score,
+        # This producer has observations but no approved architecture rubric.
+        "score": None,
         "functions": functions,
         "high": high,
         "ratio": ratio,
@@ -256,7 +256,7 @@ def _velocity_control(activity: dict[str, Any]) -> dict[str, Any]:
         "commits": commits,
         "pulls": pulls,
         "merged": merged,
-        "score": 84 if complete else 65,
+        "score": None,  # Activity does not establish immutable delivery capacity.
         "findings": [] if complete else ["Commit or pull-request history was incomplete for delivery-process analysis."],
     }
 
@@ -385,7 +385,7 @@ def _architecture_section(
     summary = "Snapshot-bound source footprint, measured complexity, duplication, nesting, and named hotspots were evaluated."
     if nesting_measured < control['functions'] or control['nesting'] is None:
         summary = "Snapshot-bound source footprint and measured complexity evidence were evaluated."
-    return _section(
+    section = _section(
         "architecture_debt",
         "Architecture & Technical Debt",
         control["score"],
@@ -401,10 +401,12 @@ def _architecture_section(
         control["findings"],
         list(complexity.get("unavailable_data_notes") or []),
     )
+    section["score_status"] = "NOT_SCORED"
+    return section
 
 
 def _velocity_section(control: dict[str, Any]) -> dict[str, Any]:
-    return _section(
+    section = _section(
         "velocity_complexity",
         "Velocity / Complexity",
         control["score"],
@@ -416,6 +418,8 @@ def _velocity_section(control: dict[str, Any]) -> dict[str, Any]:
         ],
         control["findings"],
     )
+    section["score_status"] = "NOT_SCORED"
+    return section
 
 
 def _sections(
@@ -586,6 +590,7 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
     )
     maturity = assessment["maturity_signal"]
     metrics = assessment["limitation_metrics"]
+    counts = scored_control_counts(assessment)
     return providers._result(
         context,
         summary="Canonical decision-grade scoring completed with technical score, evidence assurance, and delivery authorization separated.",
@@ -594,7 +599,7 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
             "maturity_level": maturity["level"],
             "technical_score": maturity["presented_score"],
             "technical_band": maturity["score_band_label"],
-            "scored_sections": len(assessment["sections"]),
+            "scored_sections": counts[0] if counts is not None else None,
             "assessment_wide_limitation_records": metrics["assessment_wide_records"],
             "score_affecting_limitation_records": metrics["score_affecting_records"],
             "finding_register_count": len(assessment["findings_register"]),

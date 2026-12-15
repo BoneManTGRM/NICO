@@ -1,0 +1,13 @@
+{
+  "version": "nico.architecture-holdout-result.v2",
+  "status": null,
+  "rubric_version": null,
+  "rubric_sha256": null,
+  "evaluator": "nico.ordinary_architecture_evaluator_v1.evaluate",
+  "evaluator_sha256": null,
+  "scope": null,
+  "adjudicator": null,
+  "independent_calibration_sha256": null,
+  "evaluated_at": null,
+  "checks": null
+}

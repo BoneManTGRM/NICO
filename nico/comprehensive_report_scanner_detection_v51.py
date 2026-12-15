@@ -77,6 +77,8 @@ def _walk_strings(value: Any, depth: int = 0) -> Iterable[str]:
         return
     if isinstance(value, dict):
         for key, item in value.items():
+            if key == "architecture_receipt":
+                continue  # Private source locations are never scanner status prose.
             yield _text(key)
             yield from _walk_strings(item, depth + 1)
     elif isinstance(value, (list, tuple, set)):
@@ -196,6 +198,8 @@ def _collect_structured_tool_fields(value: Any, records: dict[str, dict[str, Any
         return
     if isinstance(value, dict):
         for key, item in value.items():
+            if key == "architecture_receipt":
+                continue
             normalized_key = _text(key, 80).casefold()
             if normalized_key in {"tools_run", "completed_tools", "completed_scanners", "scanner_execution_completed"}:
                 for tool in _items(item):

@@ -15,7 +15,7 @@ from nico.comprehensive_final_report_execution_boundary_v4 import (
     FINAL_REPORT_STAGE_ID,
     execute_final_report_stage,
 )
-from nico.comprehensive_run_record import apply_comprehensive_stage_result
+from nico.comprehensive_run_record import SUCCESS_STAGE_STATUSES, apply_comprehensive_stage_result
 from nico.comprehensive_run_store import ComprehensiveRunConflict, ComprehensiveRunStore
 
 VERSION = "nico.comprehensive_final_report_background.v6"
@@ -110,6 +110,105 @@ def _marker_lease(record: Mapping[str, Any]) -> str:
     if not isinstance(execution, Mapping):
         return ""
     return _text(execution.get("lease_id"))
+
+
+def _context_has_committed_ordinary_coverage(context: Mapping[str, Any]) -> bool:
+    # This is only an opt-in marker, never proof. The renderer verifies the
+    # protected CAS result separately before entering any coverage authority.
+    stages = context.get("prior_stage_results")
+    stage = stages.get("repository_and_delivery_evidence") if isinstance(stages, Mapping) else None
+    return isinstance(stage, Mapping) and "ordinary_verified_coverage_commit_v1" in stage
+
+
+def _committed_coverage_scope(store, *, lease_id, context):
+    """Enter private coverage scope from the exact protected final CAS record."""
+    if not _context_has_committed_ordinary_coverage(context):
+        return nullcontext()
+    from nico.exact_source_python_measurement_v1 import RunBinding
+    from nico.generated_coverage_render_scope_v1 import generated_coverage_authority
+    from nico.ordinary_committed_coverage_readback_v1 import committed_ordinary_coverage
+
+    record = store.load(_text(context.get("run_id")))
+    identity = record["identity"]
+    snapshot = record["stage_results"]["immutable_repository_snapshot"]["snapshot"]
+    fields = ("repository", "run_id", "commit_sha", "evidence_ledger_id", "customer_id", "project_id")
+    if (_marker_lease(record) != lease_id or record.get("terminal") is not False
+            or any(context.get(key) != identity.get(key) for key in fields)):
+        raise ValueError("ordinary_coverage_final_report_claim_mismatch")
+    binding = RunBinding(
+        identity["repository"], identity["run_id"], identity["commit_sha"], snapshot["tree_sha"],
+        identity["evidence_ledger_id"], identity["customer_id"], identity["project_id"],
+    )
+    projection = committed_ordinary_coverage(record, trusted_scope=binding)
+    if projection is None:
+        raise ValueError("ordinary_coverage_final_report_proof_missing")
+    return generated_coverage_authority(
+        projection, publication_claim=(lease_id, record["revision"], record["integrity_sha256"]),
+    )
+
+
+_FINAL_COVERAGE_EXECUTION_KEY = "ordinary_verified_final_coverage_v1"
+
+
+def _bind_final_coverage_result(result, *, current, lease_id, authority):
+    """Bind an internal typed render range to the same final-stage CAS."""
+    output = dict(result)
+    prior = output.get("stage_execution")
+    execution = dict(prior) if isinstance(prior, Mapping) else {}
+    # Never accept the reserved receipt from any executor output.
+    if _FINAL_COVERAGE_EXECUTION_KEY in execution:
+        execution.pop(_FINAL_COVERAGE_EXECUTION_KEY)
+        output["stage_execution"] = execution
+    status = _text(output.get("status") or "complete").casefold()
+    if status not in SUCCESS_STAGE_STATUSES:
+        return output
+    if authority is None:
+        stages = current.get("stage_results") or {}
+        source = stages.get("repository_and_delivery_evidence") or {}
+        canonical = (output.get("report_package") or {}).get("json") or {}
+        if ("ordinary_verified_coverage_commit_v1" in source
+                or "verified_source_coverage_presentation_v1" in canonical):
+            raise ValueError("ordinary_final_coverage_composer_authority_required")
+        return output
+    from nico.generated_coverage_pdf_boundary_v1 import CoveragePageRange
+    from nico.ordinary_coverage_stage_commit_v1 import STAGE, STAGE_COMMIT_KEY
+    from nico.source_table_export_binding import _encoded
+    from nico.verified_complexity_view_v1 import _digest
+
+    package = output["report_package"]
+    locale = current["identity"]["report_language"]
+    current_receipt = current["stage_results"][STAGE][STAGE_COMMIT_KEY]
+    covered = authority.finalized_source_ranges.get(locale)
+    original = authority.composed_ranges.get(locale)
+    projection = authority.projection.payload()
+    if (authority.publication_claim != (lease_id, current["revision"], current["integrity_sha256"])
+            or status != "complete" or execution.get("publication_lease_id") != lease_id
+            or execution.get("publication_phase") != "published"
+            or package["json"].get("report_language") != locale
+            or type(covered) is not CoveragePageRange or type(original) is not CoveragePageRange
+            or covered.locale != locale or original.locale != locale
+            or covered.page_count != 1 or original.page_count != 1 or covered.first_page < 2
+            or covered.artifact_sha256 != package.get("pdf_sha256")
+            or covered.projection_sha256 != original.projection_sha256
+            or current_receipt.get("projection_sha256") != _digest(projection)
+            or _encoded(package["json"].get("verified_source_coverage_presentation_v1")) != _encoded(projection)):
+        raise ValueError("ordinary_final_coverage_composer_authority_mismatch")
+    execution[_FINAL_COVERAGE_EXECUTION_KEY] = {
+        "schema": _FINAL_COVERAGE_EXECUTION_KEY,
+        "source_run_id": current["identity"]["run_id"],
+        "source_commit_sha": current["identity"]["commit_sha"],
+        "committed_final_revision": int(current["revision"]) + 1,
+        "measurement_projection_sha256": current_receipt["projection_sha256"],
+        "publication_lease_id": lease_id,
+        "locale": locale,
+        "first_page": covered.first_page,
+        "page_count": covered.page_count,
+        "projection_page_sha256": covered.projection_sha256,
+        "source_pdf_sha256": covered.artifact_sha256,
+        "canonical_truth_sha256": package["canonical_truth_sha256"],
+    }
+    output["stage_execution"] = execution
+    return output
 
 
 def _local_task_active(lease_id: str) -> bool:
@@ -692,14 +791,18 @@ class FinalReportPublicationCoordinator:
                     outcome = "superseded"
                     return
 
-                result = execute_final_report_stage(
-                    executor,
-                    context,
-                    durable_coordinator_owns_lifetime=True,
-                )
+                with _committed_coverage_scope(
+                    self._store, lease_id=lease_id, context=context,
+                ) as coverage_authority:
+                    result = execute_final_report_stage(
+                        executor,
+                        context,
+                        durable_coordinator_owns_lifetime=True,
+                    )
                 outcome = self._publish_result(
                     lease_id=lease_id,
                     run_id=_text(context.get("run_id")),
+                    coverage_authority=coverage_authority,
                     result=_with_publication_metadata(
                         result,
                         lease_id=lease_id,
@@ -790,6 +893,7 @@ class FinalReportPublicationCoordinator:
         lease_id: str,
         run_id: str,
         result: Mapping[str, Any],
+        coverage_authority=None,
     ) -> str:
         for _ in range(4):
             current = self._store.load(run_id)
@@ -802,6 +906,7 @@ class FinalReportPublicationCoordinator:
                 current,
                 stage_id=FINAL_REPORT_STAGE_ID,
                 result=dict(result),
+                _ordinary_final_authority=coverage_authority,
             )
             try:
                 self._store.save(

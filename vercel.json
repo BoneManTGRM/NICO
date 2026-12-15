@@ -2,6 +2,7 @@
   "git": {
     "deploymentEnabled": {
       "main": true,
+      "release/declared-python-v2": false,
       "release/ordinary-private-delivery": false,
       "release/ordinary-pdf-cache-reprobe": false,
       "release/ordinary-report-locale-followup": false,
@@ -12,7 +13,10 @@
       "fix/atlas-nico-report-evidence-20261122": false,
       "fix/atlas-nico-owned-typescript-release-20261127": false,
       "release/ordinary-requester-pdf-status": false,
-      "release/ordinary-coverage-reasons": false
+      "release/ordinary-coverage-reasons": false,
+      "private/ordinary-reviewer-enrollment": false,
+      "private/ordinary-exact-capture": false,
+      "release/ordinary-verified-report": false
     }
   }
 }

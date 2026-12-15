@@ -126,8 +126,10 @@ def test_ast_diagnostics_are_explicit_partial_observations(monkeypatch, count, s
     analysis = {"path": CONTROL_PATH, "language": "javascript-typescript",
                 "method": "typescript_compiler_ast", "status": status,
                 "parser_diagnostic_count": count, "functions": [], "source_loc": 1}
-    monkeypatch.setattr(complexity, "_run_typescript_ast",
-                        lambda files: {"status": "complete", "parser_version": "fixture", "analyses": [analysis]})
+    monkeypatch.setattr(complexity, "_run_typescript_ast", lambda files: {
+        "status": "complete", "parser": "typescript_compiler_api", "parser_version": "6.0.3",
+        "parse_failures": [{"path": CONTROL_PATH}], "analyses": [analysis],
+    })
     result = complexity._build_complexity({CONTROL_PATH: CONTROL})
     _assert_diagnostic_file_is_partial(result, CONTROL_PATH)
     assert result["parse_notes"] == [

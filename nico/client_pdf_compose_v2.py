@@ -4,11 +4,14 @@ import io
 import re
 import unicodedata
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pypdf import PdfReader, PdfWriter
 
 from nico.comprehensive_client_ready_projection_v1 import EN_BOUNDARY, ES_BOUNDARY
+
+if TYPE_CHECKING:
+    from nico.generated_coverage_pdf_boundary_v1 import CoveragePageRange, CoveragePageRequest
 
 VERSION = "nico.client-pdf-compose.v3.11"
 CORE_REVIEW_COMPANION_PAGES = 8
@@ -329,6 +332,8 @@ def compose_compact_client_pdf(
     ci_boundary_pdf: bytes | None = None,
     human_evidence_pdf: bytes | None = None,
     page_limit: int | None = None,
+    coverage_page: CoveragePageRequest | None = None,
+    coverage_receipt: list[CoveragePageRange] | None = None,
 ) -> bytes:
     """Retain one cover, the decision body, and every required client page.
 
@@ -357,6 +362,17 @@ def compose_compact_client_pdf(
     human_evidence = _optional_pdf_reader(human_evidence_pdf, label="human evidence")
     register = PdfReader(io.BytesIO(register_pdf))
     gate = PdfReader(io.BytesIO(gate_pdf))
+    if ((coverage_page is None) != (coverage_receipt is None)
+            or coverage_receipt is not None and (type(coverage_receipt) is not list or coverage_receipt)):
+        raise ValueError("generated_coverage_composer_receipt_invalid")
+    coverage, coverage_digest = None, None
+    if coverage_page is not None:
+        from nico.generated_coverage_pdf_boundary_v1 import render_selected_coverage_page
+
+        coverage_digest, coverage_pdf = render_selected_coverage_page(coverage_page)
+        coverage = _optional_pdf_reader(coverage_pdf, label="verified source coverage")
+        if coverage is None or len(coverage.pages) != 1:
+            raise ValueError("generated_coverage_composer_page_count_invalid")
 
     retained = _retained_primary_pages(base, ci_boundary)
 
@@ -370,6 +386,7 @@ def compose_compact_client_pdf(
         + required_review_count
         + required_ci_boundary_count
         + (len(human_evidence.pages) if human_evidence is not None else 0)
+        + int(coverage is not None)
     )
     from nico.report_delivery_timing_v1 import record_report_delivery_failure_reason
     from nico.pdf_cap_failure_diagnostics import attach_pdf_cap_diagnostic
@@ -383,6 +400,7 @@ def compose_compact_client_pdf(
                 "retained_body_pages_after_reflow": len(retained),
                 "register_pages": len(register.pages), "gate_pages": len(gate.pages),
                 "review_pages": review_count, "ci_boundary_pages": ci_boundary_count,
+                "verified_coverage_pages": int(coverage is not None),
                 "human_evidence_pages": len(human_evidence.pages) if human_evidence is not None else 0,
                 "required_pages": reserved_count, "total_pages": len(retained) + reserved_count,
             })
@@ -439,6 +457,12 @@ def compose_compact_client_pdf(
         writer.add_page(page)
     for page in selected_review_pages:
         writer.add_page(page)
+    coverage_first_page = None
+    if coverage is not None:
+        from nico.generated_coverage_pdf_boundary_v1 import mark_selected_coverage_page
+
+        coverage_first_page = len(writer.pages) + 1
+        mark_selected_coverage_page(writer, coverage.pages[0], projection_sha256=coverage_digest)
     if human_evidence is not None:
         for page in human_evidence.pages:
             writer.add_page(page)
@@ -455,6 +479,12 @@ def compose_compact_client_pdf(
         raise ValueError(
             f"client-ready PDF exceeds the {page_limit}-page boundary: {page_count}"
         )
+    if coverage_first_page is not None:
+        from nico.generated_coverage_pdf_boundary_v1 import verify_composed_coverage_page
+
+        coverage_receipt.append(verify_composed_coverage_page(
+            pdf, coverage_page, first_page=coverage_first_page,
+        ))
     return pdf
 
 

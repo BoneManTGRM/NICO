@@ -307,7 +307,7 @@ def test_timed_out_serializer_keeps_directory_until_writer_physically_finishes(m
     spawn = Mock(side_effect=AssertionError('must not spawn after serialization deadline'))
     monkeypatch.setattr(worker_module.subprocess, 'Popen', spawn)
     def run():
-        try: worker_module.run_worker({}, identity(), stop=Event(), heartbeat=Mock(), state=state, max_seconds=900)
+        try: worker_module.run_worker({'reports': {'json': {}}}, identity(), stop=Event(), heartbeat=Mock(), state=state, max_seconds=900)
         except BaseException as error: errors.append(error)
     thread = Thread(target=run, daemon=True); thread.start()
     try:
@@ -440,7 +440,7 @@ def test_output_loading_consumes_original_worker_deadline(monkeypatch):
     monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: ticks[0]))
     monkeypatch.setattr(Path, 'read_text', slow_read)
     with pytest.raises(RuntimeError, match='cancelled_or_expired'):
-        module.run_worker({}, identity(), stop=Event(), heartbeat=Mock(), state=state, max_seconds=900)
+        module.run_worker({'reports': {'json': {}}}, identity(), stop=Event(), heartbeat=Mock(), state=state, max_seconds=900)
     assert state['physical_worker_exit_confirmed'] is True
     assert state['temporary_files_cleanup_confirmed'] is True
 

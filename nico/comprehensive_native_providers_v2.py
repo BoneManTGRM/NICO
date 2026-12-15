@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import FastAPI
 
 from nico import comprehensive_native_providers as legacy
+from nico import ordinary_score_inputs as inputs
 from nico.comprehensive_production_capabilities import PROVIDER_STATE_KEY
 
 VERSION = "nico.comprehensive-native-providers.v2"
@@ -189,42 +190,25 @@ def _ci_score(workflow: dict[str, Any]) -> tuple[int, list[str], list[str]]:
     return _bounded(score), evidence, findings
 
 
-def _velocity_score(activity: dict[str, Any], workflow: dict[str, Any]) -> tuple[int, list[str], list[str]]:
+def _delivery_observations(activity: dict[str, Any], workflow: dict[str, Any]) -> tuple[list[str], list[str]]:
     commits = int(activity.get("commits_returned") or 0)
     pulls = int(activity.get("pull_requests_returned") or 0)
     merged = int(activity.get("merged_pull_requests") or 0)
     job_rate_raw = workflow.get("job_success_rate")
     job_rate = float(job_rate_raw) if isinstance(job_rate_raw, (int, float)) else 0.0
-    score = 62
     findings: list[str] = []
-    if commits >= 50:
-        score += 10
-    elif commits:
-        score += 5
-    else:
+    if not commits:
         findings.append("Commit history was unavailable for delivery-process analysis.")
-    if pulls >= 50:
-        score += 10
-    elif pulls:
-        score += 5
-    else:
+    if not pulls:
         findings.append("Pull-request history was unavailable for delivery-process analysis.")
     merge_ratio = merged / pulls if pulls else 0.0
-    if merge_ratio >= 0.75:
-        score += 7
-    elif merge_ratio >= 0.50:
-        score += 4
-    if job_rate >= 0.98:
-        score += 7
-    elif job_rate >= 0.90:
-        score += 4
     evidence = [
         f"Commits returned: {commits}.",
         f"Pull requests returned: {pulls}.",
         f"Merged pull requests: {merged}; merge ratio: {merge_ratio:.3f}.",
         f"Observed job success rate: {job_rate:.3f}.",
     ]
-    return _bounded(score), evidence, findings
+    return evidence, findings
 
 
 def _score_population(sections: list[dict[str, Any]]) -> dict[str, Any]:
@@ -235,6 +219,10 @@ def _score_population(sections: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _architecture_score_input(context: dict[str, Any], complexity: dict[str, Any]) -> tuple[int | None, dict[str, Any]]:
+    repo = legacy._repo(context)
+    if inputs.marked(repo):
+        return inputs.architecture_input(context, repo)
+    # Preserve the diagnostic contract for pre-receipt evidence only.
     value = complexity.get("complexity_score")
     reason = "measured_score_missing"
     valid_number = type(value) in (int, float) and 0 <= value <= 100 and math.isfinite(value)
@@ -330,10 +318,14 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
 
     ci_score, ci_evidence, ci_findings = _ci_score(workflow)
     architecture_score, architecture_input = _architecture_score_input(context, complexity)
+    declared = architecture_input["version"] in inputs.DECLARED_VERSIONS
+    if declared:
+        from nico.report_score_explanation import IMPORT_LABEL, IMPORT_SCOPE, PROXY_LABEL, PROXY_SCOPE
+
     architecture_findings: list[str] = []
     if str(complexity.get("risk_level") or complexity.get("risk") or "").casefold() in {"high", "critical"}:
         architecture_findings.append("Complexity evidence reports concentrated high-risk hotspots.")
-    velocity_score, velocity_evidence, velocity_findings = _velocity_score(activity, workflow)
+    velocity_evidence, velocity_findings = _delivery_observations(activity, workflow)
 
     sections = [
         {
@@ -361,9 +353,9 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
         ),
         legacy._section(
             "architecture_debt",
-            "Architecture & Technical Debt",
+            IMPORT_LABEL if declared else "Architecture & Technical Debt",
             architecture_score,
-            "Snapshot-bound source footprint and measured complexity evidence were evaluated without score override.",
+            IMPORT_SCOPE if declared else "Snapshot-bound source footprint and measured complexity evidence were evaluated without score override.",
             [
                 f"Source files: {int(architecture.get('source_file_count') or 0)}.",
                 f"Files analyzed for complexity: {int(complexity.get('files_analyzed') or 0)}.",
@@ -373,9 +365,9 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
         ),
         legacy._section(
             "velocity_complexity",
-            "Velocity / Complexity",
-            velocity_score,
-            "Commit, pull-request, merge, and current job evidence inform delivery throughput without evaluating individual developer performance.",
+            PROXY_LABEL if declared else "Velocity / Complexity",
+            None,
+            PROXY_SCOPE if declared else "Delivery capacity requires an accepted Architecture score and verified CI configuration at this commit.",
             velocity_evidence,
             velocity_findings,
         ),
@@ -383,12 +375,13 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
 
     architecture_section = next(item for item in sections if item["id"] == "architecture_debt")
     architecture_section["score_input_provenance"] = architecture_input
-    if architecture_score is None:
-        architecture_section.update(source_score=None, score_value=None, score_status="NOT_SCORED")
+    if declared or architecture_input["version"] == inputs.ARCHITECTURE:
+        architecture_section["unavailable"].extend(inputs.reason_text(code) for code in architecture_input["reasons"])
+    elif architecture_score is None:
         architecture_section["summary"] = "Unscored controls are excluded from maturity; any resulting mean change is not evidence of improved source quality."
         architecture_section["unavailable"].append("Architecture is not scored without a verified calibrated rubric and exact-source measurements; retained complexity evidence is not an architecture grade.")
 
-    scored = [int(item["presented_score"]) for item in sections if isinstance(item.get("presented_score"), int)]
+    scored = [int(item["presented_score"]) for item in sections if type(item.get("presented_score")) is int and item.get("exclude_from_maturity") is not True]
     overall = round(sum(scored) / len(scored)) if scored else 0
     applicable_tools = (*_DEPENDENCY_TOOLS, *_STATIC_TOOLS, *_SECRET_TOOLS)
     incomplete = _incomplete_tools(scan, applicable_tools)

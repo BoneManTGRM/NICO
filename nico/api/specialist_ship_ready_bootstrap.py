@@ -258,3 +258,13 @@ install_review_pdf_preparation_api(app)
 from nico.self_serve_candidate.runtime_mount import install_requester_prefill
 install_requester_prefill(app)
 
+
+# Private, release-gated browser boundary only. No schema setup or enrollment,
+# and no exposure of these local diagnostics via specialist_readiness.
+if os.getenv("NICO_PRIVATE_ORDINARY_REVIEW_ENABLED") == "1":
+    try:
+        from scripts.ordinary_reviewer_operator_v1 import install_private_review
+
+        app.state.ordinary_review_status = install_private_review(app)
+    except Exception:
+        app.state.ordinary_review_status = ("private_review_mount_unavailable",)

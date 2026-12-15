@@ -216,11 +216,10 @@ def _rewrite_static(section: dict[str, Any]) -> None:
         "candidate_volume_is_not_confirmed_defect_count": True,
     }
     if material == 0:
-        score = _section_score(section)
-        score_text = "not scored" if score is None else f"{score}/100"
+        # The scorecard supplies the score. Assurance is computed separately
+        # after filtering limitations, and need not be review-limited.
         section["summary"] = (
-            f"Static Analysis is {score_text} with review-limited assurance. Completed analyzer evidence remains visible, "
-            "execution failures are treated as evidence limitations, and unverified candidates require human triage rather than being presented as confirmed material defects."
+            "Static-analysis evidence is reported separately from analyzer execution coverage."
         )
 
 

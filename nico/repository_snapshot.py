@@ -483,7 +483,7 @@ def resolve_repository_commit(
         "commit_binding_source": binding_source,
         "exact_commit_verified": True,
         "commit_sha": commit_sha,
-        "tree_sha": str(tree.get("sha") or "").lower(),
+        "tree_sha": tree["sha"].lower() if isinstance(tree.get("sha"), str) else "",
         "commit_date": str(committer.get("date") or author.get("date") or ""),
         "commit_message": _short(commit_payload.get("message"), 180),
         "repository_pushed_at": str(repo_meta.get("pushed_at") or ""),
@@ -491,6 +491,20 @@ def resolve_repository_commit(
         "human_review_required": True,
         "client_delivery_allowed": False,
     }
+
+
+def _requires_snapshot_tree(context: dict[str, Any]) -> bool:
+    """The Ordinary capture lease requires an anonymous GitHub commit and tree."""
+    return (context.get("service_id") == "comprehensive"
+            and context.get("stage_id") == "immutable_repository_snapshot"
+            and context.get("repository_provider") == "github"
+            and context.get("provider_access_mode") == "anonymous_public"
+            and context.get("provider_credential_used") is False)
+
+
+def _has_snapshot_tree(resolution: dict[str, Any]) -> bool:
+    tree = resolution.get("tree_sha")
+    return isinstance(tree, str) and bool(re.fullmatch(r"[0-9a-f]{40}", tree)) and tree != "0" * 40
 
 
 def capture_repository_snapshot(
@@ -532,14 +546,41 @@ def capture_repository_snapshot(
     active_store = _store(store)
     existing = active_store.get("evidence_items", snapshot_id)
     existing_snapshot = existing.get("evidence") if isinstance(existing, dict) and isinstance(existing.get("evidence"), dict) else None
+    require_tree = _requires_snapshot_tree(context)
     if existing_snapshot and existing_snapshot.get("status") == "attached":
+        if require_tree and (
+            not _has_snapshot_tree(existing_snapshot)
+            or existing_snapshot.get("exact_commit_verified") is not True
+            or existing_snapshot.get("provider_access_observed") is not True
+            or existing_snapshot.get("credential_used") is not False
+            or any(existing_snapshot.get(key) != value for key, value in (
+                ("snapshot_id", snapshot_id), ("run_id", run_id), ("repository", repository),
+                ("customer_id", customer_id), ("project_id", project_id), ("commit_sha", expected_sha),
+                ("provider", "github"), ("provider_instance", "github.com"),
+                ("expected_commit_sha", expected_sha), ("access_mode", "anonymous_public"),
+            ))
+        ):
+            # An attached record is immutable. Never overwrite a conflicting or
+            # commit-only snapshot with the result of a later lookup.
+            return {
+                "status": "unavailable", "snapshot_id": snapshot_id, "run_id": run_id,
+                "repository": repository, "snapshot_failure_code": "repository_snapshot_binding_invalid",
+                "unavailable_data_notes": ["The retained snapshot lacks a matching immutable commit and tree."],
+                "idempotent_reuse": False, "human_review_required": True,
+            }
         reused = dict(existing_snapshot)
         reused["idempotent_reuse"] = True
         return reused
 
-    resolution = _preverified_resolution(context, repository, expected_sha)
+    resolution = None if require_tree else _preverified_resolution(context, repository, expected_sha)
     if resolution is None:
         resolution = resolve_repository_commit(context, client=client)
+    if require_tree and resolution.get("status") == "attached" and not _has_snapshot_tree(resolution):
+        resolution = {
+            **resolution, "status": "unavailable",
+            "resolution_failure_code": "repository_snapshot_tree_unavailable",
+            "unavailable_data_notes": ["The verified commit did not supply an immutable Git tree."],
+        }
     provider_access_observed = resolution.get("provider_access_observed") is True
     access_mode = str(resolution.get("access_mode") or "").strip()
     credential_used = resolution.get("credential_used")

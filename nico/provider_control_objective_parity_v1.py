@@ -373,13 +373,14 @@ def provider_neutral_immutable_ci_score(
         "classification": "mutable_operational_trend",
     }
     evidence = [
-        f"Workflow files at assessed commit: {workflow_files}.",
         f"Workflow configuration exact-SHA match: {exact_configuration if exact_assessed else 'not assessed'}.",
         f"Explicit permissions control: {objective_states['explicit_permissions_present']}.",
         f"Provider-neutral immutable CI objective coverage: {coverage}%.",
         *assurance_gaps,
         "Historical workflow, job, and deployment outcomes are retained as an unscored operational trend.",
     ]
+    if workflow_assessed:
+        evidence.insert(0, f"Workflow files at assessed commit: {workflow_files}.")
     contract = {
         "version": VERSION,
         "configuration_snapshot_sha": configuration_sha,

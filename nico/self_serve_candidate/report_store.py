@@ -1,13 +1,26 @@
 """Transactional grants for immutable, recipient-bound automated PDF editions."""
+from collections.abc import Callable
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime
+from hashlib import sha256
 import json
 import re
 
-from nico.comprehensive_run_store import _decode_json_object_payload
+from nico.comprehensive_run_record import (
+    FINAL_REPORT_STAGE_ID, REQUESTER_SOURCE_POLICY, SUCCESS_STAGE_STATUSES, validate_comprehensive_run_record,
+)
+from nico.comprehensive_run_store import (
+    _assert_review_history_commitment, _decode_json_object_payload, _decode_run_payload,
+)
 
 from .bilingual_seal import RetainedEdition, read_edition, stage_bilingual
 from .download_binding import DownloadSnapshot, DownloadUnavailable, Edition, Grant, Principal
+from .issuer_worker import _verify_certificate
+from .ordinary_issuer_coverage_proof_v1 import (
+    _GRANT_PROOF_REQUIRED, _KEY_IN_GRANT, OrdinaryPreparedCoverageProof, ProtectedCoverage,
+    protected_coverage, verified_grant_pages,
+)
 from .pair_retention import check_retention
 from .provider_download import RepositoryScope
 from .run_identity import is_requester_run_id
@@ -38,12 +51,17 @@ _SELECT_RUN = """SELECT r.repository, r.commit_sha, r.customer_id, r.project_id,
                  FROM nico_comprehensive_runs r JOIN nico_comprehensive_intake_reservations i
                    ON r.run_id=i.run_id AND r.commit_sha=i.accepted_commit_sha
                  WHERE i.status='accepted' AND r.run_id=?"""
+_SELECT_RECORD = """SELECT r.payload, h.event_count, h.chain_sha256
+                    FROM nico_comprehensive_runs r
+                    JOIN nico_comprehensive_review_history_commitments h ON h.run_id=r.run_id
+                    WHERE r.run_id=? AND r.revision=? AND r.integrity_sha256=?"""
 _SELECT_GRANT = """SELECT state, authority_json, seals_json FROM nico_self_serve_report_grants
                    WHERE run_id=? AND revision=?"""
 _PREPARE = """INSERT INTO nico_self_serve_report_grants
               (run_id, revision, state, authority_json, seals_json) VALUES (?,?,'prepared',?,?)"""
-_ACTIVATE = """UPDATE nico_self_serve_report_grants SET state='active', seals_json=?
-               WHERE run_id=? AND revision=? AND state='prepared'"""
+_ACTIVATE = """UPDATE nico_self_serve_report_grants SET state='active'
+               WHERE run_id=? AND revision=? AND state='prepared'
+                 AND authority_json=? AND seals_json=?"""
 _REVOKE = """UPDATE nico_self_serve_report_grants SET state='revoked' WHERE run_id=? AND revision=?"""
 
 
@@ -66,6 +84,119 @@ class BoundRun:
 
 
 @dataclass(frozen=True)
+class _ProtectedSource:
+    locale: str
+    pdf_sha256: str
+    tree_sha: str
+    coverage: ProtectedCoverage | None
+    scores: dict | None = None
+    conformance: tuple | None = None
+
+
+def _source_tree(run, stages):
+    acquisition = stages["immutable_repository_snapshot"]
+    repository = stages["repository_and_delivery_evidence"]
+    if not isinstance(acquisition, dict) or not isinstance(repository, dict):
+        raise DownloadUnavailable()
+    captured = acquisition["snapshot"]
+    tree = captured["tree_sha"]
+    if (captured["status"] != "attached" or captured["run_id"] != run.run_id
+            or captured["repository"] != run.repository or captured["commit_sha"] != run.commit
+            or type(tree) is not str or not re.fullmatch("[0-9a-f]{40}", tree)):
+        raise DownloadUnavailable()
+    for key in ("complexity_evidence", "repository_evidence"):
+        if key in repository:
+            evidence = repository[key]
+            if (evidence["snapshot_id"] != captured["snapshot_id"]
+                    or evidence["run_id"] != run.run_id or evidence["repository"] != run.repository
+                    or evidence["snapshot_commit_sha"] != run.commit or evidence["snapshot_tree_sha"] != tree):
+                raise DownloadUnavailable()
+    return tree
+
+
+@dataclass(frozen=True)
+class _PairGrant:
+    state: str
+    bindings: dict[str, SealedPdf]
+    sources: dict[str, str] | None
+    pages: dict
+    authority_json: str
+    seals_json: str
+    scores: dict | None = None
+    conformance: tuple | None = None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ReportWrite:
+    """Internal, synchronous handoff to the exact run authority. Never serialized."""
+
+    store: "RequesterReportStore"
+    cursor: object
+    authorize: Callable[[object], bool]
+    valid_until: datetime | None = None
+
+
+def _source_binding(run, source, seals, sources, proof=None):
+    # Bind both source digests to both final seals and the exact protected
+    # revision (including its snapshot), requester and installation.
+    # Preserve the wire format for existing source-only receipts.
+    anchor = dict(locale=source.locale, pdf_sha256=source.pdf_sha256, tree_sha=source.tree_sha)
+    body = [REQUESTER_SOURCE_POLICY, asdict(run), anchor, seals, sources]
+    if proof is not None:
+        body.append(proof)
+    return sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _validate_sources(source, sources):
+    if (not isinstance(sources, dict) or set(sources) != set(LOCALES)
+            or any(type(value) is not str or not re.fullmatch("[0-9a-f]{64}", value)
+                   for value in sources.values())
+            or sources["en"] == sources["es-MX"] or sources[source.locale] != source.pdf_sha256):
+        raise DownloadUnavailable()
+
+
+def _grant_sources(run, source, authority, seals):
+    # Unexpected fields on a legacy grant remain for exact authority comparison.
+    if source is None:
+        return None, {}
+    sources = authority.pop("source_pdf_sha256", None)
+    _validate_sources(source, sources)
+    pages = {}
+    proof = None
+    if source.coverage is not None:
+        if authority.pop(_GRANT_PROOF_REQUIRED, None) is not True:
+            raise DownloadUnavailable()
+        proof = authority.pop(_KEY_IN_GRANT, None)
+        try:
+            pages = verified_grant_pages(proof, run, source.coverage, sources, seals)
+        except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+            raise DownloadUnavailable() from None
+    if authority.pop("source_pair_sha256", None) != _source_binding(run, source, seals, sources, proof):
+        raise DownloadUnavailable()
+    return sources, pages
+
+
+def _verify_source(run, edition, *, pilot, pages, scores=None, conformance=None):
+    try:
+        if not edition.source_pdf_sha256 or edition.binding.sha256_hex == edition.source_pdf_sha256:
+            raise DownloadUnavailable()
+        _verify_certificate(edition.content, locale=edition.locale, run_id=run.run_id,
+                            repository=run.repository, commit_sha=run.commit, pilot=pilot,
+                            source_pdf_sha256=edition.source_pdf_sha256,
+                            coverage_page=pages[edition.locale] if pages else None, scores=scores,
+                            conformance=conformance)
+    except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        raise DownloadUnavailable() from None
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise DownloadUnavailable()
+    return fields
+
+
+@dataclass(frozen=True)
 class _AuthorizedSnapshot:
     store: "RequesterReportStore"
     run: BoundRun
@@ -75,7 +206,7 @@ class _AuthorizedSnapshot:
 
 
 class PreparationInProgress(RuntimeError):
-    """Another issuer owns this run until its preparation transaction ends."""
+    """Another issuer holds the exact run's preparation transaction."""
 
 
 class RequesterReportStore:
@@ -89,7 +220,7 @@ class RequesterReportStore:
         self.p = "%s" if dialect == "postgres" else "?"
 
     @contextmanager
-    def _transaction(self, *, write=False):
+    def _transaction(self, *, write=False, issuing=False):
         with closing(self._connect()) as conn, closing(conn.cursor()) as cur:
             if getattr(conn, "autocommit", False) is True:
                 raise ValueError("report storage requires transactions")
@@ -98,6 +229,12 @@ class RequesterReportStore:
                     cur.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 elif not write:
                     cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                elif issuing and not self.pilot:
+                    if cur.connection is not conn or conn.autocommit is not False:
+                        raise DownloadUnavailable()
+                    # A withdrawal committed during PDF checks must be visible
+                    # to the authority's subsequent locking statements.
+                    cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 yield cur
                 conn.commit()
             except Exception:
@@ -181,7 +318,66 @@ class RequesterReportStore:
                                        "revision": run.revision, "commit_sha": run.commit})
             return {"runs": candidates, "next_after": ids[15] if len(ids) > 16 else None}
 
-    def _issuer_run(self, cur, record, recipient, policy=None, *, lock=True):
+    def _protected_source(self, cur, run, *, score_records=None, lock=False):
+        """Read the canonical payload in the grant snapshot, including compressed records."""
+        suffix = " FOR SHARE OF h" if lock and self.dialect == "postgres" else ""
+        cur.execute((_SELECT_RECORD + suffix).replace("?", self.p), (run.run_id, run.revision, run.integrity))
+        row = cur.fetchone()
+        if row is None:
+            raise DownloadUnavailable()
+        try:
+            record = _decode_run_payload(row[0])
+            _assert_review_history_commitment(
+                record, committed_count=row[1], committed_sha256=row[2], allow_append=False,
+            )
+            identity = record["identity"]
+            if (type(record["revision"]) is not int or record["revision"] != run.revision
+                    or record["integrity_sha256"] != run.integrity
+                    or record["terminal"] is not True or record["status"] != run.status
+                    or record["human_review_completed"] is not False
+                    or record["client_delivery_allowed"] is not False
+                    or identity["run_id"] != run.run_id or identity["commit_sha"] != run.commit
+                    or identity["repository"] != run.repository
+                    or identity["customer_id"] != f"github-user-{run.actor_id}"
+                    or identity["project_id"] != f"github-repository-{run.scope.repository_id}"):
+                raise DownloadUnavailable()
+            final = record["stage_results"][FINAL_REPORT_STAGE_ID]
+            if (not isinstance(final, dict) or FINAL_REPORT_STAGE_ID not in record["completed_stages"]
+                    or final.get("status") not in SUCCESS_STAGE_STATUSES):
+                raise DownloadUnavailable()
+            # The protected publication alone decides whether the pair needs
+            # coverage. A missing grant field can never opt a marked run out.
+            coverage = protected_coverage(record)
+            # A marked projection validates this exact record during readback.
+            # Legacy and source-only records still require validation here.
+            if coverage is None and validate_comprehensive_run_record(record)["status"] != "valid":
+                raise DownloadUnavailable()
+            if score_records is not None:
+                score_records.append(record)
+            # The grant cannot supply or suppress the disclosure. Both locales
+            # must agree with this same protected source, even after a retry.
+            from nico.ordinary_first_party_policy_v1 import retained_rows
+
+            package = final.get("report_package") or {}
+            rows = None if self.pilot else retained_rows(package.get("json", {}))
+            if "requester_source_policy" not in final and coverage is None:
+                if rows is not None:
+                    raise DownloadUnavailable()
+                return None
+            if coverage is not None and self.pilot:
+                raise DownloadUnavailable()
+            locale = identity["report_language"]
+            if final["requester_source_policy"] != REQUESTER_SOURCE_POLICY or locale not in LOCALES:
+                raise DownloadUnavailable()
+            pdf_sha = package["pdf_sha256"]
+            if type(pdf_sha) is not str or not re.fullmatch("[0-9a-f]{64}", pdf_sha):
+                raise DownloadUnavailable()
+            return _ProtectedSource(locale, pdf_sha, _source_tree(run, record["stage_results"]), coverage,
+                                    conformance=rows)
+        except (KeyError, TypeError, AttributeError, ValueError, OverflowError, RecursionError):
+            raise DownloadUnavailable() from None
+
+    def _issuer_grant(self, cur, record, recipient, policy=None, *, lock=True):
         if self.pilot and policy is None:
             raise DownloadUnavailable()
         identity = record["identity"]
@@ -193,112 +389,206 @@ class RequesterReportStore:
                 or identity.get("commit_sha") != run.commit or identity.get("repository") != run.repository
                 or record.get("revision") != run.revision or record.get("integrity_sha256") != run.integrity):
             raise DownloadUnavailable()
-        return run
+        # Issuer reads of prepared bytes are part of the proposed delivery.
+        # Only an already active grant can use historical sealed readback.
+        score_records = None if self.pilot else []
+        source = self._protected_source(cur, run, score_records=score_records, lock=lock and not self.pilot)
+        if source is not None and policy is None:
+            raise DownloadUnavailable()
+        issuer = self._native_issuer if policy is not None else "legacy"
+        grant = self._grant(cur, run, source, lock=lock, expected_issuer=issuer)
+        protected = None
+        if score_records is not None and (grant is None or grant.state == "prepared"):
+            from nico.final_score_delivery_v1 import require_final_seven_controls
 
-    def _grant(self, cur, run, *, lock=False, expected_issuer=None):
+            if len(score_records) != 1 or source is None:
+                raise DownloadUnavailable()
+            protected = score_records[0]
+            if (type(record["revision"]) is not int
+                    or identity.get("evidence_ledger_id") != protected["identity"]["evidence_ledger_id"]):
+                raise DownloadUnavailable()
+            scores = require_final_seven_controls(protected)
+            source = replace(source, scores=scores)
+            if grant is not None:
+                grant = replace(grant, scores=scores)
+        return run, source, grant, protected
+
+    def _recheck_approval(self, cur, protected, grant, authorize):
+        # Last action before commit. All PDF work and any potentially
+        # blocking report writes have finished, still invisible to readers.
+        if not self.pilot and (grant is None or grant.state == "prepared"):
+            from nico.ordinary_delivery_scores import require_current_delivery_approval
+
+            if self.dialect != "postgres" or protected is None or authorize is None:
+                raise DownloadUnavailable()
+            confirmed = False
+
+            def confirm(locked_cursor):
+                nonlocal confirmed
+                confirmed = locked_cursor is cur and authorize() is True
+                return confirmed
+
+            require_current_delivery_approval(protected, report=_ReportWrite(self, cur, confirm))
+            # A successful standalone lookup can never authorize this write.
+            if not confirmed:
+                raise DownloadUnavailable()
+        elif authorize is not None and authorize() is not True:
+            raise DownloadUnavailable()
+        if grant is not None:
+            try:
+                check_retention(json.loads(grant.authority_json, object_pairs_hook=_unique_fields))
+            except (TypeError, ValueError, OverflowError, RecursionError):
+                raise DownloadUnavailable() from None
+
+    def _grant(self, cur, run, source, *, lock=False, expected_issuer=None, revoking=False):
         suffix = " FOR UPDATE" if lock and self.dialect == "postgres" else ""
         cur.execute((_SELECT_GRANT + suffix).replace("?", self.p), (run.run_id, run.revision))
         row = cur.fetchone()
         if row is None:
             return None
-        authority = json.loads(row[1])
-        if not isinstance(authority, dict):
-            raise DownloadUnavailable()
         try:
+            if (type(row[1]) is not str or type(row[2]) is not str or len(row[2]) > 4096
+                    or (not revoking and len(row[1]) > 16384)):
+                raise DownloadUnavailable()
+            authority = json.loads(row[1], object_pairs_hook=_unique_fields)
+            seals = json.loads(row[2], object_pairs_hook=_unique_fields)
+            if not isinstance(authority, dict) or not isinstance(seals, dict) or set(seals) != set(LOCALES):
+                raise DownloadUnavailable()
             check_retention(authority)
-        except (ValueError, OverflowError):
+        except (TypeError, ValueError, OverflowError, RecursionError):
             raise DownloadUnavailable() from None
         # Grants from before native issuance were prepared under the legacy operator.
         issuer = authority.pop("issuer", "legacy")
         allowed = (self._native_issuer,) if self.pilot else (self._native_issuer, "legacy")
+        sources, pages = None, {}
+        if revoking:
+            # Damaged proof must not prevent an authorized withdrawal.
+            authority.pop("source_pdf_sha256", None)
+            authority.pop("source_pair_sha256", None)
+            authority.pop(_GRANT_PROOF_REQUIRED, None)
+            authority.pop(_KEY_IN_GRANT, None)
+        elif source is not None:
+            if issuer != self._native_issuer:
+                raise DownloadUnavailable()
+            sources, pages = _grant_sources(run, source, authority, seals)
         if (issuer not in allowed
                 or expected_issuer is not None and issuer != expected_issuer
-                or authority != asdict(run) or row[0] == "revoked"):
+                or json.dumps(authority, sort_keys=True) != json.dumps(asdict(run), sort_keys=True)
+                or row[0] not in ("prepared", "active")):
             raise DownloadUnavailable()
-        seals = json.loads(row[2])
-        if set(seals) != set(LOCALES):
+        bindings = {}
+        for lang, seal in seals.items():
+            if (not isinstance(seal, dict) or set(seal) != {"sha256", "size"}
+                    or type(seal["sha256"]) is not str or not re.fullmatch("[0-9a-f]{64}", seal["sha256"])
+                    or type(seal["size"]) is not int or not 5 <= seal["size"] <= 16 * 1024 * 1024):
+                raise DownloadUnavailable()
+            bindings[lang] = SealedPdf(seal["sha256"], seal["size"])
+        if bindings["en"].sha256_hex == bindings["es-MX"].sha256_hex:
             raise DownloadUnavailable()
-        sources = {lang: seal["source_pdf_sha256"] for lang, seal in seals.items() if "source_pdf_sha256" in seal}
-        return row[0], {lang: SealedPdf(seal["sha256"], seal["size"]) for lang, seal in seals.items()}, sources
+        return _PairGrant(row[0], bindings, sources, pages, row[1], row[2], source.scores if source else None,
+                          source.conformance if source else None)
 
-    def _retained(self, cur, run, locale, seal):
+    def _retained(self, cur, run, locale, grant):
+        seal = grant.bindings[locale]
         content = read_edition(cur, dialect=self.dialect, run_id=run.run_id, revision=run.revision,
-                               locale=locale, expected=seal)
+                               locale=locale, expected=seal, lock=grant.state == "prepared" and not self.pilot)
         if content is None:
             raise DownloadUnavailable()
-        return RetainedEdition(locale, seal, content)
+        edition = RetainedEdition(locale, seal, content, grant.sources[locale] if grant.sources is not None else None)
+        if grant.sources is not None:
+            _verify_source(run, edition, pilot=self.pilot, pages=grant.pages, scores=grant.scores,
+                           conformance=grant.conformance)
+        return edition
 
-    def prepared_pair(self, *, record, recipient, policy=None):
-        with self._transaction(write=True) as cur:
-            run = self._issuer_run(cur, record, recipient, policy)
-            grant = self._grant(cur, run, lock=True, expected_issuer=self._native_issuer if policy is not None else "legacy")
-            return tuple(self._retained(cur, run, lang, grant[1][lang]) for lang in LOCALES) if grant else ()
+    def prepared_pair(self, *, record, recipient, policy=None, authorize=None):
+        with self._transaction(write=True, issuing=True) as cur:
+            run, _, grant, protected = self._issuer_grant(cur, record, recipient, policy)
+            if not grant:
+                return ()
+            pair = tuple(self._retained(cur, run, lang, grant) for lang in LOCALES)
+            self._recheck_approval(cur, protected, grant, authorize)
+            return pair
 
-    def prepare_pair(self, *, record, recipient, editions=None, policy=None, render=None):
-        with self._transaction(write=True) as cur:
-            issuer = self._native_issuer if policy is not None else "legacy"
+    def prepare_pair(self, *, record, recipient, editions=None, policy=None, coverage_proof=None,
+                     authorize=None, render=None):
+        with self._transaction(write=True, issuing=True) as cur:
             if render is not None:
-                # Serialize the expensive render across issuer processes. Avoid
-                # holding run or grant row locks until the bytes are ready.
-                # SQLite already uses BEGIN IMMEDIATE for write transactions.
+                if editions is not None or coverage_proof is not None:
+                    raise DownloadUnavailable()
+                # Serialize only this run. Never hold the run or grant row
+                # locked across rendering. Rejoin both after rendering.
                 if self.dialect == "postgres":
                     cur.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))",
                                 ("nico:prepare-pair:" + record["identity"]["run_id"],))
                     if cur.fetchone()[0] is not True:
                         raise PreparationInProgress()
-                run = self._issuer_run(cur, record, recipient, policy, lock=False)
-                if not self._grant(cur, run, expected_issuer=issuer):
-                    editions = render()
-            run = self._issuer_run(cur, record, recipient, policy)
-            existing = self._grant(cur, run, lock=True, expected_issuer=issuer)
+                _, _, previous, _ = self._issuer_grant(cur, record, recipient, policy, lock=False)
+                if previous is None:
+                    editions, coverage_proof = render()
+            run, source, existing, protected = self._issuer_grant(cur, record, recipient, policy)
             if existing:
-                editions = tuple(self._retained(cur, run, lang, existing[1][lang]) for lang in LOCALES)
+                editions = tuple(self._retained(cur, run, lang, existing) for lang in LOCALES)
             else:
+                if editions is None:
+                    raise DownloadUnavailable()
                 stage_bilingual(cur, dialect=self.dialect, run_id=run.run_id, revision=run.revision, editions=editions)
             seals = {e.locale: {"sha256": e.binding.sha256_hex, "size": e.binding.size} for e in editions}
             if not existing:
                 authority = asdict(run)
                 if policy is not None:
                     authority["issuer"] = self._native_issuer
-                # Keep both approved draft digests through preparation retries.
-                # Only the final seals go to the caller.
-                retained = seals
-                if render is not None:
-                    sources = {e.locale: e.source_pdf_sha256 for e in editions}
-                    if (any(not isinstance(v, str) or not re.fullmatch("[0-9a-f]{64}", v)
-                            for v in sources.values()) or len(set(sources.values())) != 2):
+                proof = None
+                if source is not None and source.coverage is not None:
+                    if type(coverage_proof) is not OrdinaryPreparedCoverageProof:
                         raise DownloadUnavailable()
-                    retained = {lang: {**seal, "source_pdf_sha256": sources[lang]}
-                                for lang, seal in seals.items()}
-                cur.execute(_PREPARE.replace("?", self.p),
-                            (run.run_id, run.revision, json.dumps(authority), json.dumps(retained)))
+                    proof = coverage_proof.payload()
+                    authority[_GRANT_PROOF_REQUIRED] = True
+                    authority[_KEY_IN_GRANT] = proof
+                elif coverage_proof is not None:
+                    raise DownloadUnavailable()
+                if source is not None:
+                    sources = {e.locale: e.source_pdf_sha256 for e in editions}
+                    authority["source_pdf_sha256"] = sources
+                    authority["source_pair_sha256"] = _source_binding(run, source, seals, sources, proof)
+                    _, pages = _grant_sources(run, source, dict(authority), seals)
+                    for edition in editions:
+                        _verify_source(run, edition, pilot=self.pilot, pages=pages, scores=source.scores,
+                                       conformance=source.conformance)
+                params = (run.run_id, run.revision, json.dumps(authority), json.dumps(seals))
+                cur.execute(_PREPARE.replace("?", self.p), params)
+                if cur.rowcount != 1:
+                    raise DownloadUnavailable()
+            self._recheck_approval(cur, protected, existing, authorize)
             return seals
 
-    def activate_pair(self, *, record, recipient, expected, policy=None, authorize=None, printed_sources=None):
-        with self._transaction(write=True) as cur:
-            run = self._issuer_run(cur, record, recipient, policy)
-            grant = self._grant(cur, run, lock=True, expected_issuer=self._native_issuer if policy is not None else "legacy")
-            # Historical grants predate draft digests. Their locked final
-            # seals and issuer checks continue to govern access.
-            if grant is None or grant[1] != expected or (grant[2] and grant[2] != printed_sources):
+    def activate_pair(self, *, record, recipient, expected, policy=None, authorize=None):
+        with self._transaction(write=True, issuing=True) as cur:
+            run, _, grant, protected = self._issuer_grant(cur, record, recipient, policy)
+            if grant is None or grant.bindings != expected:
                 raise DownloadUnavailable()
-            for locale, seal in expected.items():
-                self._retained(cur, run, locale, seal)
-            if policy is not None and (authorize is None or authorize() is not True):
+            for locale in LOCALES:
+                self._retained(cur, run, locale, grant)
+            if policy is not None and authorize is None:
                 raise DownloadUnavailable()
-            # The physical receipt, expiry and cleanup paths all match the
-            # exact final-only seal map. Consume draft pins atomically after
-            # checking both certificates against the locked prepared grant.
-            seals = {lang: {"sha256": seal.sha256_hex, "size": seal.size} for lang, seal in grant[1].items()}
-            cur.execute(_ACTIVATE.replace("?", self.p), (json.dumps(seals), run.run_id, run.revision))
+            if grant.state == "prepared":
+                cur.execute(_ACTIVATE.replace("?", self.p),
+                            (run.run_id, run.revision, grant.authority_json, grant.seals_json))
+                if cur.rowcount != 1:
+                    raise DownloadUnavailable()
+            self._recheck_approval(cur, protected, grant, authorize)
 
-    def read_prepared(self, *, record, recipient, policy, locale):
-        with self._transaction(write=True) as cur:
-            run = self._issuer_run(cur, record, recipient, policy)
-            grant = self._grant(cur, run, lock=True, expected_issuer=self._native_issuer if policy is not None else "legacy")
-            if grant is None or grant[0] != "prepared":
+    def read_prepared(self, *, record, recipient, policy, locale, authorize=None):
+        with self._transaction(write=True, issuing=True) as cur:
+            run, _, grant, protected = self._issuer_grant(cur, record, recipient, policy)
+            if grant is None or grant.state != "prepared" or locale not in LOCALES:
                 raise DownloadUnavailable()
-            return self._retained(cur, run, locale, grant[1][locale])
+            if grant.pages or grant.scores is not None or grant.conformance is not None:
+                pair = {lang: self._retained(cur, run, lang, grant) for lang in LOCALES}
+                edition = pair[locale]
+            else:
+                edition = self._retained(cur, run, locale, grant)
+            self._recheck_approval(cur, protected, grant, authorize)
+            return edition
 
     def revoke_pair(self, *, run_id, revision, policy=None, authorize=None):
         with self._transaction(write=True) as cur:
@@ -308,47 +598,63 @@ class RequesterReportStore:
                     raise DownloadUnavailable()
                 # NICO may withdraw an exact-scope historical grant without
                 # adopting its bytes for preparation or activation.
-                if self._grant(cur, run, lock=True) is None:
+                if self._grant(cur, run, None, lock=True, revoking=True) is None:
                     return False
                 if authorize is None or authorize() is not True:
                     raise DownloadUnavailable()
             cur.execute(_REVOKE.replace("?", self.p), (run_id, revision))
             return cur.rowcount == 1
 
-    def _still_active(self, run, grant):
-        # Verifying large blobs can outlast the grant. Leave the original
-        # repeatable-read snapshot before checking withdrawal and expiry.
-        try:
-            with self._transaction() as cur:
-                return self._bound(cur, run.run_id) == run and self._grant(cur, run) == grant
-        except DownloadUnavailable:
-            return False
+    def _active_pair(self, cur, run):
+        grant = self._grant(cur, run, self._protected_source(cur, run))
+        if grant is None or grant.state != "active":
+            raise DownloadUnavailable()
+        # A broken counterpart invalidates a marked pair in either language.
+        editions = {}
+        if grant.sources is not None:
+            for locale in LOCALES:
+                editions[locale] = self._retained(cur, run, locale, grant)
+        return grant, editions
+
+    def _confirm_active(self, run, grant):
+        # A repeatable-read snapshot cannot see a withdrawal or retention
+        # change committed while both PDFs were being checked. Reconfirm
+        # the exact grant in a fresh snapshot without rendering or rescoring.
+        with self._transaction() as cur:
+            if self._bound(cur, run.run_id) != run:
+                raise DownloadUnavailable()
+            cur.execute(_SELECT_GRANT.replace("?", self.p), (run.run_id, run.revision))
+            row = cur.fetchone()
+            if row is None or tuple(row) != ("active", grant.authority_json, grant.seals_json):
+                raise DownloadUnavailable()
+            try:
+                check_retention(json.loads(grant.authority_json, object_pairs_hook=_unique_fields))
+            except (TypeError, ValueError, OverflowError, RecursionError):
+                raise DownloadUnavailable() from None
 
     def available_locales(self, run, *, buffered_pdf=None):
         if not run.terminal or run.status != "review_required":
             return []
-        with self._transaction() as cur:
-            current = self._bound(cur, run.run_id)
-            if current != run:
-                return []
-            try:
-                grant = self._grant(cur, run)
-            except DownloadUnavailable:
-                return []
-            if not grant or grant[0] != "active":
-                return []
-            # A grant can outlive one of its sealed blobs. Advertise only the
-            # original bytes that still match it in this snapshot. Download
-            # rechecks the grant and requested edition in a new transaction.
-            available = [
-                locale for locale in LOCALES
-                if read_edition(cur, dialect=self.dialect, run_id=run.run_id, revision=run.revision,
-                                locale=locale, expected=grant[1][locale]) is not None
-            ]
-        if buffered_pdf is not None and (buffered_pdf.locale not in available
-                                         or grant[1][buffered_pdf.locale].sha256_hex != buffered_pdf.sha256):
-            raise DownloadUnavailable()
-        return available if available and self._still_active(run, grant) else []
+        try:
+            with self._transaction() as cur:
+                current = self._bound(cur, run.run_id)
+                if current != run:
+                    return []
+                grant, editions = self._active_pair(cur, current)
+                # Marked grants already verified both retained editions. For
+                # earlier grants, advertise only bytes still matching the seal.
+                available = [locale for locale in LOCALES if locale in editions or
+                             read_edition(cur, dialect=self.dialect, run_id=current.run_id,
+                                          revision=current.revision, locale=locale,
+                                          expected=grant.bindings[locale]) is not None]
+                if buffered_pdf is not None and (
+                        buffered_pdf.locale not in available
+                        or grant.bindings[buffered_pdf.locale].sha256_hex != buffered_pdf.sha256):
+                    return []
+            self._confirm_active(current, grant)
+        except DownloadUnavailable:
+            return []
+        return available
 
     def for_authorized_run(self, run):
         # The same snapshot that reads the grant and original bytes must match
@@ -364,14 +670,11 @@ class RequesterReportStore:
                 if ((expected is not None and run != expected) or run.principal != principal
                         or not run.terminal or run.status != "review_required"):
                     return None
-                row = self._grant(cur, run)
-                if row is None or row[0] != "active":
-                    return None
-                artifact = self._retained(cur, run, edition.locale, row[1][edition.locale])
+                pair, editions = self._active_pair(cur, run)
+                artifact = editions.get(edition.locale) or self._retained(cur, run, edition.locale, pair)
                 repo = str(run.scope.repository_id)
                 grant = Grant(run.principal, edition, repo, run.commit, artifact.binding)
-            if not self._still_active(run, row):
-                return None
+            self._confirm_active(run, pair)
             return DownloadSnapshot(grant, repo, run.commit, True, artifact.content)
         except DownloadUnavailable:
             return None

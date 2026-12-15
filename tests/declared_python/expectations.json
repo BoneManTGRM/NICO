@@ -1,0 +1,29 @@
+{
+  "version": "nico.declared-python.v1",
+  "order": ["scan-cli-forbidden", "scan-config-required", "scan-governance-required", "scan-store-required"],
+  "legend": {"P":"pass", "V":"violation", "U":"unresolved", "X":"not_applicable"},
+  "development": [
+    ["known", "import nico.local_runtime_config\nfrom nico.local_governance_service import decide_action\nimport nico.local_store", "PPPP"],
+    ["forbidden", "import nico.cli as legacy\nimport nico.local_runtime_config, nico.local_store, nico.local_governance_service", "VPPP"],
+    ["missing-required", "import nico.local_runtime_config, nico.local_governance_service", "PPPV"],
+    ["aliases-relative", "from .local_runtime_config import DB_PATH as db\nimport nico.local_governance_service as g\nfrom .local_store import LocalStore as Store", "PPPP"],
+    ["type-only", "if TYPE_CHECKING:\n    import nico.cli\n    import nico.local_runtime_config, nico.local_store, nico.local_governance_service", "VPPP"],
+    ["parent-member", "from . import local_store\nfrom nico import cli", "UVVU"],
+    ["dynamic", "from importlib import import_module as load\nf = load\nf(name)", "UUUU"],
+    ["definite-with-unknown", "import nico.cli\n__import__(name)", "VUUU"],
+    ["omitted", null, "UUUU"],
+    ["documented-exclusion-lab-only", "pass", "PVVX"],
+    ["stale-source-digest", "pass", "UUUU"],
+    ["checker-disagreement-on-store", "pass", "PVVU"],
+    ["true-zero", "import nico.cli", "VVVV"],
+    ["no-edges", "", "PVVV"],
+    ["invalid-syntax", "import (", "UUUU"]
+  ],
+  "offline_holdout": [
+    ["wrapped-and-comment", "from .local_governance_service import (\n decide_action as choose,\n)\nimport nico.local_runtime_config as cfg; import nico.local_store\n# import nico.cli", "PPPP"],
+    ["indirect", "import nico.other\nlabel = 'import nico.cli'", "PVVV"],
+    ["unproven", "from nico import *", "UUUU"],
+    ["loader-alias", "import importlib as lib\nloader = lib.import_module\nloader(module_name)", "UUUU"],
+    ["violation-and-alias", "from .cli import main as run\nfrom .local_store import LocalStore", "VVVP"]
+  ]
+}

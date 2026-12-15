@@ -689,6 +689,9 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
 
     repo = legacy._repo(context)
     operational = _ci_operational_health(repo)
+    workflow_receipt = repo.get("workflow_receipt")
+    partial_workflows = (isinstance(workflow_receipt, Mapping)
+                         and workflow_receipt.get("status") in ("incomplete", "unavailable"))
     assessment["ci_cd_operational_health"] = operational
     sections = [deepcopy(item) for item in assessment.get("sections") or [] if isinstance(item, Mapping)]
     for section in sections:
@@ -696,6 +699,9 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
             section["configuration_maturity_score"] = section.get("presented_score")
             section["operational_health"] = operational
             section["summary"] = (
+                "The complete workflow configuration could not be verified at the assessed commit. "
+                "Historical workflow outcomes do not affect the score."
+                if partial_workflows else
                 "CI/CD configuration maturity is exact-SHA technical evidence. "
                 "Observed workflow outcomes are reported separately as mutable operational health."
             )

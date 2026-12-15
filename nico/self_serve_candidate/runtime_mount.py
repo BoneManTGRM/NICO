@@ -178,6 +178,12 @@ class _Retention:
                             await wait_for(halt.wait(), self.interval)
                         except TimeoutError:
                             await self.sweep()
+                            # A private review outage must not change legacy
+                            # requester readiness or start a separate worker.
+                            prune = getattr(target.state, "ordinary_review_prune", None)
+                            if prune is not None:
+                                with suppress(PermissionError):
+                                    await run_in_threadpool(prune)
 
                 task = create_task(worker())
                 issue_task = None
@@ -296,4 +302,9 @@ def install_requester_prefill(app, *, pilot=False):
     app.state.requester_handoff_enabled = handoff is not None
     app.state.requester_progress_enabled = handoff is not None and handoff.reports is not None
     app.state.requester_reports_enabled = app.state.requester_progress_enabled and handoff.reports.delivery_ready
+    if (not pilot and app.state.requester_reports_enabled
+            and os.getenv("NICO_PRIVATE_ORDINARY_REVIEW_ENABLED") == "1"):
+        # Private origin custody must use this exact handoff's in-memory
+        # credential and accepted-session reader. No additional HTTP surface.
+        app.state.ordinary_origin_handoff = handoff
     return True

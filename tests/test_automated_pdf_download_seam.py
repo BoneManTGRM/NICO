@@ -6,6 +6,7 @@ import hashlib
 import io
 import zipfile
 from copy import deepcopy
+from unittest.mock import patch
 
 import pytest
 from pypdf import PdfReader
@@ -52,6 +53,36 @@ def _fixture(locale):
     return record, status
 
 
+def _prepare_render_fixture(record, **kwargs):
+    """Isolate byte/locale checks on the original synthetic pre-score PDF only."""
+    from nico import final_score_delivery_v1
+
+    assert record["identity"]["run_id"] == "comprun_synthetic_native"
+    canonical = record["reports"]["json"]
+    assert canonical["report_id"] == "synthetic_native"
+    assert "stage_results" not in record
+    with patch.object(final_score_delivery_v1, "require_final_seven_controls",
+                      autospec=True, return_value=None) as gate:
+        prepared = delivery._prepare_automated_delivery_pdf(record, **kwargs)
+        gate.assert_called_once_with(record, canonical=canonical)
+    return prepared
+
+
+@pytest.mark.parametrize("locale", ["en", "es-MX"])
+@pytest.mark.parametrize("native_requester", [False, True])
+def test_unscored_pdf_stays_private_before_sealing(locale, native_requester, monkeypatch):
+    record, status = _fixture(locale)
+    pending = build_same_run_locale_pdf_response(status, locale)
+    assert pending.headers["x-nico-client-delivery-allowed"] == "false"
+    monkeypatch.setattr(delivery, "build_authorized_report_pdf",
+                        lambda *_a, **_kw: pytest.fail("unscored source reached renderer"))
+    with pytest.raises(ValueError, match="^ordinary_final_seven_controls_required$"):
+        delivery._prepare_automated_delivery_pdf(
+            record, expected_artifact_identity=review_artifact_identity(record),
+            authorized_at=TIMESTAMP, native_requester=native_requester,
+        )
+
+
 @pytest.mark.parametrize("locale", ["en", "es-MX"])
 def test_one_exact_pdf_for_authorized_zip_and_direct_response_candidate(locale, monkeypatch):
     record, status = _fixture(locale)
@@ -61,7 +92,7 @@ def test_one_exact_pdf_for_authorized_zip_and_direct_response_candidate(locale, 
     assert pending.headers["x-nico-report-language"] == locale
     assert pending.headers["x-nico-approval-status"] == "pending_human_approval"
     assert pending.headers["x-nico-client-delivery-allowed"] == "false"
-    prepared = delivery._prepare_automated_delivery_pdf(
+    prepared = _prepare_render_fixture(
         record, expected_artifact_identity=identity, authorized_at=TIMESTAMP,
     )
     # If future attachment plumbing reuses this sealed artifact, ZIP assembly may
@@ -149,8 +180,11 @@ def test_automated_certificate_rejects_inconsistent_retained_language(boundary, 
     ("es-MX", "Revisión humana NO", "NICO autoriza la entrega"),
 ])
 def test_native_requester_certificate_names_its_own_issuer(locale, disclosure, purpose):
+    from nico.v2_dark_branded_cover import apply_dark_branded_cover
+
     record, _ = _fixture(locale)
-    prepared = delivery._prepare_automated_delivery_pdf(
+    record["reports"] = apply_dark_branded_cover(record["reports"])
+    prepared = _prepare_render_fixture(
         record, expected_artifact_identity=review_artifact_identity(record),
         authorized_at=TIMESTAMP, native_requester=True,
     )
@@ -163,7 +197,7 @@ def test_native_requester_certificate_names_its_own_issuer(locale, disclosure, p
 def test_untrusted_language_preference_does_not_translate_english_edition():
     record, _ = _fixture("en")
     record["report_language"] = "es-MX"  # cannot overrule native signed report identity
-    prepared = delivery._prepare_automated_delivery_pdf(
+    prepared = _prepare_render_fixture(
         record, expected_artifact_identity=review_artifact_identity(record),
         authorized_at=TIMESTAMP,
     )

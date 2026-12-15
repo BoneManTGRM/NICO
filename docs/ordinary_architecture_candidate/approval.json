@@ -1,0 +1,14 @@
+{
+  "version": "nico.architecture-approval.v2",
+  "status": null,
+  "rubric_version": null,
+  "rubric_sha256": null,
+  "evaluator": "nico.ordinary_architecture_evaluator_v1.evaluate",
+  "evaluator_sha256": null,
+  "scope": null,
+  "approved_by": null,
+  "valid_from": null,
+  "valid_until": null,
+  "independent_calibration_sha256": null,
+  "holdout_result_sha256": null
+}

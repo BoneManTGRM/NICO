@@ -9,6 +9,9 @@ import re
 from pathlib import PurePosixPath
 from typing import Any, Mapping
 
+from nico import architecture_reviewed_source_readiness_v1 as reviewed_readiness
+from nico.node_scanner_applicability_v1 import is_supported_qt_translation_bytes
+
 VERSION = "nico.source_architecture_observation.v1"
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _HASH = re.compile(r"^[0-9a-f]{64}$")
@@ -57,6 +60,7 @@ def _javascript_call_site(cleaned: str, start: int, opening: int) -> bool:
 def analyze_source_architecture(
     files: Mapping[str, str], *, run_id: str, repository: str,
     commit_sha: str, snapshot_id: str,
+    reviewed_tree_sha: str = "", raw_blob_inventory: object = None,
 ) -> dict[str, Any]:
     if not run_id or not repository or not snapshot_id or not _SHA.fullmatch(commit_sha):
         raise ValueError("source_architecture_identity_required")
@@ -68,9 +72,10 @@ def analyze_source_architecture(
     parser_notes = []
 
     for path, source in sorted(files.items()):
-        digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+        raw_text = source.encode("utf-8")
+        digest = hashlib.sha256(raw_text).hexdigest()
         inventory.append({"path": path, "observed_text_sha256": digest,
-                          "observed_text_bytes": len(source.encode("utf-8")),
+                          "observed_text_bytes": len(raw_text),
                           "observed_line_count": len(source.splitlines())})
         evidence = {"path": path, "observed_text_sha256": digest, "commit_sha": commit_sha}
         name = PurePosixPath(path).name
@@ -90,32 +95,43 @@ def analyze_source_architecture(
             components.append({"id": path, "path": path, "kind": "source_module",
                                "language": "python", "evidence": evidence})
             aliases: dict[str, str] = {}
+            loaders = {"__import__", "builtins.__import__", "importlib.import_module", "import_module"}
             shadowed = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))}
             shadowed.update(node.arg for node in ast.walk(tree) if isinstance(node, ast.arg))
             shadowed.update(node.name for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
+                        if alias.name in {"importlib", "builtins"}:
+                            member = "import_module" if alias.name == "importlib" else "__import__"
+                            loaders.add(f"{alias.asname or alias.name}.{member}")
                         if node in tree.body:
                             aliases[alias.asname or alias.name.split(".")[0]] = alias.name if alias.asname else alias.name.split(".")[0]
                         edge("import", alias.name, node.lineno)
                 elif isinstance(node, ast.ImportFrom):
                     for alias in node.names:
                         target = "." * node.level + (node.module or "")
+                        if (target, alias.name) in {("importlib", "import_module"), ("builtins", "__import__")}:
+                            loaders.add(alias.asname or alias.name)
                         if node in tree.body:
                             aliases[alias.asname or alias.name] = f"{target}.{alias.name}"
                         edge("import", target or ".", node.lineno)
             decorators = {id(deco) for owner in ast.walk(tree)
                           if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef))
                           for deco in owner.decorator_list}
+            dynamic_lines = []
             for node in ast.walk(tree):
                 if not isinstance(node, ast.Call):
                     continue
                 call = _call_name(node.func)
                 first, _, rest = call.partition(".")
+                qualified = aliases.get(first, first) + ("." + rest if rest else "")
+                # Potential dynamic loading is a limitation, never a static
+                # import edge. Keep only the location, never an argument.
+                if call in loaders or qualified in loaders:
+                    dynamic_lines.append(node.lineno)
                 if first in shadowed:
                     continue
-                qualified = aliases.get(first, first) + ("." + rest if rest else "")
                 if first not in aliases and first != "open":
                     continue
                 if re.fullmatch(r"(requests|httpx)\.(get|post|put|patch|delete|request|head|options)", qualified) or qualified in {"urllib.request.urlopen", "urllib.request.urlretrieve"}:
@@ -129,7 +145,15 @@ def analyze_source_architecture(
                     # with the same spelling does not become a server endpoint.
                     if id(node) in decorators:
                         edge("route_declaration", call, node.lineno, "incoming_request_authorization_unverified")
+            if dynamic_lines:
+                components[-1]["dynamic_import_lines"] = sorted(dynamic_lines)
         elif path.lower().endswith((".js", ".jsx", ".ts", ".tsx")):
+            # Keep candidate translations in the hashed input inventory but
+            # abstain from drawing lexical code edges from XML. Only the
+            # receipt can establish non-code scope against the original Git blob.
+            if (path.lower().endswith(".ts") and b"<TS" in raw_text
+                    and is_supported_qt_translation_bytes(raw_text)):
+                continue
             components.append({"id": path, "path": path, "kind": "source_module",
                                "language": "javascript-typescript", "evidence": evidence})
             cleaned = _masked_javascript(source)
@@ -206,6 +230,11 @@ def analyze_source_architecture(
             "The sampled source text is hashed after decoding; these hashes do not assert retention of original repository file bytes.",
         ],
     }
+    readiness = reviewed_readiness.from_collected_tree(
+        repository, commit_sha, reviewed_tree_sha, raw_blob_inventory,
+    )
+    if readiness is not None:
+        observation[reviewed_readiness.KEY] = readiness
     observation["observation_sha256"] = _digest(observation)
     return observation
 
@@ -244,6 +273,15 @@ def verified_observation(repository_evidence: Mapping[str, Any], context: Mappin
     try:
         if observation.get("observation_sha256") != _digest(observation):
             return None
+        if reviewed_readiness.KEY in observation:
+            snapshot_tree = snapshot.get("tree_sha")
+            ready = observation[reviewed_readiness.KEY]
+            expected_ready = reviewed_readiness.expected_receipt(
+                expected["repository"], expected["commit_sha"], snapshot_tree,
+            )
+            if (expected_ready is None or repository_evidence.get("snapshot_tree_sha") != snapshot_tree
+                    or not isinstance(ready, dict) or ready != expected_ready):
+                return None
         inventory = {}
         for item in observation["input_inventory"]:
             if not isinstance(item, Mapping):
@@ -275,6 +313,11 @@ def verified_observation(repository_evidence: Mapping[str, Any], context: Mappin
                     return None
                 if field == "components":
                     if item.get("id") != evidence["path"] or item.get("kind") != "source_module" or item.get("language") not in {"python", "javascript-typescript"}:
+                        return None
+                    lines = item.get("dynamic_import_lines", [])
+                    if (not isinstance(lines, list) or (lines and item["language"] != "python")
+                            or any(type(n) is not int or not 1 <= n <= retained["observed_line_count"] for n in lines)
+                            or lines != sorted(lines)):
                         return None
                 elif field == "interactions":
                     if item.get("kind") not in {"import", "http_call", "storage_call", "process_call", "route_declaration"}:

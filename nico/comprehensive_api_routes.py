@@ -295,7 +295,13 @@ def _matching_public_intake_response(
         existing = status_reader(run_id)
     except ComprehensiveRunNotFound:
         return None
+    # Accepted reservations retain the run ID but compact away its derived ledger.
+    _, ledger = public_intake_identity(payload)
+    if payload.get("evidence_ledger_id", ledger) != ledger:
+        raise ComprehensiveRunConflict("public_intake_idempotency_conflict")
     expected_identity = {
+        "run_id": run_id,
+        "evidence_ledger_id": ledger,
         "repository": payload.get("repository"),
         "customer_id": payload.get("customer_id"),
         "project_id": payload.get("project_id"),
@@ -307,10 +313,9 @@ def _matching_public_intake_response(
         for field, value in expected_identity.items()
     ):
         raise ComprehensiveRunConflict("public_intake_idempotency_conflict")
-    if expected_commit_sha_value and str(existing.get("commit_sha") or "").lower() != str(
-        expected_commit_sha_value
-    ).lower():
-        raise ComprehensiveRunConflict("public_intake_idempotency_conflict")
+    for pin in (expected_commit_sha_value, payload.get("expected_commit_sha")):
+        if pin and str(existing.get("commit_sha") or "").lower() != str(pin).lower():
+            raise ComprehensiveRunConflict("public_intake_idempotency_conflict")
     expected_metadata = (
         payload.get("engagement_metadata")
         if isinstance(payload.get("engagement_metadata"), Mapping)
@@ -1060,6 +1065,9 @@ def _public_intake_reservation_projection(
         else {}
     )
     status = str(reservation.get("status") or "")
+    if status == "held":
+        # The private reservation has no public run or acquisition lease.
+        raise ComprehensiveRunNotFound(reservation.get("run_id"))
     failed = status != "acquiring"
     failure_code = str(reservation.get("failure_code") or "")
     if status == "accepted" and not failure_code:
@@ -1098,6 +1106,8 @@ def _public_intake_reservation_projection(
 def _reserve_prepared_public_intake(
     request: Request,
     payload: Mapping[str, Any],
+    *,
+    observation: dict | None = None,
 ) -> Mapping[str, Any]:
     from nico.self_serve_candidate.ordinary_intake import VerifiedOrdinaryRequest
 
@@ -1126,6 +1136,7 @@ def _reserve_prepared_public_intake(
         request_sha256=request_hash,
         payload=payload,
         lease_seconds=_PUBLIC_INTAKE_LEASE_SECONDS,
+        **({"observation": observation} if observation is not None else {}),
     )
 
 
@@ -1294,16 +1305,30 @@ def _reconcile_public_intake_after_run_recovery(
     if not reservation or reservation.get("status") != "acquiring":
         return
     payload = dict(reservation.get("payload") or {})
+    # The durable browser projection may retain identity only under record.
+    record = response.get("record")
+    nested = record.get("identity") if isinstance(record, Mapping) else None
+    identity = nested if isinstance(nested, Mapping) else {}
+    commit_sha = str(response.get("commit_sha", identity.get("commit_sha")) or "")
+    ledger = response.get("evidence_ledger_id", identity.get("evidence_ledger_id"))
+    if (
+        not commit_sha or payload.get("run_id") != run_id
+        or response.get("run_id", identity.get("run_id")) != run_id
+        or not ledger or ledger != payload.get("evidence_ledger_id")
+    ):
+        raise ComprehensiveRunConflict("public_intake_idempotency_conflict")
     if _matching_public_intake_response(
         request,
         payload=payload,
-        expected_commit_sha_value=str(response.get("commit_sha") or ""),
+        expected_commit_sha_value=commit_sha,
     ) is None:
         return
+    from nico.ordinary_continuity_witness_v1 import completion
     service.reconcile_public_intake_accepted(
         run_id=run_id,
         request_sha256=str(reservation.get("request_sha256") or ""),
-        commit_sha=str(response.get("commit_sha") or ""),
+        commit_sha=commit_sha,
+        **completion(request, reservation, reused=True),
     )
 
 
@@ -1479,10 +1504,14 @@ def register_comprehensive_api_routes(
                 if current is not None and _browser_projection_can_dispatch_continuation(
                     current
                 ):
+                    from nico.ordinary_specialist_capture_v1 import specialist_continuation
+
+                    specialist = specialist_continuation(request, run_id)
                     dispatch = dispatch_browser_continuation(
                         controller_value,
                         run_id=run_id,
                         payload=payload,
+                        **({"specialist": specialist} if specialist is not None else {}),
                     )
                     response = dict(current)
                     response["operation"] = "continuation_dispatched"

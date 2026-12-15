@@ -40,7 +40,8 @@ def repair_rendered_report(package: Mapping[str, Any]) -> dict[str, Any]:
     result = deepcopy(dict(package))
     canonical = result.get("json") if isinstance(result.get("json"), Mapping) else {}
     assessment = canonical.get("assessment") if isinstance(canonical.get("assessment"), Mapping) else {}
-    sections = [item for item in assessment.get("sections") or [] if isinstance(item, Mapping)]
+    from nico.report_score_explanation import scorecard_sections
+    sections = scorecard_sections(assessment, canonical.get("identity") or {})
     raw = base64.b64decode(str(result.get("pdf_base64") or ""))
     if not raw.startswith(b"%PDF"):
         raise ValueError("report quality repair requires a valid PDF")

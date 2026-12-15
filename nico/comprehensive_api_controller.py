@@ -215,6 +215,8 @@ def _bounded_value(value: Any, *, depth: int = 0) -> Any:
     if isinstance(value, dict):
         projected: dict[str, Any] = {}
         for index, (key, item) in enumerate(value.items()):
+            if key in {"ordinary_cli_facade_proof_v1", "ordinary_specialist_measurement_v1"}:
+                continue
             if index >= MAX_PROJECTED_OBJECT_ITEMS:
                 projected["_bounded"] = {
                     "omitted_item_count": len(value) - MAX_PROJECTED_OBJECT_ITEMS,
@@ -267,7 +269,8 @@ def _project_stage_result(stage_id: str, result: Any) -> dict[str, Any]:
     }
     for key, value in result.items():
         normalized = str(key)
-        if normalized in _OMITTED_STAGE_KEYS or normalized in projected:
+        if (normalized in {"ordinary_cli_facade_proof_v1", "ordinary_specialist_measurement_v1"}
+                or normalized in _OMITTED_STAGE_KEYS or normalized in projected):
             continue
         if value is None or isinstance(value, (bool, int, float, str)):
             projected[normalized] = _bounded_value(value)

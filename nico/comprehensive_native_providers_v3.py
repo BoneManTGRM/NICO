@@ -9,6 +9,7 @@ from nico import client_assessment_truth_v3 as client_truth
 from nico import comprehensive_assessment_hardening_v1 as hardening
 from nico import comprehensive_native_providers as legacy
 from nico import comprehensive_native_providers_v2 as v2
+from nico import ordinary_score_inputs as inputs
 from nico import snapshot_repository_evidence as snapshot_repository
 from nico.comprehensive_assessment_hardening_v1 import (
     install_final_publisher_gate,
@@ -222,33 +223,43 @@ def _immutable_ci_score(
     return _bounded(score), evidence, findings, contract
 
 
+# The provider-neutral installer replaces the live hook. Keep the original
+# implementation addressable for readback of native v1 contracts.
+_native_immutable_ci_score = _immutable_ci_score
+
+
 def _immutable_delivery_score(
     architecture_score: int | None,
     ci_score: int | None,
     activity: dict[str, Any],
     workflow: dict[str, Any],
+    *,
+    declared: bool = False,
 ) -> tuple[int | None, list[str], list[str], dict[str, Any]]:
     """Measure sustainable delivery capacity without scoring mutable activity volume."""
 
-    score = _bounded(architecture_score * 0.60 + ci_score * 0.40) if architecture_score is not None and ci_score is not None else None
-    evidence = [
-        f"Architecture and technical-debt score: {str(architecture_score) + '/100' if architecture_score is not None else 'not scored'}.",
-        f"Immutable CI configuration score: {str(ci_score) + '/100' if ci_score is not None else 'not scored'}.",
-        (
+    score = inputs.capacity_score(architecture_score, ci_score)
+    ci_evidence = f"Immutable CI configuration score: {str(ci_score) + '/100' if ci_score is not None else 'not scored'}."
+    activity_note = ("Commit, pull-request, merge, job, and deployment counts are "
+                     "retained as trend context and have no score effect.")
+    if declared:
+        from nico.report_score_explanation import PROXY_WEIGHTS
+
+        evidence = [PROXY_WEIGHTS, ci_evidence, activity_note]
+    else:
+        evidence = [
+            f"Architecture and technical-debt score: {str(architecture_score) + '/100' if architecture_score is not None else 'not scored'}.",
+            ci_evidence,
             "The delivery-capacity score is 60% architecture maintainability "
-            "and 40% immutable workflow automation."
-        ),
-        (
-            "Commit, pull-request, merge, job, and deployment counts are "
-            "retained as trend context and have no score effect."
-        ),
-    ]
+            "and 40% immutable workflow automation.",
+            activity_note,
+        ]
     findings: list[str] = []
     if ci_score is None:
         findings.append("Delivery capacity is not scored because immutable CI configuration was not assessed.")
     if architecture_score is None:
         findings.append("Delivery capacity is not scored because architecture has no valid exact-source score input.")
-    elif architecture_score < 75:
+    elif not declared and architecture_score < 75:
         findings.append(
             "Concentrated architecture or complexity risk constrains sustainable delivery capacity."
         )
@@ -288,23 +299,21 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
     )
 
     architecture = sections.get("architecture_debt") or {}
-    architecture_score = architecture.get("presented_score")
+    if inputs.marked(repo):
+        receipt = inputs.witnessed_workflows(context, repo)
+        if receipt is not None and receipt["status"] == "verified":
+            # Carry only unscored trends. Stale provider assessment states
+            # can otherwise override a complete configuration on first use.
+            history = {k: workflow[k] for k in (
+                "successful_runs", "non_success_runs", "jobs_observed", "job_success_rate",
+                "deployments_observed", "successful_deployments", "runtime_proof_workflows",
+            ) if k in workflow}
+            workflow = {**history, **inputs.workflow_objectives(
+                receipt["observed"], receipt["identity"]["commit_sha"], receipt)}
     ci_score, ci_evidence, ci_findings, ci_contract = _immutable_ci_score(
         workflow,
         str(context.get("commit_sha") or ""),
     )
-    (
-        velocity_score,
-        velocity_evidence,
-        velocity_findings,
-        velocity_contract,
-    ) = _immutable_delivery_score(
-        architecture_score,
-        ci_score,
-        activity,
-        workflow,
-    )
-
     ci_section = legacy._section(
         "ci_cd",
         "CI/CD Analysis",
@@ -318,11 +327,50 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
         ci_findings,
     )
     ci_section["score_contract"] = ci_contract
+    delivery_input = None
+    if inputs.marked(repo):
+        delivery_input = inputs.delivery_input(context, repo, architecture, ci_section)
+        architecture_score = delivery_input["architecture_score"]
+        delivery_ci = delivery_input["ci_score"]
+        if architecture_score is None and architecture.get("presented_score") is not None:
+            # Approval may have expired between the two native providers.
+            # Only replace a provisional result when this scoring call
+            # witnessed the withdrawal. Other inconsistencies still block.
+            withdrawal = inputs.withdrawn_architecture_input(context, repo)
+            if withdrawal is not None:
+                architecture = legacy._section(
+                    "architecture_debt", architecture["label"], None, architecture["summary"],
+                    architecture["evidence"], architecture["findings"],
+                    [inputs.reason_text(code) for code in withdrawal["reasons"]],
+                )
+                architecture["score_input_provenance"] = withdrawal
+    else:
+        # Retain historical CI disclosures without granting legacy numeric credit.
+        architecture_score = None
+        delivery_ci = ci_score if (ci_contract["exact_configuration_match"]
+                                   and ci_contract["score_inputs"]["workflow_files_present"]) else None
+    declared = delivery_input is not None and delivery_input.get("architecture_policy") in inputs.DECLARED_VERSIONS
+    if declared:
+        from nico.report_score_explanation import PROXY_LABEL, PROXY_SCOPE
+
+    (
+        velocity_score,
+        velocity_evidence,
+        velocity_findings,
+        velocity_contract,
+    ) = _immutable_delivery_score(
+        architecture_score,
+        delivery_ci,
+        activity,
+        workflow,
+        declared=declared,
+    )
+
     velocity_section = legacy._section(
         "velocity_complexity",
-        "Velocity / Complexity",
+        PROXY_LABEL if declared else "Velocity / Complexity",
         velocity_score,
-        (
+        PROXY_SCOPE if declared else (
             "Sustainable delivery capacity is derived from immutable architecture "
             "maintainability and workflow automation; mutable activity volume is "
             "unscored context."
@@ -331,8 +379,11 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
         velocity_findings,
     )
     velocity_section["score_contract"] = velocity_contract
-    if velocity_score is None:
-        velocity_section.update(source_score=None, score_value=None, score_status="NOT_SCORED")
+    if delivery_input is not None:
+        velocity_section["score_input_provenance"] = delivery_input
+        velocity_section["unavailable"] = [inputs.reason_text(code) for code in delivery_input["reasons"]]
+        if velocity_score is None:
+            velocity_section["findings"] = []  # Specific evidence gaps are recorded above.
 
     updated_sections: list[dict[str, Any]] = []
     for section in assessment.get("sections") or []:
@@ -340,16 +391,22 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
             continue
         if section.get("id") == "ci_cd":
             updated_sections.append(ci_section)
+        elif section.get("id") == "architecture_debt":
+            updated_sections.append(architecture)
         elif section.get("id") == "velocity_complexity":
             updated_sections.append(velocity_section)
         else:
             updated_sections.append(section)
     assessment["sections"] = updated_sections
+    if delivery_input is not None:
+        assessment[inputs.MARKER] = inputs.population_marker(assessment, legacy._snapshot(context))
+        if not inputs.valid_score_population(assessment):
+            return legacy._result(context, "blocked", reason="ordinary_score_population_inconsistent")
 
     scored = [
         int(item.get("presented_score"))
         for item in updated_sections
-        if isinstance(item.get("presented_score"), int)
+        if type(item.get("presented_score")) is int and item.get("exclude_from_maturity") is not True
     ]
     technical_score = round(sum(scored) / len(scored)) if scored else 0
     coverage = (
@@ -414,6 +471,7 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
     evidence.update(
         {
             "maturity_level": level,
+            "scored_sections": len(scored),
             "technical_score": technical_score,
             "evidence_adjusted_score": evidence_adjusted,
             "same_sha_score_deterministic": True,

@@ -62,19 +62,21 @@ class RequesterContinuation:
         self._record_pinned_start = record_pinned_start
 
     def continue_run(self, run_id, payload, *, browser_projection):
-        if self._can_continue(run_id):
+        admission = self._can_continue(run_id)
+        if admission:
             if self._record_pinned_start:
                 # Count starts after the distributed lock and authorization check.
                 logging.getLogger("uvicorn.error").info(
                     "NICO_REQUESTER_WORKER_START_V1 run_sha256=%s", sha256(run_id.encode("ascii")).hexdigest())
+                from nico.comprehensive_browser_continuation_dispatch_v1 import _scoped_requester_authority
+
+                with _scoped_requester_authority(run_id, admission):
+                    return self._controller.continue_run(run_id, payload, browser_projection=browser_projection)
             return self._controller.continue_run(run_id, payload, browser_projection=browser_projection)
 
 
-def accept_ordinary_request(request: Request, *, run_id: str, authority: Standing,
-                            source_commit: str, intake: PendingIntake, verify_continuation=None) -> str:
-    from nico import comprehensive_api_routes as ordinary
-    from nico.comprehensive_run_store import ComprehensiveRunConflict
-
+def compose_requester_intent(run_id, authority, source_commit, intake, *, pilot=False):
+    """One canonical request for private reservation and normal requester admission."""
     if not is_requester_run_id(run_id):
         raise OrdinaryIntakeDenied("invalid_requester_run_id")
     binding = bind_verified_intake(
@@ -82,19 +84,7 @@ def accept_ordinary_request(request: Request, *, run_id: str, authority: Standin
         permission_attested=intake.permission_attested, terms_revision=intake.terms_shown,
     )
     repository = intake.repository.removeprefix("https://github.com/").rstrip("/")
-    pilot_scope = getattr(request.app.state, "requester_pilot_scope", None)
-    scope = pinned_request_scope(request.app)
-    if scope is not None and (verify_continuation is None
-                              or not scope.allows_pinned_request(authority.actor_id, authority, source_commit)):
-        raise OrdinaryIntakeDenied("requester_authority_required")
-    verified = VerifiedOrdinaryRequest(binding, authority, source_commit, repository, intake.locale,
-                                       pilot=pilot_scope is not None)
-    # An internal Request supplies the same app/controller, with no specialist
-    # credentials. The verified object is inaccessible to the public JSON route.
-    internal = Request({**request.scope, "headers": [], "state": {},
-                        "nico.verified_ordinary_request": verified})
-    controller = ordinary._controller(internal)
-    service = ordinary._service(controller)
+    verified = VerifiedOrdinaryRequest(binding, authority, source_commit, repository, intake.locale, pilot)
     payload = {
         "run_id": run_id, "repository": repository, "provider": "github",
         "expected_commit_sha": source_commit, "report_language": intake.locale,
@@ -109,6 +99,34 @@ def accept_ordinary_request(request: Request, *, run_id: str, authority: Standin
             "authorized_scope": [f"{repository} at {source_commit}"],
         }}},
     }
+    return verified, payload
+
+
+def accept_ordinary_request(request: Request, *, run_id: str, authority: Standing,
+                            source_commit: str, intake: PendingIntake, verify_continuation=None) -> str:
+    from nico import comprehensive_api_routes as ordinary
+    from nico.comprehensive_run_store import ComprehensiveRunConflict
+
+    pilot_scope = getattr(request.app.state, "requester_pilot_scope", None)
+    scope = pinned_request_scope(request.app)
+    if scope is not None and (verify_continuation is None
+                              or not scope.allows_pinned_request(authority.actor_id, authority, source_commit)):
+        raise OrdinaryIntakeDenied("requester_authority_required")
+    verified, payload = compose_requester_intent(
+        run_id, authority, source_commit, intake, pilot=pilot_scope is not None)
+    # An internal Request supplies the same app/controller, with no specialist
+    # credentials. The verified object is inaccessible to the public JSON route.
+    internal = Request({**request.scope, "headers": [], "state": {},
+                        "nico.verified_ordinary_request": verified})
+    controller = ordinary._controller(internal)
+    service = ordinary._service(controller)
+    if pilot_scope is None:
+        from nico.controlled_intake_v2 import recover_committed
+
+        if recover_committed(service, verified, payload):
+            # A private start committed already. Let the existing authorized
+            # progress flow resume it after the browser receipt is persisted.
+            return run_id
     try:
         # Use the fully composed intake, including its engagement and language gates.
         result = ordinary._intake(internal, payload)
@@ -143,8 +161,12 @@ def accept_ordinary_request(request: Request, *, run_id: str, authority: Standin
         # exclusions include the cross-worker advisory lock in PostgreSQL.
         if scope is not None:
             def still_authorized(candidate):
-                return (candidate == run_id and verify_continuation(run_id)
-                        and scope.allows_pinned_request(authority.actor_id, authority, source_commit))
+                if candidate != run_id:
+                    return False
+                admission = verify_continuation(run_id)
+                return admission if admission and scope.allows_pinned_request(
+                    authority.actor_id, authority, source_commit
+                ) else False
 
             if not scope.allows_pinned_request(authority.actor_id, authority, source_commit):
                 raise OrdinaryIntakeDenied("requester_authority_required")

@@ -346,7 +346,11 @@ def _apply_velocity_score(result: dict[str, Any]) -> None:
 
 def apply_express_static_scanner_velocity_scoring_v44(result: dict[str, Any]) -> dict[str, Any]:
     _apply_static_score(result)
-    _apply_velocity_score(result)
+    # Comprehensive report reconciliation also calls this Express adapter.
+    # A cadence heuristic cannot replace Ordinary's receipt-bound capacity.
+    ordinary = "ordinary_score_inputs" in result
+    if not ordinary:
+        _apply_velocity_score(result)
     _apply_scanner_coverage(result)
 
     from nico import express_truth_calibration_v36 as v36
@@ -358,7 +362,7 @@ def apply_express_static_scanner_velocity_scoring_v44(result: dict[str, Any]) ->
         "version": VERSION,
         "static_uses_bounded_evidence_backed_score": True,
         "scanner_worker_uses_execution_coverage_not_technical_double_counting": True,
-        "velocity_uses_objective_cadence_traceability_and_measurement": True,
+        "velocity_uses_objective_cadence_traceability_and_measurement": not ordinary,
         "analyzer_execution_failures_are_assurance_limitations": True,
         "candidate_triage_is_assurance_not_technical_deduction": True,
         "assurance_remains_independent": True,

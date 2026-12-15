@@ -214,6 +214,128 @@ def _certificate_pdf(
     return buffer.getvalue()
 
 
+def requester_final_banner(language: str) -> str:
+    if language == "es-MX":
+        return "FINAL AUTORIZADO | VERIFICACIÓN AUTOMATIZADA REGISTRADA | ENTREGA AL CLIENTE AUTORIZADA"
+    return "AUTHORIZED FINAL | AUTOMATED VERIFICATION RECORDED | CLIENT DELIVERY AUTHORIZED"
+
+
+def _requester_labels(run_id: str, language: str) -> dict[str, str]:
+    """Exact renderer-owned banners for the independently authorized derivative."""
+    from nico.comprehensive_client_ready_projection_v1 import EN_BOUNDARY, ES_BOUNDARY
+
+    spanish = language == "es-MX"
+    boundary = ES_BOUNDARY if spanish else EN_BOUNDARY
+    final = requester_final_banner(language)
+    labels = {
+        boundary: final,
+        boundary.replace(" · ", " | "): final,
+        f"NICO Comprehensive · {run_id} · {boundary}": f"NICO Comprehensive | {run_id} | {final}",
+    }
+    if spanish:
+        labels.update({
+            "BORRADOR AUTOMATIZADO | DECISIÓN HUMANA PENDIENTE | ENTREGA BLOQUEADA": final,
+            "PAQUETE DE REVISIÓN LISTO · APROBACIÓN HUMANA PENDIENTE · ENTREGA AL CLIENTE BLOQUEADA": final,
+            "Entrega al cliente: Bloqueada": "Entrega al cliente: Autorizada",
+        })
+    else:
+        labels.update({
+            "AUTOMATED DRAFT | HUMAN DECISION PENDING | CLIENT DELIVERY BLOCKED": final,
+            "REVIEW PACKAGE READY · HUMAN APPROVAL PENDING · CLIENT DELIVERY BLOCKED": final,
+            "Client delivery: Blocked": "Client delivery: Authorized",
+        })
+    return labels
+
+
+def _requester_page(page, stream, *, cover, labels, language):
+    """Edit only issued PDF labels, retaining the review artifact and its human gate."""
+    from pypdf._cmap import get_encoding
+    from pypdf.generic import ByteStringObject, TextStringObject
+
+    spanish = language == "es-MX"
+    cards = {
+        (320.5, 625): ("Pendiente" if spanish else "Pending", "No"),
+        (454.75, 625): ("Bloqueada", "Autorizada") if spanish else ("Blocked", "Authorized"),
+        (42, 60): (("SOLO LECTURA · INSTANTÁNEA INMUTABLE · REVISIÓN HUMANA REQUERIDA",
+                    "SOLO LECTURA | SIN AVAL HUMANO") if spanish else
+                   ("READ-ONLY · IMMUTABLE SNAPSHOT · HUMAN REVIEW REQUIRED",
+                    "READ-ONLY | IMMUTABLE SNAPSHOT | NO HUMAN REVIEW")),
+        (42, 45): (("La entrega al cliente permanece bloqueada hasta la aprobación humana autorizada explícita",
+                    "Entrega autorizada por NICO para el destinatario indicado") if spanish else
+                   ("Client delivery remains blocked until explicit authorized human approval",
+                    "NICO authorized delivery to the designated recipient")),
+    } if cover else {}
+    changed = False
+    fonts = page["/Resources"].get("/Font", {})
+    mappings = {}
+    current = position = None
+    saved = []
+    operations = stream.operations
+    for index, (args, op) in enumerate(operations):
+        if op == b"q":
+            saved.append(current)
+        elif op == b"Q":
+            current = saved.pop() if saved else None
+        elif op == b"Tf":
+            current = args[0]
+        elif op == b"Tm":
+            position = tuple(args[4:6])
+        elif op in (b"BT", b"ET", b"Td", b"TD", b"T*"):
+            position = None
+        elif op == b"Tj" and current in fonts:
+            # ReportLab uses subset codes for accented characters in the
+            # isolated worker. Decode the actual font, never guess its bytes.
+            value = args[0]
+            raw = value.original_bytes if isinstance(value, TextStringObject) else bytes(value)
+            if not 2 <= len(raw) <= 256:
+                continue
+            if current not in mappings:
+                mappings[current] = get_encoding(fonts[current].get_object())
+            encoding, glyphs = mappings[current]
+            if not isinstance(encoding, dict):
+                continue
+            text = "".join(glyphs.get(char, char) for char in (encoding.get(b, chr(b)) for b in raw))
+            replacement = labels.get(text)
+            # A wrapped ReportLab banner can end in a second text show in
+            # the same paragraph. Never replace a standalone "Blocked".
+            rest = operations[index + 1:index + 5]
+            if (not replacement and text.startswith(("BORRADOR AUTOMATIZADO ", "AUTOMATED DRAFT "))
+                    and [op for _, op in rest] == [b"T*", b"Tj", b"T*", b"ET"]):
+                suffix = rest[1][0]
+                replacement = labels.get(f"{text} {suffix[0]}")
+                if replacement:
+                    suffix[0] = ByteStringObject(b"")
+            if position in cards and text == cards[position][0]:
+                replacement = cards.pop(position)[1]
+            elif (position and 20 <= position[1] <= 32 and text in {
+                    "NICO | Comprehensive client review | automated draft",
+                    "NICO | exact-artifact review package | automated draft",
+                    "NICO · compact finding register · automated draft",
+                    "NICO | revisión integral del cliente | borrador automatizado",
+                    "NICO | paquete de revisión del artefacto exacto | borrador automatizado",
+                    "NICO · registro compacto de hallazgos · borrador automatizado",
+            }):
+                replacement = "NICO | Entrega automatizada autorizada" if spanish else "NICO | Authorized automated delivery"
+            if replacement:
+                # Reuse this font's own codes, including the Spanish accent
+                # already present in the source authorization banner.
+                codes = {}
+                for code, glyph in encoding.items():
+                    char = glyphs.get(glyph, glyph)
+                    if len(char) == 1 and 0 <= code <= 255:
+                        codes.setdefault(char, code)
+                try:
+                    encoded = bytes(codes[char] for char in replacement)
+                except KeyError as exc:
+                    raise ValueError("requester_pdf_label_encoding") from exc
+                args[0] = ByteStringObject(encoded)
+                changed = True
+    if cards:
+        raise ValueError("requester_pdf_cover_mismatch")
+    if changed:
+        page.replace_contents(stream)
+
+
 def build_authorized_report_pdf(
     source_pdf: bytes,
     *,
@@ -241,8 +363,13 @@ def build_authorized_report_pdf(
         report_language=report_language,
     )
     source_writer = PdfWriter(clone_from=io.BytesIO(source_pdf))
-    for page in source_writer.pages:
+    requester = authorization_mode == "automated" and delivery_authorization.get("authorizer_identity") == "NICO"
+    labels = _requester_labels(identity["run_id"], report_language) if requester else {}
+    for index_in_source, page in enumerate(source_writer.pages):
         stream = ContentStream(page.get_contents(), source_writer)
+        if requester:
+            _requester_page(page, stream, cover=index_in_source == 0, labels=labels, language=report_language)
+            continue
         changed = False
         for operands, operator in stream.operations:
             if operator in {b"Tj", b"'", b'"'}:

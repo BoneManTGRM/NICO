@@ -1,0 +1,18 @@
+{
+  "version": "nico.architecture-calibration.v2",
+  "status": null,
+  "rubric_version": null,
+  "rubric_sha256": null,
+  "evaluator": "nico.ordinary_architecture_evaluator_v1.evaluate",
+  "evaluator_sha256": null,
+  "scope": null,
+  "adjudicator": null,
+  "independently_adjudicated": null,
+  "holdout_frozen": null,
+  "holdout_disjoint": null,
+  "frozen_at": null,
+  "calibration_set_sha256": null,
+  "holdout_sha256": null,
+  "split_evidence_sha256": null,
+  "adjudication_sha256": null
+}

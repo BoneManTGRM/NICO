@@ -522,11 +522,25 @@ def _isolated_start_worker(
                 outcome = "superseded"
                 return
 
+            coverage_claim = None
+            private_coverage_receipt = []
+            private_worker_args = {}
+            if background._context_has_committed_ordinary_coverage(context):
+                from nico.ordinary_isolated_coverage_bridge_v1 import prepare_isolated_coverage
+
+                coverage_claim = prepare_isolated_coverage(
+                    self._store, lease_id=lease_id, context=context,
+                )
+                private_worker_args = {
+                    "private_coverage_claim": coverage_claim,
+                    "private_coverage_receipt": private_coverage_receipt,
+                }
             raw, process_execution = run_isolated_final_report(
                 context,
                 stop=stop,
                 state=state,
                 max_render_seconds=background._max_publication_seconds(),
+                **private_worker_args,
             )
             if stop.is_set():
                 outcome = "expired"
@@ -538,9 +552,21 @@ def _isolated_start_worker(
                 durable_coordinator_owns_lifetime=True,
             )
             validation = _with_process_execution(validation, process_execution)
+            publish_args = {}
+            if coverage_claim is not None:
+                from nico.ordinary_isolated_coverage_bridge_v1 import parent_verified_coverage_ranges
+
+                if len(private_coverage_receipt) != 1:
+                    raise ValueError("isolated_coverage_parent_receipt_missing")
+                authority = parent_verified_coverage_ranges(
+                    self._store, coverage_claim, context, validation, private_coverage_receipt[0],
+                )
+                if authority is not None:
+                    publish_args["coverage_authority"] = authority
             outcome = self._publish_result(
                 lease_id=lease_id,
                 run_id=_text(context.get("run_id")),
+                **publish_args,
                 result=background._with_publication_metadata(
                     validation,
                     lease_id=lease_id,

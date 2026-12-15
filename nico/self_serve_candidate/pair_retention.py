@@ -134,7 +134,7 @@ def maintain_pair(connect, receipt: PhysicalPairReceipt, *, operation: Literal["
 def corroborate_pair(connect, receipt: PhysicalPairReceipt) -> dict[str, str]:
     """Observe private expiry state without fetching PDF bytes or changing anything."""
     from dataclasses import asdict
-    from .report_store import RequesterReportStore
+    from .report_store import RequesterReportStore, _grant_sources, _unique_fields
 
     if set(receipt.editions) != {"en", "es-MX"}:
         raise ValueError("exact_pair_required")
@@ -168,13 +168,14 @@ def corroborate_pair(connect, receipt: PhysicalPairReceipt) -> dict[str, str]:
         row = cur.fetchone()
         if row is None:
             raise ValueError("retention_grant_mismatch")
-        state, authority = row[0], json.loads(row[1])
-        require_exact_json(json.loads(row[2]), seals)
+        state, authority = row[0], json.loads(row[1], object_pairs_hook=_unique_fields)
+        require_exact_json(json.loads(row[2], object_pairs_hook=_unique_fields), seals)
         if not isinstance(authority, dict) or authority.pop("issuer", None) != "nico":
             raise ValueError("retention_grant_mismatch")
         if _VERIFIED not in authority or verified_time(authority.pop(_VERIFIED)) != start or now < start:
             raise ValueError("verification_time_mismatch")
         cleaned_at = verified_time(authority.pop(_CLEANED)) if _CLEANED in authority else None
+        _grant_sources(run, store._protected_source(cur, run), authority, seals)
         require_exact_json(authority, asdict(run))
         cur.execute("""SELECT locale, digest, size FROM nico_self_serve_retained_editions
                        WHERE run_id=%s AND revision=%s""", key)

@@ -44,26 +44,33 @@ def eligible_requester_package(identity, report_id):
     return rebuild_client_artifacts({"json": document, "report_id": report_id})
 
 
-def eligible_requester_record(identity, report_id):
+def eligible_requester_record(identity, report_id, *, pilot=False):
     record = create_comprehensive_run_record(authorized=True, **{k: identity[k] for k in (
         "run_id", "repository", "commit_sha", "evidence_ledger_id", "customer_id", "project_id",
         "assessment_depth", "report_language",
     )})
-    package = eligible_requester_package(record["identity"], report_id)
+    if pilot:
+        from scripts.requester_pilot import _fixture_package
+
+        package = _fixture_package(record["identity"], record["created_at"])
+    else:
+        package = eligible_requester_package(record["identity"], report_id)
     for stage in COMPREHENSIVE_STAGES:
         result = {"status": "complete"}
+        if pilot:
+            result["requester_pilot_fixture"] = True
         if stage == FINAL_REPORT_STAGE_ID:
             result.update(report_package=package, assessment=package["json"]["assessment"])
         record = apply_comprehensive_stage_result(record, stage_id=stage, result=result)
     return record
 
 
-def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
+def issuer_fixture(tmp_path, monkeypatch, *, automatic=False, pilot=False):
     run_id = "comprun_5251" + "e" * 28
     record = _review_ready_record()
     identity = record["identity"]
     identity.update(run_id=run_id, customer_id="github-user-12", project_id="github-repository-78")
-    record = eligible_requester_record(identity, "synthetic-requester-edition")
+    record = eligible_requester_record(identity, "synthetic-requester-edition", pilot=pilot)
 
     def connect():
         return sqlite3.connect(tmp_path / "issuance.sqlite")
@@ -80,13 +87,15 @@ def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
                    "requester_binding": {"actor_id": 12, "app_id": 56, "installation_id": 34,
                                          "repository_id": 78, "source_commit": identity["commit_sha"],
                                          "request_sha256": "sha256:" + "a" * 64}}
+    if pilot:
+        reservation["requester_binding"]["pilot"] = True
     lease = service.reserve_public_intake(run_id=run_id, request_sha256=ordinary._public_intake_request_sha256(reservation),
                                           payload=reservation)
     assert service.complete_public_intake(run_id=run_id, lease_id=lease["lease_id"], commit_sha=identity["commit_sha"])
-    reports = RequesterReportStore(connect, dialect="sqlite")
+    reports = RequesterReportStore(connect, dialect="sqlite", pilot=pilot)
     app = FastAPI()
     app.state.comprehensive_api_controller = ComprehensiveApiController(service)
-    app.include_router(report_issuance.requester_issuance_router(reports, automatic=automatic))
+    app.include_router(report_issuance.requester_issuance_router(reports, automatic=automatic, pilot=pilot))
     url = "/internal/requester-reports/" + run_id + "/"
     sara, generic = token_urlsafe(24), token_urlsafe(24)
     monkeypatch.setenv("NICO_SARA_OPERATOR_PASSWORD", sara)
@@ -107,7 +116,18 @@ def test_disabled_native_issuer_denies_even_former_operator_credentials(tmp_path
     assert not store.available_locales(store.bound_run(record["identity"]["run_id"], principal))
 
 
+def test_unscored_requester_cannot_prepare_or_activate_a_new_pair(tmp_path, monkeypatch):
+    _exercise_requester_pair(tmp_path, monkeypatch, check_score_gate=True)
+
+
 def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
+    _exercise_requester_pair(tmp_path, monkeypatch, check_score_gate=False)
+
+
+def _exercise_requester_pair(tmp_path, monkeypatch, *, check_score_gate):
+    import pytest
+    from nico import final_score_delivery_v1
+
     app, reports, record, url, _, _, principal = issuer_fixture(tmp_path, monkeypatch, automatic=True)
     for name in ("NICO_SARA_OPERATOR_PASSWORD", "NICO_COMPREHENSIVE_OPERATOR_PASSWORD", "NICO_ADMIN_TOKEN"):
         monkeypatch.delenv(name, raising=False)
@@ -129,26 +149,45 @@ def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
             for changed in ({"recipient_actor_id": 99}, {"exact_artifact_confirmed": False},
                             {"expected_artifact_identity": {"revision": 0}}):
                 assert (await client.post(url + "prepare", json=intent | changed)).status_code == 409
-            prepared = await client.post(url + "prepare", json=intent)
-            assert prepared.status_code == 200, prepared.text
-            seals = prepared.json()["editions"]
-            assert set(seals) == {"en", "es-MX"}
             bound = reports.bound_run(run_id, principal)
-            assert not reports.available_locales(bound)
-            with monkeypatch.context() as blocked:
-                blocked.setattr(ordinary, "_canonical_review_queue_register", lambda _: ({}, {}))
-                assert (await client.post(url + "activate", json=intent | {"editions": seals})).status_code == 409
+            if check_score_gate:
+                with pytest.raises(ValueError, match="^ordinary_final_seven_controls_required$"):
+                    final_score_delivery_v1.require_final_seven_controls(record)
+                assert (await client.post(url + "prepare", json=intent)).status_code == 409
                 assert not reports.available_locales(bound)
 
-            def no_render(*args, **kwargs):
-                raise AssertionError("Existing approved bytes must be reused")
+            # Model preparation before the seven-control rule. Only the score
+            # check is scoped out; all authorization and seal checks stay real.
+            with monkeypatch.context() as prior:
+                prior.setattr(final_score_delivery_v1, "require_final_seven_controls", lambda record, *, canonical=None: None)
+                prepared = await client.post(url + "prepare", json=intent)
+                assert prepared.status_code == 200, prepared.text
+                seals = prepared.json()["editions"]
+                assert set(seals) == {"en", "es-MX"}
+            assert not reports.available_locales(bound)
+            if check_score_gate:
+                # An unactivated historical pair must not grandfather a new grant.
+                assert (await client.post(url + "prepare", json=intent)).status_code == 409
+                assert (await client.post(url + "activate", json=intent | {"editions": seals})).status_code == 409
+                assert not reports.available_locales(bound)
+                return
+            # Isolate the historical seal contract from score eligibility.
+            with monkeypatch.context() as prior:
+                prior.setattr(final_score_delivery_v1, "require_final_seven_controls", lambda record, *, canonical=None: None)
+                with monkeypatch.context() as blocked:
+                    blocked.setattr(ordinary, "_canonical_review_queue_register", lambda _: ({}, {}))
+                    assert (await client.post(url + "activate", json=intent | {"editions": seals})).status_code == 409
+                    assert not reports.available_locales(bound)
 
-            monkeypatch.setattr(report_issuance, "_sealed_pair", no_render)
-            assert (await client.post(url + "prepare", json=intent)).json()["editions"] == seals
-            wrong = {**seals, "en": seals["es-MX"]}
-            assert (await client.post(url + "activate", json=intent | {"editions": wrong})).status_code == 409
-            approved = await client.post(url + "activate", json=intent | {"editions": seals})
-            assert approved.json() == {"state": "active", "human_reviewed": False}
+                def no_render(*args, **kwargs):
+                    raise AssertionError("Existing approved bytes must be reused")
+
+                prior.setattr(report_issuance, "_sealed_pair", no_render)
+                assert (await client.post(url + "prepare", json=intent)).json()["editions"] == seals
+                wrong = {**seals, "en": seals["es-MX"]}
+                assert (await client.post(url + "activate", json=intent | {"editions": wrong})).status_code == 409
+                approved = await client.post(url + "activate", json=intent | {"editions": seals})
+                assert approved.json() == {"state": "active", "human_reviewed": False}
             for locale, label in (("en", "Human reviewed NO"), ("es-MX", "Revisión humana NO")):
                 blob = private_download(principal, Edition(run_id, locale), store=reports.for_authorized_run(bound))
                 assert blob.headers["Content-Language"] == locale

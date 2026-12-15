@@ -5,6 +5,7 @@ import math
 import re
 import time
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from statistics import mean, median
 from typing import Any, Iterable
@@ -670,8 +671,17 @@ def analyze_javascript_functions(path: str, text: str) -> dict[str, Any]:
     }
 
 
-def calibrated_collect_complexity_evidence(files: dict[str, str]) -> dict[str, Any]:
-    result = dict(_ORIGINAL_COLLECT_COMPLEXITY(files))
+def calibrated_collect_complexity_evidence(
+    files: dict[str, str],
+    *,
+    record_analyzed_input: Callable[[str, str], None] | None = None,
+) -> dict[str, Any]:
+    measured = (
+        _ORIGINAL_COLLECT_COMPLEXITY(files)
+        if record_analyzed_input is None
+        else _ORIGINAL_COLLECT_COMPLEXITY(files, record_analyzed_input=record_analyzed_input)
+    )
+    result = dict(measured)
     result["analyzer_version"] = "nico-bounded-complexity-v2"
     result["javascript_typescript_method"] = "function_level_lexical_v2"
     result["javascript_typescript_function_units"] = sum(

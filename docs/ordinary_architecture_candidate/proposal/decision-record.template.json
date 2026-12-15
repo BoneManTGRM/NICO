@@ -1,0 +1,17 @@
+{
+  "opportunity_id": null,
+  "case_id": null,
+  "criterion": null,
+  "path": null,
+  "inventory_sha256": null,
+  "case_sha256": null,
+  "source_evidence_refs": null,
+  "first_label_sha256": null,
+  "second_label_sha256": null,
+  "initial_disagreement": null,
+  "reference": null,
+  "limitations": null,
+  "adjudication_rationale": null,
+  "adjudicator_ref": null,
+  "adjudicated_at": null
+}

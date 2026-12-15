@@ -322,6 +322,17 @@ def install_comprehensive_production_bootstrap(
         }
     )
     app.state.comprehensive_runtime = state
+    if (adapter == "postgres" and os.getenv("NICO_REQUESTER_PILOT_ONLY", "0") == "0"
+            and os.getenv("NICO_FINAL_REPORT_ISOLATED_CHILD") != "1"
+            and os.getenv("NICO_PRIVATE_ORDINARY_REVIEW_ENABLED") == "1"):
+        # Also re-enter on runtime recovery. A local status is never evidence
+        # of acceptance or a substitute for a fresh exact-run grant.
+        try:
+            from nico.ordinary_architecture_custody_v1 import open_scoring
+
+            app.state.ordinary_architecture_scoring = open_scoring(app)
+        except Exception:
+            app.state.ordinary_architecture_scoring = "architecture_scoring_authority_unavailable"
     return controller
 
 

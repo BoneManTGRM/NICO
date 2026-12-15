@@ -31,6 +31,10 @@ _COVERAGE_LABELS = {
     ),
 }
 
+_MEASURED_LABELS = {
+    "en": ("Production files analyzed", "Distinct files with verified complexity"),
+    "es-MX": ("Archivos de producción analizados", "Archivos distintos con complejidad verificada"),
+}
 
 
 _FINAL_MARKERS = {
@@ -102,8 +106,13 @@ def _final_cover_status(cover, locale):
     banner = _FINAL_COVER[locale][2]
     row = lines[header_rows[0] + 1]
     issues = []
-    if _cover_scores(row, locale, final=True) is None:
+    scores = _cover_scores(row, locale, final=True)
+    if scores is None or None in scores or scores[1] > scores[0]:
         issues.append("final_cover_status_card_values_not_verified")
+    prefix, count = (("Scored technical controls:", "7 of 7") if locale == "en"
+                     else ("Controles técnicos puntuados:", "7 de 7"))
+    if [line for line in lines if line.startswith(prefix)] != [f"{prefix} {count}"]:
+        issues.append("final_cover_seven_controls_not_verified")
     chrome = " ".join(lines[-6:])
     if not any(separator.join(banner) in chrome for separator in (" | ", " · ")):
         issues.append("final_cover_authorized_footer_not_verified")
@@ -137,14 +146,28 @@ def _pages(text):
     return pages
 
 
-def _source_coverage_issues(pages, locale, counts):
+def _source_coverage_issues(pages, locale, counts, measured=None):
     """Match each rendered coverage row against explicitly supplied retained evidence."""
     analyzed, eligible, supported = counts
     lines = [" ".join(line.split()) for page in pages for line in page.splitlines()]
     empty = "No aplica" if locale == "es-MX" else "Not applicable"
     issues = []
-    for metric, denominator, (fraction_label, percent_label) in zip(
-        ("eligible", "supported"), (eligible, supported), _COVERAGE_LABELS[locale],
+    # The generated page retains the production profile for eligible coverage,
+    # but its supported fraction uses the distinct verified union. Never infer
+    # either numerator from the PDF being checked.
+    if measured is not None:
+        if (type(measured) is not int or not 0 < measured <= supported <= 20_000
+                or not 0 <= analyzed <= measured):
+            return ["source_coverage_invalid_measured_count"]
+        production_label, measured_label = _MEASURED_LABELS[locale]
+        for key, label, value in (("production", production_label, analyzed),
+                                  ("measured", measured_label, measured)):
+            if [line for line in lines if line.startswith(label + " ")] != [f"{label} {value}"]:
+                issues.append(f"source_coverage_{key}_count_missing_or_mismatched")
+    eligible_labels, supported_labels = _COVERAGE_LABELS[locale]
+    for metric, numerator, denominator, (fraction_label, percent_label) in (
+        ("eligible", analyzed, eligible, eligible_labels),
+        ("supported", analyzed if measured is None else measured, supported, supported_labels),
     ):
         for kind, label in (("fraction", fraction_label), ("percent", percent_label)):
             prefix = label + " "
@@ -155,9 +178,9 @@ def _source_coverage_issues(pages, locale, counts):
             if not denominator:
                 valid = all(value == empty for value in values)
             elif kind == "fraction":
-                valid = all(value == f"{analyzed} / {denominator}" for value in values)
+                valid = all(value == f"{numerator} / {denominator}" for value in values)
             else:
-                expected = round(100 * analyzed / denominator, 2)
+                expected = round(100 * numerator / denominator, 2)
                 valid = all(
                     re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,2})?", value) is not None
                     and float(value) == expected for value in values
@@ -168,7 +191,7 @@ def _source_coverage_issues(pages, locale, counts):
 
 
 def check_report(text, *, locale, commit, run_id, scores, authorized_final=False,
-                 coverage_counts=None):
+                 coverage_counts=None, verified_complexity_files=None):
     """Report presentation faults, not independent analyzer or approval evidence."""
     pages = _pages(text)
     issues = []
@@ -182,7 +205,9 @@ def check_report(text, *, locale, commit, run_id, scores, authorized_final=False
                       for number in _draft_banner_pages(pages[1:], first_page=2))
         issues.extend(_final_cover_status(pages[cover], locale))
     if coverage_counts is not None:
-        issues.extend(_source_coverage_issues(pages[cover + 1:], locale, coverage_counts))
+        issues.extend(_source_coverage_issues(pages[cover + 1:], locale, coverage_counts, verified_complexity_files))
+    elif verified_complexity_files is not None:
+        issues.append("source_coverage_counts_required")
     expected = _LABELS[locale]
     heading_line = next((i for i, line in enumerate(pages[cover].splitlines())
                          if all(label in " ".join(line.split()) for label in expected)), None)
@@ -240,13 +265,19 @@ def main():
     parser.add_argument("--spanish-sha256", help="final SHA-256 from the authorized edition receipt")
     parser.add_argument(
         "--source-coverage", nargs=3, type=int, metavar=("ANALYZED", "ELIGIBLE", "SUPPORTED"),
-        help="retained counts from this exact authorized assessment; verify coverage in both editions",
+        help="original production count, eligible count and all supported files from the retained profile",
+    )
+    parser.add_argument(
+        "--verified-complexity-files", type=int, metavar="MEASURED",
+        help="distinct measured count from the same committed Ordinary coverage receipt for generated pages",
     )
     args = parser.parse_args()
     if re.fullmatch(r"[0-9a-f]{40}", args.commit) is None or not _RUN.fullmatch(args.run_id):
         parser.error("expected exact 40-digit commit and comprehensive run ID")
     seals = (args.english_sha256, args.spanish_sha256)
     if args.authorized_final:
+        if args.technical is None or args.adjusted is None or args.adjusted > args.technical:
+            parser.error("authorized final mode requires numeric scores with adjusted <= technical")
         if any(re.fullmatch(r"[0-9a-f]{64}", seal or "") is None for seal in seals) or seals[0] == seals[1]:
             parser.error("authorized final mode requires two distinct edition seals from the release receipt")
     elif any(seal is not None for seal in seals):
@@ -255,6 +286,8 @@ def main():
         analyzed, eligible, supported = args.source_coverage
         if not args.authorized_final or not 0 <= analyzed <= eligible <= supported:
             parser.error("source coverage requires authorized final mode and 0 <= analyzed <= eligible <= supported")
+    if args.verified_complexity_files is not None and args.source_coverage is None:
+        parser.error("--verified-complexity-files requires --source-coverage")
     failures = False
     for locale, path, seal in (("en", args.english, seals[0]), ("es-MX", args.spanish, seals[1])):
         try:
@@ -274,7 +307,8 @@ def main():
         issues = check_report(layout, locale=locale, commit=args.commit,
                               run_id=args.run_id, scores=(args.technical, args.adjusted),
                               authorized_final=args.authorized_final,
-                              coverage_counts=args.source_coverage)
+                              coverage_counts=args.source_coverage,
+                              verified_complexity_files=args.verified_complexity_files)
         print(f"{locale}: " + (", ".join(issues) if issues else "presentation checks passed"))
         failures |= bool(issues)
         try:

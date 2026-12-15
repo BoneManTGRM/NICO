@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import subprocess
 from collections import Counter
 from functools import wraps
@@ -17,6 +19,21 @@ VERSION = "nico.typescript_ast_complexity.v1"
 _PATCH_MARKER = "_nico_typescript_ast_complexity_v1"
 AST_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "typescript_ast_metrics.cjs"
 AST_TIMEOUT_SECONDS = 180
+_PROTECTED_COMPILER_VERSION = "6.0.3"
+_PROTECTED_COMPILER_ORIGIN = "nico_runtime_global_typescript"
+PROTECTED_COMPILER_DIAGNOSTIC_KEY = "_ordinary_compiler_diagnostic"
+_PROTECTED_COMPILER_FAILURES = {
+    "ordinary_capture_deadline": "lease_budget_exhausted",
+    "TimeoutExpired": "compiler_timeout",
+    "OSError": "compiler_process_unavailable",
+    "FileNotFoundError": "compiler_process_unavailable",
+    "PermissionError": "compiler_process_unavailable",
+    "typescript_compiler_module_not_available": "compiler_module_unavailable",
+    "typescript_compiler_identity_invalid": "compiler_identity_invalid",
+    "invalid_typescript_ast_json": "compiler_response_invalid",
+    "invalid_typescript_ast_payload": "compiler_response_invalid",
+    "typescript_ast_nonzero_exit": "compiler_process_failed",
+}
 TRACKED_FUNCTION_NAMES = {
     "_build_markdown",
     "_build_pdf",
@@ -29,7 +46,7 @@ TRACKED_FUNCTION_NAMES = {
 }
 
 
-def _run_typescript_ast(files: dict[str, str]) -> dict[str, Any]:
+def _run_typescript_ast(files: dict[str, str], *, protected: bool = False) -> dict[str, Any]:
     payload = {
         "files": {
             path: text
@@ -39,16 +56,28 @@ def _run_typescript_ast(files: dict[str, str]) -> dict[str, Any]:
     }
     if not payload["files"]:
         return {"status": "complete", "analyses": [], "import_graph": {}}
+    command = ("/usr/local/bin/node", str(AST_SCRIPT), "--protected-compiler") if protected else ("node", str(AST_SCRIPT))
+    process_env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"} if protected else None
     try:
+        encoded = json.dumps(payload, separators=(",", ":"))
+        timeout = AST_TIMEOUT_SECONDS
+        from nico.ordinary_requester_capture_lease_v1 import remaining_ordinary_capture_seconds
+
+        remaining = remaining_ordinary_capture_seconds()
+        if remaining is not None:
+            if remaining <= 0:
+                return {"status": "unavailable", "reason": "ordinary_capture_deadline", "analyses": []}
+            timeout = min(timeout, remaining)
         completed = subprocess.run(
-            ("node", str(AST_SCRIPT)),
-            input=json.dumps(payload, separators=(",", ":")),
+            command,
+            input=encoded,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=AST_TIMEOUT_SECONDS,
+            timeout=timeout,
             check=False,
             shell=False,
+            env=process_env,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"status": "unavailable", "reason": type(exc).__name__, "analyses": []}
@@ -93,6 +122,13 @@ def _partition_source_files(
     return source_files, python_files, javascript_files
 
 
+def _require_remaining_capture_budget() -> None:
+    from nico.ordinary_requester_capture_lease_v1 import remaining_ordinary_capture_seconds
+
+    if remaining_ordinary_capture_seconds() == 0:
+        raise TimeoutError("ordinary_complexity_capture_deadline")
+
+
 def _collect_python_analyses(
     python_files: dict[str, str],
     base: Any,
@@ -100,8 +136,13 @@ def _collect_python_analyses(
     analyses: list[dict[str, Any]] = []
     parse_notes: list[str] = []
     for path, text in sorted(python_files.items()):
-        analysis = base._analyze_python(path, text)
-        if analysis.get("status") == "parse_failed":
+        _require_remaining_capture_budget()
+        try:
+            analysis = base._analyze_python(path, text)
+        except (SyntaxError, RecursionError, ValueError, OverflowError):
+            analysis = {}
+        if (analysis.get("status") != "analyzed" or analysis.get("path") != path
+                or analysis.get("method") != "python_ast" or analysis.get("language") != "python"):
             parse_notes.append(str(analysis.get("note") or f"Could not parse {path}."))
         else:
             analyses.append(analysis)
@@ -118,13 +159,53 @@ def _typescript_ast_row_has_diagnostics(item: dict[str, Any]) -> bool:
 def _collect_javascript_analyses(
     javascript_files: dict[str, str],
     base: Any,
+    *,
+    protected: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
-    ast_result = _run_typescript_ast(javascript_files)
-    ast_analyses = [item for item in ast_result.get("analyses") or [] if isinstance(item, dict)]
+    ast_result = (_run_typescript_ast(javascript_files, protected=True) if protected
+                  else _run_typescript_ast(javascript_files))
     parse_notes: list[str] = []
     if ast_result.get("status") == "complete":
-        ast_paths = {str(item.get("path") or "") for item in ast_analyses}
-        for item in ast_analyses:
+        # A successful process alone does not establish compiler provenance.
+        # Require the metadata emitted by scripts/typescript_ast_metrics.cjs
+        # before accepting any rows for either the profile or the observer.
+        version = ast_result.get("parser_version")
+        if javascript_files and (ast_result.get("parser") != "typescript_compiler_api"
+                or type(version) is not str
+                or (protected and (version != _PROTECTED_COMPILER_VERSION
+                                   or ast_result.get("compiler_origin") != _PROTECTED_COMPILER_ORIGIN))
+                or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?", version)):
+            if ast_result.get("analyses") == []:
+                parse_notes.extend(
+                    f"TypeScript AST output omitted {path}; no lexical substitute was used for that file."
+                    for path in sorted(javascript_files)
+                )
+            else:
+                parse_notes.append("TypeScript compiler identity unavailable.")
+            return [], parse_notes, {
+                "status": "failed", "reason": "typescript_compiler_identity_invalid", "analyses": [],
+            }
+        rows = ast_result.get("analyses")
+        candidates = [
+            item for item in (rows if isinstance(rows, list) else [])
+            if isinstance(item, dict) and type(item.get("path")) is str and item["path"] in javascript_files
+        ]
+        counts = Counter(item["path"] for item in candidates)
+        # An absent diagnostic ledger is not evidence of a clean parse.
+        failures = ast_result.get("parse_failures")
+        if isinstance(failures, list) and all(
+            isinstance(row, dict) and type(row.get("path")) is str for row in failures
+        ):
+            failed_paths = {row["path"] for row in failures}
+        else:
+            failed_paths = set(javascript_files)
+        ast_analyses = []
+        for item in candidates:
+            path = item["path"]
+            if (counts[path] != 1 or item.get("method") != "typescript_compiler_ast"
+                    or item.get("language") != "javascript-typescript"
+                    or item.get("status") not in ("analyzed", "analyzed_with_diagnostics")):
+                continue
             if _typescript_ast_row_has_diagnostics(item):
                 diagnostics = item.get("parser_diagnostic_count")
                 count = diagnostics if type(diagnostics) is int and diagnostics > 0 else "unreported"
@@ -132,10 +213,25 @@ def _collect_javascript_analyses(
                     f"TypeScript AST parsed {item.get('path') or '<unknown>'} with {count} diagnostics; "
                     "excluded from architecture measurement aggregates."
                 )
+            elif (path in failed_paths or type(item.get("parser_diagnostic_count")) is not int
+                  or item["parser_diagnostic_count"] != 0):
+                continue
+            ast_analyses.append(item)
+        ast_paths = {item["path"] for item in ast_analyses}
         for path in sorted(set(javascript_files) - ast_paths):
             parse_notes.append(f"TypeScript AST output omitted {path}; no lexical substitute was used for that file.")
         return ast_analyses, parse_notes, ast_result
-    fallback = [base._analyze_javascript(path, text) for path, text in sorted(javascript_files.items())]
+    from nico.ordinary_requester_capture_lease_v1 import remaining_ordinary_capture_seconds
+
+    fallback = []
+    for path, text in sorted(javascript_files.items()):
+        if remaining_ordinary_capture_seconds() == 0:
+            return fallback, ["Ordinary stage deadline reached; remaining lexical review skipped."], ast_result
+        row = base._analyze_javascript(path, text)
+        if (row.get("status") == "analyzed" and row.get("path") == path
+                and row.get("language") == "javascript-typescript"
+                and row.get("method") in ("bounded_lexical_heuristic", "function_level_lexical_v2")):
+            fallback.append(row)
     parse_notes.append(
         "TypeScript compiler AST analysis was unavailable; JavaScript and TypeScript metrics fell back to bounded lexical extraction for this run."
     )
@@ -238,7 +334,8 @@ def _unavailable_notes(
     source_files: dict[str, str],
 ) -> list[str]:
     unavailable: list[str] = []
-    if ast_result.get("status") != "complete" and javascript_files:
+    if (ast_result.get("status") != "complete" and javascript_files
+            and ast_result.get("reason") != "typescript_compiler_identity_invalid"):
         unavailable.append(
             "TypeScript compiler AST evidence was unavailable for this run; JavaScript and TypeScript values use bounded lexical fallback and remain review-limited."
         )
@@ -275,6 +372,10 @@ def _complexity_summary_payload(context: dict[str, Any]) -> dict[str, Any]:
     ast_result = context["ast_result"]
     eligible_count = context["eligible_count"]
     analyzed_count = context["analyzed_count"]
+    # Keep successful compiler membership separate from review-only lexical
+    # metrics and from C/C++ token measurements, including in mixed profiles.
+    compiler_paths = sorted(item["path"] for item in analyses if item.get("method") == "typescript_compiler_ast")
+    javascript_count = sum(item.get("language") == "javascript-typescript" for item in analyses)
     high_complexity = context["high_complexity"]
     base = context["base"]
     return {
@@ -289,13 +390,18 @@ def _complexity_summary_payload(context: dict[str, Any]) -> dict[str, Any]:
         "eligible_source_files": eligible_count,
         "files_analyzed": analyzed_count,
         "analyzed_source_paths": sorted(str(item["path"]) for item in analyses),
+        # Preserve the legacy sample-completion metric. The profile, observer
+        # and protected join use only the separate compiler path set for JS/TS.
         "source_coverage_percent": round(100 * analyzed_count / eligible_count, 1) if eligible_count else 0.0,
+        "source_coverage_scope": "sample_analysis_including_lexical_review",
+        "javascript_typescript_lexical_files_analyzed": javascript_count - len(compiler_paths),
         "python_files_analyzed": sum(item.get("language") == "python" for item in analyses),
-        "javascript_typescript_files_analyzed": sum(item.get("language") == "javascript-typescript" for item in analyses),
+        "javascript_typescript_files_analyzed": javascript_count,
         "cpp_files_analyzed": sum(item.get("language") == "c-cpp" for item in analyses),
         "cpp_analysis_method": "lizard_token_function_analysis" if any(item.get("language") == "c-cpp" for item in analyses) else None,
         "cpp_build_verified": False,
-        "typescript_ast_files_analyzed": sum(item.get("method") == "typescript_compiler_ast" for item in analyses),
+        "typescript_ast_files_analyzed": len(compiler_paths),
+        "typescript_ast_analyzed_paths": compiler_paths,
         "typescript_ast_status": ast_result.get("status") or "unavailable",
         "typescript_parser_version": ast_result.get("parser_version") or "unavailable",
         "source_parse_limitations": len(context["parse_notes"]),
@@ -400,30 +506,94 @@ def _complexity_architecture_payload(context: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _build_complexity(files: dict[str, str]) -> dict[str, Any]:
+def _measured_complexity_payload(context, javascript_analyses, record_analyzed_input):
+    source_files = context["source_files"]
+    analyses = context["analyses"]
+    ast_result = context["ast_result"]
+    from nico.source_function_measurements_v1 import KEY, build_optional_measurements
+    # Keep recovery rows in the per-file contract as partial, not missing.
+    # The calibrated lexical collector also emits module residuals with a
+    # distinct method. Keep those review metrics above, but pass only their
+    # unsupported file provenance to the function measurement contract.
+    measurement_analyses = [
+        {key: item[key] for key in ("path", "language", "method", "status")}
+        if item.get("method") == "function_level_lexical_v2" else item
+        for item in analyses
+    ]
+    measurement_analyses.extend(item for item in javascript_analyses if _typescript_ast_row_has_diagnostics(item))
+    measurements = build_optional_measurements(source_files, measurement_analyses, ast_result)
+    from nico.source_function_collection_v1 import KEY_COLLECTION, collect_contract
+    result = {**_complexity_summary_payload(context), **_complexity_architecture_payload(context), KEY: measurements}
+    if isinstance(measurements, dict) and measurements.get('status') != 'unavailable':
+        try:
+            result[KEY_COLLECTION] = collect_contract(source_files, measurement_analyses, ast_result, measurements)
+        except ValueError:
+            # Optional conformance proof cannot change legacy observations/acceptance.
+            pass
+    if record_analyzed_input is not None:
+        from nico.repository_profile_coverage_v1 import PROTECTED_COMPILER_KEY, successful_coverage_paths
+
+        candidate_count = len(context["javascript_files"])
+        measured_count = result["typescript_ast_files_analyzed"]
+        if not candidate_count:
+            state = "not_applicable"
+        elif ast_result.get("status") != "complete":
+            reason = ast_result.get("reason")
+            state = _PROTECTED_COMPILER_FAILURES.get(
+                reason if type(reason) is str else "", "compiler_result_unavailable",
+            )
+        else:
+            state = "complete" if measured_count == candidate_count else "incomplete_compiler_rows"
+        # The collector removes this before persisting complexity evidence.
+        # No raw compiler output, file names, or input text enter the audit.
+        result[PROTECTED_COMPILER_DIAGNOSTIC_KEY] = {
+            "status": state, "compiler_input_files": candidate_count, "compiler_success_files": measured_count,
+        }
+        if result["typescript_ast_files_analyzed"]:
+            result[PROTECTED_COMPILER_KEY] = {
+                "schema": PROTECTED_COMPILER_KEY,
+                "origin": ast_result["compiler_origin"],
+                "version": ast_result["parser_version"],
+                "analyzed_files": result["typescript_ast_files_analyzed"],
+            }
+        for path in sorted(successful_coverage_paths(result, set(result["analyzed_source_paths"]))):
+            record_analyzed_input(path, hashlib.sha256(source_files[path].encode("utf-8")).hexdigest())
+    return result
+
+
+def _build_complexity(
+    files: dict[str, str], *,
+    record_analyzed_input: Callable[[str, str], None] | None = None,
+) -> dict[str, Any]:
     from nico import full_assessment_complexity_evidence as base
 
     source_files, python_files, javascript_files = _partition_source_files(files, base)
     python_analyses, python_notes = _collect_python_analyses(python_files, base)
-    javascript_analyses, javascript_notes, ast_result = _collect_javascript_analyses(javascript_files, base)
+    javascript_analyses, javascript_notes, ast_result = _collect_javascript_analyses(
+        javascript_files, base, protected=record_analyzed_input is not None,
+    )
     measured_javascript = [item for item in javascript_analyses if not _typescript_ast_row_has_diagnostics(item)]
     analyses = [*python_analyses, *measured_javascript]
     parse_notes = [*python_notes, *javascript_notes]
     for path, text in sorted(source_files.items()):
         if path.lower().endswith(base.CPP_SOURCE_SUFFIXES):
+            _require_remaining_capture_budget()
             analysis = base._analyze_cpp(path, text)
-            if analysis.get('status') == 'analyzed':
+            if (analysis.get("status") == "analyzed" and analysis.get("path") == path
+                    and analysis.get("language") == "c-cpp"
+                    and analysis.get("method") == "lizard_token_function_analysis"):
                 analyses.append(analysis)
             else:
-                parse_notes.append(analysis['note'])
+                parse_notes.append(analysis.get("note") or f"Could not measure {path}.")
+    _require_remaining_capture_budget()
     metrics = _function_metrics(analyses)
     functions = metrics["functions"]
     complexities = metrics["complexities"]
     coupling_analyses = analyses
-    if len(measured_javascript) != len(javascript_analyses):
+    if ast_result.get("status") == "complete" and len(measured_javascript) != len(javascript_files):
         # The compiler calculates fan-in before quarantine. Rebuild incoming
         # edges using only imports observed in diagnostic-free source rows.
-        javascript_fan_in = Counter(target for item in measured_javascript for target in item["internal_imports"])
+        javascript_fan_in = Counter(target for item in measured_javascript for target in item.get("internal_imports", []))
         coupling_analyses = [
             {**item, "fan_in": javascript_fan_in[item["path"]]}
             if item.get("method") == "typescript_compiler_ast" else item
@@ -450,22 +620,7 @@ def _build_complexity(files: dict[str, str]) -> dict[str, Any]:
         "analyzed_count": len(analyses),
         "high_complexity": sum(value >= 11 for value in complexities),
     }
-    from nico.source_function_measurements_v1 import KEY, build_optional_measurements
-    # Keep recovery rows in the per-file contract as partial, not missing.
-    measurement_analyses = [
-        *analyses,
-        *(item for item in javascript_analyses if _typescript_ast_row_has_diagnostics(item)),
-    ]
-    measurements = build_optional_measurements(source_files, measurement_analyses, ast_result)
-    from nico.source_function_collection_v1 import KEY_COLLECTION, collect_contract
-    result = {**_complexity_summary_payload(context), **_complexity_architecture_payload(context), KEY: measurements}
-    if isinstance(measurements, dict) and measurements.get('status') != 'unavailable':
-        try:
-            result[KEY_COLLECTION] = collect_contract(source_files, measurement_analyses, ast_result, measurements)
-        except ValueError:
-            # Optional conformance proof cannot change legacy observations/acceptance.
-            pass
-    return result
+    return _measured_complexity_payload(context, javascript_analyses, record_analyzed_input)
 
 
 def install_typescript_ast_complexity_v1() -> dict[str, Any]:
@@ -477,8 +632,13 @@ def install_typescript_ast_complexity_v1() -> dict[str, Any]:
         return {"status": "already_installed", "version": VERSION}
 
     @wraps(current)
-    def collect(files: dict[str, str]) -> dict[str, Any]:
-        return _build_complexity(files)
+    def collect(
+        files: dict[str, str], *,
+        record_analyzed_input: Callable[[str, str], None] | None = None,
+    ) -> dict[str, Any]:
+        if record_analyzed_input is None:
+            return _build_complexity(files)
+        return _build_complexity(files, record_analyzed_input=record_analyzed_input)
 
     setattr(collect, _PATCH_MARKER, True)
     complexity.collect_complexity_evidence = collect

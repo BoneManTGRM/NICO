@@ -92,7 +92,7 @@ def _post_index_validation(
 
     return {
         "proof_kind": "full_comprehensive",
-        "scored_control_count": len(finish._sections(canonical)),
+        "scored_control_count": finish._scored_control_count(canonical),
         "scanner_execution_count": len(finish._scanners(canonical)),
         "candidate_count": finish._candidate_total(canonical),
         "exact_source_finding_count": finding_count,
