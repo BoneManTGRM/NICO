@@ -35,6 +35,11 @@ def _check_release_pin(trusted, reader, profile):
     require(keys._private_signing(profile) and profile.host_release is trusted
             and profile.principal == _OWNER and profile.purpose == "natural_source_only"
             and c.digest(profile.packet.inputs.capture) == _CAPTURE)
+    # A signed profile can still omit the withdrawal writer. The live archive
+    # requires a non-owner INSERT grant that the verdict reader cannot hold.
+    writer = profile.withdrawal_role_oid
+    require(type(writer) is int and 0 < writer < 2**32
+            and writer not in (reader.reader_oid, reader.owner_oid))
     facts = custody._facts(profile)
     require(facts["claims"]["capture_sha256"] == _CAPTURE
             and c.digest(c.encode(facts)) == custody._CUSTODIAN_SCOPE)
