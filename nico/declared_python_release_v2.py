@@ -392,6 +392,10 @@ def take_result(store, pair, packet, events):
         retained = custody.read_result(slot=slot)
         sessions.require(type(retained) is bytes and retained)
         _fresh(cur, custody)
+        # Fence the exact committed bytes outside this database's restore
+        # domain. An ambiguous consumption must not enable another delivery.
+        custody.fence_transfer(slot=slot, retained=retained)
+        _fresh(cur, custody)
         body = sessions.outbox.take(cur, root=ROOT, receipt=scope, role="custodian",
                                     principal=pair[0].binding, grant_id=grant)
         sessions.require(custody is q._CUSTODY and retained == body)
@@ -416,4 +420,7 @@ def require_accepted(cur, qualification_sha256):
               and _position(cur, chain) == len(STEPS) and archive is q._RETAINED
               and q._CUSTODY is protected.VERIFIER
               and q.current_qualification() == qualification_sha256, "qualification not accepted")
+    protected.VERIFIER.require_current_acceptance(cursor=cur, receipt=chain[-1],
+                                                  result=archive.result_sha256, qualification=qualification_sha256)
+    sessions.require(archive is q._RETAINED and q.current_qualification() == qualification_sha256)
     return chain[-1]
