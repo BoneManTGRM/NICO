@@ -7,7 +7,8 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
-from .direct_return import COOKIE, PROTOCOL, DirectReturn, backend_request
+from .direct_return import CALLBACK, COOKIE, PROTOCOL, DirectReturn, backend_request
+from .requester_privacy import admitted
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
@@ -115,6 +116,18 @@ def requester_prefill_router(
 
     proxy = "/direct-v1" if direct is not None else ""
 
+    def oauth_ready():
+        # Keep existing private progress and report readback independent of new sign-ins.
+        if direct is None or expected_callback == direct.backend + (
+                "/internal/requester-pilot/self-serve/railway-callback"):
+            return True
+        if (direct.front == deps.browser_origin == "https://nico.front.test"
+                and direct.backend == "https://nico.back.test"):
+            return True
+        return (direct.callback == direct.backend + CALLBACK == deps.flow.registered_callback
+                and direct.front == deps.browser_origin
+                and admitted(direct.front, direct.callback, deps.client_id, deps.terms_revision()))
+
     def transport_allowed(request):
         return direct is None or (backend_request(request, direct.backend)
                                   and request.headers.getlist("x-nico-requester-protocol") == [PROTOCOL]
@@ -126,6 +139,8 @@ def requester_prefill_router(
             return _error(403, "origin_not_allowed")
         if deps.accept_new_intake is not None and not deps.accept_new_intake():
             return _error(503, "requester_retention_unavailable")
+        if not oauth_ready():
+            return _error(503, "sign_in_unavailable")
         form = await _read_form(request, IntakeForm)
         if isinstance(form, Response):
             return form
@@ -192,7 +207,7 @@ def requester_prefill_router(
             return response
     else:
         def ready(request):
-            return (backend_request(request, direct.backend)
+            return (backend_request(request, direct.backend) and oauth_ready()
                     and (deps.accept_new_intake is None or deps.accept_new_intake()))
 
         @router.post("/railway-start", include_in_schema=False)
@@ -288,6 +303,8 @@ def requester_prefill_router(
                 return _error(400, "invalid_recovery")
             if deps.accept_new_intake is not None and not deps.accept_new_intake():
                 return _error(503, "requester_retention_unavailable")
+            if not oauth_ready():
+                return _error(503, "sign_in_unavailable")
             form = await _read_form(request, RecoveryForm)
             if isinstance(form, Response):
                 return form
