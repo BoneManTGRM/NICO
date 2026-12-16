@@ -240,9 +240,13 @@ def _slot(pin, events, plan, grant, audience):
 
 def _pending(cur, state):
     """The sole original, still unconsumed and addressed to this recipient."""
+    # _current already locks the exact grant. Match the deadline _advance
+    # stored before asking the authority to irreversibly fence delivery.
     cur.execute("""SELECT d.grant_id,o.audience_sha256,o.payload_sha256,o.payload,
                           o.consumed_at IS NULL AND d.expires_at>clock_timestamp()
                    FROM nico_review_outputs o JOIN nico_review_decisions d USING (receipt)
+                   JOIN nico_review_grants g ON g.grant_id=d.grant_id
+                       AND g.expires_at=d.expires_at AND g.revoked IS FALSE
                    WHERE d.root=%s AND d.receipt=%s AND d.phase=%s AND NOT d.claim FOR UPDATE OF o""",
                 (release.ROOT, state.receipt, release.STEPS[3]))
     rows = cur.fetchall()

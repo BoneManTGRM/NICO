@@ -1,5 +1,6 @@
 """Isolated synthetic SQL transactions. No worker, provider or policy loaded."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -54,8 +55,9 @@ class HeldIntake(unittest.TestCase):
             full_name="Offline Operator", permission_attested=True, terms_revision="v1")
         self.verified = VerifiedOrdinaryRequest(binding, standing, "1"*40, "BoneManTGRM/NICO", "en")
         self.check = self.enterContext(patch.object(Requester, "check", return_value=self.verified))
+        grant = ("a"*64, datetime.now(UTC) + timedelta(minutes=1), "b"*64)
         self.commission = self.enterContext(patch.object(
-            controlled, "_commission", return_value=("a"*64, datetime.now(UTC) + timedelta(minutes=1), "b"*64)))
+            controlled, "_commission", return_value=nullcontext(grant)))
         self.operator = ControlledIntake(self.service, fixture, Requester(self.verified, None, None))
         self.hold = self.operator.reserve(PAYLOAD, pins=PINS)
 

@@ -7,6 +7,7 @@ bounded, and must not use the intake transaction. Never load it from input.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 import re
@@ -139,6 +140,7 @@ def start_scope(approval):
                               c.stamp(approval.expires_at)]))
 
 
+@contextmanager
 def _commission(cursor, store, pair, approval):
     from nico import declared_python_release_v2 as release
 
@@ -157,7 +159,9 @@ def _commission(cursor, store, pair, approval):
                           (receipt,root,previous,phase,claim,recorded_at,grant_id,expires_at)
                           VALUES (%s,%s,%s,%s,TRUE,clock_timestamp(),%s,%s)""",
                        (scope, root, root, release.START, grant, expiry))
-        return grant, expiry, receipt
+        # Keep the borrowed review transaction active until the reservation
+        # write returns. Its continuity deadline can precede the grant expiry.
+        yield grant, expiry, receipt
 
 
 def _prepare(payload, verified, pins):
@@ -373,13 +377,16 @@ def commit_start(cursor, p, identity, start, store):
              and type(approval.expires_at) is datetime and approval.expires_at.tzinfo is UTC
              and datetime.now(UTC) < approval.expires_at)
     _require(start.requester.check().reservation_payload(payload) == payload)
-    grant, expiry, receipt = _commission(cursor, store, start.pair, approval)
-    terminal = _accepted_payload(payload, approval, grant, expiry, receipt)
-    cursor.execute(f"""
-        UPDATE {table}
-        SET status='accepted', accepted_commit_sha={p}, attempt_count=1, payload={p}, updated_at={p}
-        WHERE {where} AND request_sha256={p} AND lease_id='' AND lease_until_epoch=0
-          AND attempt_count=0 AND accepted_commit_sha=''
-        """, (hold.commit_sha, _public_intake_payload_json(terminal), datetime.now(UTC).isoformat(),
-              run, hold.request_sha256))
-    _require(cursor.rowcount == 1 and datetime.now(UTC) < min(approval.expires_at, expiry))
+    with _commission(cursor, store, start.pair, approval) as (grant, expiry, receipt):
+        terminal = _accepted_payload(payload, approval, grant, expiry, receipt)
+        cursor.execute(f"""
+            UPDATE {table}
+            SET status='accepted', accepted_commit_sha={p}, attempt_count=1, payload={p}, updated_at={p}
+            WHERE {where} AND request_sha256={p} AND lease_id='' AND lease_until_epoch=0
+              AND attempt_count=0 AND accepted_commit_sha=''
+            """, (hold.commit_sha, _public_intake_payload_json(terminal), datetime.now(UTC).isoformat(),
+                  run, hold.request_sha256))
+        # Save the count before the authority recheck reuses this cursor.
+        updated = cursor.rowcount == 1
+    # The final standing and continuity rechecks can themselves wait.
+    _require(updated and datetime.now(UTC) < min(approval.expires_at, expiry))
