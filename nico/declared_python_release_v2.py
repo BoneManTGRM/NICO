@@ -226,6 +226,22 @@ def _advance(cur, chain, grant, result):
     sessions.require(cur.rowcount == 1, "release transition interrupted")
 
 
+def _result_archive(custody, scope, grant, audience):
+    """Only the release-bound custodian can accept the single output.
+
+    Require a private, durable, insert-once slot for this audience and grant
+    before disclosure. An interrupted transfer may confirm the identical
+    bytes in that slot, never replace them or open the reserve again.
+    """
+    sessions.require(custody is q._CUSTODY and all(callable(getattr(custody, name, None))
+                     for name in ("require_result_slot", "retain_result_once", "read_result")))
+    slot = c.digest(c.encode([ROOT, scope, grant, audience]))
+    confirmed = custody.require_result_slot(root=ROOT, receipt=scope, grant_id=grant,
+                                            audience_sha256=audience)
+    sessions.require(custody is q._CUSTODY and type(confirmed) is str and confirmed == slot)
+    return slot
+
+
 def transition(store, pair, packet, *, phase, events=None):
     """Advance exactly one event. Only the explicit first release may open custody."""
     index = STEPS.index(phase)
@@ -233,6 +249,7 @@ def transition(store, pair, packet, *, phase, events=None):
     purpose, scope = c.POLICY + "." + phase, chain[-1]
     with _access(store, pair, purpose, scope) as (cur, grant):
         position = _position(cur, chain)
+        custody = q._CUSTODY
         _review_inputs(packet, index, position, events)
         c.require(chain == _chain(index, events), "custody record changed")
         result = None
@@ -240,11 +257,15 @@ def transition(store, pair, packet, *, phase, events=None):
             if index == 3:
                 # The custodian also enforces global single opening across
                 # interrupted transactions. No raw opening leaves qualification.
+                audience = sessions.outbox._audience("custodian", pair[0].binding)
+                _result_archive(custody, scope, grant[0], audience)
                 sessions.require(sessions.exact(cur, pair, purpose, scope) == grant)
                 body = q.qualify(packet.inputs, packet.plan, PLAN, events)
-                result = (sessions.outbox._audience("custodian", pair[0].binding), body)
+                sessions.require(custody is q._CUSTODY)
+                result = (audience, body)
             if index == 4:
-                cur.execute("SELECT payload_sha256 FROM nico_review_outputs WHERE receipt=%s",
+                cur.execute("""SELECT payload_sha256 FROM nico_review_outputs WHERE receipt=%s
+                               AND consumed_at IS NOT NULL AND payload IS NULL""",
                             (chain[3],))
                 c.require(cur.fetchone() == (q._RETAINED.result_sha256,), "different qualification result")
             _advance(cur, chain, grant, result)
@@ -255,11 +276,21 @@ def transition(store, pair, packet, *, phase, events=None):
 def take_result(store, pair, packet, events):
     """Single authenticated post-release transfer into the existing custody archive."""
     purpose, scope = grant_scope(STEPS[3], events)
-    with _access(store, pair, purpose, scope) as (cur, (grant, _)):
+    with _access(store, pair, purpose, scope) as (cur, authorization):
+        grant, _ = authorization
         c.require(_position(cur, _chain(3, events)) == 4, "no result awaiting acceptance")
+        custody = q._CUSTODY
         _authenticate(packet, _verify(packet), events, 3)
+        audience = sessions.outbox._audience("custodian", pair[0].binding)
+        slot = _result_archive(custody, scope, grant, audience)
         body = sessions.outbox.take(cur, root=ROOT, receipt=scope, role="custodian",
                                     principal=pair[0].binding, grant_id=grant)
+        # take's deletion is provisional until _access commits. A timeout or
+        # unequal readback rolls it back. Never give the adapter a DB cursor.
+        sessions.require(sessions.exact(cur, pair, purpose, scope) == authorization)
+        custody.retain_result_once(slot=slot, original=body)
+        retained = custody.read_result(slot=slot)
+        sessions.require(custody is q._CUSTODY and type(retained) is bytes and retained == body)
     return body
 
 
