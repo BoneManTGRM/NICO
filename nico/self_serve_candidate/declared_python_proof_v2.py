@@ -12,7 +12,7 @@ from nico.final_score_delivery_v1 import require_final_seven_controls
 
 from .download_binding import DownloadUnavailable
 from .pair_retention import verified_time
-from .report_store import LOCALES, _SELECT_GRANT, _unique_fields
+from .report_store import LOCALES, _GRANT_REJECTIONS, _SELECT_GRANT, _grant_fingerprint, _unique_fields
 from .requester_reports import RequesterReports, _BufferedPdf
 
 
@@ -67,6 +67,16 @@ def _bound(reports, hold, current_session):
     return session, run
 
 
+def _pair_digest(hold, run, authority_json, seals_json, proof):
+    # Physical confirmation may follow the original proof. Bind everything
+    # else, including both distinct request digests and the adopted source.
+    authority = json.loads(authority_json, object_pairs_hook=_unique_fields)
+    authority.pop("physical_pair_verified_at_utc", None)
+    seals = json.loads(seals_json, object_pairs_hook=_unique_fields)
+    body = [asdict(hold), asdict(run), authority, seals, proof]
+    return sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
 def verify_pair(reports, request, hold, *, current_session, saved):
     """Read back both previously approved downloads, including physically saved bytes."""
     _require(type(saved) is dict and saved.keys() == set(LOCALES)
@@ -108,10 +118,12 @@ def verify_pair(reports, request, hold, *, current_session, saved):
     _require(decision == require_delivery_start(hold, store)
              and _bound(reports, hold, current_session) == (session, run), "authority changed")
     store._confirm_active(run, grant)
-    return dict(run_id=run.run_id, revision=run.revision, source_commit=run.commit, tree=source.tree_sha,
-                ledger=hold.evidence_ledger_id, policy=policy.VERSION, adoption_sha256=decision,
-                workflow_digest=workflow["digest"], workflow_files=workflow["observed"],
-                controls=values, editions=seals)
+    proof = dict(run_id=run.run_id, revision=run.revision, source_commit=run.commit, tree=source.tree_sha,
+                 ledger=hold.evidence_ledger_id, policy=policy.VERSION, adoption_sha256=decision,
+                 workflow_digest=workflow["digest"], workflow_files=workflow["observed"],
+                 controls=values, editions=seals)
+    proof["pair_sha256"] = _pair_digest(hold, run, grant.authority_json, grant.seals_json, proof)
+    return proof
 
 
 def _withdrawal(store, run, seals, reason):
@@ -133,6 +145,33 @@ def _withdrawal(store, run, seals, reason):
         return tuple(row)
 
 
+def _denied_read(reports, request, run, session, current_session, locale, action, pending, expected):
+    # RequesterReports.read checks the session immediately after standing.
+    # Observe only the subsequent synchronous grant lookup for this one read.
+    token = None
+
+    def checked_session(run_id):
+        nonlocal token
+        current = current_session(run_id)
+        _require(run_id == run.run_id and current == session, "session changed")
+        if token is None:
+            token = _GRANT_REJECTIONS.set(())
+        return current
+
+    try:
+        reports.read(request, run_id=run.run_id, locale=locale, action=action, session=session,
+                     current_session=checked_session, buffered_pdf=pending)
+    except DownloadUnavailable:
+        seen = _GRANT_REJECTIONS.get()
+        _require(token is not None and len(seen) == 1 and seen[0][:2] == expected,
+                 "grant rejection not established")
+        return seen[0][2]
+    finally:
+        if token is not None:
+            _GRANT_REJECTIONS.reset(token)
+    raise ValueError("denial not established")
+
+
 def verify_denial(reports, request, hold, *, current_session, proof, reason):
     """Read-only. Observe each denial separately, never alter a grant to create evidence."""
     session, run = _bound(reports, hold, current_session)
@@ -142,16 +181,24 @@ def verify_denial(reports, request, hold, *, current_session, proof, reason):
              and proof["source_commit"] == run.commit and proof["tree"] == hold.pins.tree_sha
              and seals.keys() == set(LOCALES), "wrong proof scope")
     observed = _withdrawal(reports.store, run, seals, reason)
+    original = dict(proof)
+    digest = original.pop("pair_sha256", None)
+    _require(digest == _pair_digest(hold, run, *observed[1:], original), "wrong pair proof")
+    expected = (_grant_fingerprint(run, observed), "retention" if reason == "expired" else "revoked")
+    # The unchanged row must already establish the cause before any read.
+    previous = datetime.now(UTC)
+    checks = {}
     for locale in LOCALES:
         buffered = _BufferedPdf(locale=locale, sha256=seals[locale]["sha256"])
+        checks[locale] = {}
         for action, pending in (("download", None), ("progress", buffered)):
-            try:
-                reports.read(request, run_id=run.run_id, locale=locale, action=action, session=session,
-                             current_session=current_session, buffered_pdf=pending)
-            except DownloadUnavailable:
-                continue
-            raise ValueError("denial not established")
+            checked = _denied_read(reports, request, run, session, current_session,
+                                   locale, action, pending, expected)
+            _require(previous <= checked <= datetime.now(UTC), "observation time changed")
+            checks[locale][action] = checked.isoformat()
+            previous = checked
     _require(_bound(reports, hold, current_session) == (session, run)
              and observed == _withdrawal(reports.store, run, seals, reason), "changed withdrawal")
     return dict(run_id=run.run_id, revision=run.revision, reason=reason,
-                denied_downloads=LOCALES, denied_buffered_downloads=LOCALES)
+                pair_sha256=digest, denied_downloads=LOCALES,
+                denied_buffered_downloads=LOCALES, checked_at_utc=checks)

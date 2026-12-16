@@ -1,8 +1,9 @@
 """Transactional grants for immutable, recipient-bound automated PDF editions."""
 from collections.abc import Callable
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from hashlib import sha256
 import json
 import re
@@ -27,6 +28,22 @@ from .run_identity import is_requester_run_id
 from .sealed_readback import SealedPdf
 
 LOCALES = ("en", "es-MX")
+
+# Private, synchronous proof only. Public callers still receive the same
+# opaque failure. Never retain an identity, grant or session in the context.
+_GRANT_REJECTIONS = ContextVar("requester_grant_rejections", default=None)
+
+
+def _grant_fingerprint(run, row):
+    return sha256(json.dumps([asdict(run), *row], sort_keys=True).encode()).digest()
+
+
+def _observe_rejection(run, row, gate):
+    seen = _GRANT_REJECTIONS.get()
+    if seen is not None:
+        _GRANT_REJECTIONS.set((*seen, (_grant_fingerprint(run, row), gate, datetime.now(UTC))))
+
+
 GRANT_SCHEMA = """CREATE TABLE nico_self_serve_report_grants (
     run_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK (revision > 0),
     state TEXT NOT NULL CHECK (state IN ('prepared','active','revoked')),
@@ -454,7 +471,11 @@ class RequesterReportStore:
             seals = json.loads(row[2], object_pairs_hook=_unique_fields)
             if not isinstance(authority, dict) or not isinstance(seals, dict) or set(seals) != set(LOCALES):
                 raise DownloadUnavailable()
-            check_retention(authority)
+            try:
+                check_retention(authority)
+            except ValueError:
+                _observe_rejection(run, row, "retention")
+                raise
         except (TypeError, ValueError, OverflowError, RecursionError):
             raise DownloadUnavailable() from None
         # Grants from before native issuance were prepared under the legacy operator.
@@ -473,8 +494,11 @@ class RequesterReportStore:
             sources, pages = _grant_sources(run, source, authority, seals)
         if (issuer not in allowed
                 or expected_issuer is not None and issuer != expected_issuer
-                or json.dumps(authority, sort_keys=True) != json.dumps(asdict(run), sort_keys=True)
-                or row[0] not in ("prepared", "active")):
+                or json.dumps(authority, sort_keys=True) != json.dumps(asdict(run), sort_keys=True)):
+            raise DownloadUnavailable()
+        if row[0] not in ("prepared", "active"):
+            if row[0] == "revoked":
+                _observe_rejection(run, row, "revoked")
             raise DownloadUnavailable()
         bindings = {}
         for lang, seal in seals.items():
