@@ -240,18 +240,19 @@ def _advance(cur, chain, grant, result, *, opening=None):
     sessions.require(cur.rowcount == 1, "release transition interrupted")
 
 
-def _result_archive(custody, scope, grant, audience):
+def _result_archive(custody, scope, grant, audience, packet, events):
     """Only the release-bound custodian can accept the single output.
 
     Require a private, durable, insert-once slot for this audience and grant
     before disclosure. An interrupted transfer may confirm the identical
     bytes in that slot, never replace them or open the reserve again.
     """
-    sessions.require(custody is q._CUSTODY and all(callable(getattr(custody, name, None))
-                     for name in ("require_result_slot", "retain_result_once", "read_result")))
+    from scripts import ordinary_qualification_custody_v2 as archive
+
+    sessions.require(custody is q._CUSTODY is archive.VERIFIER)
     slot = c.digest(c.encode([ROOT, scope, grant, audience]))
     confirmed = custody.require_result_slot(root=ROOT, receipt=scope, grant_id=grant,
-                                            audience_sha256=audience)
+                                            audience_sha256=audience, events=events, plan=packet.plan)
     sessions.require(custody is q._CUSTODY and type(confirmed) is str and confirmed == slot)
     return slot
 
@@ -287,12 +288,12 @@ def _fresh(cur, custody):
     sessions.require(custody is q._CUSTODY)
 
 
-def _vacant_slot(cur, custody, scope, grant, audience):
+def _vacant_slot(cur, custody, scope, grant, audience, packet, events):
     if not all(callable(getattr(custody, name, None))
                for name in ("guard_opening", "open_once", "source_identity")):
         raise _EvidenceProblem("missing protected single-use opening guard")
     _fresh(cur, custody)
-    slot = _result_archive(custody, scope, grant, audience)
+    slot = _result_archive(custody, scope, grant, audience, packet, events)
     _fresh(cur, custody)
     sessions.require(custody.read_result(slot=slot) is None)
     cur.execute("SELECT 1 FROM nico_review_outputs WHERE receipt=%s", (scope,))
@@ -300,7 +301,7 @@ def _vacant_slot(cur, custody, scope, grant, audience):
     return slot
 
 
-def _qualify_once(cur, custody, opening, packet, events):
+def _qualify_once(cur, custody, opening, packet, events, permit):
     # The frozen evaluator replays the source before calling open_once. The
     # release adapter must invoke this guard synchronously at that boundary,
     # after any waits and before disclosure. Never install a request adapter.
@@ -314,7 +315,8 @@ def _qualify_once(cur, custody, opening, packet, events):
         checked = True
 
     _fresh(cur, custody)
-    with custody.guard_opening(claim_sha256=opening, release_sha256=release, before_open=before_open):
+    with custody.guard_opening(claim_sha256=opening, release_sha256=release,
+                               before_open=before_open, permit=permit):
         active = True
         try:
             body = q.qualify(packet.inputs, packet.plan, PLAN, events)
@@ -334,21 +336,22 @@ def transition(store, pair, packet, *, phase, events=None):
         custody = q._CUSTODY
         _review_inputs(packet, index, position, events)
         c.require(chain == _chain(index, events), "custody record changed")
+        if index == 4:
+            from scripts import ordinary_qualification_custody_v2 as archive
+
+            sessions.require(custody is q._CUSTODY is archive.VERIFIER)
+            custody.require_archived_acceptance(events=events, scope=scope)
         if position != index:
             return Transition(phase, scope, NEXT[position])
-        if index == 4:
-            cur.execute("""SELECT payload_sha256, consumed_at IS NOT NULL, payload IS NULL
-                           FROM nico_review_outputs WHERE receipt=%s""", (chain[3],))
-            c.require(cur.fetchall() == [(q._RETAINED.result_sha256, True, True)],
-                      "different qualification result")
         if index != 3:
             _advance(cur, chain, grant, None)
             return Transition(phase, scope, NEXT[index + 1])
 
         audience = sessions.outbox._audience("custodian", pair[0].binding)
-        slot = _vacant_slot(cur, custody, scope, grant[0], audience)
+        slot = _vacant_slot(cur, custody, scope, grant[0], audience, packet, events)
         opening = _opening_commitment(chain, grant, audience, slot, events)
         first = _durable_transaction(cur)
+        permit = custody.claim_once(slot=slot, claim_sha256=opening)
         cur.execute("""UPDATE nico_review_heads SET head=%s, position_index=%s
                        WHERE root=%s AND head=%s AND position_index=3 AND clock_timestamp()<%s""",
                     (opening, _SPENT, ROOT, chain[2], grant[1]))
@@ -363,16 +366,19 @@ def transition(store, pair, packet, *, phase, events=None):
         position = _position(cur, chain, opening=opening)
         _review_inputs(packet, index, position, events)
         sessions.require(audience == sessions.outbox._audience("custodian", pair[0].binding)
-                         and slot == _vacant_slot(cur, custody, scope, current[0], audience)
+                         and slot == _vacant_slot(cur, custody, scope, current[0], audience, packet, events)
                          and opening == _opening_commitment(chain, current, audience, slot, events)
                          and sessions.exact(cur, pair, purpose, scope) == current)
-        body = _qualify_once(cur, custody, opening, packet, events)
+        body = _qualify_once(cur, custody, opening, packet, events, permit)
         _advance(cur, chain, current, (audience, body), opening=opening)
+        # Commit the immutable original, delivery queue and head together.
+        # Loss of the commit acknowledgement can never cause regeneration.
+        custody.retain_result_once(slot=slot, original=body)
     return Transition(phase, scope, NEXT[index + 1])
 
 
 def take_result(store, pair, packet, events):
-    """Single authenticated post-release transfer into the existing custody archive."""
+    """Consume the sole delivery only after a fresh read of the committed original."""
     purpose, scope = grant_scope(STEPS[3], events)
     with _access(store, pair, purpose, scope) as (cur, authorization):
         grant, _ = authorization
@@ -381,34 +387,33 @@ def take_result(store, pair, packet, events):
         _authenticate(packet, _verify(packet), events, 3)
         audience = sessions.outbox._audience("custodian", pair[0].binding)
         _durable_transaction(cur)
-        cur.execute("SELECT audience_sha256 FROM nico_review_outputs WHERE receipt=%s", (scope,))
-        sessions.require(cur.fetchall() == [(audience,)])
+        _fresh(cur, custody)
+        slot = _result_archive(custody, scope, grant, audience, packet, events)
+        retained = custody.read_result(slot=slot)
+        sessions.require(type(retained) is bytes and retained)
+        _fresh(cur, custody)
         body = sessions.outbox.take(cur, root=ROOT, receipt=scope, role="custodian",
                                     principal=pair[0].binding, grant_id=grant)
-        # take's deletion is provisional until _access commits. A timeout or
-        # unequal readback rolls it back. Never give the adapter a DB cursor.
-        _fresh(cur, custody)
-        slot = _result_archive(custody, scope, grant, audience)
-        _fresh(cur, custody)
-        retained = custody.read_result(slot=slot)
-        # None means authoritative absence only. An uncertain read must raise.
-        # A lost acknowledgment of a durable write needs no second transfer.
-        if retained is None:
-            _fresh(cur, custody)
-            custody.retain_result_once(slot=slot, original=body)
-            _fresh(cur, custody)
-            retained = custody.read_result(slot=slot)
-        sessions.require(custody is q._CUSTODY and type(retained) is bytes and retained == body)
+        sessions.require(custody is q._CUSTODY and retained == body)
     return body
 
 
 def require_accepted(cur, qualification_sha256):
     """Use inside the same locked transaction as the one-run start grant."""
+    from scripts import ordinary_qualification_custody_v2 as protected
+
     archive = q._RETAINED
-    c.require(type(archive) is q.Retained and archive.plan_sha256 == PLAN
+    c.require(q._CUSTODY is protected.VERIFIER and type(archive) is q.Retained
+              and archive.plan_sha256 == PLAN
               and c.identifier(qualification_sha256)
               and q.current_qualification() == qualification_sha256, "qualification unavailable")
     chain = _chain(4, archive.events)
-    c.require(_position(cur, chain) == len(STEPS) and archive is q._RETAINED
+    # Reconcile the authenticated retained original with the consumed digest.
+    # The start role must never need SELECT on the private archive tables.
+    cur.execute("""SELECT payload_sha256, consumed_at IS NOT NULL, payload IS NULL
+                   FROM nico_review_outputs WHERE receipt=%s""", (chain[3],))
+    c.require(cur.fetchall() == [(c.digest(archive.result), True, True)]
+              and _position(cur, chain) == len(STEPS) and archive is q._RETAINED
+              and q._CUSTODY is protected.VERIFIER
               and q.current_qualification() == qualification_sha256, "qualification not accepted")
     return chain[-1]
