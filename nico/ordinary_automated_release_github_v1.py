@@ -25,6 +25,8 @@ class JobPin:
     run_id: int
     job_name: str
     event: str
+    # Supplied by the protected route, never inferred from the latest rerun.
+    expected_attempt: int
 
 
 def _need(condition: bool) -> None:
@@ -61,13 +63,14 @@ def read_required_jobs(
             _need(run[key]["id"] == repository_id)
         _need(all(_positive(run[k]) for k in ("id", "workflow_id", "run_attempt")))
         _need(run["id"] == pin.run_id and run["workflow_id"] == pin.workflow_id)
+        _need(run["run_attempt"] == pin.expected_attempt)
         _need(run["event"] == pin.event and run["head_sha"] == subject_sha)
         _need(run["status"] == "completed" and run["conclusion"] == "success")
         _need(isinstance(run["updated_at"], str) and bool(run["updated_at"]))
         return run["run_attempt"], run["updated_at"]
 
     for pin in pins:
-        _need(all(_positive(v) for v in (pin.app_id, pin.workflow_id, pin.run_id)))
+        _need(all(_positive(v) for v in (pin.app_id, pin.workflow_id, pin.run_id, pin.expected_attempt)))
         _need(bool(pin.context and pin.job_name and pin.event in {"pull_request", "push"}))
         path = f"{API_PATH}/actions/runs/{pin.run_id}"
         if pin.run_id not in runs:
@@ -87,7 +90,8 @@ def read_required_jobs(
                     _need(row["run_id"] == pin.run_id and row["head_sha"] == subject_sha)
                     # Some API responses do not echo the attempt. The request
                     # is attempt-specific; reject a contradicting echo.
-                    _need("run_attempt" not in row or row["run_attempt"] == state[0])
+                    if "run_attempt" in row:
+                        _need(_positive(row["run_attempt"]) and row["run_attempt"] == pin.expected_attempt)
                     ids.add(jid)
                     jobs.append(row)
                 if len(jobs) == total:
@@ -96,6 +100,7 @@ def read_required_jobs(
             runs[pin.run_id] = (pin, path, state, jobs)
         first, _, state, jobs = runs[pin.run_id]
         _need((pin.workflow_id, pin.event) == (first.workflow_id, first.event))
+        _need(pin.expected_attempt == state[0])
         matches = [j for j in jobs if j["name"] == pin.job_name]
         _need(len(matches) == 1)
         job = matches[0]
