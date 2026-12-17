@@ -32,6 +32,21 @@ _FIELDS = frozenset({
 })
 
 
+def _require_client_budget(client, deadline):
+    # Socket timeouts do not bound a whole streamed response. Refuse
+    # to start new I/O near expiry and reject late results separately.
+    config = getattr(client.meta, "config", None)
+    retries = getattr(config, "retries", None)
+    require(type(retries) is dict)
+    attempts = retries.get("total_max_attempts")
+    connect = getattr(config, "connect_timeout", None)
+    read = getattr(config, "read_timeout", None)
+    require(type(attempts) is int and attempts == 1
+            and type(connect) in (int, float) and 0 < connect <= 1
+            and type(read) in (int, float) and 0 < read <= 1
+            and monotonic() + _MIN_IO_RESERVE_SECONDS <= deadline)
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class R2JournalReader:
     s3: object
@@ -56,23 +71,9 @@ class R2JournalReader:
                 and type(self.journal_principal) is str and bool(self.journal_principal))
         return "nico/qualification/" + self.journal_id + "/"
 
-    def _require_reader_budget(self, deadline):
-        # Socket timeouts do not bound a whole streamed response. Refuse
-        # to start new I/O near expiry and reject late results separately.
-        config = getattr(self.s3.meta, "config", None)
-        retries = getattr(config, "retries", None)
-        require(type(retries) is dict)
-        attempts = retries.get("total_max_attempts")
-        connect = getattr(config, "connect_timeout", None)
-        read = getattr(config, "read_timeout", None)
-        require(type(attempts) is int and attempts == 1
-                and type(connect) in (int, float) and 0 < connect <= 1
-                and type(read) in (int, float) and 0 < read <= 1
-                and monotonic() + _MIN_IO_RESERVE_SECONDS <= deadline)
-
     def _listing(self, prefix, *, deadline=None):
         if deadline is not None:
-            self._require_reader_budget(deadline)
+            _require_client_budget(self.s3, deadline)
         listing = self.s3.list_objects_v2(
             Bucket=self.bucket, Prefix=prefix, MaxKeys=_MAX_RECORDS + 1,
         )
@@ -95,26 +96,27 @@ class R2JournalReader:
 
     def _read(self, key, size, etag, *, deadline=None):
         if deadline is not None:
-            self._require_reader_budget(deadline)
+            _require_client_budget(self.s3, deadline)
         response = self.s3.get_object(Bucket=self.bucket, Key=key, IfMatch=etag)
         body = response["Body"]
         try:
             require(response.get("ETag") == etag and response.get("ContentLength") == size)
             if deadline is not None:
-                self._require_reader_budget(deadline)
+                _require_client_budget(self.s3, deadline)
             raw = body.read(size + 1)
             require(type(raw) is bytes and len(raw) == size)
             if deadline is not None:
-                self._require_reader_budget(deadline)
+                _require_client_budget(self.s3, deadline)
             require(body.read(1) == b"")
             return raw
         finally:
             body.close()
 
-    def observe_authenticated_journal(self, request: bytes) -> AuthenticatedJournalObservation:
+    def observe_authenticated_journal(self, request: bytes, *, deadline: float | None = None) -> AuthenticatedJournalObservation:
         start = datetime.now(UTC)
         expiry = start + timedelta(seconds=_OBSERVATION_SECONDS)
-        deadline = monotonic() + _OBSERVATION_SECONDS
+        own_deadline = monotonic() + _OBSERVATION_SECONDS
+        deadline = own_deadline if deadline is None else min(own_deadline, deadline)
         require(type(request) is bytes and 0 < len(request) <= 2048)
         prefix = self._prefix()
         entries = self._listing(prefix, deadline=deadline)

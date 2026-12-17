@@ -7,6 +7,7 @@ bytes through a separately established custody authority.
 """
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from time import monotonic
 from typing import Callable
 
 from nico import declared_python_comparison_v2 as c
@@ -14,18 +15,9 @@ from nico import declared_python_qualification_v2 as q
 from nico.ordinary_review_sessions_v1 import require
 from scripts.ordinary_qualification_history_inspector_v2 import HistoryState
 from scripts.ordinary_qualification_r2_history_v2 import (
-    R2JournalReader, _FIELDS, _MAX_OBJECT, _MAX_RECORDS, _PURPOSE,
+    R2JournalReader, _FIELDS, _MAX_OBJECT, _MAX_RECORDS, _OBSERVATION_SECONDS,
+    _PURPOSE, _require_client_budget,
 )
-
-
-def _require_single_sdk_attempt(client):
-    # Count the initial request, not only retries. Reject unset/default
-    # values rather than relying on process or SDK retry configuration.
-    config = getattr(getattr(client, "meta", None), "config", None)
-    retries = getattr(config, "retries", None)
-    require(type(retries) is dict)
-    attempts = retries.get("total_max_attempts")
-    require(type(attempts) is int and attempts == 1)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -49,14 +41,15 @@ class R2ExistingJournalAppend:
                 and type(request) is bytes and 0 < len(request) <= 2048
                 and type(signed_record) is bytes and 0 < len(signed_record) <= _MAX_OBJECT
                 and c.identifier(previous_sha256))
-        _require_single_sdk_attempt(self.writer_client)
+        deadline = monotonic() + _OBSERVATION_SECONDS
+        _require_client_budget(self.writer_client, deadline)
         prefix = self.reader._prefix()
-        before = self.reader._listing(prefix)
+        before = self.reader._listing(prefix, deadline=deadline)
         require(0 < len(before) < _MAX_RECORDS)
-        observed = self.reader.observe_authenticated_journal(request)
-        require(self.reader._listing(prefix) == before
+        observed = self.reader.observe_authenticated_journal(request, deadline=deadline)
+        require(self.reader._listing(prefix, deadline=deadline) == before
                 and observed.request_sha256 == c.digest(request))
-        previous_raw = self.reader._read(*before[-1])
+        previous_raw = self.reader._read(*before[-1], deadline=deadline)
         require(c.digest(previous_raw) == previous_sha256)
         previous_event = self.reader.authenticate_record(previous_raw)
         require(type(previous_event) is q.VerifiedEvent
@@ -79,7 +72,7 @@ class R2ExistingJournalAppend:
         key = prefix + f"{len(before):08d}.json"
         digest = c.digest(signed_record)
         self.require_write_authority(observed.request_sha256, previous_sha256, digest)
-        _require_single_sdk_attempt(self.writer_client)
+        _require_client_budget(self.writer_client, deadline)
         require(previous_event.recorded_at <= event.recorded_at <= datetime.now(UTC) < observed.expires_at)
         acknowledged = False
         try:
@@ -92,9 +85,10 @@ class R2ExistingJournalAppend:
             # A lock conflict or lost response does not prove what was written.
             # Continue only with independent exact readback; never retry.
             pass
-        after = self.reader._listing(prefix)
+        after = self.reader._listing(prefix, deadline=deadline)
         require(len(after) == len(before) + 1 and after[:-1] == before
-                and after[-1][0] == key and self.reader._read(*after[-1]) == signed_record)
+                and after[-1][0] == key and self.reader._read(*after[-1], deadline=deadline) == signed_record
+                and monotonic() < deadline and datetime.now(UTC) < observed.expires_at)
         if acknowledged:
             return "committed"
         return "observed_existing"
