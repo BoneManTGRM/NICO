@@ -1,0 +1,124 @@
+"""Optional read-only R2 transport for a separately authorized custody journal.
+
+No network setup, dependency installation, writes, credential loading, or
+holdout operations. The protected host supplies a bucket-scoped S3 reader,
+an independently authenticated verifier, and approved immutable genesis pins.
+"""
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Callable
+from urllib.parse import urlsplit
+from uuid import UUID
+import re
+
+from nico import declared_python_comparison_v2 as c
+from nico import declared_python_qualification_v2 as q
+from nico.ordinary_review_sessions_v1 import require
+from scripts.ordinary_qualification_history_inspector_v2 import (
+    AuthenticatedJournalObservation,
+    HistoryState,
+)
+
+
+_MAX_OBJECT = 16384
+_MAX_RECORDS = 128
+_PURPOSE = "nico.qualification.journal-record.v1"
+_FIELDS = frozenset({
+    "purpose", "journal_id", "release_root", "sequence", "previous_sha256",
+    "primary_uuid", "restore_generation_sha256", "claims_sha256", "withdrawals_sha256",
+})
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class R2JournalReader:
+    s3: object
+    endpoint: str
+    bucket: str
+    journal_id: str
+    release_root: str
+    genesis_sha256: str
+    journal_principal: str
+    authenticate_record: Callable[[bytes], q.VerifiedEvent]
+
+    def _prefix(self):
+        endpoint = urlsplit(self.endpoint)
+        require(endpoint.scheme == "https"
+                and endpoint.netloc == endpoint.hostname
+                and bool(re.fullmatch(r"[a-f0-9]{32}\.eu\.r2\.cloudflarestorage\.com",
+                                      endpoint.hostname or ""))
+                and not (endpoint.path or endpoint.query or endpoint.fragment)
+                and self.s3.meta.endpoint_url == self.endpoint
+                and bool(re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", self.bucket))
+                and all(c.identifier(s) for s in (self.journal_id, self.release_root, self.genesis_sha256))
+                and type(self.journal_principal) is str and bool(self.journal_principal))
+        return "nico/qualification/" + self.journal_id + "/"
+
+    def _listing(self, prefix):
+        listing = self.s3.list_objects_v2(
+            Bucket=self.bucket, Prefix=prefix, MaxKeys=_MAX_RECORDS + 1,
+        )
+        require(type(listing) is dict and listing.get("IsTruncated") is False
+                and not listing.get("NextContinuationToken"))
+        objects = listing.get("Contents")
+        # Missing genesis, listing gaps, extra keys and partial results all deny.
+        require(type(objects) is list and 0 < len(objects) <= _MAX_RECORDS
+                and listing.get("KeyCount") == len(objects)
+                and all(type(row) is dict and type(row.get("Key")) is str for row in objects))
+        rows = sorted(objects, key=lambda row: row["Key"])
+        entries = []
+        for i, row in enumerate(rows):
+            key = prefix + f"{i:08d}.json"
+            size, etag = row.get("Size"), row.get("ETag")
+            require(row["Key"] == key and type(size) is int and 0 < size <= _MAX_OBJECT
+                    and type(etag) is str and bool(re.fullmatch(r'"[a-f0-9]{32}"', etag)))
+            entries.append((key, size, etag))
+        return tuple(entries)
+
+    def _read(self, key, size, etag):
+        response = self.s3.get_object(Bucket=self.bucket, Key=key, IfMatch=etag)
+        body = response["Body"]
+        try:
+            require(response.get("ETag") == etag and response.get("ContentLength") == size)
+            raw = body.read(size + 1)
+            require(type(raw) is bytes and len(raw) == size and body.read(1) == b"")
+            return raw
+        finally:
+            body.close()
+
+    def observe_authenticated_journal(self, request: bytes) -> AuthenticatedJournalObservation:
+        start = datetime.now(UTC)
+        expiry = start + timedelta(seconds=15)
+        require(type(request) is bytes and 0 < len(request) <= 2048)
+        prefix = self._prefix()
+        entries = self._listing(prefix)
+        previous = None
+        recorded = None
+        state = None
+        for i, (key, size, etag) in enumerate(entries):
+            require(datetime.now(UTC) < expiry)
+            raw = self._read(key, size, etag)
+            current_digest = c.digest(raw)
+            if i == 0:
+                require(current_digest == self.genesis_sha256)
+            event = self.authenticate_record(raw)
+            require(type(event) is q.VerifiedEvent and event.principal == self.journal_principal
+                    and type(event.recorded_at) is datetime and event.recorded_at.tzinfo is UTC
+                    and (recorded is None or event.recorded_at >= recorded)
+                    and event.recorded_at <= datetime.now(UTC)
+                    and type(event.claims) is dict and set(event.claims) == _FIELDS)
+            a = event.claims
+            require(a["purpose"] == _PURPOSE and a["journal_id"] == self.journal_id
+                    and a["release_root"] == self.release_root and type(a["sequence"]) is int
+                    and a["sequence"] == i and a["previous_sha256"] == previous
+                    and type(a["primary_uuid"]) is str and str(UUID(a["primary_uuid"])) == a["primary_uuid"]
+                    and all(c.identifier(a[k]) for k in (
+                        "restore_generation_sha256", "claims_sha256", "withdrawals_sha256")))
+            state = HistoryState(a["primary_uuid"], a["restore_generation_sha256"],
+                                 a["claims_sha256"], a["withdrawals_sha256"])
+            previous, recorded = current_digest, event.recorded_at
+        require(type(state) is HistoryState and self._listing(prefix) == entries)
+        observed = datetime.now(UTC)
+        require(observed < expiry)
+        return AuthenticatedJournalObservation(
+            self.journal_id, c.digest(request), observed, expiry, state,
+        )
