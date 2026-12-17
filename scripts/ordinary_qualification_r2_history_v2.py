@@ -6,6 +6,7 @@ an independently authenticated verifier, and approved immutable genesis pins.
 """
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 from typing import Callable
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -22,6 +23,8 @@ from scripts.ordinary_qualification_history_inspector_v2 import (
 
 _MAX_OBJECT = 16384
 _MAX_RECORDS = 128
+_OBSERVATION_SECONDS = 15
+_MIN_IO_RESERVE_SECONDS = 3
 _PURPOSE = "nico.qualification.journal-record.v1"
 _FIELDS = frozenset({
     "purpose", "journal_id", "release_root", "sequence", "previous_sha256",
@@ -53,7 +56,23 @@ class R2JournalReader:
                 and type(self.journal_principal) is str and bool(self.journal_principal))
         return "nico/qualification/" + self.journal_id + "/"
 
-    def _listing(self, prefix):
+    def _require_reader_budget(self, deadline):
+        # Socket timeouts do not bound a whole streamed response. Refuse
+        # to start new I/O near expiry and reject late results separately.
+        config = getattr(self.s3.meta, "config", None)
+        retries = getattr(config, "retries", None)
+        require(type(retries) is dict)
+        attempts = retries.get("total_max_attempts")
+        connect = getattr(config, "connect_timeout", None)
+        read = getattr(config, "read_timeout", None)
+        require(type(attempts) is int and attempts == 1
+                and type(connect) in (int, float) and 0 < connect <= 1
+                and type(read) in (int, float) and 0 < read <= 1
+                and monotonic() + _MIN_IO_RESERVE_SECONDS <= deadline)
+
+    def _listing(self, prefix, *, deadline=None):
+        if deadline is not None:
+            self._require_reader_budget(deadline)
         listing = self.s3.list_objects_v2(
             Bucket=self.bucket, Prefix=prefix, MaxKeys=_MAX_RECORDS + 1,
         )
@@ -74,29 +93,38 @@ class R2JournalReader:
             entries.append((key, size, etag))
         return tuple(entries)
 
-    def _read(self, key, size, etag):
+    def _read(self, key, size, etag, *, deadline=None):
+        if deadline is not None:
+            self._require_reader_budget(deadline)
         response = self.s3.get_object(Bucket=self.bucket, Key=key, IfMatch=etag)
         body = response["Body"]
         try:
             require(response.get("ETag") == etag and response.get("ContentLength") == size)
+            if deadline is not None:
+                self._require_reader_budget(deadline)
             raw = body.read(size + 1)
-            require(type(raw) is bytes and len(raw) == size and body.read(1) == b"")
+            require(type(raw) is bytes and len(raw) == size)
+            if deadline is not None:
+                self._require_reader_budget(deadline)
+            require(body.read(1) == b"")
             return raw
         finally:
             body.close()
 
     def observe_authenticated_journal(self, request: bytes) -> AuthenticatedJournalObservation:
         start = datetime.now(UTC)
-        expiry = start + timedelta(seconds=15)
+        expiry = start + timedelta(seconds=_OBSERVATION_SECONDS)
+        deadline = monotonic() + _OBSERVATION_SECONDS
         require(type(request) is bytes and 0 < len(request) <= 2048)
         prefix = self._prefix()
-        entries = self._listing(prefix)
+        entries = self._listing(prefix, deadline=deadline)
         previous = None
         recorded = None
         state = None
         for i, (key, size, etag) in enumerate(entries):
             require(datetime.now(UTC) < expiry)
-            raw = self._read(key, size, etag)
+            raw = self._read(key, size, etag, deadline=deadline)
+            require(monotonic() < deadline)
             current_digest = c.digest(raw)
             if i == 0:
                 require(current_digest == self.genesis_sha256)
@@ -116,9 +144,9 @@ class R2JournalReader:
             state = HistoryState(a["primary_uuid"], a["restore_generation_sha256"],
                                  a["claims_sha256"], a["withdrawals_sha256"])
             previous, recorded = current_digest, event.recorded_at
-        require(type(state) is HistoryState and self._listing(prefix) == entries)
+        require(type(state) is HistoryState and self._listing(prefix, deadline=deadline) == entries)
         observed = datetime.now(UTC)
-        require(observed < expiry)
+        require(observed < expiry and monotonic() < deadline)
         return AuthenticatedJournalObservation(
             self.journal_id, c.digest(request), observed, expiry, state,
         )
