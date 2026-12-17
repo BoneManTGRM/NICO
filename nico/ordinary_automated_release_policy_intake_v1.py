@@ -23,7 +23,9 @@ class UnsignedOrdinaryPolicy:
     policy_bytes: bytes
     signing_bytes: bytes
     signing_sha256: str
-    # Review metadata only; the signed policy does not replace the separately\n    # authenticated route that authorizes these attempts.\n    reviewed_run_attempts: tuple[tuple[int, int], ...]
+    # Review metadata only; the signed policy does not replace the separately
+    # authenticated route that authorizes these attempts.
+    reviewed_run_attempts: tuple[tuple[int, int], ...]
 
 
 def prepare_unsigned_policy(
