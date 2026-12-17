@@ -18,6 +18,16 @@ from scripts.ordinary_qualification_r2_history_v2 import (
 )
 
 
+def _require_single_sdk_attempt(client):
+    # Count the initial request, not only retries. Reject unset/default
+    # values rather than relying on process or SDK retry configuration.
+    config = getattr(getattr(client, "meta", None), "config", None)
+    retries = getattr(config, "retries", None)
+    require(type(retries) is dict)
+    attempts = retries.get("total_max_attempts")
+    require(type(attempts) is int and attempts == 1)
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class R2ExistingJournalAppend:
     reader: R2JournalReader
@@ -39,6 +49,7 @@ class R2ExistingJournalAppend:
                 and type(request) is bytes and 0 < len(request) <= 2048
                 and type(signed_record) is bytes and 0 < len(signed_record) <= _MAX_OBJECT
                 and c.identifier(previous_sha256))
+        _require_single_sdk_attempt(self.writer_client)
         prefix = self.reader._prefix()
         before = self.reader._listing(prefix)
         require(0 < len(before) < _MAX_RECORDS)
@@ -68,6 +79,7 @@ class R2ExistingJournalAppend:
         key = prefix + f"{len(before):08d}.json"
         digest = c.digest(signed_record)
         self.require_write_authority(observed.request_sha256, previous_sha256, digest)
+        _require_single_sdk_attempt(self.writer_client)
         require(previous_event.recorded_at <= event.recorded_at <= datetime.now(UTC) < observed.expires_at)
         acknowledged = False
         try:
