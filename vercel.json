@@ -2,6 +2,7 @@
   "git": {
     "deploymentEnabled": {
       "main": true,
+      "staging/ordinary-reviewer-9de5b92a": false,
       "release/declared-python-v2": false,
       "release/ordinary-private-delivery": false,
       "release/ordinary-pdf-cache-reprobe": false,
