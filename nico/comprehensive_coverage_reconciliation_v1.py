@@ -47,6 +47,7 @@ COPY_ES = {
     "Recorded unavailable-file count": "Conteo registrado de archivos no disponibles",
     "Availability count correction": "Corrección del conteo de disponibilidad",
     "The displayed unavailable-file count is derived from distinct retained paths; the original count is preserved in canonical evidence.": "El conteo mostrado de archivos no disponibles se deriva de las rutas distintas conservadas; el conteo original permanece en la evidencia canónica.",
+    "Distinct unavailable paths could not be verified; no corrected count is available.": "No se pudo verificar el número de rutas distintas no disponibles; no hay un conteo corregido.",
     "Profile availability records disagree; availability is not reconciled.": "Los registros de disponibilidad del perfil discrepan; la disponibilidad no está conciliada.",
     ARCHITECTURE_DEFINITION: "Archivos del repositorio GitHub: sufijos en minúsculas .py/.ts/.tsx/.js/.jsx; se excluyen rutas raíz tests/ y nombres que contengan test, sin distinguir mayúsculas. No equivale a elegibilidad para complejidad.",
     PROVIDER_ARCHITECTURE_DEFINITION: "Archivos del proveedor: sufijos en minúsculas .py/.ts/.tsx/.js/.jsx/.cs/.java/.go/.rs; se excluyen rutas que contengan /test o empiecen con test, sin distinguir mayúsculas.",
@@ -210,11 +211,16 @@ def coverage_reconciliation_table(stage: Mapping[str, Any]) -> dict[str, Any] | 
         ["Assessed source revision", record.get("assessed_commit")],
     ]
     original_count = record.get("retained_unavailable_file_count")
-    if original_count is not None and original_count != record["unavailable_file_path_count"]:
+    distinct_count = record["unavailable_file_path_count"]
+    if type(distinct_count) is int and original_count is not None and original_count != distinct_count:
         rows.extend([
             ["Recorded unavailable-file count", original_count],
             ["Availability count correction", "The displayed unavailable-file count is derived from distinct retained paths; the original count is preserved in canonical evidence."],
         ])
+    elif distinct_count is None:
+        if original_count is not None:
+            rows.append(["Recorded unavailable-file count", original_count])
+        rows.append(["Reconciliation limitation", "Distinct unavailable paths could not be verified; no corrected count is available."])
     if record.get("profile_records_agree") is not True:
         rows.append(["Reconciliation limitation", "Profile availability records disagree; availability is not reconciled."])
     if record.get("informational_acquisition_note"):
