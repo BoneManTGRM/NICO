@@ -52,6 +52,13 @@ def _digest(value: Any, label: str) -> str:
 def classify_status(record: Mapping[str, Any]) -> str:
     status = _text(record.get("status")).casefold().replace("-", "_").replace(" ", "_")
     status = _STATUS_ALIASES.get(status, status)
+    # Concrete worker failure evidence overrides a stale positive label.
+    # Do not use nonzero exit codes here: some scanners use them for findings.
+    if status in TERMINAL_SUCCESS:
+        if record.get("timed_out") is True:
+            return "timed_out"
+        if record.get("capture_truncated") is True or record.get("output_limit_exceeded") is True:
+            return "capture_truncated"
     if status in TERMINAL_SUCCESS | TERMINAL_FAILURE | NON_SUCCESS_STATES:
         return status
     exit_reason = _text(record.get("exit_reason") or record.get("failure_cause")).casefold()
