@@ -133,14 +133,14 @@ def _ordered_unique(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _withhold_conflicting_receipts(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """A uniquely identified analyzer run cannot have competing dispositions."""
+    """A uniquely identified analyzer run cannot have competing dispositions or artifacts."""
     def key(item: Mapping[str, Any]) -> tuple[int, str, str] | None:
         sequence = item["run_sequence"]
         run = _receipt_id(item.get("run_id"))
         scan = _receipt_id(item.get("scan_id"))
         return (sequence, run, scan) if sequence > 0 and run and scan else None
 
-    outcomes: dict[tuple[int, str, str], set[str]] = {}
+    outcomes: dict[tuple[int, str, str], set[tuple[str, str]]] = {}
     for item in records:
         identity = key(item)
         if identity is not None:
@@ -148,7 +148,8 @@ def _withhold_conflicting_receipts(records: list[dict[str, Any]]) -> list[dict[s
             disposition = "executed" if status in EXECUTION_SUCCESS else (
                 "not_applicable" if status == "not_applicable" else "non_success"
             )
-            outcomes.setdefault(identity, set()).add(disposition)
+            artifact = item["artifact_sha256"] if disposition == "executed" else ""
+            outcomes.setdefault(identity, set()).add((disposition, artifact))
     conflicts = {identity for identity, states in outcomes.items() if len(states) > 1}
     if not conflicts:
         return records
@@ -328,7 +329,7 @@ def reconcile_analyzers(
             ready = False
         cause, impact, remediation = _failure_explanation(latest.get("status", "missing"))
         if latest.get("receipt_disposition_conflict") is True:
-            cause = "Conflicting dispositions were received for the same analyzer run."
+            cause = "Conflicting dispositions or artifacts were received for the same analyzer run."
             remediation = "Reconcile the authenticated run evidence before granting execution credit."
         if scanner in required and latest.get("status") in TERMINAL_SUCCESS and not complete:
             remaining = consecutive_passes_required - len(acceptance_trailing)
