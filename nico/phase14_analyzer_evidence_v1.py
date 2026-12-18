@@ -132,6 +132,48 @@ def _ordered_unique(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(selected.values(), key=lambda item: (item.get("run_sequence", 0), _record_identity(item)))
 
 
+def _withhold_conflicting_receipts(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A uniquely identified analyzer run cannot have competing dispositions."""
+    def key(item: Mapping[str, Any]) -> tuple[int, str, str] | None:
+        sequence = item["run_sequence"]
+        run = _receipt_id(item.get("run_id"))
+        scan = _receipt_id(item.get("scan_id"))
+        return (sequence, run, scan) if sequence > 0 and run and scan else None
+
+    outcomes: dict[tuple[int, str, str], set[str]] = {}
+    for item in records:
+        identity = key(item)
+        if identity is not None:
+            status = item["status"]
+            disposition = "executed" if status in EXECUTION_SUCCESS else (
+                "not_applicable" if status == "not_applicable" else "non_success"
+            )
+            outcomes.setdefault(identity, set()).add(disposition)
+    conflicts = {identity for identity, states in outcomes.items() if len(states) > 1}
+    if not conflicts:
+        return records
+
+    result: list[dict[str, Any]] = []
+    emitted: set[tuple[int, str, str]] = set()
+    for item in records:
+        identity = key(item)
+        if identity is None or identity not in conflicts:
+            result.append(item)
+        elif identity not in emitted:
+            emitted.add(identity)
+            result.append({
+                "scanner": item["scanner"],
+                "commit_sha": item["commit_sha"],
+                "run_sequence": identity[0],
+                "run_id": identity[1],
+                "scan_id": identity[2],
+                "status": "incomplete",
+                "coverage": {},
+                "receipt_disposition_conflict": True,
+            })
+    return result
+
+
 def _trailing_successes(
     records: list[dict[str, Any]], statuses: set[str] = TERMINAL_SUCCESS,
 ) -> list[dict[str, Any]]:
@@ -274,7 +316,7 @@ def reconcile_analyzers(
     summaries: list[dict[str, Any]] = []
     ready = not rejected
     for scanner in sorted(required | set(by_scanner)):
-        ordered = _ordered_unique(by_scanner.get(scanner, []))
+        ordered = _ordered_unique(_withhold_conflicting_receipts(by_scanner.get(scanner, [])))
         trailing = _trailing_successes(ordered)
         latest = ordered[-1] if ordered else {"status": "missing", "coverage": {}}
         # Applicability dispositions may satisfy disposition acceptance, but
@@ -285,6 +327,9 @@ def reconcile_analyzers(
         if scanner in required and not complete:
             ready = False
         cause, impact, remediation = _failure_explanation(latest.get("status", "missing"))
+        if latest.get("receipt_disposition_conflict") is True:
+            cause = "Conflicting dispositions were received for the same analyzer run."
+            remediation = "Reconcile the authenticated run evidence before granting execution credit."
         if scanner in required and latest.get("status") in TERMINAL_SUCCESS and not complete:
             remaining = consecutive_passes_required - len(acceptance_trailing)
             cause = (
