@@ -13,11 +13,15 @@ import re
 from time import time
 
 
+from .fresh_architecture_paired_retention import require_paired_retention
+
+
 @dataclass(frozen=True, repr=False)
 class ClaimPins:
     namespace: str
     approved_genesis_sha256: str
     retention_sha256: str
+    archive_scope_sha256: str
     expires_epoch: int
     require_retained_claim_scope: Callable[[str, str], None]
     put_once: Callable[[str, bytes, str], int]
@@ -56,6 +60,7 @@ def _claim(pins, namespace, genesis_key, digest):
         "retention_sha256": pins.retention_sha256,
     }, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
     pins.require_retained_claim_scope(claim_key, pins.retention_sha256)
+    require_paired_retention(namespace, pins.archive_scope_sha256, pins.retention_sha256)
     _require(time() < pins.expires_epoch)
     # Only a definitive successful conditional PutObject lets the current
     # caller continue. Never retry or use a later GET to claim ownership.
@@ -65,6 +70,7 @@ def _claim(pins, namespace, genesis_key, digest):
         raise PermissionError("fresh-archive-attempt-unconfirmed") from None
     _require(type(status) is int and status == 200 and time() < pins.expires_epoch)
     pins.require_retained_claim_scope(claim_key, pins.retention_sha256)
+    require_paired_retention(namespace, pins.archive_scope_sha256, pins.retention_sha256)
     _require(time() < pins.expires_epoch)
 
 

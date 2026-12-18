@@ -12,6 +12,8 @@ import re
 from time import time
 from typing import Callable
 
+from .fresh_architecture_paired_retention import require_paired_retention
+
 MAX_BYTES = 16384
 MAX_OBSERVATION_AGE = 30
 
@@ -65,6 +67,7 @@ def _check(pins):
              and type(pins.expires_epoch) is int and int(time()) < pins.expires_epoch
              and pins.observe is not pins.create_if_absent_once)
     pins.require_locked_commission()
+    require_paired_retention(pins.namespace, pins.archive_scope_sha256, pins.retention_sha256)
 
 
 def _observation(pins, key):
@@ -77,6 +80,7 @@ def _observation(pins, key):
              and now - started <= MAX_OBSERVATION_AGE and type(obs.keys) is tuple
              and obs.keys in ((), (key,)))
     _check(pins)
+    _require(int(time()) - obs.observed_epoch <= MAX_OBSERVATION_AGE)
     return obs
 
 
