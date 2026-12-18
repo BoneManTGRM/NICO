@@ -140,6 +140,30 @@ class R2JournalReader:
         The caller supplies the number of appends its existing authority
         requires. Timed reads do not establish write timing or grant custody.
         """
+        _, capacity = self._inspect_append_capacity(
+            request, required_slots=required_slots, deadline=deadline,
+        )
+        return capacity
+
+    def observe_authenticated_journal_for_append(
+        self, request: bytes, *, required_slots: int, deadline: float | None = None,
+    ) -> AuthenticatedJournalObservation:
+        """Opt-in journal callback for a *new* qualification preflight only.
+
+        Use this as the protected inspector's observation callback when
+        the next operation needs new records. Read-only recovery must
+        continue to use observe_authenticated_journal, even if full.
+        The check does not reserve any space or authorize an append.
+        """
+        observation, capacity = self._inspect_append_capacity(
+            request, required_slots=required_slots, deadline=deadline,
+        )
+        require(capacity.has_capacity)
+        return observation
+
+    def _inspect_append_capacity(
+        self, request: bytes, *, required_slots: int, deadline: float | None,
+    ) -> tuple[AuthenticatedJournalObservation, JournalAppendCapacity]:
         require(type(required_slots) is int and 0 < required_slots < _MAX_RECORDS)
         started = monotonic()
         observation, count = self._observe(request, deadline=deadline)
@@ -151,13 +175,14 @@ class R2JournalReader:
             require(remaining > 0)
             expires_at = min(expires_at, now + timedelta(seconds=remaining))
         require(now < expires_at)
-        return JournalAppendCapacity(
+        capacity = JournalAppendCapacity(
             authenticated_records=count,
             free_slots=_MAX_RECORDS - count,
             required_slots=required_slots,
             read_elapsed_ms=elapsed_ms,
             expires_at=expires_at,
         )
+        return observation, capacity
 
     def _observe(
         self, request: bytes, *, deadline: float | None,
