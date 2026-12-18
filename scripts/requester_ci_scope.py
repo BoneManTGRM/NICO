@@ -10,6 +10,7 @@ from pathlib import Path
 
 REPOSITORY = "BoneManTGRM/NICO"
 MAIN_REF = "refs/heads/main"
+ORDINARY_STAGING_REF = "refs/heads/staging/ordinary-reviewer-9de5b92a"
 OWNED_BRANCHES = {
     "release/declared-python-v2",
     "release/ordinary-private-delivery",
@@ -58,11 +59,19 @@ def owned_ci_route(event_type: str, event: dict, repository: str, ref: str, head
         if ref == MAIN_REF:
             return touches_requester_release(event, head, repository, ref)
         if ref in ("refs/heads/release/ordinary-render-recovery",
-                   "refs/heads/staging/ordinary-reviewer-9de5b92a"):
+                   ORDINARY_STAGING_REF):
             return True
         return ref.startswith("refs/heads/") and ref.removeprefix("refs/heads/") in OWNED_BRANCHES
     if event_type != "workflow_dispatch":
         raise ValueError("Unexpected CI event")
+    inputs = event.get("inputs")
+    expected = inputs.get("expected_staging_sha") if isinstance(inputs, dict) else None
+    if ref == ORDINARY_STAGING_REF or expected:
+        if (ref != ORDINARY_STAGING_REF or event.get("ref") not in (ref, ref.removeprefix("refs/heads/"))
+                or not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{40}", expected)
+                or expected != head or os.environ.get("GITHUB_SHA") != head):
+            raise ValueError("Unverified Ordinary staging dispatch")
+        return True
     return False
 
 
