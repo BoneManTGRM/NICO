@@ -88,10 +88,13 @@ def _phase14_records(
             "complete",
         }:
             status = "completed"
+        observed_sha = str(record.get("commit_sha") or "").strip().lower()
+        if status.casefold() in {"completed", "success"} and not _SHA_RE.fullmatch(observed_sha):
+            status = "incomplete"
         item = {
             "scanner": scanner,
             "status": status,
-            "commit_sha": record.get("commit_sha") or commit_sha,
+            "commit_sha": observed_sha or commit_sha,
             "run_sequence": record.get("run_sequence") or index,
             "run_id": record.get("run_id"),
             "scan_id": record.get("scan_id"),
@@ -215,10 +218,25 @@ def _authoritative_truth(
     canonical: Mapping[str, Any],
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     records = _requested_records(canonical)
+    assessed_sha = _commit_sha(canonical)
     truth: dict[str, dict[str, Any]] = {}
     for record in records:
         state = v59._scanner_state(record)
         if state is not None:
+            # A verified flag is not a revision. The retained worker manifest
+            # carries the observed commit separately from the assessment target.
+            declared_shas = {
+                str(record.get(key)).strip().lower()
+                for key in ("commit_sha", "target_sha", "immutable_revision", "snapshot_commit_sha", "target_commit_sha")
+                if record.get(key) not in (None, "")
+            }
+            if assessed_sha and state.get("completed") is True and (
+                str(record.get("commit_sha") or "").strip().lower() != assessed_sha
+                or declared_shas != {assessed_sha}
+            ):
+                state.update(status="incomplete", completed=False, verified=False, exact_commit_match=False,
+                             source_binding_unverified=True,
+                             failure_reason="Analyzer completion has no matching retained revision.")
             truth[state["scanner_name"]] = state
 
     live = _live_evidence(canonical)
@@ -300,6 +318,8 @@ def _canonical_records(
                     "failure_or_unavailable_reason": state.get("failure_reason", ""),
                 }
             )
+        if state is not None and state.get("source_binding_unverified") is True:
+            item.update(verified_for_this_report=False, source_binding_unverified=True)
         records[name] = item
 
     for name in requested_tools:
