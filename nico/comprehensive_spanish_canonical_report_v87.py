@@ -1972,6 +1972,7 @@ _SCANNER_STATUS_ES = {
     "completed_with_findings": "completada con hallazgos",
     "error": "con error",
     "failed": "fallida",
+    "incomplete": "incompleta",
     "missing": "faltante",
     "not_applicable": "no aplicable",
     "partial": "parcial",

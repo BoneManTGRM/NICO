@@ -67,6 +67,7 @@ def test_final_spanish_worker_localizes_long_evidence_before_layout() -> None:
                 "completed": True,
                 "verified": True,
                 "exact_commit_match": True,
+                "commit_sha": package["json"]["identity"]["commit_sha"],
                 "artifact_hash": "b" * 64,
                 "findings": [],
             }
