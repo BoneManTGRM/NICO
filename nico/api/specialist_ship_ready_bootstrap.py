@@ -232,6 +232,12 @@ if _route_count(SPECIALIST_READINESS_ROUTE) == 0:
     )
     app.openapi_schema = None
 
+# Optional server-process deployment observation; never add an HTTP route.
+if os.getenv("NICO_OWNER_COVERAGE_STARTUP_OBSERVATION") == "1":
+    from nico.ordinary_executor_coverage_projection_v1 import emit_executor_coverage_startup_observation
+
+    emit_executor_coverage_startup_observation()
+
 # A secret-free test import remains possible, but every Comprehensive route still
 # fails closed and browser session creation returns 503 until deployment credentials
 # establish a signing key. Production verification must prove readiness is true.

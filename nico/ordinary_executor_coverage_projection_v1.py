@@ -56,3 +56,59 @@ def project_executor_coverage_policy() -> dict[str, object]:
         "workflow_completeness": "unknown_without_exact_tree_evidence",
         "measured_coverage": "unknown_without_same_run_analyzer_receipts",
     }
+
+
+def emit_executor_coverage_startup_observation() -> bool:
+    """Optional deployment-log observation, never an assessment or authority."""
+    if os.getenv("NICO_OWNER_COVERAGE_STARTUP_OBSERVATION") != "1":
+        return False
+
+    import json
+    import logging
+    import re
+
+    commit = os.getenv("RAILWAY_GIT_COMMIT_SHA", "")
+    deployment = os.getenv("RAILWAY_DEPLOYMENT_ID", "")
+    if (re.fullmatch(r"[0-9a-f]{40}", commit) is None or not commit.strip("0")
+            or re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", deployment) is None):
+        return False
+
+    def limits_only(value, depth=0):
+        if type(value) in (int, float):
+            return 0 <= value <= 2**40
+        return (depth < 4 and type(value) is dict and 0 < len(value) <= 24
+                and all(type(key) is str and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", key)
+                        and limits_only(child, depth + 1) for key, child in value.items()))
+
+    try:
+        observed = project_executor_coverage_policy()
+        sections = ("source_limits", "shared_coverage_architecture_overflow_limits",
+                    "workflow_limits", "python_limits")
+        limits = {section: observed[section] for section in sections}
+        shared = dict(limits["shared_coverage_architecture_overflow_limits"])
+        shares_source_bytes = shared.pop("also_limited_by_remaining_source_bytes")
+        limits["shared_coverage_architecture_overflow_limits"] = shared
+        if (shares_source_bytes is not True or not limits_only(limits)
+                or type(observed["stage_timeout_seconds"]) not in (float, int)
+                or not 0 < observed["stage_timeout_seconds"] <= 86400
+                or type(observed["coverage_opt_in"]) is not bool):
+            return False
+        message = {
+            "schema": "nico.ordinary.coverage-startup-observation.v1",
+            "deployment_id_claim": deployment,
+            "commit_sha_claim": commit,
+            "scope": "startup_process_only",
+            "coverage_opt_in": observed["coverage_opt_in"],
+            "stage_timeout_seconds": observed["stage_timeout_seconds"],
+            "overflow_shares_remaining_source_bytes": True,
+            "limits": limits,
+            "target_or_run_bound": False,
+            "runtime_timing_measured": False,
+        }
+        logging.getLogger("uvicorn.error").info(
+            "NICO_COVERAGE_STARTUP %s", json.dumps(message, sort_keys=True, allow_nan=False)
+        )
+        return True
+    except Exception:
+        # An unavailable observation must not change application availability.
+        return False
