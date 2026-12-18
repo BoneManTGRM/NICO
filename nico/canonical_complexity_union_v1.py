@@ -13,9 +13,9 @@ import hashlib
 import re
 
 from nico.exact_source_python_measurement_v1 import (
-    METHOD, NICO, QT_REFERENCE, SELECTOR_OID, AcceptedMeasurement, CapturedBlob,
+    METHOD, NICO, QT_REFERENCE, AcceptedMeasurement, CapturedBlob,
     PythonMeasurementBatch, RunBinding, TreeMember, _digest, _identifier, _member,
-    _oid, _path, _role,
+    _oid, _path, _role, reviewed_selector_oid,
 )
 from nico.full_assessment_complexity_evidence import SOURCE_SUFFIXES, _is_source_path
 from nico.verified_complexity_view_v1 import VerifiedComplexity
@@ -152,9 +152,10 @@ def _python_members(python, binding, tree_digest, paths, by_hash, accepted, gaps
         for role in _PYTHON_ROLES:
             gaps[role, "python_stage_unavailable"] += eligible[role]
         return
+    expected_selector = reviewed_selector_oid(binding)
     _require(type(python) is PythonMeasurementBatch and python.binding == binding
              and python.observed_tree_members_sha256 == tree_digest
-             and python.selector_oid == SELECTOR_OID and python.method == METHOD
+             and python.selector_oid == expected_selector and python.method == METHOD
              and python.eligible == tuple((role, eligible[role]) for role in _PYTHON_ROLES)
              and type(python.accepted) is tuple and len(python.accepted) <= sum(eligible.values())
              and type(python.missed) is tuple and len(python.missed) <= 2 * len(_PYTHON_MISS_REASONS),
@@ -185,7 +186,7 @@ def _python_members(python, binding, tree_digest, paths, by_hash, accepted, gaps
     _require(order == sorted(order) and python.missed == tuple(sorted(python.missed))
              and python.status == status and all(successes[r] + failures[r] == eligible[r] for r in _PYTHON_ROLES)
              and python.batch_sha256 == _digest([
-                 _PYTHON_SCHEMA, asdict(binding), tree_digest, SELECTOR_OID, METHOD,
+                 _PYTHON_SCHEMA, asdict(binding), tree_digest, expected_selector, METHOD,
                  python.eligible, python.missed, status, [asdict(row) for row in python.accepted],
              ]), "python_batch_commitment_mismatch")
 

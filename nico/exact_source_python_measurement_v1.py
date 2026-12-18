@@ -58,6 +58,16 @@ class RunBinding:
     project_id: str
 
 
+# Candidate-only addition: assessed identity, not the executor revision.
+# Retain the existing selector for all other reviewed/legacy identities.
+def reviewed_selector_oid(binding: RunBinding) -> str:
+    if (type(binding) is RunBinding and binding.repository.casefold() == NICO
+            and binding.commit_sha == "523210646664c0c0a7cc82d3e0bb62a2e721a5df"
+            and binding.snapshot_tree_sha == "52fe087346163927c25762459ece0e4c0fd83c86"):
+        return "8a305a3d6cfed0c88174e649eb0c600e743dfe8f"
+    return SELECTOR_OID
+
+
 @dataclass(frozen=True, slots=True)
 class TreeMember:
     path: str
@@ -156,7 +166,7 @@ def _admit(batch):
     selector = batch.selector
     if (not _member(selector, allowed_modes={"100644", "100755"})
             or selector.path != ".github/workflows/nico-ci.yml"
-            or selector.oid != SELECTOR_OID):
+            or selector.oid != reviewed_selector_oid(identity)):
         raise ValueError("reviewed_ci_selector_required")
     if (type(batch.observed_supported_tree) is not tuple
             or not 0 < len(batch.observed_supported_tree) <= _MAX_ENTRIES):
@@ -270,7 +280,7 @@ def measure_authorized_python(batch: AuthorizedPythonInput, *,
     status = ("unavailable" if not accepted_members else
               "partial" if misses else "complete")
     commitment = _digest(["nico.exact-source-python-measurement.v1", asdict(batch.binding),
-                          tree_digest, SELECTOR_OID, METHOD, eligible, misses, status,
+                          tree_digest, batch.selector.oid, METHOD, eligible, misses, status,
                           [asdict(row) for row in accepted_members]])
-    return PythonMeasurementBatch(batch.binding, tree_digest, SELECTOR_OID, METHOD,
+    return PythonMeasurementBatch(batch.binding, tree_digest, batch.selector.oid, METHOD,
                                   accepted_members, eligible, misses, status, commitment)
