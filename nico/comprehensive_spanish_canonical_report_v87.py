@@ -77,6 +77,7 @@ _CANONICAL_PARITY_EXACT = {
     "The analyzer was not assessed.": "El analizador no se evaluó.",
     "Disclose the unassessed scope and collect complete exact-SHA evidence only within the authorized worker boundary.": "Declare el alcance no evaluado y recopile evidencia completa vinculada al SHA exacto únicamente dentro del entorno autorizado del trabajador.",
     "Analyzer execution evidence is incomplete.": "La evidencia de ejecución del analizador está incompleta.",
+    "Analyzer completion has no matching retained revision.": "La evidencia conservada de la ejecución del analizador no coincide con la revisión evaluada.",
     "Coverage remains incomplete; no client defect is inferred.": "La cobertura sigue incompleta; no se infiere un defecto del cliente.",
     "Reconcile the missing execution evidence within the authorized worker boundary and retain complete exact-SHA artifacts.": "Concilie la evidencia de ejecución faltante dentro del entorno autorizado del trabajador y conserve artefactos completos vinculados al SHA exacto.",
     "Comprehensive": "Integral",
@@ -2902,6 +2903,16 @@ def _translate_presentation(value: Any) -> str:
             if segment != ""
         )
     stripped = text.strip()
+    binding_incomplete = re.fullmatch(
+        r"(?P<scanner>[A-Za-z0-9_.+-]{1,80}): Analyzer completion has no matching retained revision\.",
+        stripped,
+    )
+    if binding_incomplete:
+        return text.replace(
+            stripped,
+            f"{binding_incomplete['scanner']}: La evidencia conservada de la ejecución del analizador no coincide con la revisión evaluada.",
+            1,
+        )
     from nico.monetary_report_presentation import generated_cost_spanish
     cost = generated_cost_spanish(stripped)
     if cost is not None:
