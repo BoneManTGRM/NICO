@@ -6,6 +6,7 @@ an independently authenticated verifier, and approved immutable genesis pins.
 """
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from math import ceil
 from time import monotonic
 from typing import Callable
 from urllib.parse import urlsplit
@@ -45,6 +46,21 @@ def _require_client_budget(client, deadline):
             and type(connect) in (int, float) and 0 < connect <= 1
             and type(read) in (int, float) and 0 < read <= 1
             and monotonic() + _MIN_IO_RESERVE_SECONDS <= deadline)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class JournalAppendCapacity:
+    """Advisory readback; not a reservation, write proof, or opening authority."""
+
+    authenticated_records: int
+    free_slots: int
+    required_slots: int
+    read_elapsed_ms: int
+    expires_at: datetime
+
+    @property
+    def has_capacity(self) -> bool:
+        return datetime.now(UTC) < self.expires_at and self.free_slots >= self.required_slots
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -113,6 +129,39 @@ class R2JournalReader:
             body.close()
 
     def observe_authenticated_journal(self, request: bytes, *, deadline: float | None = None) -> AuthenticatedJournalObservation:
+        observation, _ = self._observe(request, deadline=deadline)
+        return observation
+
+    def inspect_append_capacity(
+        self, request: bytes, *, required_slots: int, deadline: float | None = None,
+    ) -> JournalAppendCapacity:
+        """Check capacity from the same authenticated scan, without writing.
+
+        The caller supplies the number of appends its existing authority
+        requires. Timed reads do not establish write timing or grant custody.
+        """
+        require(type(required_slots) is int and 0 < required_slots < _MAX_RECORDS)
+        started = monotonic()
+        observation, count = self._observe(request, deadline=deadline)
+        elapsed_ms = ceil((monotonic() - started) * 1000)
+        now = datetime.now(UTC)
+        expires_at = observation.expires_at
+        if deadline is not None:
+            remaining = deadline - monotonic()
+            require(remaining > 0)
+            expires_at = min(expires_at, now + timedelta(seconds=remaining))
+        require(now < expires_at)
+        return JournalAppendCapacity(
+            authenticated_records=count,
+            free_slots=_MAX_RECORDS - count,
+            required_slots=required_slots,
+            read_elapsed_ms=elapsed_ms,
+            expires_at=expires_at,
+        )
+
+    def _observe(
+        self, request: bytes, *, deadline: float | None,
+    ) -> tuple[AuthenticatedJournalObservation, int]:
         start = datetime.now(UTC)
         expiry = start + timedelta(seconds=_OBSERVATION_SECONDS)
         own_deadline = monotonic() + _OBSERVATION_SECONDS
@@ -151,4 +200,4 @@ class R2JournalReader:
         require(observed < expiry and monotonic() < deadline)
         return AuthenticatedJournalObservation(
             self.journal_id, c.digest(request), observed, expiry, state,
-        )
+        ), len(entries)
