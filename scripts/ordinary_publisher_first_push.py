@@ -29,6 +29,11 @@ COMMISSIONING_PATHS = frozenset({
     "tests/test_owned_ci_receipts.py",
 })
 
+# Separate source-only commissioning successor. This admits no credentials,
+# publication, deployment, PR, dispatch, rerun, or later branch update.
+COMMISSIONING_PARENT = "a68bbb0b50d40ba19d0d7b0d3caa68f58bb5d0a2"
+COMMISSIONING_SUCCESSOR_PATHS = COMMISSIONING_PATHS
+
 
 def git(*args: str) -> str:
     return subprocess.check_output(
@@ -62,6 +67,8 @@ def main() -> bool:
         parent, expected_paths = BASE, EXPECTED_PATHS
     elif before == PUBLISHER_BOOTSTRAP and event.get("created") is False:
         parent, expected_paths = PUBLISHER_BOOTSTRAP, COMMISSIONING_PATHS
+    elif before == COMMISSIONING_PARENT and event.get("created") is False:
+        parent, expected_paths = COMMISSIONING_PARENT, COMMISSIONING_SUCCESSOR_PATHS
     else:
         raise SystemExit("Ordinary publisher push is outside the pinned transition")
     if git("show", "-s", "--format=%P", head) != parent:

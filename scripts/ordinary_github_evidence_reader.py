@@ -8,6 +8,7 @@ import base64
 import binascii
 import json
 import re
+from time import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -16,6 +17,8 @@ from ordinary_merge_verdict import EvidenceVerdict, MergeAdmission, verify
 
 _API = "https://api.github.com"
 _REPO = "BoneManTGRM/NICO"
+_REPO_ID = 1282576027
+_REF = re.compile(r"release/ordinary-[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 _PREFIX = "/repos/" + _REPO
 _APP_ID = 6298756
 _INSTALLATION_ID = 194858508
@@ -112,10 +115,12 @@ def read_and_verify(admission: MergeAdmission, *, app_jwt: str,
     exact expected build modes, and replay protections before deployment.
     """
     p = admission
-    if (not isinstance(p, MergeAdmission) or not _HEX40.fullmatch(p.merge)
+    if (not isinstance(p, MergeAdmission) or not isinstance(p.merge, str)
+            or not _HEX40.fullmatch(p.merge) or not isinstance(p.workflow_path, str)
             or not _WORKFLOW.fullmatch(p.workflow_path) or type(p.pr) is not int or p.pr < 1
             or type(p.run_id) is not int or p.run_id < 1 or type(p.attempt) is not int
-            or p.attempt != 1):
+            or p.attempt != 1 or not isinstance(p.ref, str) or not _REF.fullmatch(p.ref)
+            or type(p.expires_at_epoch) is not int or time() >= p.expires_at_epoch):
         return EvidenceVerdict(False, ("invalid-reader-admission",))
     try:
         opener = build_opener(_NoRedirect())
@@ -137,15 +142,28 @@ def read_and_verify(admission: MergeAdmission, *, app_jwt: str,
                                    installation_token, per_page=100), "repositories", 1)
         install_view = {**install, "repositories": [
             row["full_name"] for row in repos["repositories"]]}
-        if install_view["repositories"] != [_REPO]:
+        if (install_view["repositories"] != [_REPO]
+                or repos["repositories"][0]["id"] != _REPO_ID):
             raise ReadbackDenied("installation-not-nico-only")
 
         pr_path = f"/pulls/{p.pr}"
+        ref_name = "refs/heads/" + p.ref
+        ref_path = "/git/" + quote(ref_name, safe="/")
+
+        def require_exact_ref():
+            view = repo(ref_path)
+            if (view["ref"] != ref_name or view["object"]["type"] != "commit"
+                    or view["object"]["sha"] != p.merge):
+                raise ReadbackDenied("verification-ref-drift")
+
+        require_exact_ref()
         before = repo(pr_path)
         merge = repo(f"/git/commits/{p.merge}")
         path = quote(p.workflow_path, safe="/")
         workflow = _workflow_blob(repo("/contents/" + path, ref=p.merge), p.workflow_path)
-        run_path = f"/actions/runs/{p.run_id}/attempts/{p.attempt}"
+        latest_path = f"/actions/runs/{p.run_id}"
+        latest_before = repo(latest_path)
+        run_path = latest_path + f"/attempts/{p.attempt}"
         run = repo(run_path)
         if (run["id"] != p.run_id or run["run_attempt"] != p.attempt
                 or run["status"] != "completed" or type(run["check_suite_id"]) is not int
@@ -155,9 +173,14 @@ def read_and_verify(admission: MergeAdmission, *, app_jwt: str,
         checks = _bounded_page(repo(f"/check-suites/{run['check_suite_id']}/check-runs",
                                     filter="all", per_page=100), "check_runs", 15)
         after = repo(pr_path)
+        require_exact_ref()
+        latest_after = repo(latest_path)
+        if time() >= p.expires_at_epoch:
+            raise ReadbackDenied("review-authorization-expired")
         return verify(p, pull_before=before, pull_after=after, merge_commit=merge,
                       workflow_bytes=workflow, run=run, jobs_page=jobs,
-                      checks_page=checks, installation=install_view)
+                      checks_page=checks, installation=install_view,
+                      latest_before=latest_before, latest_after=latest_after)
     except ReadbackDenied as exc:
         return EvidenceVerdict(False, (str(exc),))
     except (AttributeError, KeyError, TypeError, ValueError):

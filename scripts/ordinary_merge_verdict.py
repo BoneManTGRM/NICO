@@ -10,6 +10,8 @@ import re
 from dataclasses import dataclass
 
 _REPO = "BoneManTGRM/NICO"
+_REPO_ID = 1282576027
+_REF = re.compile(r"release/ordinary-[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 _APP_ID = 6298756
 _INSTALLATION_ID = 194858508
 _ACTIONS_APP_ID = 15368
@@ -35,6 +37,11 @@ class MergeAdmission:
     run_id: int
     attempt: int
     job_tree_step: str
+    pr_head_ref: str
+    check_suite_id: int
+    actor_id: int
+    triggering_actor_id: int
+    expires_at_epoch: int
 
 
 @dataclass(frozen=True)
@@ -49,17 +56,19 @@ class EvidenceVerdict:
 def verify(
     policy: MergeAdmission, *, pull_before: dict, pull_after: dict,
     merge_commit: dict, workflow_bytes: bytes, run: dict, jobs_page: dict,
-    checks_page: dict, installation: dict,
+    checks_page: dict, installation: dict, latest_before: dict, latest_after: dict,
 ) -> EvidenceVerdict:
     """Verify an exact push of a pinned merge commit; never accept a head-only run."""
     try:
         return _verify(policy, pull_before, pull_after, merge_commit,
-                       workflow_bytes, run, jobs_page, checks_page, installation)
+                       workflow_bytes, run, jobs_page, checks_page, installation,
+                       latest_before, latest_after)
     except (AttributeError, KeyError, TypeError, ValueError):
         return EvidenceVerdict(False, ("malformed-evidence",))
 
 
-def _verify(p, before, after, merge, workflow, run, jobs_page, checks_page, installation):
+def _verify(p, before, after, merge, workflow, run, jobs_page, checks_page, installation,
+            latest_before, latest_after):
     holds = []
 
     def need(condition, label):
@@ -70,18 +79,24 @@ def _verify(p, before, after, merge, workflow, run, jobs_page, checks_page, inst
              (p.head, p.base, p.merge, p.tree))
          and len({p.head, p.base, p.merge}) == 3
          and bool(_DIGEST.fullmatch(p.workflow_sha256))
-         and p.ref.startswith("release/ordinary-")
+         and bool(_REF.fullmatch(p.ref))
+         and bool(_REF.fullmatch(p.pr_head_ref))
          and p.ref != "release/ordinary-ci-publisher"
          and p.workflow_path.startswith(".github/workflows/")
          and p.attempt == 1 and type(p.pr) is int and p.pr > 0
          and type(p.run_id) is int and p.run_id > 0
          and type(p.workflow_id) is int and p.workflow_id > 0
+         and all(type(value) is int and value > 0 for value in
+                 (p.check_suite_id, p.actor_id, p.triggering_actor_id, p.expires_at_epoch))
          and bool(p.job_tree_step), "invalid-admission")
     for view, tag in ((before, "pr-initial"), (after, "pr-refresh")):
         need(view["number"] == p.pr and view["state"] == "open"
              and view["draft"] is False and view["merged"] is False
              and view["head"]["repo"]["full_name"] == _REPO
              and view["base"]["repo"]["full_name"] == _REPO
+             and view["head"]["repo"]["id"] == _REPO_ID
+             and view["base"]["repo"]["id"] == _REPO_ID
+             and view["head"]["ref"] == p.pr_head_ref
              and view["base"]["ref"] == "main"
              and view["head"]["sha"] == p.head and view["base"]["sha"] == p.base
              and view["merge_commit_sha"] == p.merge, tag)
@@ -95,15 +110,22 @@ def _verify(p, before, after, merge, workflow, run, jobs_page, checks_page, inst
          and installation["app_id"] == _APP_ID
          and installation["repository_selection"] == "selected"
          and installation["repositories"] == [_REPO], "publisher-scope")
-    need(run["id"] == p.run_id and run["workflow_id"] == p.workflow_id
-         and run["path"] == p.workflow_path and run["run_attempt"] == p.attempt
-         and run["repository"]["full_name"] == _REPO
-         and run["event"] == "push" and run["head_branch"] == p.ref
-         and run["head_sha"] == p.merge and run["head_commit"]["id"] == p.merge
-         and run["head_commit"]["tree_id"] == p.tree
-         and run["status"] == "completed" and run["conclusion"] == "success"
-         and type(run["check_suite_id"]) is int and run["check_suite_id"] > 0,
-         "unauthorized-or-incomplete-run")
+    def exact_run(view):
+        return (view["id"] == p.run_id and view["workflow_id"] == p.workflow_id
+                and view["path"] == p.workflow_path and view["run_attempt"] == p.attempt
+                and view["repository"]["id"] == _REPO_ID
+                and view["repository"]["full_name"] == _REPO
+                and view["head_repository"]["id"] == _REPO_ID
+                and view["actor"]["id"] == p.actor_id
+                and view["triggering_actor"]["id"] == p.triggering_actor_id
+                and view["event"] == "push" and view["head_branch"] == p.ref
+                and view["head_sha"] == p.merge and view["head_commit"]["id"] == p.merge
+                and view["head_commit"]["tree_id"] == p.tree
+                and view["status"] == "completed" and view["conclusion"] == "success"
+                and view["check_suite_id"] == p.check_suite_id)
+
+    need(exact_run(run), "unauthorized-or-incomplete-run")
+    need(exact_run(latest_before) and exact_run(latest_after), "stale-or-superseded-attempt")
 
     jobs, checks = jobs_page["jobs"], checks_page["check_runs"]
     need(jobs_page["total_count"] == len(jobs) == 15
