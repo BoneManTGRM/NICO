@@ -1736,14 +1736,48 @@ if os.environ.get("NICO_RETAIN_OWNED_PARITY_FIXTURES") == "1":
 assert actual_goldens == expected_goldens, "One or more synthetic fixture artifact fingerprints changed"
 '''
 
-    returncode = _quiet_report_worker(
-        [sys.executable, "-c", script],
-        cwd=repository_root,
-        # This single parity probe fully composes and inspects six PDFs. Allow
-        # headroom on shared/CI workers without reducing any artifact assertion.
-        timeout=300,
-        check=False,
-    )
-    assert returncode == 0, (
-        "same-package English/Spanish report parity failed; reproduce privately"
-    )
+    # V87-Lnnnn is the one-based site in the unchanged embedded script.
+    # Preserve DEVNULL on both streams. Never relay child text or traceback.
+    import re
+    import tempfile
+
+    driver = r"""
+import sys
+from pathlib import Path
+
+offset = int(sys.argv.pop())
+destination = Path(sys.argv.pop())
+
+def report(kind, _error, frame):
+    site = 0
+    while frame is not None:
+        if frame.tb_frame.f_code.co_filename == "<string>" and frame.tb_lineno > offset:
+            site = frame.tb_lineno - offset
+        frame = frame.tb_next
+    destination.write_text(f"V87-L{site:04d} {kind.__name__}", encoding="ascii")
+
+sys.excepthook = report
+"""
+    with tempfile.TemporaryDirectory() as scratch:
+        signal = Path(scratch) / "site"
+        returncode = _quiet_report_worker(
+            [sys.executable, "-c", driver + script, str(signal), str(driver.count("\n"))],
+            cwd=repository_root,
+            timeout=300,
+            check=False,
+        )
+        diagnostic = "V87-L0000 WorkerError"
+        if returncode != 0:
+            try:
+                with signal.open("rb") as stream:
+                    token = stream.read(64)
+            except OSError:
+                token = b""
+            if re.fullmatch(
+                rb"V87-L[0-9]{4} (?:AssertionError|ValueError|TypeError|KeyError|"
+                rb"IndexError|RuntimeError|AttributeError|ImportError|ModuleNotFoundError|"
+                rb"FileNotFoundError|OSError|UnicodeError|PdfReadError|LayoutError|Exception)",
+                token,
+            ):
+                diagnostic = token.decode("ascii")
+            raise AssertionError(diagnostic) from None
