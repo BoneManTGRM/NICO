@@ -18,6 +18,18 @@ EXPECTED_PATHS = frozenset({
 })
 
 
+# One credential-free publisher source update, directly following the
+# verified first creation. This selector does not authorize a remote write.
+PUBLISHER_BOOTSTRAP = "61cd15e1addbed4adac95e4c10d661e4036e4b32"
+COMMISSIONING_PATHS = frozenset({
+    ".github/workflows/ordinary-ci-publisher.yml",
+    "scripts/ordinary_merge_verdict.py",
+    "scripts/ordinary_github_evidence_reader.py",
+    "scripts/ordinary_publisher_first_push.py",
+    "tests/test_owned_ci_receipts.py",
+})
+
+
 def git(*args: str) -> str:
     return subprocess.check_output(
         ("git", *args), text=True, timeout=20,
@@ -36,19 +48,27 @@ def main() -> bool:
         or os.environ.get("GITHUB_EVENT_NAME") != "push"
         or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"
     ):
-        raise SystemExit("Ordinary publisher requires the first approved creation push")
+        raise SystemExit("Ordinary publisher requires an approved first-attempt push")
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     head = git("rev-parse", "HEAD")
     if (
         head != os.environ.get("GITHUB_SHA") or event.get("after") != head
-        or event.get("ref") != REF or event.get("before") != "0" * 40
-        or event.get("created") is not True or event.get("deleted") is not False
-        or event.get("forced") is not False or git("show", "-s", "--format=%P", head) != BASE
+        or event.get("ref") != REF or event.get("deleted") is not False
+        or event.get("forced") is not False
     ):
         raise SystemExit("Ordinary publisher event or production parent mismatch")
-    changed = git("diff-tree", "-r", "--no-renames", "--name-only", "-z", BASE, head)
+    before = event.get("before")
+    if before == "0" * 40 and event.get("created") is True:
+        parent, expected_paths = BASE, EXPECTED_PATHS
+    elif before == PUBLISHER_BOOTSTRAP and event.get("created") is False:
+        parent, expected_paths = PUBLISHER_BOOTSTRAP, COMMISSIONING_PATHS
+    else:
+        raise SystemExit("Ordinary publisher push is outside the pinned transition")
+    if git("show", "-s", "--format=%P", head) != parent:
+        raise SystemExit("Ordinary publisher commit does not have the sole pinned parent")
+    changed = git("diff-tree", "-r", "--no-renames", "--name-only", "-z", parent, head)
     paths = changed.split("\0")
-    if paths[-1:] != [""] or frozenset(paths[:-1]) != EXPECTED_PATHS:
+    if paths[-1:] != [""] or frozenset(paths[:-1]) != expected_paths:
         raise SystemExit("Ordinary publisher changed-path inventory mismatch")
     return True
 

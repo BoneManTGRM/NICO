@@ -243,3 +243,25 @@ def test_staged_semgrep_is_provisioned_on_its_actual_shards_before_isolation():
     assert Path("tests/test_staged_semgrep_rules.py") in enabled
     assert Path("tests/test_staged_semgrep_workflow.py") in enabled
     assert any(not needs_semgrep(bucket) for bucket in buckets)
+
+
+def test_ordinary_publisher_bootstrap_has_no_publication_or_environment():
+    import yaml
+
+    path = ROOT / ".github/workflows/ordinary-ci-publisher.yml"
+    workflow = yaml.load(path.read_bytes(), Loader=yaml.BaseLoader)
+    assert set(workflow) == {"name", "on", "permissions", "jobs"}
+    assert workflow["on"] == {"push": {"branches": ["release/ordinary-ci-publisher"]}}
+    assert workflow["permissions"] == {"contents": "read"}
+    assert set(workflow["jobs"]) == {"bootstrap-review"}
+    job = workflow["jobs"]["bootstrap-review"]
+    assert set(job) == {"if", "runs-on", "timeout-minutes", "steps"}
+    assert job["if"] == "github.repository == 'BoneManTGRM/NICO' && github.run_attempt == 1"
+    checkout, source = job["steps"]
+    assert checkout["uses"] == "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+    assert checkout["with"] == {
+        "ref": "${{ github.sha }}", "fetch-depth": "2", "persist-credentials": "false",
+    }
+    assert set(source) == {"name", "shell", "run"}
+    assert "ordinary_publisher_first_push.py" in source["run"]
+    assert "ast.parse" in source["run"]

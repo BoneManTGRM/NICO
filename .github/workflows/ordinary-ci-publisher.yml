@@ -1,0 +1,32 @@
+name: Ordinary publisher bootstrap (no publication)
+on:
+  push:
+    branches: [release/ordinary-ci-publisher]
+permissions:
+  contents: read
+jobs:
+  bootstrap-review:
+    if: github.repository == 'BoneManTGRM/NICO' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify source-only bootstrap
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 61cd15e1addbed4adac95e4c10d661e4036e4b32
+          test "$(python3 -I scripts/ordinary_publisher_first_push.py)" = true
+          python3 -I - <<'PY'
+          import ast
+          from pathlib import Path
+          for name in ('ordinary_merge_verdict', 'ordinary_github_evidence_reader'):
+              path = Path('scripts') / (name + '.py')
+              ast.parse(path.read_bytes(), filename=path.name)
+          PY
+          printf 'Publisher source-only bootstrap tree: %s\n' "$(git rev-parse 'HEAD^{tree}')"
