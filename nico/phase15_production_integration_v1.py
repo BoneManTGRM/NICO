@@ -6,7 +6,12 @@ from nico.report_json_copy import deepcopy
 from typing import Any, Iterable, Mapping
 
 from nico.phase12_report_remediation_v1 import remediate_assessment
-from nico.phase14_analyzer_evidence_v1 import NON_SUCCESS_STATES, apply_analyzer_evidence, classify_status
+from nico.phase14_analyzer_evidence_v1 import (
+    EXECUTION_SUCCESS,
+    NON_SUCCESS_STATES,
+    apply_analyzer_evidence,
+    classify_status,
+)
 
 VERSION = "nico.phase15.production-integration.v5"
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
@@ -132,8 +137,13 @@ def normalize_production_scanner_records(
             status = "capture_truncated"
 
         commit_sha = _valid_sha(item.get("commit_sha") or item.get("target_sha") or item.get("immutable_revision"))
-        if not commit_sha and item.get("exact_commit_match") is True:
-            commit_sha = expected_sha
+        # Legacy callers may supply the assessment SHA separately. That is the
+        # expected target, not evidence that this analyzer actually used it.
+        binding_missing = not _valid_sha(item.get("commit_sha")) and (
+            classify_status({**item, "status": status}) in EXECUTION_SUCCESS
+        )
+        if binding_missing:
+            status = "incomplete"
         result = {
             **item,
             "scanner": name,
@@ -142,6 +152,7 @@ def normalize_production_scanner_records(
             "run_sequence": int(item.get("run_sequence") or index),
             "capture_complete": bool(item.get("capture_complete") is True or item.get("verified_complete") is True),
             "artifact_sha256": artifact,
+            **({"exact_commit_match": False, "source_binding_missing": True} if binding_missing else {}),
             "exit_code": raw_exit,
             "coverage": deepcopy(item.get("coverage") or item.get("coverage_scope") or {}),
         }
