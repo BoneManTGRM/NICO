@@ -2,6 +2,7 @@
   "git": {
     "deploymentEnabled": {
       "main": true,
+      "release/ordinary-ci-publisher": false,
       "release/ordinary-private-delivery": false,
       "release/ordinary-pdf-cache-reprobe": false,
       "release/ordinary-report-locale-followup": false,

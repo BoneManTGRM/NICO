@@ -128,15 +128,34 @@ def test_workflow_consumes_positive_scope_before_external_corpus_and_public_uplo
     assert "python3 scripts/requester_ci_scope.py" in route["run"]
     assert "true|false" in route["run"] and "$GITHUB_OUTPUT" in route["run"] and "$GITHUB_ENV" in route["run"]
     assert "continue-on-error" not in route
-    assert qt["outputs"] == {"owned": "${{ steps.route.outputs.owned }}"}
-    assert qt["steps"][0]["with"]["fetch-depth"] == "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '1' }}"
+    assert "python3 scripts/ordinary_publisher_first_push.py" in route["run"]
+    assert 'test "$owned" = false' in route["run"]
+    assert qt["outputs"] == {
+        "owned": "${{ steps.route.outputs.owned }}",
+        "publisher_tree": "${{ steps.route.outputs.publisher_tree }}",
+    }
+    assert qt["steps"][0]["with"]["fetch-depth"] == "${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/ordinary-ci-publisher') && '0' || '1' }}"
     external = next(step for step in qt["steps"] if step.get("with", {}).get("repository") == "bitcoin/bitcoin")
     local = next(step for step in qt["steps"] if "verify_owned_qt_translation_corpus.py" in step.get("run", ""))
-    assert external["if"] == "env.NICO_OWNED_QUALIFICATION == 'false'"
-    assert local["if"] == "env.NICO_OWNED_QUALIFICATION == 'true'"
+    assert external["if"] == (
+        "env.NICO_OWNED_QUALIFICATION == 'false' && env.NICO_ORDINARY_PUBLISHER_QT == 'false'"
+    )
+    original = next(step for step in qt["steps"] if "verify_qt_translation_corpus.py" in step.get("run", ""))
+    assert original["if"] == external["if"]
+    assert local["if"] == (
+        "env.NICO_OWNED_QUALIFICATION == 'true' || env.NICO_ORDINARY_PUBLISHER_QT == 'true'"
+    )
     for name in ("quality", "test_shards"):
         assert jobs[name]["needs"] == "qt_applicability"
         assert jobs[name]["env"]["NICO_OWNED_QUALIFICATION"] == "${{ needs.qt_applicability.outputs.owned }}"
+        checkout, guard = jobs[name]["steps"][:2]
+        assert checkout["with"]["persist-credentials"] == (
+            "${{ env.NICO_OWNED_QUALIFICATION == 'false' && needs.qt_applicability.outputs.publisher_tree == '' }}"
+        )
+        assert guard["if"] == "needs.qt_applicability.outputs.publisher_tree != ''"
+        assert guard["env"]["EXPECTED_PUBLISHER_TREE"] == "${{ needs.qt_applicability.outputs.publisher_tree }}"
+        assert 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"' in guard["run"]
+        assert "continue-on-error" not in guard
     for job in jobs.values():
         for step in job["steps"]:
             if "actions/upload-artifact@" in step.get("uses", ""):
