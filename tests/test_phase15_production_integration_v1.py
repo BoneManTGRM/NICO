@@ -111,3 +111,13 @@ def test_production_integration_is_idempotent_for_analyzer_evidence():
     )
     assert second["phase15_production_integration"]["analyzer_contract_applied"] is True
     assert second["phase15_production_integration"]["bandit_record_ingested"] is True
+
+def test_legacy_success_cannot_inherit_the_assessment_revision():
+    for binding in ({}, {"target_sha": SHA}):
+        raw = _bandit()
+        raw.pop("commit_sha")
+        raw.update(binding)
+        [record] = normalize_production_scanner_records([raw], expected_sha=SHA)
+        assert record["status"] == "incomplete"
+        assert record["source_binding_missing"] is True
+        assert record["exact_commit_match"] is False
