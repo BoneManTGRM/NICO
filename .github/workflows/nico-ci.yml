@@ -19,12 +19,13 @@ jobs:
     timeout-minutes: 15
     outputs:
       owned: ${{ steps.route.outputs.owned }}
+      release_tree: ${{ steps.route.outputs.release_tree }}
     steps:
     - name: Check out the exact proposed source
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         ref: ${{ github.event.pull_request.head.sha || github.sha }}
-        fetch-depth: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '1' }}
+        fetch-depth: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/ordinary-production-promotion' || github.head_ref == 'release/ordinary-production-promotion') && '0' || '1' }}
         persist-credentials: false
 
     - name: Verify the fixture scope for the checked-out change
@@ -34,6 +35,13 @@ jobs:
         set -euo pipefail
         owned=$(python3 scripts/requester_ci_scope.py)
         case "$owned" in true|false) ;; *) exit 1 ;; esac
+        release_qt=$(python3 scripts/ordinary_release_fixture_scope.py)
+        case "$release_qt" in true|false) ;; *) exit 1 ;; esac
+        if [[ "$release_qt" = true && "$owned" != false ]]; then exit 1; fi
+        if [[ "$release_qt" = true ]]; then
+          echo "release_tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+        fi
+        echo "NICO_ORDINARY_RELEASE_QT=$release_qt" >> "$GITHUB_ENV"
         echo "NICO_OWNED_QUALIFICATION=$owned" >> "$GITHUB_ENV"
         echo "owned=$owned" >> "$GITHUB_OUTPUT"
 
@@ -78,7 +86,7 @@ jobs:
         fi
 
     - name: Acquire the frozen Bitcoin corpus without executing assessed source
-      if: env.NICO_OWNED_QUALIFICATION == 'false'
+      if: env.NICO_OWNED_QUALIFICATION == 'false' && env.NICO_ORDINARY_RELEASE_QT == 'false'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: bitcoin/bitcoin
@@ -89,7 +97,7 @@ jobs:
         lfs: false
 
     - name: Verify complete original corpus membership and exact classification
-      if: env.NICO_OWNED_QUALIFICATION == 'false'
+      if: env.NICO_OWNED_QUALIFICATION == 'false' && env.NICO_ORDINARY_RELEASE_QT == 'false'
       run: |
         python scripts/verify_qt_translation_corpus.py \
           --source qt-corpus \
@@ -97,7 +105,9 @@ jobs:
           --output audit-results/qt-applicability/bitcoin-corpus.json
 
     - name: Verify the fixed NICO-owned Qt corpus
-      if: env.NICO_OWNED_QUALIFICATION == 'true'
+      if: env.NICO_OWNED_QUALIFICATION == 'true' || env.NICO_ORDINARY_RELEASE_QT == 'true'
+      env:
+        NICO_OWNED_QUALIFICATION: 'true'
       shell: bash scripts/run_owned_ci_offline.sh {0}
       run: |
         python scripts/verify_owned_qt_translation_corpus.py
@@ -121,7 +131,17 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
-        persist-credentials: ${{ env.NICO_OWNED_QUALIFICATION == 'false' }}
+        persist-credentials: ${{ env.NICO_OWNED_QUALIFICATION == 'false' && needs.qt_applicability.outputs.release_tree == '' }}
+
+    - name: Require the exact Ordinary release tree
+      if: needs.qt_applicability.outputs.release_tree != ''
+      shell: bash
+      env:
+        EXPECTED_RELEASE_TREE: ${{ needs.qt_applicability.outputs.release_tree }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_RELEASE_TREE"
+
 
     - name: Set up Python
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -342,7 +362,17 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
-        persist-credentials: ${{ env.NICO_OWNED_QUALIFICATION == 'false' }}
+        persist-credentials: ${{ env.NICO_OWNED_QUALIFICATION == 'false' && needs.qt_applicability.outputs.release_tree == '' }}
+
+    - name: Require the exact Ordinary release tree
+      if: needs.qt_applicability.outputs.release_tree != ''
+      shell: bash
+      env:
+        EXPECTED_RELEASE_TREE: ${{ needs.qt_applicability.outputs.release_tree }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_RELEASE_TREE"
+
 
     - name: Set up Python
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7

@@ -1,0 +1,75 @@
+"""Draft: identify one exact Ordinary release for owned Qt with full build checks."""
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+
+BASE = 'bb832500af802c18477fbc24eb6577930008a257'
+PRODUCT_ENTRIES = {'nico/comprehensive_authoritative_scanner_truth_v62.py': '100644 blob 6cd262fb92ee3f7fd87ad9d4e3f854ceea867aca', 'nico/comprehensive_spanish_canonical_report_v87.py': '100644 blob 2ed48a55b568d850066e388874fd461fdff65a34', 'nico/phase14_analyzer_evidence_v1.py': '100644 blob 3e27719b6fe26cd9d3ed5090e96b3dbcd5764262', 'nico/phase15_production_integration_v1.py': '100644 blob afd6011f1776f8e8bfd607639770df61538ef006', 'tests/test_client_report_completion_v2.py': '100644 blob 091ec1c5f4d96333c8d5f808e2fa4162f2f58b6e', 'tests/test_comprehensive_authoritative_scanner_truth_v62.py': '100644 blob 96690aa96d534c50129c8e7d928c28bde8de2ef8', 'tests/test_comprehensive_same_run_locale_report_v1.py': '100644 blob c67d984abd06db5c20c17dcfaec2ed515c9e6ddf', 'tests/test_phase15_production_integration_v1.py': '100644 blob 988e050a857f511ad95d4e2091380933ce322bf2', 'tests/test_spanish_final_pdf_text_bounds_v1.py': '100644 blob cb8888dfce7aa5c5da718a09903624aa505b8aed', 'tests/test_v2_premium_report_renderer.py': '100644 blob 752b4f56b5827ccc5600d4ed6a3e95c46428f170'}
+CONTROLS = {".github/workflows/nico-ci.yml", "scripts/ordinary_release_fixture_scope.py"}
+MAIN = "refs/heads/main"
+PROMOTION = "release/ordinary-production-promotion"
+
+def git(*args):
+    return subprocess.check_output(["git", *args], timeout=20,
+                                   env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"})
+
+def release_only():
+    kind = os.environ.get("GITHUB_EVENT_NAME")
+    ref = os.environ.get("GITHUB_REF")
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    head_ref = os.environ.get("GITHUB_HEAD_REF")
+    promotion_push = ref == "refs/heads/" + PROMOTION
+    promotion_pr = kind == "pull_request" and head_ref == PROMOTION
+    main_push = kind == "push" and ref == MAIN
+    if not (promotion_push or promotion_pr or main_push):
+        return False
+    e = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+    head = git("rev-parse", "HEAD").decode().strip()
+    before = e.get("before")
+    oid = lambda x: isinstance(x, str) and bool(re.fullmatch(r"[0-9a-f]{40}", x)) and x != "0" * 40
+    if repo != "BoneManTGRM/NICO" or not oid(head):
+        raise SystemExit("Unverified release repository or object.")
+    if promotion_pr:
+        pr = e["pull_request"]
+        target = pr["base"]
+        source = pr["head"]
+        if (e.get("action") not in ("opened", "reopened", "synchronize")
+            or target["ref"] != "main" or target["sha"] != BASE or source["ref"] != PROMOTION
+            or source["sha"] != head or target["repo"]["full_name"] != repo
+            or source["repo"]["full_name"] != repo):
+            raise SystemExit("Unverified promotion pull request.")
+        before = BASE
+    elif promotion_push:
+        if (kind != "push" or e.get("ref") != ref or before != "0" * 40
+            or e.get("created") is not True or e.get("deleted") is not False
+            or e.get("forced") is not False or e.get("after") != head
+            or head != os.environ.get("GITHUB_SHA")):
+            raise SystemExit("Unverified first release push.")
+        before = BASE
+    elif (e.get("ref") != MAIN or e.get("after") != head or head != os.environ.get("GITHUB_SHA")
+          or e.get("created") is not False or e.get("deleted") is not False
+          or e.get("forced") is not False or not oid(before) or before == head):
+        raise SystemExit("Unverified main push; corpus routing refused.")
+    if promotion_pr or promotion_push:
+        parents = [line[7:].decode() for line in git("cat-file", "commit", head).split(b"\n\n", 1)[0].splitlines() if line.startswith(b"parent ")]
+        if parents != [BASE]:
+            raise SystemExit("Wrong release parent.")
+    git("merge-base", "--is-ancestor", before, head)
+    raw_paths = git("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", before, head)
+    changed = {os.fsdecode(x) for x in raw_paths.split(b"\0") if x}
+    if before != BASE:
+        if changed & CONTROLS:
+            raise SystemExit("Unexpected release-control change; re-commission the route.")
+        return False
+    if changed != (PRODUCT_ENTRIES.keys() | CONTROLS):
+        raise SystemExit("Unexpected release diff; corpus routing refused.")
+    for path, expected in PRODUCT_ENTRIES.items():
+        entry = git("ls-tree", head, "--", path).decode().split("\t", 1)[0]
+        if entry != expected:
+            raise SystemExit("Wrong release blob or mode: " + path)
+    return True
+
+if __name__ == "__main__":
+    print("true" if release_only() else "false")
