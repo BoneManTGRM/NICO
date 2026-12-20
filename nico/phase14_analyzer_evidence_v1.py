@@ -52,6 +52,13 @@ def _digest(value: Any, label: str) -> str:
 def classify_status(record: Mapping[str, Any]) -> str:
     status = _text(record.get("status")).casefold().replace("-", "_").replace(" ", "_")
     status = _STATUS_ALIASES.get(status, status)
+    # Concrete worker failure evidence overrides a stale positive label.
+    # Do not use nonzero exit codes here: some scanners use them for findings.
+    if status in TERMINAL_SUCCESS:
+        if record.get("timed_out") is True:
+            return "timed_out"
+        if record.get("capture_truncated") is True or record.get("output_limit_exceeded") is True:
+            return "capture_truncated"
     if status in TERMINAL_SUCCESS | TERMINAL_FAILURE | NON_SUCCESS_STATES:
         return status
     exit_reason = _text(record.get("exit_reason") or record.get("failure_cause")).casefold()
@@ -123,6 +130,49 @@ def _ordered_unique(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for item in records:
         selected[_record_identity(item)] = item
     return sorted(selected.values(), key=lambda item: (item.get("run_sequence", 0), _record_identity(item)))
+
+
+def _withhold_conflicting_receipts(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A uniquely identified analyzer run cannot have competing dispositions or artifacts."""
+    def key(item: Mapping[str, Any]) -> tuple[int, str, str] | None:
+        sequence = item["run_sequence"]
+        run = _receipt_id(item.get("run_id"))
+        scan = _receipt_id(item.get("scan_id"))
+        return (sequence, run, scan) if sequence > 0 and run and scan else None
+
+    outcomes: dict[tuple[int, str, str], set[tuple[str, str]]] = {}
+    for item in records:
+        identity = key(item)
+        if identity is not None:
+            status = item["status"]
+            disposition = "executed" if status in EXECUTION_SUCCESS else (
+                "not_applicable" if status == "not_applicable" else "non_success"
+            )
+            artifact = item["artifact_sha256"] if disposition == "executed" else ""
+            outcomes.setdefault(identity, set()).add((disposition, artifact))
+    conflicts = {identity for identity, states in outcomes.items() if len(states) > 1}
+    if not conflicts:
+        return records
+
+    result: list[dict[str, Any]] = []
+    emitted: set[tuple[int, str, str]] = set()
+    for item in records:
+        identity = key(item)
+        if identity is None or identity not in conflicts:
+            result.append(item)
+        elif identity not in emitted:
+            emitted.add(identity)
+            result.append({
+                "scanner": item["scanner"],
+                "commit_sha": item["commit_sha"],
+                "run_sequence": identity[0],
+                "run_id": identity[1],
+                "scan_id": identity[2],
+                "status": "incomplete",
+                "coverage": {},
+                "receipt_disposition_conflict": True,
+            })
+    return result
 
 
 def _trailing_successes(
@@ -267,7 +317,7 @@ def reconcile_analyzers(
     summaries: list[dict[str, Any]] = []
     ready = not rejected
     for scanner in sorted(required | set(by_scanner)):
-        ordered = _ordered_unique(by_scanner.get(scanner, []))
+        ordered = _ordered_unique(_withhold_conflicting_receipts(by_scanner.get(scanner, [])))
         trailing = _trailing_successes(ordered)
         latest = ordered[-1] if ordered else {"status": "missing", "coverage": {}}
         # Applicability dispositions may satisfy disposition acceptance, but
@@ -278,6 +328,9 @@ def reconcile_analyzers(
         if scanner in required and not complete:
             ready = False
         cause, impact, remediation = _failure_explanation(latest.get("status", "missing"))
+        if latest.get("receipt_disposition_conflict") is True:
+            cause = "Conflicting dispositions or artifacts were received for the same analyzer run."
+            remediation = "Reconcile the authenticated run evidence before granting execution credit."
         if scanner in required and latest.get("status") in TERMINAL_SUCCESS and not complete:
             remaining = consecutive_passes_required - len(acceptance_trailing)
             cause = (
