@@ -131,6 +131,7 @@ def _package() -> dict:
                 "verified": True,
                 "verified_complete": True,
                 "exact_commit_match": True,
+                "commit_sha": SHA,
                 "artifact_hash": "a" * 64,
                 "findings": [
                     {
@@ -153,6 +154,7 @@ def _package() -> dict:
                 "verified": True,
                 "verified_complete": True,
                 "exact_commit_match": True,
+                "commit_sha": SHA,
                 "artifact_hash": "b" * 64,
                 "findings": [],
             },
@@ -318,6 +320,7 @@ def test_sampled_python_paths_do_not_make_other_scanners_not_applicable() -> Non
                 "verified": completed,
                 "verified_complete": completed,
                 "exact_commit_match": True,
+                "commit_sha": SHA if completed else "",
                 "artifact_hash": scanner.replace("-", "") * 8 if completed else "",
                 "failure_reason": reasons.get(scanner, ""),
                 "findings": [],

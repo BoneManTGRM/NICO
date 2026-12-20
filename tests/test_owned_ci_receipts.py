@@ -125,18 +125,63 @@ def test_workflow_consumes_positive_scope_before_external_corpus_and_public_uplo
     qt = jobs["qt_applicability"]
     route = qt["steps"][1]
     assert route["id"] == "route" and "set -euo pipefail" in route["run"]
+    from scripts import ordinary_release_fixture_scope as scope
+    assert scope.REVIEW == "release/ordinary-production-promotion-v19-report-scope"
+    assert scope.first_review_event("push", "1")
+    push_guard = (ROOT / "scripts/ordinary_release_fixture_scope.py").read_text().split(
+        "elif promotion_push:", 1
+    )[1].split("before = BASE", 1)[0]
+    for required in (
+        'kind != "push"', 'e.get("ref") != ref', 'before != "0" * 40',
+        'e.get("created") is not True', 'e.get("deleted") is not False',
+        'e.get("forced") is not False', 'e.get("after") != head',
+        'head != os.environ.get("GITHUB_SHA")',
+    ):
+        assert required in push_guard
+    assert not any(scope.first_review_event(event, attempt) for event, attempt in (
+        ("push", "2"), ("pull_request", "1"), ("workflow_dispatch", "1"), ("push", None)
+    ))
     assert "python3 scripts/requester_ci_scope.py" in route["run"]
     assert "true|false" in route["run"] and "$GITHUB_OUTPUT" in route["run"] and "$GITHUB_ENV" in route["run"]
     assert "continue-on-error" not in route
-    assert qt["outputs"] == {"owned": "${{ steps.route.outputs.owned }}"}
-    assert qt["steps"][0]["with"]["fetch-depth"] == "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '1' }}"
+    assert "release_qt=$(python3 scripts/ordinary_release_fixture_scope.py)" in route["run"]
+    assert 'if [[ "$release_qt" = true && "$owned" != false ]]; then exit 1; fi' in route["run"]
+    assert """if [[ "$release_qt" = true ]]; then
+  echo "release_tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+fi""" in route["run"]
+    assert 'echo "NICO_ORDINARY_RELEASE_QT=$release_qt" >> "$GITHUB_ENV"' in route["run"]
+    assert qt["outputs"] == {
+        "owned": "${{ steps.route.outputs.owned }}",
+        "release_tree": "${{ steps.route.outputs.release_tree }}",
+    }
+    assert qt["steps"][0]["with"]["fetch-depth"] == (
+        "${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/ordinary-production-promotion-v19-report-scope' || github.ref == 'refs/heads/release/ordinary-production-promotion' "
+        "|| github.head_ref == 'release/ordinary-production-promotion') && '0' || '1' }}"
+    )
+    assert qt["steps"][0]["with"]["ref"] == "${{ github.event.pull_request.head.sha || github.sha }}"
     external = next(step for step in qt["steps"] if step.get("with", {}).get("repository") == "bitcoin/bitcoin")
     local = next(step for step in qt["steps"] if "verify_owned_qt_translation_corpus.py" in step.get("run", ""))
-    assert external["if"] == "env.NICO_OWNED_QUALIFICATION == 'false'"
-    assert local["if"] == "env.NICO_OWNED_QUALIFICATION == 'true'"
+    original = next(step for step in qt["steps"] if "verify_qt_translation_corpus.py" in step.get("run", ""))
+    assert qt["steps"].index(route) < qt["steps"].index(external) < qt["steps"].index(original)
+    assert external["if"] == original["if"] == (
+        "env.NICO_OWNED_QUALIFICATION == 'false' && env.NICO_ORDINARY_RELEASE_QT == 'false'"
+    )
+    assert local["if"] == "env.NICO_OWNED_QUALIFICATION == 'true' || env.NICO_ORDINARY_RELEASE_QT == 'true'"
+    assert local["env"]["NICO_OWNED_QUALIFICATION"] == "true"
     for name in ("quality", "test_shards"):
         assert jobs[name]["needs"] == "qt_applicability"
         assert jobs[name]["env"]["NICO_OWNED_QUALIFICATION"] == "${{ needs.qt_applicability.outputs.owned }}"
+        checkout, guard = jobs[name]["steps"][:2]
+        assert checkout["with"]["persist-credentials"] == (
+            "${{ env.NICO_OWNED_QUALIFICATION == 'false' && needs.qt_applicability.outputs.release_tree == '' }}"
+        )
+        assert guard["if"] == "needs.qt_applicability.outputs.release_tree != ''"
+        assert guard["env"]["EXPECTED_RELEASE_TREE"] == "${{ needs.qt_applicability.outputs.release_tree }}"
+        assert guard["run"].strip().splitlines() == [
+            "set -euo pipefail",
+            "test \"$(git rev-parse 'HEAD^{tree}')\" = \"$EXPECTED_RELEASE_TREE\"",
+        ]
+        assert "continue-on-error" not in guard
     for job in jobs.values():
         for step in job["steps"]:
             if "actions/upload-artifact@" in step.get("uses", ""):
