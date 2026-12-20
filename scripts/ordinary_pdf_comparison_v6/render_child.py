@@ -1,0 +1,181 @@
+"""Private V87 witness; launched only by the guarded, approved controller."""
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+
+SOURCE = Path("/fixture")
+PYTHON = Path("/runtime/python")
+DEPS = Path("/runtime/deps")
+OUTPUT_MAX = 12 * 1024 * 1024
+
+
+def require_isolation():
+    exact = (
+        sys.version_info[:3] == (3, 11, 18)
+        and sys.flags.safe_path
+        and sys.flags.no_site
+        and sys.flags.no_user_site
+        and sys.flags.dont_write_bytecode
+        and not sys.flags.ignore_environment
+        and not sys.flags.hash_randomization
+        and os.environ.get("PYTHONHASHSEED") == "0"
+        and not ({"PYTHONPATH", "PYTHONHOME", "LD_PRELOAD", "SOURCE_DATE_EPOCH"} & os.environ.keys())
+        and os.environ.get("LD_LIBRARY_PATH") == "/runtime/python/lib"
+        and os.getuid() == 65532
+        and os.getgid() == 65532
+        and Path("/proc/self/exe").resolve(strict=True).is_relative_to(PYTHON)
+        and Path(sys.executable).resolve(strict=True) == Path("/proc/self/exe").resolve(strict=True)
+        and {name for _, name in socket.if_nameindex()} == {"lo"}
+        and SOURCE.is_dir()
+        and not (SOURCE / ".git").exists()
+        and bool(os.statvfs(SOURCE).f_flag & os.ST_RDONLY)
+        and bool(os.statvfs(DEPS).f_flag & os.ST_RDONLY)
+    )
+    if not exact:
+        raise ValueError("fixture-isolation")
+    status = dict(line.split(":", 1) for line in Path("/proc/self/status")
+                  .read_text(encoding="ascii").splitlines() if ":" in line)
+    if (status.get("NoNewPrivs", "").strip() != "1" or any(
+        int(status[name], 16) != 0
+        for name in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
+    )):
+        raise ValueError("fixture-privileges")
+    # The parent verifies all mounts, immutable image, runtime tree, and dependency
+    # bytes before start. No normal site processing, host checkout or .pth startup.
+    stdlib = []
+    for entry in sys.path:
+        path = Path(entry)
+        if not entry or not path.is_absolute() or not path.is_relative_to(PYTHON):
+            raise ValueError("fixture-ambient-import")
+        stdlib.append(entry)
+    sys.path[:] = [*stdlib, str(DEPS), str(SOURCE)]
+
+
+def render(mode):
+    # Keep this sequence aligned with the historical V87 worker. Rich/phase9
+    # fixture definitions are imported for initialization, never rendered.
+    import base64
+    import copy
+    import hashlib
+    import html
+    import io
+    import re
+
+    from pypdf import PdfReader
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+
+    from tests.test_comprehensive_report_package_v2 import _package as rich_package
+    from tests.test_phase9_comprehensive_report_integration_v1 import _result as phase9_result
+    from tests.test_v2_premium_report_renderer import _package as small_package
+    from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
+    from nico.phase9_comprehensive_report_integration_v1 import finalize_report_package
+    from nico.comprehensive_spanish_client_surface_localization_v86 import (
+        install_comprehensive_spanish_client_surface_localization_v86,
+    )
+
+    install_comprehensive_spanish_client_surface_localization_v86()
+
+    def one(locale):
+        report = rebuild_client_artifacts(copy.deepcopy(small_package(locale)))
+        pdf = base64.b64decode(report["pdf_base64"], validate=True)
+        if not 0 < len(pdf) <= 2 * 1024 * 1024:
+            raise ValueError("fixture-pdf-budget")
+        reader = PdfReader(io.BytesIO(pdf))
+        if not 0 < len(reader.pages) <= 40 or (locale == "en" and len(reader.pages) != 22):
+            raise ValueError("fixture-page-count")
+        pages = [page.extract_text() or "" for page in reader.pages]
+        if sum(map(len, pages)) > 1024 * 1024:
+            raise ValueError("fixture-page-text-budget")
+        return pdf, pages, reader, report
+
+    pdf, pages, reader, report = one("en")
+    one("es-MX")
+    repeated, _, _, _ = one("en")
+    if repeated != pdf:
+        raise ValueError("fixture-english-not-repeatable")
+    result = {"pdf_b64": base64.b64encode(pdf).decode("ascii")}
+    if mode == "baseline":
+        return result
+
+    from reduce_reports import capture_csv_binding
+
+    outlines = []
+    def visit(items, depth=0):
+        if depth > 12:
+            raise ValueError("fixture-outline-depth")
+        for item in items:
+            if isinstance(item, list):
+                visit(item, depth + 1)
+            else:
+                title, page = item.title, reader.get_destination_page_number(item)
+                if (len(outlines) >= 500 or not isinstance(title, str)
+                        or len(title) > 1024 or not 0 <= page < len(reader.pages)):
+                    raise ValueError("fixture-outline-entry")
+                outlines.append((depth, title, page))
+    visit(reader.outline)
+    streams = []
+    total_size = 0
+    for page in reader.pages:
+        stream = page.get_contents()
+        raw = b"" if stream is None else stream.get_data()
+        total_size += len(raw)
+        if total_size > 16 * 1024 * 1024:
+            raise ValueError("fixture-decoded-stream-budget")
+        streams.append(hashlib.sha256(raw).hexdigest())
+    binding = capture_csv_binding(report)
+    binding["csv_b64"] = base64.b64encode(binding.pop("csv_bytes")).decode("ascii")
+    result.update(binding, pages=pages, outlines=outlines, stream_hashes=streams)
+    return result
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in {"baseline", "structural"}:
+        return 64
+    # FD 1 is a private, bounded controller pipe, never the console. Isolate
+    # candidate/import noise and never print exception details or artifact bytes.
+    with os.fdopen(os.dup(1), "wb") as private:
+        with open(os.devnull, "wb") as quiet:
+            os.dup2(quiet.fileno(), 1)
+            os.dup2(quiet.fileno(), 2)
+        held = 70
+        try:
+            require_isolation()
+            held = 71
+            # Place the explicitly mounted reducer on the import path ahead of
+            # dependencies; the immutable driver mount is verified by the parent.
+            sys.path.insert(0, "/driver")
+            from runtime_receipt import verify_native_maps
+            with Path("/driver/runtime-native.json").open("rb") as input_file:
+                native_raw = input_file.read(768 * 1024 + 1)
+            if not 0 < len(native_raw) <= 768 * 1024:
+                raise ValueError("native-manifest-budget")
+            native = json.loads(native_raw)
+            if type(native) is not dict or set(native) != {"baseline", "structural"}:
+                raise ValueError("native-manifest-shape")
+            expected_native = native[sys.argv[1]]
+            verify_native_maps(expected_native, complete=False)
+            held = 72
+            result = render(sys.argv[1])
+            held = 73
+            # Compare observed closures across the three roles in the controller.
+            # Every loaded file must already have an independent image/archive pin.
+            actual_native = verify_native_maps(expected_native, complete=False)
+            result["native_set"] = __import__("hashlib").sha256(
+                ("\n".join(actual_native)).encode("ascii")
+            ).hexdigest()
+            held = 74
+            payload = json.dumps(result, ensure_ascii=True,
+                                 separators=(",", ":"), allow_nan=False).encode("ascii")
+            if not 0 < len(payload) <= OUTPUT_MAX:
+                raise ValueError("fixture-result-budget")
+            private.write(payload)
+            private.flush()
+        except Exception:
+            return held
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
