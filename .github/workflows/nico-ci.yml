@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  NICO_RETAIN_OWNED_PARITY_FIXTURES: '0'
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-stable-v11
   cancel-in-progress: true
@@ -19,12 +22,13 @@ jobs:
     timeout-minutes: 15
     outputs:
       owned: ${{ steps.route.outputs.owned }}
+      release_tree: ${{ steps.route.outputs.release_tree }}
     steps:
     - name: Check out the exact proposed source
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         ref: ${{ github.event.pull_request.head.sha || github.sha }}
-        fetch-depth: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '1' }}
+        fetch-depth: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/ordinary-production-promotion-v18-yaml-origin' || github.ref == 'refs/heads/release/ordinary-production-promotion' || github.head_ref == 'release/ordinary-production-promotion') && '0' || '1' }}
         persist-credentials: false
 
     - name: Verify the fixture scope for the checked-out change
@@ -34,6 +38,13 @@ jobs:
         set -euo pipefail
         owned=$(python3 scripts/requester_ci_scope.py)
         case "$owned" in true|false) ;; *) exit 1 ;; esac
+        release_qt=$(python3 scripts/ordinary_release_fixture_scope.py)
+        case "$release_qt" in true|false) ;; *) exit 1 ;; esac
+        if [[ "$release_qt" = true && "$owned" != false ]]; then exit 1; fi
+        if [[ "$release_qt" = true ]]; then
+          echo "release_tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+        fi
+        echo "NICO_ORDINARY_RELEASE_QT=$release_qt" >> "$GITHUB_ENV"
         echo "NICO_OWNED_QUALIFICATION=$owned" >> "$GITHUB_ENV"
         echo "owned=$owned" >> "$GITHUB_OUTPUT"
 
@@ -78,7 +89,7 @@ jobs:
         fi
 
     - name: Acquire the frozen Bitcoin corpus without executing assessed source
-      if: env.NICO_OWNED_QUALIFICATION == 'false'
+      if: env.NICO_OWNED_QUALIFICATION == 'false' && env.NICO_ORDINARY_RELEASE_QT == 'false'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: bitcoin/bitcoin
@@ -89,7 +100,7 @@ jobs:
         lfs: false
 
     - name: Verify complete original corpus membership and exact classification
-      if: env.NICO_OWNED_QUALIFICATION == 'false'
+      if: env.NICO_OWNED_QUALIFICATION == 'false' && env.NICO_ORDINARY_RELEASE_QT == 'false'
       run: |
         python scripts/verify_qt_translation_corpus.py \
           --source qt-corpus \
@@ -97,7 +108,9 @@ jobs:
           --output audit-results/qt-applicability/bitcoin-corpus.json
 
     - name: Verify the fixed NICO-owned Qt corpus
-      if: env.NICO_OWNED_QUALIFICATION == 'true'
+      if: env.NICO_OWNED_QUALIFICATION == 'true' || env.NICO_ORDINARY_RELEASE_QT == 'true'
+      env:
+        NICO_OWNED_QUALIFICATION: 'true'
       shell: bash scripts/run_owned_ci_offline.sh {0}
       run: |
         python scripts/verify_owned_qt_translation_corpus.py
@@ -121,7 +134,17 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
-        persist-credentials: ${{ env.NICO_OWNED_QUALIFICATION == 'false' }}
+        persist-credentials: ${{ env.NICO_OWNED_QUALIFICATION == 'false' && needs.qt_applicability.outputs.release_tree == '' }}
+
+    - name: Require the exact Ordinary release tree
+      if: needs.qt_applicability.outputs.release_tree != ''
+      shell: bash
+      env:
+        EXPECTED_RELEASE_TREE: ${{ needs.qt_applicability.outputs.release_tree }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_RELEASE_TREE"
+
 
     - name: Set up Python
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -342,12 +365,22 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
-        persist-credentials: ${{ env.NICO_OWNED_QUALIFICATION == 'false' }}
+        persist-credentials: ${{ env.NICO_OWNED_QUALIFICATION == 'false' && needs.qt_applicability.outputs.release_tree == '' }}
+
+    - name: Require the exact Ordinary release tree
+      if: needs.qt_applicability.outputs.release_tree != ''
+      shell: bash
+      env:
+        EXPECTED_RELEASE_TREE: ${{ needs.qt_applicability.outputs.release_tree }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_RELEASE_TREE"
+
 
     - name: Set up Python
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
       with:
-        python-version: "3.11"
+        python-version: "3.11.18"
 
     - name: Set up Node
       uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -361,7 +394,7 @@ jobs:
         sudo apt-get install --yes --no-install-recommends poppler-utils
         command -v pdftotext
         python -m pip install --upgrade pip
-        pip install pytest
+        pip install 'pytest==9.1.1'
         if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
         pip install --no-deps -e .
         pip install "playwright==1.61.0"
@@ -602,6 +635,58 @@ jobs:
           pytest-shard-${{ matrix.shard }}.log
           pytest-summary-${{ matrix.shard }}.json
           pytest-timeout-${{ matrix.shard }}.txt
+
+    - name: Read immutable PDF comparison source
+      id: v6_source
+      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.created == true && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && github.ref == 'refs/heads/release/ordinary-production-promotion-v18-yaml-origin' && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' }}
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ github.sha }}
+        path: .nico-v6-source
+        fetch-depth: 2
+        persist-credentials: false
+
+    - name: Read immutable PDF comparison control-production
+      id: v6_control_production
+      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.created == true && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && github.ref == 'refs/heads/release/ordinary-production-promotion-v18-yaml-origin' && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' }}
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: bb832500af802c18477fbc24eb6577930008a257
+        path: .nico-v6-control-production
+        fetch-depth: 2
+        persist-credentials: false
+
+    - name: Read immutable PDF comparison control-diagnostic
+      id: v6_control_diagnostic
+      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.created == true && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && github.ref == 'refs/heads/release/ordinary-production-promotion-v18-yaml-origin' && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' }}
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: a62f1c8d1e490e19928e6c3fc9404de1ead54d21
+        path: .nico-v6-control-diagnostic
+        fetch-depth: 2
+        persist-credentials: false
+
+    - name: Read immutable PDF comparison control-staging
+      id: v6_control_staging
+      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.created == true && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && github.ref == 'refs/heads/release/ordinary-production-promotion-v18-yaml-origin' && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' }}
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: 164486315ffe153828874ae0598281c2233c02bd
+        path: .nico-v6-control-staging
+        fetch-depth: 2
+        persist-credentials: false
+
+    - name: Compare PDF parity in the guarded runtime
+      id: v6_exact_pdf_comparison
+      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.created == true && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && github.ref == 'refs/heads/release/ordinary-production-promotion-v18-yaml-origin' && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' && steps.v6_source.outcome == 'success' && steps.v6_control_production.outcome == 'success' && steps.v6_control_diagnostic.outcome == 'success' && steps.v6_control_staging.outcome == 'success' }}
+      timeout-minutes: 16
+      shell: bash
+      env:
+        NICO_OBSERVED_QT_TREE: ${{ needs.qt_applicability.outputs.release_tree }}
+      run: |
+        set -euo pipefail
+        /usr/bin/python3 -I -S -B "$GITHUB_WORKSPACE/.nico-v6-source/scripts/ordinary_pdf_comparison_v6/actions_entry.py"
+
 
   test:
     name: test
