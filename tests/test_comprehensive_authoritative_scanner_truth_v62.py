@@ -116,6 +116,7 @@ def _record(name: str, *, completed: bool = True, source: str = "json") -> dict:
         "verified": completed,
         "verified_for_this_report": completed,
         "exact_commit_match": True,
+        "commit_sha": "a" * 40,
         "artifact_hash": hashlib.sha256(name.encode("utf-8")).hexdigest(),
         "finding_count": 0,
         "execution_source": source,
@@ -478,3 +479,17 @@ def test_report_runtime_reconciles_after_authoritative_projection_without_redesi
     assert '"redesign_performed": False' in source
     assert '"existing_report_renderer_preserved": True' in mobile
     assert '"report_redesign_performed": False' in mobile
+
+@pytest.mark.parametrize("binding", [{}, {"target_sha": "a" * 40}, {"commit_sha": "b" * 40}])
+def test_authoritative_completion_requires_matching_observed_revision(binding):
+    from nico.comprehensive_authoritative_scanner_truth_v62 import _authoritative_truth, _phase14_records
+
+    target = "a" * 40
+    raw = _record("bandit")
+    raw.pop("commit_sha")
+    raw.update(binding)
+    truth, _ = _authoritative_truth({"commit_sha": target, "requested_scanner_records": [raw]})
+    assert truth["bandit"]["status"] == "incomplete"
+    assert truth["bandit"]["completed"] is False
+    [projected] = _phase14_records([raw], commit_sha=target)
+    assert not (projected["status"] == "completed" and projected["commit_sha"] == target)
