@@ -865,6 +865,7 @@ def test_legacy_scanner_applicability_repair_preserves_assessment_truth_parity()
             "completed": name not in node_failures,
             "verified": name not in node_failures,
             "exact_commit_match": True,
+            "commit_sha": canonical["identity"]["commit_sha"],
             "artifact_hash": "" if name in node_failures else "a" * 64,
             "failure_reason": node_failures.get(name, ""),
             "findings": [],
