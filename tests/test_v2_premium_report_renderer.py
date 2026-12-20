@@ -69,6 +69,7 @@ def _package(language: str = "en") -> dict:
                     "completed": True,
                     "verified": True,
                     "exact_commit_match": True,
+                    "commit_sha": SHA,
                     "artifact_hash": "b" * 64,
                     "findings": [{"test_id": "B101"}],
                 }
