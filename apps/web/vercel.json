@@ -16,7 +16,21 @@
       "fix/atlas-nico-report-evidence-20261122": false,
       "fix/atlas-nico-owned-typescript-release-20261127": false,
       "release/ordinary-requester-pdf-status": false,
-      "release/ordinary-coverage-reasons": false
+      "release/ordinary-coverage-reasons": false,
+      "release/ordinary-production-promotion-v4-pdf-structure": false,
+      "release/ordinary-production-promotion-v5-runtime-preflight": false,
+      "release/ordinary-production-promotion-v6-pdf-comparison": false,
+      "release/ordinary-production-promotion-v7-pdf-input-fix": false,
+      "release/ordinary-production-promotion-v13-fixture-origin": false,
+      "release/ordinary-production-promotion-v14-import-site": false,
+      "release/ordinary-production-promotion-v15-import-only": false,
+      "release/ordinary-production-promotion-v16-sqlite-comparison": false,
+      "release/ordinary-production-promotion-v17-native-closure": false,
+      "release/ordinary-production-promotion-v18-yaml-origin": false,
+      "release/ordinary-production-promotion-v19-report-scope": false,
+      "release/ordinary-production-promotion-v20-scanner-binding": false,
+      "release/ordinary-production-promotion-v21-production-bound": false,
+      "release/ordinary-production-promotion-v22": false
     }
   }
 }
