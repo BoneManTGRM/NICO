@@ -1106,6 +1106,17 @@ def test_terminal_spanish_report_localizes_current_scanner_ci_and_complexity_tru
 def test_same_canonical_package_has_exact_spanish_publication_parity() -> None:
     """Exercise both locales through the terminal production report stack."""
 
+    # Diagnose only the original known PDF runtime; do not render on drift.
+    from importlib.metadata import PackageNotFoundError, version
+
+    expected_pdf_runtime = {"pytest": "9.1.1", "reportlab": "5.1.0",
+                            "Pillow": "13.0.0", "pypdf": "6.21.4"}
+    try:
+        matches = all(version(name) == pin for name, pin in expected_pdf_runtime.items())
+    except PackageNotFoundError:
+        matches = False
+    assert sys.version_info[:3] == (3, 11, 18) and matches, "V87-RUNTIME-LOCK-MISMATCH"
+
     repository_root = Path(__file__).resolve().parents[1]
     script = r'''
 import base64
@@ -1736,14 +1747,75 @@ if os.environ.get("NICO_RETAIN_OWNED_PARITY_FIXTURES") == "1":
 assert actual_goldens == expected_goldens, "One or more synthetic fixture artifact fingerprints changed"
 '''
 
-    returncode = _quiet_report_worker(
-        [sys.executable, "-c", script],
-        cwd=repository_root,
-        # This single parity probe fully composes and inspects six PDFs. Allow
-        # headroom on shared/CI workers without reducing any artifact assertion.
-        timeout=300,
-        check=False,
-    )
-    assert returncode == 0, (
-        "same-package English/Spanish report parity failed; reproduce privately"
-    )
+    # V87-Lnnnn is the one-based site in the unchanged embedded script.
+    # Preserve DEVNULL on both streams. Never relay child text or traceback.
+    import re
+    import tempfile
+
+    driver = r"""
+import sys
+from pathlib import Path
+
+offset = int(sys.argv.pop())
+destination = Path(sys.argv.pop())
+
+fixtures = ("small before", "small after", "rich", "phase 9")
+fields = ("markdown", "html", "pdf_base64", "pdf_sha256", "page_count")
+
+def report(kind, _error, frame):
+    site = 0
+    scope = None
+    while frame is not None:
+        if frame.tb_frame.f_code.co_filename == "<string>" and frame.tb_lineno > offset:
+            site = frame.tb_lineno - offset
+            scope = frame.tb_frame.f_globals
+        frame = frame.tb_next
+    marker = f"V87-L{site:04d} {kind.__name__}"
+    if site == 627 and kind is AssertionError and scope is not None:
+        actual = scope.get("actual_goldens")
+        expected = scope.get("expected_goldens")
+        if (type(actual) is dict and type(expected) is dict
+                and set(actual) == set(expected) == set(fixtures)
+                and all(type(actual[k]) is dict and type(expected[k]) is dict
+                        and set(actual[k]) == set(expected[k]) == set(fields) for k in fixtures)):
+            mask = sum(1 << (i * len(fields) + j)
+                       for i, k in enumerate(fixtures) for j, f in enumerate(fields)
+                       if actual[k][f] != expected[k][f])
+            if mask:
+                marker += f" mask={mask:05x}"
+    destination.write_text(marker, encoding="ascii")
+
+sys.excepthook = report
+"""
+    with tempfile.TemporaryDirectory() as scratch:
+        signal = Path(scratch) / "site"
+        returncode = _quiet_report_worker(
+            [sys.executable, "-c", driver + script, str(signal), str(driver.count("\n"))],
+            cwd=repository_root,
+            timeout=300,
+            check=False,
+        )
+        diagnostic = "V87-L0000 WorkerError"
+        if returncode != 0:
+            try:
+                with signal.open("rb") as stream:
+                    token = stream.read(65)
+            except OSError:
+                token = b""
+            masked = re.fullmatch(rb"V87-L0627 AssertionError mask=([0-9a-f]{5})", token)
+            if masked is not None:
+                mask = int(masked.group(1), 16)
+                fixtures = ("small before", "small after", "rich", "phase 9")
+                fields = ("markdown", "html", "pdf_base64", "pdf_sha256", "page_count")
+                if mask:
+                    labels = (f"{fixture}/{field}" for i, fixture in enumerate(fixtures)
+                              for j, field in enumerate(fields) if mask & (1 << (5 * i + j)))
+                    raise AssertionError("V87-L0627 differing components: " + ", ".join(labels)) from None
+            if re.fullmatch(
+                rb"V87-L[0-9]{4} (?:AssertionError|ValueError|TypeError|KeyError|"
+                rb"IndexError|RuntimeError|AttributeError|ImportError|ModuleNotFoundError|"
+                rb"FileNotFoundError|OSError|UnicodeError|PdfReadError|LayoutError|Exception)",
+                token,
+            ):
+                diagnostic = token.decode("ascii")
+            raise AssertionError(diagnostic) from None
