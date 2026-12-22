@@ -8,31 +8,22 @@ import subprocess
 REPO = "BoneManTGRM/NICO"
 BRANCH = "release/ordinary-ci-publisher"
 REF = f"refs/heads/{BRANCH}"
-BASE = "bb832500af802c18477fbc24eb6577930008a257"
-EXPECTED_PATHS = frozenset({
-    ".github/workflows/nico-ci.yml",
-    "apps/web/vercel.json",
-    "scripts/ordinary_publisher_first_push.py",
-    "tests/test_owned_ci_receipts.py",
-    "vercel.json",
-})
+REPO_ID = 1282576027
+OWNER = "BoneManTGRM"
+OWNER_ID = 235159333
+COMMISSIONING_PARENT = "b186ad6b65c4d73da15d0b74fb8706221a037709"
 
-
-# One credential-free publisher source update, directly following the
-# verified first creation. This selector does not authorize a remote write.
-PUBLISHER_BOOTSTRAP = "61cd15e1addbed4adac95e4c10d661e4036e4b32"
-COMMISSIONING_PATHS = frozenset({
-    ".github/workflows/ordinary-ci-publisher.yml",
-    "scripts/ordinary_merge_verdict.py",
-    "scripts/ordinary_github_evidence_reader.py",
-    "scripts/ordinary_publisher_first_push.py",
-    "tests/test_owned_ci_receipts.py",
-})
-
-# Separate source-only commissioning successor. This admits no credentials,
-# publication, deployment, PR, dispatch, rerun, or later branch update.
-COMMISSIONING_PARENT = "a68bbb0b50d40ba19d0d7b0d3caa68f58bb5d0a2"
-COMMISSIONING_SUCCESSOR_PATHS = COMMISSIONING_PATHS
+# Route CI only. The independent commissioning record must pin this
+# selector's containing commit and tree outside the publisher checkout.
+# Freeze the verifier (including the routing head, tree, payload and CI
+# digest) and reader as reviewed Git blobs, without executing either.
+COMMISSIONING_BLOBS = {
+    ".github/workflows/ordinary-ci-publisher.yml": "17bbf0e83fb98883908ad46b3bc0ddbec1166e57",
+    "scripts/ordinary_merge_verdict.py": "9f1272f6cad54db8253dc5b4ee7077fab2f8ef99",
+    "scripts/ordinary_github_evidence_reader.py": "be97a48a9eca2abb24976cdd71520ef572fa9311",
+    "tests/test_owned_ci_receipts.py": "a694d37f728e9a718839949e8fb5320dff83a7b1",
+}
+COMMISSIONING_PATHS = set(COMMISSIONING_BLOBS) | {"scripts/ordinary_publisher_first_push.py"}
 
 
 def git(*args: str) -> str:
@@ -50,6 +41,10 @@ def main() -> bool:
     if (
         ref != REF or head_ref
         or os.environ.get("GITHUB_REPOSITORY") != REPO
+        or os.environ.get("GITHUB_REPOSITORY_ID") != str(REPO_ID)
+        or os.environ.get("GITHUB_ACTOR") != OWNER
+        or os.environ.get("GITHUB_ACTOR_ID") != str(OWNER_ID)
+        or os.environ.get("GITHUB_TRIGGERING_ACTOR") != OWNER
         or os.environ.get("GITHUB_EVENT_NAME") != "push"
         or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"
     ):
@@ -59,24 +54,27 @@ def main() -> bool:
     if (
         head != os.environ.get("GITHUB_SHA") or event.get("after") != head
         or event.get("ref") != REF or event.get("deleted") is not False
-        or event.get("forced") is not False
+        or event.get("forced") is not False or event.get("created") is not False
+        or event.get("before") != COMMISSIONING_PARENT
+        or event["repository"]["full_name"] != REPO or event["repository"]["id"] != REPO_ID
+        or event["sender"]["login"] != OWNER or event["sender"]["id"] != OWNER_ID
+        or os.environ.get("GITHUB_WORKFLOW_SHA") != head
+        or os.environ.get("GITHUB_WORKFLOW_REF") not in {
+            f"{REPO}/.github/workflows/{name}.yml@{REF}"
+            for name in ("ordinary-ci-publisher", "nico-ci")
+        }
     ):
         raise SystemExit("Ordinary publisher event or production parent mismatch")
-    before = event.get("before")
-    if before == "0" * 40 and event.get("created") is True:
-        parent, expected_paths = BASE, EXPECTED_PATHS
-    elif before == PUBLISHER_BOOTSTRAP and event.get("created") is False:
-        parent, expected_paths = PUBLISHER_BOOTSTRAP, COMMISSIONING_PATHS
-    elif before == COMMISSIONING_PARENT and event.get("created") is False:
-        parent, expected_paths = COMMISSIONING_PARENT, COMMISSIONING_SUCCESSOR_PATHS
-    else:
-        raise SystemExit("Ordinary publisher push is outside the pinned transition")
+    parent = COMMISSIONING_PARENT
     if git("show", "-s", "--format=%P", head) != parent:
         raise SystemExit("Ordinary publisher commit does not have the sole pinned parent")
     changed = git("diff-tree", "-r", "--no-renames", "--name-only", "-z", parent, head)
     paths = changed.split("\0")
-    if paths[-1:] != [""] or frozenset(paths[:-1]) != expected_paths:
+    if paths[-1:] != [""] or frozenset(paths[:-1]) != COMMISSIONING_PATHS:
         raise SystemExit("Ordinary publisher changed-path inventory mismatch")
+    for path, blob in COMMISSIONING_BLOBS.items():
+        if git("ls-tree", head, "--", path) != f"100644 blob {blob}\t{path}":
+            raise SystemExit("Ordinary publisher commissioning blob mismatch")
     return True
 
 

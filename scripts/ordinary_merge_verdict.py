@@ -42,6 +42,31 @@ class MergeAdmission:
     actor_id: int
     triggering_actor_id: int
     expires_at_epoch: int
+    # Supplied only from protected approval after reading GitHub's merged PR.
+    landed: str | None = None
+    merge_verdict_id: int | None = None
+
+    @property
+    def target(self):
+        return self.merge if self.landed is None else self.landed
+
+    def valid_route(self):
+        landed = self.landed is not None
+        return (self.ref == ("main" if landed else "release/ordinary-test-merge")
+                and self.pr_head_ref == "release/ordinary-candidate-recovery-3"
+                and self.base == "bb832500af802c18477fbc24eb6577930008a257"
+                and self.head == "1b65f5e4bf22903ffe883b2a54ce02e3df662af0"
+                and self.tree == "c7d8f764d2c8e21efc83f9b1100a5febb95c2728"
+                and self.workflow_path == ".github/workflows/nico-ci.yml"
+                and self.workflow_sha256 == "943b4d7ad8bb49e7c631c7586120192825bb7e2f1cf0bc3eb4af846a5278649b"
+                and self.job_tree_step == "Require the exact Ordinary release tree"
+                and self.actor_id == self.triggering_actor_id == 235159333
+                and type(self.workflow_id) is int and self.workflow_id > 0
+                and all(type(x) is str and _SHA.fullmatch(x) and x != "0"*40
+                        for x in (self.merge, self.head, self.target))
+                and len({self.base, self.head, self.merge, self.target}) == (4 if landed else 3)
+                and ((type(self.merge_verdict_id) is int and self.merge_verdict_id > 0)
+                     if landed else self.merge_verdict_id is None))
 
 
 @dataclass(frozen=True)
@@ -51,35 +76,50 @@ class EvidenceVerdict:
     context: str = _CONTEXT
     publisher_app_id: int = _APP_ID
     installation_id: int = _INSTALLATION_ID
+    admission: MergeAdmission | None = None
 
 
 def verify(
     policy: MergeAdmission, *, pull_before: dict, pull_after: dict,
-    merge_commit: dict, workflow_bytes: bytes, run: dict, jobs_page: dict,
+    candidate: dict, merge_commit: dict, workflow_bytes: bytes, run: dict, jobs_page: dict,
+    test_object: dict | None = None, prior_check: dict | None = None,
     checks_page: dict, installation: dict, latest_before: dict, latest_after: dict,
 ) -> EvidenceVerdict:
     """Verify an exact push of a pinned merge commit; never accept a head-only run."""
     try:
-        return _verify(policy, pull_before, pull_after, merge_commit,
+        return _verify(policy, pull_before, pull_after, candidate, merge_commit,
                        workflow_bytes, run, jobs_page, checks_page, installation,
-                       latest_before, latest_after)
+                       latest_before, latest_after, test_object, prior_check)
     except (AttributeError, KeyError, TypeError, ValueError):
         return EvidenceVerdict(False, ("malformed-evidence",))
 
 
-def _verify(p, before, after, merge, workflow, run, jobs_page, checks_page, installation,
-            latest_before, latest_after):
+def _verify(p, before, after, candidate, merge, workflow, run, jobs_page, checks_page, installation,
+            latest_before, latest_after, test_object, prior_check):
     holds = []
 
     def need(condition, label):
         if not condition:
             holds.append(label)
 
+    landed = p.landed is not None
+    need(p.valid_route(), "invalid-protected-route")
+    need(candidate["sha"] == p.head and candidate["tree"]["sha"] == p.tree
+         and [row["sha"] for row in candidate["parents"]] == ["4089f41d71d0851c03faf84786b5a1b56483b664"],
+         "candidate-payload-lineage")
+    if landed:
+        # Provenance only. All job, suite and verdict targets below are the squash.
+        need(test_object["sha"] == p.merge and test_object["tree"]["sha"] == p.tree
+             and [x["sha"] for x in test_object["parents"]] == [p.base, p.head]
+             and prior_check["id"] == p.merge_verdict_id
+             and prior_check["head_sha"] == p.merge and prior_check["app"]["id"] == _APP_ID
+             and prior_check["name"] == _CONTEXT and prior_check["status"] == "completed"
+             and prior_check["conclusion"] == "success", "missing-test-merge-provenance")
     need(all(isinstance(x, str) and _SHA.fullmatch(x) for x in
              (p.head, p.base, p.merge, p.tree))
          and len({p.head, p.base, p.merge}) == 3
          and bool(_DIGEST.fullmatch(p.workflow_sha256))
-         and bool(_REF.fullmatch(p.ref))
+         and (landed or bool(_REF.fullmatch(p.ref)))
          and bool(_REF.fullmatch(p.pr_head_ref))
          and p.ref != "release/ordinary-ci-publisher"
          and p.workflow_path.startswith(".github/workflows/")
@@ -90,8 +130,8 @@ def _verify(p, before, after, merge, workflow, run, jobs_page, checks_page, inst
                  (p.check_suite_id, p.actor_id, p.triggering_actor_id, p.expires_at_epoch))
          and bool(p.job_tree_step), "invalid-admission")
     for view, tag in ((before, "pr-initial"), (after, "pr-refresh")):
-        need(view["number"] == p.pr and view["state"] == "open"
-             and view["draft"] is False and view["merged"] is False
+        need(view["number"] == p.pr and view["state"] == ("closed" if landed else "open")
+             and view["draft"] is False and view["merged"] is landed
              and view["head"]["repo"]["full_name"] == _REPO
              and view["base"]["repo"]["full_name"] == _REPO
              and view["head"]["repo"]["id"] == _REPO_ID
@@ -99,9 +139,9 @@ def _verify(p, before, after, merge, workflow, run, jobs_page, checks_page, inst
              and view["head"]["ref"] == p.pr_head_ref
              and view["base"]["ref"] == "main"
              and view["head"]["sha"] == p.head and view["base"]["sha"] == p.base
-             and view["merge_commit_sha"] == p.merge, tag)
-    need(merge["sha"] == p.merge and merge["tree"]["sha"] == p.tree
-         and [row["sha"] for row in merge["parents"]] == [p.base, p.head],
+             and view["merge_commit_sha"] == p.target, tag)
+    need(merge["sha"] == p.target and merge["tree"]["sha"] == p.tree
+         and [row["sha"] for row in merge["parents"]] == ([p.base] if landed else [p.base, p.head]),
          "merge-commit-or-tree")
     need(type(workflow) is bytes
          and hashlib.sha256(workflow).hexdigest() == p.workflow_sha256,
@@ -119,7 +159,7 @@ def _verify(p, before, after, merge, workflow, run, jobs_page, checks_page, inst
                 and view["actor"]["id"] == p.actor_id
                 and view["triggering_actor"]["id"] == p.triggering_actor_id
                 and view["event"] == "push" and view["head_branch"] == p.ref
-                and view["head_sha"] == p.merge and view["head_commit"]["id"] == p.merge
+                and view["head_sha"] == p.target and view["head_commit"]["id"] == p.target
                 and view["head_commit"]["tree_id"] == p.tree
                 and view["status"] == "completed" and view["conclusion"] == "success"
                 and view["check_suite_id"] == p.check_suite_id)
@@ -145,20 +185,33 @@ def _verify(p, before, after, merge, workflow, run, jobs_page, checks_page, inst
         name = job["name"]
         matches = [x for x in suite if x["name"] == name]
         need(job["run_id"] == p.run_id and job["run_attempt"] == p.attempt
-             and job["head_sha"] == p.merge and job["status"] == "completed"
+             and job["head_sha"] == p.target and job["status"] == "completed"
              and job["conclusion"] == "success" and len(matches) == 1
              and matches[0]["id"] == job["id"]
              and matches[0]["app"]["id"] == _ACTIONS_APP_ID
-             and matches[0]["head_sha"] == p.merge
+             and matches[0]["head_sha"] == p.target
              and matches[0]["status"] == "completed"
              and matches[0]["conclusion"] == "success", "required-job-provenance")
         if name == "quality" or name.startswith("test-shard-"):
             need(step(job, p.job_tree_step, "success"), "missing-exact-tree-step")
+        if name == "test-shard-0":
+            need(step(job, "Require immutable PDF replay and bound release parity", "success")
+                 and step(job, "Require completed release PDF checks", "success"), "pdf-replay")
         if name == "qt-applicability":
             need(step(job, "Verify the fixture scope for the checked-out change", "success")
                  and step(job, "Verify the fixed NICO-owned Qt corpus", "success")
                  and step(job, "Acquire the frozen Bitcoin corpus without executing assessed source", "skipped")
                  and step(job, "Verify complete original corpus membership and exact classification", "skipped"),
                  "unapproved-qt-corpus")
-    return EvidenceVerdict(not holds, tuple(dict.fromkeys(holds)))
+    return EvidenceVerdict(not holds, tuple(dict.fromkeys(holds)), admission=None if holds else p)
 
+
+
+def confirmed_verdict(result: EvidenceVerdict, check: dict, expected_id: int) -> bool:
+    """Final acceptance requires an independently read check on this phase's SHA."""
+    p = result.admission
+    return (result.qualified and not result.holds and p is not None and p.valid_route()
+            and type(expected_id) is int and expected_id > 0 and expected_id != p.merge_verdict_id
+            and check.get("id") == expected_id and check.get("name") == _CONTEXT
+            and check.get("head_sha") == p.target and check.get("app", {}).get("id") == _APP_ID
+            and check.get("status") == "completed" and check.get("conclusion") == "success")
