@@ -120,6 +120,12 @@ def complete_assessment_evidence(canonical: Mapping[str, Any], *, expected_commi
     for name in REQUIRED_TOOLS:
         if name not in seen:
             failures.append(name + ":requested_scanner_missing")
+    from nico.source_acquisition_truth import report_state
+    stages = canonical.get("stage_summaries") or assessment.get("stage_summaries") or []
+    # Standalone scanner contracts do not confer repository qualification.
+    if stages and report_state(stages, identity) != "complete":
+        failures.append("source_acquisition_unverified")
+        completed.clear()
     if not completed:
         failures.append("no_applicable_scanner_execution")
     return {"schema": "nico.complete-assessment-execution-gate.v1", "passed": not failures,
@@ -137,6 +143,17 @@ def require_complete_assessment(canonical: Mapping[str, Any], *, expected_commit
     return result
 
 
+def observed_execution_complete(row: Mapping[str, Any]) -> bool:
+    """Only explicit execution facts qualify. Missing inventory flags project as None."""
+    return (row.get("execution_status") in _COMPLETE
+            and row.get("execution_observed") is True
+            and row.get("output_capture_complete") is True
+            and row.get("timed_out") is False and row.get("output_truncated") is False
+            and row.get("returncode_valid") is True
+            and row.get("source_checkout_verified") is True
+            and row.get("applicable") is not False)
+
+
 def require_retained_assessment(canonical: Mapping[str, Any], status: Mapping[str, Any], *, expected_commit: str, expected_run: str) -> dict[str, Any]:
     """Release acceptance must bind canonical claims to the fresh status authority.
 
@@ -145,6 +162,11 @@ def require_retained_assessment(canonical: Mapping[str, Any], status: Mapping[st
     """
     result = complete_assessment_evidence(canonical, expected_commit=expected_commit, expected_run=expected_run)
     failures = list(result['failures'])
+    from nico.source_acquisition_truth import report_state
+    stages = canonical.get("stage_summaries") or (canonical.get("assessment") or {}).get("stage_summaries") or []
+    if report_state(stages, canonical.get("identity")) != "complete":
+        failures.append("source_acquisition_unverified")
+        result["completed_tools"] = []
     status = status if isinstance(status, Mapping) else {}
     receipt = status.get('scanner_evidence_verification')
     receipt = receipt if isinstance(receipt, Mapping) else {}
@@ -191,13 +213,7 @@ def require_retained_assessment(canonical: Mapping[str, Any], status: Mapping[st
                 or observed.get('applicability_observation_verified') is not True
                 or observed.get('applicability_inventory_sha256') != inventory.get('inventory_sha256')):
                 failures.append(str(name) + ':applicability_observation_unverified')
-        elif (observed.get('execution_status') not in _COMPLETE
-              or observed.get('execution_observed') is not True
-              or observed.get('output_capture_complete') is not True
-              or observed.get('timed_out') is True or observed.get('output_truncated') is True
-              or observed.get('returncode_valid') is False
-              or observed.get('source_checkout_verified') is False
-              or observed.get('applicable') is False):
+        elif not observed_execution_complete(observed):
             failures.append(str(name) + ':native_execution_incomplete')
     result.update(passed=not failures, failures=sorted(set(failures)),
                   retention_verification=receipt, verification_scope='current_source_run_bound_retained_bytes')
@@ -258,6 +274,7 @@ def scanner_execution_summary(canonical: Mapping[str, Any], *, expected_commit: 
     ) if key in assessment}
     source['retained_profile_paths'] = _retained_profile_paths(canonical, expected_commit)
     normalized = normalize_scanner_applicability_canonical(source)
+    normalized["stage_summaries"] = canonical.get("stage_summaries") or assessment.get("stage_summaries") or []
     gate = complete_assessment_evidence(
         normalized,
         expected_commit=expected_commit, expected_run=expected_run,
@@ -265,7 +282,7 @@ def scanner_execution_summary(canonical: Mapping[str, Any], *, expected_commit: 
     failures = gate['failures']
     identity_valid = not any(value in failures for value in (
         'expected_identity_missing', 'canonical_identity_mismatch',
-        'requested_scanner_records_missing',
+        'requested_scanner_records_missing', 'source_acquisition_unverified',
     ))
     valid = lambda name: identity_valid and not any(value.startswith(name + ':') for value in failures)
     completed = [name for name in REQUIRED_TOOLS if name in gate['completed_tools'] and valid(name)]

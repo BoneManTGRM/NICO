@@ -13,16 +13,21 @@ PositiveId = Annotated[int, Field(gt=0, lt=2**63)]
 
 class IssuerPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-    policy: Literal["ordinary-zero-review-en-es-MX-v1", "ordinary-zero-review-en-es-MX-v2"]
+    policy: Literal["ordinary-zero-review-en-es-MX-v1", "ordinary-zero-review-en-es-MX-v2",
+                    "ordinary-zero-review-en-es-MX-v3"]
     recipient_actor_id: PositiveId
     app_id: PositiveId
     installation_id: PositiveId
-    repository_id: PositiveId
+    repository_id: PositiveId | Literal["accepted_request"]
     commit_sha: Annotated[str, Field(min_length=40, max_length=40, pattern="^[0-9a-f]{40}$")] | None = None
     commit_source: Literal["accepted_request"] | None = None
 
     @model_validator(mode="after")
     def require_explicit_commit_scope(self):
+        # Only explicit v3 delegates repository selection to verified intake.
+        # Recipient, App and installation are still exact operator bindings.
+        if self.from_installation != (self.repository_id == "accepted_request"):
+            raise ValueError("explicit_repository_scope_required")
         if self.policy.endswith("-v1"):
             if self.commit_sha is None or self.commit_source is not None:
                 raise ValueError("exact_commit_delegation_required")
@@ -30,13 +35,19 @@ class IssuerPolicy(BaseModel):
             raise ValueError("accepted_request_commit_delegation_required")
         return self
 
+    @property
+    def from_installation(self):
+        return self.policy == "ordinary-zero-review-en-es-MX-v3"
+
     def allows_commit(self, commit):
         return (type(commit) is str and re.fullmatch("[0-9a-f]{40}", commit) is not None
                 and (self.commit_source == "accepted_request" or self.commit_sha == commit))
 
     def matches_scope(self, actor_id, scope, commit):
         return (self.recipient_actor_id == actor_id and self.app_id == scope.app_id
-                and self.installation_id == scope.installation_id and self.repository_id == scope.repository_id
+                and self.installation_id == scope.installation_id
+                and type(scope.repository_id) is int and scope.repository_id > 0
+                and (self.from_installation or self.repository_id == scope.repository_id)
                 and self.allows_commit(commit))
 
     def matches(self, run):

@@ -61,6 +61,16 @@ class VerifiedIntake(unittest.TestCase):
     def binding(self, **overrides):
         return bind_verified_intake(self.run, **{**self.fields, **overrides})
 
+    def test_automatic_intent_allows_omitted_name_but_never_substitutes_consent(self):
+        unnamed = self.binding(automatic=True, full_name="")
+        self.assertEqual(unnamed.requester, self.binding().requester)
+        self.assertNotEqual(unnamed.request_sha256, self.binding(automatic=True).request_sha256)
+        self.assertNotEqual(self.binding(automatic=True).request_sha256, self.binding().request_sha256)
+        with self.assertRaises(ValueError):
+            self.binding(full_name="")
+        with self.assertRaises(ValueError):
+            self.binding(automatic=True, full_name="", permission_attested=False)
+
     def test_same_normalized_form_and_verified_scope_resume(self):
         earlier = self.binding()
         later = self.binding(full_name="  Mari\u0301a   de la Cruz  ")

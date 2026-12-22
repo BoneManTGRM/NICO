@@ -418,6 +418,8 @@ def _run_npm_audit(spec: ScannerToolSpec, workspace: WorkerWorkspace, runner: Ca
     invocation_receipts: list[dict[str, Any]] = []
     findings: list[Any] = []
     valid = True
+    any_timeout = any_truncation = any_limit = False
+    valid_exits = True
     last_result = WorkerCommandResult(args=(binary,), returncode=0, stdout="", stderr="")
     for index, directory in enumerate(directories, start=1):
         raw = workspace.root / "scanner-raw" / f"npm-audit-{index}.json"
@@ -426,13 +428,28 @@ def _run_npm_audit(spec: ScannerToolSpec, workspace: WorkerWorkspace, runner: Ca
         last_result = result
         invocation_receipts.append(result.scanner_execution_receipt)
         payload, reason = _read_json(raw)
-        valid = valid and payload is not None and result.returncode in {0, 1} and not result.timed_out
-        findings.extend(_npm_findings(payload))
+        # Each lockfile is required. The last command cannot vouch for earlier output.
+        any_timeout |= result.timed_out is True
+        any_truncation |= result.output_truncated is True
+        any_limit |= result.output_limit_exceeded is True
+        valid_exits &= result.returncode in {0, 1}
+        observed = _npm_findings(payload)
+        valid = valid and (
+            result.execution_observed is True and result.timed_out is False
+            and result.output_truncated is False and result.output_limit_exceeded is False
+            and valid_exits and isinstance(payload, dict) and "error" not in payload
+            and isinstance(payload.get("vulnerabilities"), dict)
+            and len(observed) == len(payload["vulnerabilities"])
+            and (result.returncode == 0 or bool(observed))
+        )
+        findings.extend(observed)
         runs.append({"directory": str(directory.relative_to(workspace.repo_dir)), "returncode": result.returncode, "payload": payload, "reason": reason})
+    last_result = replace(last_result, timed_out=any_timeout, output_truncated=any_truncation,
+                          output_limit_exceeded=any_limit)
     combined = workspace.root / "scanner-raw" / "npm-audit.json"
     combined.write_text(json.dumps({"runs": runs}, indent=2, sort_keys=True), encoding="utf-8")
     blob = _raw_blob(spec.name, combined, "json")
-    return _tool_payload(spec, last_result, findings=findings, capture_complete=valid, reason="" if valid else "one or more npm audit runs did not return complete JSON", raw_blob=blob, execution_source="canonical_npm_audit", workspace=workspace, valid_returncodes={0, 1}, extra={"lockfile_count_checked": len(directories), "scanner_invocation_receipts": invocation_receipts})
+    return _tool_payload(spec, last_result, findings=findings, capture_complete=valid, reason="" if valid else "one or more npm audit invocations lack verified complete output", raw_blob=blob, execution_source="canonical_npm_audit", workspace=workspace, valid_returncodes={0, 1}, extra={"returncode_valid": valid_exits, "lockfile_count_checked": len(directories), "scanner_invocation_receipts": invocation_receipts})
 
 
 def _osv_schema_error(payload: Any) -> str:

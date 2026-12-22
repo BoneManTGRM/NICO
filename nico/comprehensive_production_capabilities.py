@@ -113,7 +113,7 @@ def build_production_capability_executors(app: FastAPI) -> dict[str, CapabilityE
                         "evidence_available": False,
                     },
                 )
-            if _capability == 'architecture_data_flow':
+            if _capability in ('architecture_data_flow', 'canonical_scoring'):
                 from nico.source_function_witness_v1 import STORE_STATE_KEY, load_witness, witness_scope
                 witness = load_witness(getattr(app.state, STORE_STATE_KEY, None), context)
                 with witness_scope(witness):

@@ -11,6 +11,9 @@ def report():
     rows = [dict(scanner_name=name, execution_status="completed", execution_observed=True,
                  execution_evidence_verified=True, retained_ci_evidence_verified=False)
             for name in "eslint gitleaks npm-audit osv-scanner pip-audit semgrep trufflehog bandit typescript".split()]
+    for row in rows[:-2]:
+        row.update(output_capture_complete=True, returncode_valid=True,
+                   timed_out=False, output_truncated=False)
     rows[-2].update(execution_status="failed", finding_count=0)
     rows[-1].update(execution_observed=False, execution_evidence_verified=False,
                     retained_ci_evidence_verified=True)
@@ -63,10 +66,11 @@ def check_unknown_and_timeout_not_completed_and_no_inferred_points():
     assert "unavailable" in score_explanation(assessment)[0]
 
 class TestReportScannerTruth(unittest.TestCase):
-    def test_mixed(self):
-        for spanish in (False, True):
-            with self.subTest(spanish=spanish):
-                check_mixed_origins_failure_and_retained_math(spanish)
+    def test_mixed_en(self):
+        check_mixed_origins_failure_and_retained_math(False)
+
+    def test_mixed_es_mx(self):
+        check_mixed_origins_failure_and_retained_math(True)
 
     def test_unbound(self):
         for case in ("unverified", "duplicate", "wrong_run", "wrong_sha", "selected", "missing"):

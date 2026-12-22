@@ -698,6 +698,35 @@ def _durable_browser_projection_builder(
     return projected
 
 
+def _renderer_recovery_summary(controller, run_id):
+    from nico.comprehensive_blocked_run_recovery_v1 import blocked_run_recovery_reason, renderer_failure_receipts
+
+    # The normal status fallback may resume maintenance. This lookup must
+    # project one integrity-checked revision without advancing the run.
+    record = _service(controller).load_capture_diagnostics_record(run_id)
+    if record["identity"]["run_id"] != run_id:
+        raise ValueError("renderer_recovery_identity_mismatch")
+    summary = controller._response(record, operation="status", browser_projection=True)
+    fields = (
+        "run_id", "revision", "repository", "commit_sha", "status", "current_stage",
+        "terminal", "progress_percent", "human_review_required", "human_review_completed",
+        "client_delivery_allowed", "approval_status", "delivery_status", "error_code",
+        "failure_code", "final_renderer_retry_status",
+    )
+    result = {key: summary[key] for key in fields if key in summary}
+    result["response_projection"] = {
+        "review_package_invalidated_by_artifact_mismatch": (summary.get("response_projection") or {}).get(
+            "review_package_invalidated_by_artifact_mismatch"
+        ) is True,
+    }
+    reason = blocked_run_recovery_reason(record)
+    if reason in {"final_report_execution_timeout", "final_report_publication_deadline_exceeded",
+                  "detached_stage_execution_failed"}:
+        result["failure_reason"] = reason
+    result["renderer_failure_receipts"] = renderer_failure_receipts(record)
+    return result
+
+
 def _load_durable_browser_projection(
     controller_value: ComprehensiveApiController,
     run_id: str,
@@ -1399,6 +1428,20 @@ def register_comprehensive_api_routes(
                 # A failed explicit login must not silently fall back to public status.
                 _authorize_review(operator_token)
             controller_value = _controller(request)
+            if request.query_params.get("renderer_receipt") == "1":
+                from nico.specialist_access_v1 import SPECIALIST_SCOPE
+
+                authority = getattr(request.state, "nico_specialist_authority", None)
+                if (not _browser_projection_requested(request) or not isinstance(authority, Mapping)
+                        or authority.get("scope") != SPECIALIST_SCOPE
+                        or authority.get("authority") not in {"nico_admin", "nico_comprehensive_operator"}):
+                    raise HTTPException(status_code=403, detail="specialist_session_required")
+                try:
+                    return await run_in_threadpool(_renderer_recovery_summary, controller_value, run_id)
+                except ComprehensiveRunNotFound:
+                    raise HTTPException(status_code=404, detail="run_not_found") from None
+                except Exception:
+                    raise HTTPException(status_code=503, detail="renderer_receipt_unavailable") from None
             if request.query_params.get("projection") == "candidate-source-capture-v1":
                 # Explicit count-only read precedes cache, report assembly, intake
                 # reconciliation and scanner verification. Existing auth applies.

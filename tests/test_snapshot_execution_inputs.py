@@ -49,8 +49,9 @@ def collect(monkeypatch, client):
     while hasattr(profile, '__wrapped__'):
         profile = profile.__wrapped__
     monkeypatch.setattr(snapshot, '_profile', profile)
+    monkeypatch.setattr(snapshot, '_public_git_profile', lambda *args: (None, 'API fixture only'))
     context = _context()
-    captured = _snapshot(context)
+    captured = dict(_snapshot(context), tree_sha=client.tree_sha)
     store = Store()
     repository, _ = snapshot.collect_snapshot_repository_evidence(context, captured, client=client, store=store)
     return repository['execution_input_manifest'], repository, store
@@ -61,7 +62,9 @@ def test_collector_persists_original_bytes_not_reencoded_report_text(monkeypatch
     row = manifest['members']['source.cpp']
     assert row == {'blob_sha': blob(RAW), 'sha256': hashlib.sha256(RAW).hexdigest(), 'bytes': len(RAW)}
     assert row['sha256'] != hashlib.sha256(RAW.decode('utf-8', errors='replace').encode()).hexdigest()
-    assert manifest['snapshot_commit_sha'] == 'a' * 40 and manifest['snapshot_tree_sha'] == 'b' * 40
+    entry = b"100644 source.cpp\0" + bytes.fromhex(blob(RAW))
+    expected = hashlib.sha1(f"tree {len(entry)}\0".encode() + entry, usedforsecurity=False).hexdigest()
+    assert manifest['snapshot_commit_sha'] == 'a' * 40 and manifest['snapshot_tree_sha'] == expected
     assert manifest['selected_population_verified'] is True
     assert manifest['assessment_contract_selected'] is False
     assert manifest['selected_paths'] == ['source.cpp'] and manifest['unverified_paths'] == []
@@ -115,9 +118,10 @@ def test_archive_capture_keeps_original_hashes_but_requires_matching_tree(monkey
     monkeypatch.setattr(archive, '_download_archive', lambda *a: source.getvalue())
     from nico.snapshot_execution_inputs import execution_input_manifest
     for wrong in (False, True):
-        profile = snapshot._profile(RawClient(wrong_blob=wrong), 'BoneManTGRM/NICO',
-                                    {'commit_sha': 'a' * 40, 'tree_sha': 'b' * 40})
-        manifest = execution_input_manifest(profile, {'commit_sha': 'a' * 40, 'tree_sha': 'b' * 40})
+        client = RawClient(wrong_blob=wrong)
+        captured = {'commit_sha': 'a' * 40, 'tree_sha': client.tree_sha}
+        profile = snapshot._profile(client, 'BoneManTGRM/NICO', captured)
+        manifest = execution_input_manifest(profile, captured)
         assert manifest['selected_population_verified'] is (not wrong)
         assert bool(manifest['members']) is (not wrong)
         assert profile['files'] == files  # report decoding remains a separate representation

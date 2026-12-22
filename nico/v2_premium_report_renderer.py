@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from nico.isolated_render_clock import phase as render_phase
+
 import base64
 import hashlib
 import io
@@ -422,7 +424,8 @@ def rebuild_premium_client_artifacts(package: Mapping[str, Any]) -> dict[str, An
         pdf_canonical = deepcopy(canonical)
         pdf_canonical['stage_summaries'] = pdf_stages
         pdf_canonical['assessment']['stage_summaries'] = pdf_stages
-        pdf_bytes, original_page_count = _spanish_pdf(pdf_canonical)
+        with render_phase("pdf"):
+            pdf_bytes, original_page_count = _spanish_pdf(pdf_canonical)
         pdf_bytes = _prepend_score_summary_pdf(pdf_bytes, identity=identity, assessment=assessment, spanish=True)
         page_count = original_page_count + 1
         pdf_base64 = base64.b64encode(pdf_bytes).decode("ascii")
@@ -446,7 +449,8 @@ def rebuild_premium_client_artifacts(package: Mapping[str, Any]) -> dict[str, An
         from nico.comprehensive_final_report_compact_base_v1 import _COMPACT_FINAL_PDF
         record_render_arguments(dict(identity), presentation_assessment, pdf_stages, pdf_stages,
                                 _COMPACT_FINAL_PDF.get(), boundary='premium_render_arguments')
-        pdf_base64, pdf_error, original_page_count = _pdf(dict(identity), presentation_assessment, pdf_stages, generated_at)
+        with render_phase("pdf"):
+            pdf_base64, pdf_error, original_page_count = _pdf(dict(identity), presentation_assessment, pdf_stages, generated_at)
         pdf_bytes = base64.b64decode(pdf_base64) if pdf_base64 else b""
         if pdf_bytes.startswith(b"%PDF"):
             pdf_bytes = _prepend_score_summary_pdf(pdf_bytes, identity=identity, assessment=assessment, spanish=False)

@@ -108,7 +108,7 @@ function compactOnly(_url, options) {
   return response(200, blocked());
 }
 function assertReadOnlyCall(call) {
-  assert.equal(call.url, '/api/nico/assessment/comprehensive-run/' + RUN_ID);
+  assert.equal(call.url, '/api/nico/assessment/comprehensive-run/' + RUN_ID + '?renderer_receipt=1');
   assert.equal(call.options.method || 'GET', 'GET');
   assert.equal(call.options.credentials, 'same-origin');
   assert.equal(call.options.cache, 'no-store');

@@ -23,6 +23,11 @@ type ComprehensiveProjection = {
   delivery_status?: string;
   error_code?: string;
   failure_code?: string;
+  renderer_failure_receipts?: Array<{
+    publication_lease_id: string;
+    elapsed_seconds: number;
+    render_clock: {last_phase: string; last_mark_ms: number};
+  }>;
   final_renderer_retry_status?: "available" | "exhausted";
   technical_reason?: string;
   failure_reason?: string;
@@ -229,7 +234,7 @@ export default function ComprehensiveRecoveryPanel({
     setError("");
     try {
       const response = await fetch(
-        `${apiUrl}/assessment/comprehensive-run/${encodeURIComponent(targetRunId)}`,
+        `${apiUrl}/assessment/comprehensive-run/${encodeURIComponent(targetRunId)}` + "?renderer_receipt=1",
         {
           cache: "no-store",
           credentials: "same-origin",
@@ -359,6 +364,13 @@ export default function ComprehensiveRecoveryPanel({
         </button>
       </div>
 
+      {run?.run_id === targetRunId && run?.renderer_failure_receipts?.map(receipt => (
+        <p className={styles.helper} key={receipt.publication_lease_id}>
+          {spanish ? "Intento de PDF" : "PDF attempt"} <code>{receipt.publication_lease_id}</code>
+          {" · "}{spanish ? "Última fase registrada" : "Last recorded phase"} {receipt.render_clock.last_phase}
+          {" ("}{receipt.render_clock.last_mark_ms} ms) · {spanish ? "Tiempo observado" : "Observed elapsed time"} {receipt.elapsed_seconds.toFixed(3)} s
+        </p>
+      ))}
       {run?.final_renderer_retry_status === "exhausted" ? <p className={styles.helper} role="status">
         {spanish
           ? "No quedan reintentos del renderizador para esta versión. La evaluación y sus evidencias siguen guardadas."

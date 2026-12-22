@@ -25,9 +25,22 @@ def installed_profile(monkeypatch, files, *, missing=()):
     archive.install_full_source_archive_profile_v1()
     monkeypatch.setattr(archive, "_download_archive", lambda *args: zip_bytes(files))
     context, captured = fixture.identities()
+    captured.update(provider="github", exact_commit_verified=True,
+                    tree_sha=fixture.git_profile(files)["tree_sha"])
+    client = fixture.SnapshotClient(files, truncated=True, missing=missing)
+    original_get_json = client.get_json
+
+    def truncated_tree(url, params=None):
+        value, error = original_get_json(url, params)
+        if "/git/trees/" in url:
+            # A truncated response retains the full tree SHA, not a subset SHA.
+            value["tree"] = [row for row in value["tree"] if row["path"] in fixture.FILES]
+        return value, error
+
+    client.get_json = truncated_tree
     return snapshot.collect_snapshot_repository_evidence(
         context, captured, store=fixture.Store(),
-        client=fixture.SnapshotClient(fixture.FILES, truncated=True, missing=missing),
+        client=client,
     )
 
 
@@ -38,6 +51,9 @@ def test_archive_extends_truncated_inventory_without_losing_run_or_coverage(monk
     assert "additional.py" in coverage["analyzed_source_paths"]
     assert "app.py" in coverage["analyzed_source_paths"]
     assert "app.py" not in coverage["unavailable_paths"]
+    assert repository["required_source_evidence_complete"] is False
+    assert repository["source_acquisition_v1"]["state"] == "unavailable"
+    assert "additional.py" not in repository["execution_input_manifest"]["members"]
     assert coverage["inventory_complete"] is False
     assert coverage["whole_repository_coverage_percent"] is None
     assert coverage["file_limit"] == 90 + archive.MAX_SOURCE_FILES

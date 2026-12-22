@@ -8,6 +8,8 @@ from typing import Any, Callable
 
 from fastapi import FastAPI
 
+from nico.requester_activity import guarded_target
+
 from nico import comprehensive_final_report_background_v1 as background
 
 VERSION = "nico.comprehensive_final_report_process_isolation_hardening.v2"
@@ -52,7 +54,7 @@ def _schedule_capacity_release_after_worker_exit(state: dict[str, Any]) -> None:
         _release_original_capacity(state)
 
     thread = threading.Thread(
-        target=reap,
+        target=guarded_target(reap),
         name=f"nico-final-report-capacity-reaper-{int(process.pid or 0)}",
         daemon=True,
     )

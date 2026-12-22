@@ -182,9 +182,18 @@ fi""" in route["run"]
             "test \"$(git rev-parse 'HEAD^{tree}')\" = \"$EXPECTED_RELEASE_TREE\"",
         ]
         assert "continue-on-error" not in guard
+    replay, = [s for s in jobs["test_shards"]["steps"] if s.get("name") == "Retain release PDF comparison"]
+    assert replay["uses"] == "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a"
+    assert replay["if"] == (
+        "${{ always() && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' "
+        "&& steps.v6_exact_pdf_comparison.outputs.receipt != '' }}"
+    )
+    assert replay["with"] == {"name": "ordinary-pdf-replay-0",
+                               "path": "${{ steps.v6_exact_pdf_comparison.outputs.receipt }}",
+                               "if-no-files-found": "error"}
     for job in jobs.values():
         for step in job["steps"]:
-            if "actions/upload-artifact@" in step.get("uses", ""):
+            if step is not replay and "actions/upload-artifact@" in step.get("uses", ""):
                 assert step["if"] == "always() && env.NICO_OWNED_QUALIFICATION == 'false'"
 
 

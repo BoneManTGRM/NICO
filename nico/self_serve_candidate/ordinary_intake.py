@@ -9,7 +9,7 @@ from starlette.responses import JSONResponse
 
 from .github_requester_standing import Standing
 from .intake_binding import IntakeBinding, bind_verified_intake, normalized_requester_name
-from .issuer_policy import pinned_request_scope
+from .issuer_policy import current_native_policy, pinned_request_scope
 from .pending_intake import PendingIntake
 from .run_identity import is_requester_run_id
 
@@ -30,6 +30,7 @@ class VerifiedOrdinaryRequest:
     repository: str
     report_language: str
     pilot: bool = False
+    automatic: bool = False
 
     def reservation_payload(self, payload):
         # Refuse a changed target even if a legacy repository normalizer
@@ -47,6 +48,8 @@ class VerifiedOrdinaryRequest:
                     installation_id=self.authority.installation_id,
                     repository_id=self.authority.repository_id, source_commit=self.source_commit,
                     request_sha256=self.binding.request_sha256)
+        if self.automatic and not self.pilot:
+            fields["automatic_report"] = True
         if self.pilot:
             fields["pilot"] = True
         return fields
@@ -80,15 +83,25 @@ def accept_ordinary_request(request: Request, *, run_id: str, authority: Standin
     binding = bind_verified_intake(
         run_id, authority=authority, source_commit=source_commit, full_name=intake.full_name,
         permission_attested=intake.permission_attested, terms_revision=intake.terms_shown,
+        automatic=intake.launch_id is not None,
     )
     repository = intake.repository.removeprefix("https://github.com/").rstrip("/")
     pilot_scope = getattr(request.app.state, "requester_pilot_scope", None)
     scope = pinned_request_scope(request.app)
+    if intake.launch_id is not None:
+        policy = current_native_policy()
+        if (scope is not None or pilot_scope is not None or policy is None or not policy.from_installation
+                or not policy.matches_scope(authority.actor_id, authority, source_commit)):
+            raise OrdinaryIntakeDenied("automatic_scope_unavailable")
+        # A temporary issuer outage is not a denial of GitHub authority. Keep
+        # this handoff retryable, without admitting a different assessment.
+        if getattr(request.app.state, "requester_issuer_status", None) != "ready":
+            raise OrdinaryIntakePending("automatic_issuer_unavailable")
     if scope is not None and (verify_continuation is None
                               or not scope.allows_pinned_request(authority.actor_id, authority, source_commit)):
         raise OrdinaryIntakeDenied("requester_authority_required")
     verified = VerifiedOrdinaryRequest(binding, authority, source_commit, repository, intake.locale,
-                                       pilot=pilot_scope is not None)
+                                       pilot=pilot_scope is not None, automatic=intake.launch_id is not None)
     # An internal Request supplies the same app/controller, with no specialist
     # credentials. The verified object is inaccessible to the public JSON route.
     internal = Request({**request.scope, "headers": [], "state": {},
@@ -104,7 +117,11 @@ def accept_ordinary_request(request: Request, *, run_id: str, authority: Standin
         "customer_id": f"github-user-{authority.actor_id}",
         "project_id": f"github-repository-{authority.repository_id}",
         "human_evidence": {"stakeholder_context": {"evidence": {
-            "primary_technical_contact": [normalized_requester_name(intake.full_name)],
+            # The automatic form designates the authenticated GitHub account
+            # when no display name is given. Never invent a person's name.
+            "primary_technical_contact": [
+                normalized_requester_name(intake.full_name) or f"github-user-{authority.actor_id}"
+            ],
             "access_method": ["Public GitHub source with GitHub App requester verification"],
             "authorized_scope": [f"{repository} at {source_commit}"],
         }}},

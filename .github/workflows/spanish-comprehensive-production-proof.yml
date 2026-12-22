@@ -1,9 +1,6 @@
 name: Spanish Comprehensive Production Proof
 
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
     inputs:
       diagnostic_run_id:
@@ -22,7 +19,7 @@ permissions:
   statuses: write
   id-token: write
 
-# A running exact-SHA release proof is immutable evidence and must finish. Newer pushes
+# A running exact-SHA release proof is immutable evidence and must finish. Newer dispatches
 # queue behind it rather than cancelling the only production run that can explain or
 # close the current release. The proof still cancels/reaps its own synthetic assessment
 # on an actual failure or external runner interruption.
@@ -36,7 +33,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  post-promotion:
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.diagnostic_run_id }}
+    permissions: {}
+    uses: ./.github/workflows/require-post-promotion.yml
+
   spanish-comprehensive:
+    needs: post-promotion
     if: ${{ !inputs.diagnostic_run_id }}
     name: Prove fresh es-MX Comprehensive report publication
     runs-on: ubuntu-latest
@@ -62,7 +65,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
+          fetch-depth: 1
 
       - name: Load the authorized production fixture from the release commit
         run: python3 scripts/nico_production_ci_fixture.py --github-env "$GITHUB_ENV"

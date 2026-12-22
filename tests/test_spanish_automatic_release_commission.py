@@ -21,7 +21,16 @@ def steps():
 
 
 def test_guard_precedes_every_fresh_proof_and_keeps_read_only_diagnosis_separate():
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    workflow = yaml.safe_load(WORKFLOW.read_text())
+    # PyYAML resolves the unquoted GitHub Actions key "on" as True.
+    assert set(workflow.get("on", workflow.get(True, {}))) == {"workflow_dispatch"}
+    jobs = workflow["jobs"]
+    assert jobs["spanish-comprehensive"]["needs"] == "post-promotion"
+    assert jobs["post-promotion"]["uses"] == "./.github/workflows/require-post-promotion.yml"
+    frontend = yaml.safe_load((WORKFLOW.parent / "frontend-production-release-proof.yml").read_text())
+    assert set(frontend.get("on", frontend.get(True, {}))) == {"pull_request", "workflow_dispatch"}
+    assert set(frontend["jobs"]["production"]["needs"]) == {"contract", "post-promotion"}
+    assert frontend["jobs"]["post-promotion"]["uses"] == jobs["post-promotion"]["uses"]
     assert jobs["spanish-comprehensive"]["if"] == "${{ !inputs.diagnostic_run_id }}"
     diagnostic = jobs["blocked-run-diagnostic"]
     assert diagnostic["if"] == "${{ github.event_name == 'workflow_dispatch' && inputs.diagnostic_run_id != '' }}"
@@ -51,11 +60,12 @@ def test_guard_precedes_every_fresh_proof_and_keeps_read_only_diagnosis_separate
     )),
     *(("workflow_dispatch", case) for case in (
         None, "missing", "foreign_pin", "foreign_repo", "wrong_ref", "wrong_checkout", "previous_attempt",
+        "different_release", "previous_run",
         "checked_in_pin",
     )),
     ("pull_request", None),
 ])
-def test_exact_commission(tmp_path, event_name, damage):
+def test_exact_commission(tmp_path, event_name, damage, monkeypatch):
     def git(*args):
         return subprocess.check_output(["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", *args],
                                        cwd=tmp_path, text=True).strip()
@@ -136,3 +146,25 @@ def test_exact_commission(tmp_path, event_name, damage):
     )
     assert (result.returncode == 0) is allowed
     assert result.stdout == b""
+    if event_name == "workflow_dispatch" and damage is None:
+        # The exact Spanish commission just passed independently. Its run and
+        # attempt must also match the pair for this same synthetic checkout.
+        from nico import production_release_gate as gate
+
+        repo = "BoneManTGRM/NICO"
+        en = "Frontend Production Release Proof"
+        es = "Spanish Comprehensive Production Proof"
+        runs = [
+            dict(repository={"full_name": repo}, head_repository={"full_name": repo},
+                 head_branch="main", head_sha=sha, event=event_name, status="completed",
+                 conclusion="success", name=name, path=gate.PRODUCTION_PROOFS[name],
+                 workflow_id=workflow, id=run, run_attempt=attempt)
+            for name, workflow, run, attempt in (
+                (en, 401, 71, 1), (es, 402, int(env["GITHUB_RUN_ID"]), int(env["GITHUB_RUN_ATTEMPT"])),
+            )
+        ]
+        assert not gate.reconciled_proofs(repo, sha, runs)
+        pair = {en: (401, 71, 1), es: (402, 77, 2)}
+        monkeypatch.setattr(gate, "_protected_reconciliation",
+                            lambda r, s: pair if (r, s) == (repo, sha) else None)
+        assert set(gate.reconciled_proofs(repo, sha, runs)) == {en, es}
