@@ -30,6 +30,9 @@
       "release/ordinary-production-promotion-v19-report-scope": false,
       "release/ordinary-production-promotion-v20-scanner-binding": false,
       "release/ordinary-production-promotion-v21-production-bound": false,
+      "release/ordinary-candidate-recovery": false,
+      "release/ordinary-candidate-recovery-2": false,
+      "release/ordinary-candidate-recovery-3": false,
       "release/ordinary-production-promotion-v22": false
     }
   }
