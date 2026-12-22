@@ -24,6 +24,15 @@ SHA = os.environ["GITHUB_SHA"]
 RUN = int(os.environ["GITHUB_RUN_ID"])
 
 
+# Only literal readiness labels, never exception text or provider data.
+_stage = "entry"
+
+
+def stage(label):
+    global _stage
+    _stage = label
+
+
 def require(ok):
     if not ok:
         raise ValueError("unverified commissioning evidence")
@@ -53,11 +62,14 @@ def release():
 
 
 def locked(*, restoring=False):
+    stage("publisher-ref")
     require(get("/git/ref/heads/" + route.BRANCH)["object"]["sha"] == SHA)
+    stage("effective-rules")
     rules = get("/rules/branches/release%2Fordinary-ci-publisher")
     effective = {r["type"] for r in rules if r["ruleset_id"] == 29968133}
     required = {"creation", "update", "deletion", "non_fast_forward"}
     require(effective >= required or (restoring and effective == required - {"update"}))
+    stage("ruleset")
     detail = get("/rulesets/29968133")
     require(detail["id"] == 29968133 and detail["enforcement"] == "active")
     # GitHub hides bypasses from read-only roles. Owner must verify zero
@@ -70,14 +82,17 @@ def locked(*, restoring=False):
 
 
 def publisher(token, approved):
+    stage("environment")
     env = get("/environments/" + ENV, token)
     require(env["id"] == 31378755964 and env["name"] == ENV
             and env["deployment_branch_policy"] == {"custom_branch_policies": True,
                                                    "protected_branches": False})
     require(env["can_admins_bypass"] is False)
+    stage("branch-policy")
     policies = get("/environments/" + ENV + "/deployment-branch-policies", token, per_page=100)
     branch, = reader._bounded_page(policies, "branch_policies", 1)["branch_policies"]
     require(branch["id"] == 71662710 and branch["name"] == route.BRANCH and branch["type"] == "branch")
+    stage("publisher-ci-bootstrap")
     for wid, names in ((307341347, policy._JOB_NAMES), (460669493, {"bootstrap-review"})):
         page = get(f"/actions/workflows/{wid}/runs", token, branch=route.BRANCH,
                    head_sha=SHA, event="push", per_page=100)
@@ -121,6 +136,7 @@ def encode(data):
 
 
 def authenticate(key):
+    stage("pem-sign")
     now = int(time.time())
     claims = {"iat": now - 60, "exp": now + 540, "iss": reader._APP_ID}
     raw = encode(b'{"alg":"RS256","typ":"JWT"}') + b"." + encode(json.dumps(claims).encode())
@@ -135,8 +151,11 @@ def authenticate(key):
     finally:
         os.close(fd)
     jwt = (raw + b"." + encode(sig)).decode()
+    stage("app-read")
     app = reader._read(OPEN, "/app", jwt)
+    stage("installation-read")
     install = reader._read(OPEN, f"/app/installations/{reader._INSTALLATION_ID}", jwt)
+    stage("app-installation-policy")
     require(app["id"] == install["app_id"] == reader._APP_ID
             and app["owner"]["id"] == install["account"]["id"] == route.OWNER_ID
             and install["id"] == reader._INSTALLATION_ID and install["suspended_at"] is None
@@ -171,6 +190,7 @@ def wait_for_publisher(token):
     for _ in range(60):
         locked()
         complete = True
+        stage("publisher-run-status")
         for wid in (307341347, 460669493):
             page = get(f"/actions/workflows/{wid}/runs", token, branch=route.BRANCH,
                        head_sha=SHA, event="push", per_page=100)
@@ -185,6 +205,7 @@ def wait_for_publisher(token):
                 complete = False
         if complete:
             return
+        stage("publisher-wait")
         time.sleep(45)
     raise TimeoutError()
 
@@ -194,12 +215,16 @@ def reconcile(key, authorization=None):
     permissions = {**reader._PERMISSIONS, "checks": "read"} if preview else reader._PERMISSIONS
     jwt = authenticate(key)
     # No repository_ids filter: the installation itself must enumerate only NICO.
+    stage("scoped-token")
     grant = mutate(f"/app/installations/{reader._INSTALLATION_ID}/access_tokens", jwt,
                    {"permissions": permissions})
     token = grant["token"]
     try:
+        stage("token-permissions")
         require(grant["permissions"] == permissions)
+        stage("installation-repositories")
         repos = reader._read(OPEN, "/installation/repositories", token, per_page=100)
+        stage("nico-only")
         repo, = reader._bounded_page(repos, "repositories", 1)["repositories"]
         require(repo["id"] == route.REPO_ID and repo["full_name"] == route.REPO)
         if preview:
@@ -207,8 +232,10 @@ def reconcile(key, authorization=None):
             jwt = authenticate(key)
         cutoff = int(time.time()) if preview else authorization[1]
         deadline = cutoff + (480 if preview else 900)
+        stage("token-expiry")
         require(epoch(grant["expires_at"]) > deadline and time.time() < deadline)
         publisher(token, cutoff)
+        stage("mirror-evidence")
         admission = policy.MergeAdmission(
             pr=1948, head="1b65f5e4bf22903ffe883b2a54ce02e3df662af0",
             base="bb832500af802c18477fbc24eb6577930008a257", merge=MERGE,
@@ -223,9 +250,12 @@ def reconcile(key, authorization=None):
         require(isinstance(pending, reader.PendingVerdict) and pending.admission == admission)
         publisher(token, cutoff)
         locked()
+        stage("empty-verdict-suite")
         suite(token, [])
         if preview:
+            stage("pre-confirmation")
             require(time.time() < deadline and release() is None)
+            stage("token-revocation")
             return
         require(release() == authorization)
         require(time.time() < deadline)
@@ -243,12 +273,18 @@ def reconcile(key, authorization=None):
         locked()
         require(release() == authorization and time.time() < deadline)
     finally:
-        mutate("/installation/token", token)
+        try:
+            mutate("/installation/token", token)
+        except Exception:
+            if preview:
+                print("Readiness token revocation failed", flush=True)
+            raise
     print("Confirmed mirror verdict", cid)
 
 
 def main():
     key = os.environ.pop("APP_KEY", "").encode()
+    stage("route")
     require(route.main() and os.environ["GITHUB_WORKFLOW_REF"] ==
             f"{route.REPO}/.github/workflows/ordinary-mirror-1948.yml@{route.REF}")
     if sys.argv[1:] == ["relock"]:
@@ -259,6 +295,7 @@ def main():
             time.sleep(15)
         raise TimeoutError()
     if sys.argv[1:] == ["readiness"]:
+        stage("key-input")
         require(key)
         locked()
         reconcile(key)
@@ -290,4 +327,6 @@ if __name__ == "__main__":
     try:
         main()
     except Exception:
+        if sys.argv[1:] == ["readiness"]:
+            print("Readiness stopped at " + _stage, flush=True)
         sys.exit("Commissioning stopped. Reconcile GitHub state read-only. Do not retry.")
