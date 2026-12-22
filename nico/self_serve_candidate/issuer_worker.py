@@ -53,7 +53,7 @@ async def _read(client, method, path, *, payload=None, language=None, limit=32_7
         return value
 
 
-def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilot=False):
+def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilot=False, require_disclosure=False):
     if not content.startswith(b"%PDF-"):
         raise _Ineligible()
     from pypdf.errors import PyPdfError
@@ -76,6 +76,11 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
         if (lines[:-1] != prefix + [labels[-1]] or not re.fullmatch("[0-9a-f]{64}", lines[-1])):
             raise _Ineligible()
         return lines[-1]
+    if require_disclosure:
+        disclosure = ("Automated evidence-based assessment by NICO. No independent certification."
+                      if locale == "en" else "Evaluación automatizada de NICO basada en evidencia. Sin certificación independiente.")
+        if " ".join(" ".join(lines).split()).count(disclosure) != 1:
+            raise _Ineligible()
     if locale == "en":
         labels = ("Review mode", "Human reviewed", "Authorizer", "Authorizer role",
                   "Run", "Repository", "Commit", "Approved source PDF SHA-256")
@@ -140,7 +145,8 @@ async def _process(client, policy, candidate, *, pilot=False):
         if verified[lang] != expected:
             raise _Ineligible()
         await run_in_threadpool(_verify_certificate, content, locale=lang, run_id=run_id,
-                                repository=repository, commit_sha=commit, pilot=pilot)
+                                repository=repository, commit_sha=commit, pilot=pilot,
+                                require_disclosure=policy.from_installation)
     if verified["en"]["sha256"] == verified["es-MX"]["sha256"]:
         raise _Ineligible()
     result = await _read(client, "POST", path + "activate", payload={**intent, "editions": verified})
@@ -194,7 +200,11 @@ async def maintain_requester_issuance(app, halt, *, interval, pilot=False):
             try:
                 policy = await run_in_threadpool(current_native_policy)
                 if policy is not None:
-                    result = await reconcile_requester_reports(client, policy=policy, after=cursor, pilot=pilot)
+                    from contextlib import nullcontext
+                    from nico.requester_activity import activity
+
+                    async with (nullcontext() if pilot else activity(app)):
+                        result = await reconcile_requester_reports(client, policy=policy, after=cursor, pilot=pilot)
                     cursor = result["next_after"]
                     app.state.requester_issuer_status = "unconfirmed" if result.get("unconfirmed") else "ready"
                 else:

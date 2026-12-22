@@ -255,6 +255,8 @@ def build_scanner_execution_stage(
         for item in canonical.get("not_applicable_scanner_records") or []
         if isinstance(item, Mapping)
     ]
+    from nico.report_scanner_outcomes import display_records
+    records = display_records(canonical, records)
     completed = [item for item in records if item.get("completed") is True]
     incomplete = [item for item in records if item.get("completed") is not True]
     totals = _candidate_totals(canonical)
@@ -276,11 +278,14 @@ def build_scanner_execution_stage(
         if _is_spanish(canonical) and "_" not in state:
             from nico.comprehensive_spanish_canonical_report_v87 import _SCANNER_STATUS_ES
             state = _SCANNER_STATUS_ES.get(state.casefold(), state)
+        count = _scanner_material_count(item)
+        if not count and item.get("finding_count_unverified"):
+            count = "sin verificar" if _is_spanish(canonical) else "unverified"
         evidence.append(
             f"{name}: {state}; "
             f"exact commit={'yes' if item.get('exact_commit_match') else 'no'}; "
             f"status record={'retained' if item.get('artifact_hash') else 'missing'}; "
-            f"confirmed material finding count={_scanner_material_count(item)}; "
+            f"confirmed material finding count={count}; "
             f"raw finding payload embedded={'yes' if item.get('findings') else 'no'}."
         )
         if execution_state in {"failed", "timed_out", "timeout"}:

@@ -490,10 +490,29 @@ def operational_events_response(
 
 def operational_observability_response(
     request: Request,
+    response: Response,
     event_window: int = Query(default=500, ge=1, le=MAX_SUMMARY_WINDOW),
     x_nico_admin_token: str = Header(default=""),
 ) -> dict[str, Any]:
     _require_operator(x_nico_admin_token)
+    if "x-nico-requester-veto" in request.headers:
+        response.headers["Cache-Control"] = "private, no-store"
+        if (request.headers.getlist("x-nico-requester-veto") != ["1"]
+                or "x-nico-requester-drain" in request.headers):
+            raise HTTPException(status_code=400, detail="invalid_projection")
+        observe = getattr(request.app.state, "requester_veto_observer", None)
+        observation = observe() if observe is not None else None
+        if observation is None:
+            response.status_code = 503
+        # Fresh per request. The reader must reconcile time, roster and identity.
+        return {"closure": "unknown", "observation": observation}
+    if "x-nico-requester-drain" in request.headers:
+        from nico.requester_drain import requester_drain
+
+        if request.headers.getlist("x-nico-requester-drain") != ["1"]:
+            raise HTTPException(status_code=400, detail="invalid_projection")
+        response.headers["Cache-Control"] = "private, no-store"
+        return requester_drain(request.app)
     return build_operational_observability(request.app, event_window=event_window)
 
 

@@ -19,6 +19,8 @@ class PendingIntake:
     permission_attested: bool
     terms_shown: str
     locale: str = "en"
+    # A tab-local correlation value only. Never an authorization or run key.
+    launch_id: str | None = field(default=None, repr=False)
 
     def __post_init__(self):
         if (
@@ -26,7 +28,10 @@ class PendingIntake:
             or not _REPOSITORY.fullmatch(self.repository)
             or self.repository.rstrip("/").rsplit("/", 1)[1] in {".", ".."}
             or type(self.full_name) is not str
-            or not self.full_name.strip()
+            or (self.launch_id is not None and (
+                type(self.launch_id) is not str or not re.fullmatch("[0-9a-f]{32}", self.launch_id)
+            ))
+            or (not self.full_name.strip() and (self.full_name != "" or self.launch_id is None))
             or len(self.full_name) > 200
             or any(category(char) in {"Cc", "Cs"} for char in self.full_name)
             or type(self.permission_attested) is not bool
@@ -86,8 +91,10 @@ def encode_pending(value: PendingIntake | PendingRecovery | None) -> str | None:
         return None
     if type(value) is not PendingIntake:
         raise ValueError("invalid pending intake")
-    return json.dumps([value.repository, value.full_name, value.permission_attested,
-                       value.terms_shown, value.locale], ensure_ascii=False, separators=(",", ":"))
+    fields = [value.repository, value.full_name, value.permission_attested, value.terms_shown, value.locale]
+    if value.launch_id is not None:
+        fields.append(value.launch_id)
+    return json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
 
 
 def decode_pending(value: str | None) -> PendingIntake | PendingRecovery | None:
@@ -104,6 +111,6 @@ def decode_pending(value: str | None) -> PendingIntake | PendingRecovery | None:
         if type(values) is not list or len(values) != 6:
             raise ValueError("invalid requester recovery")
         return PendingRecovery(*values)
-    if type(fields) is not list or len(fields) not in (4, 5):
+    if type(fields) is not list or len(fields) not in (4, 5, 6):
         raise ValueError("invalid pending intake")
     return PendingIntake(*fields)

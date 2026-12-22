@@ -21,6 +21,7 @@ BASE = "/requester/self-serve"
 PREFIX = BASE + "/direct-v1"
 HEADERS = {"X-Nico-Requester-Protocol": "direct-return-v1", "Origin": ORIGIN}
 CONFIG = {
+    "NICO_REQUESTER_ENTRY_ENABLED": "1",
     "NICO_REQUESTER_PREFILL_ENABLED": "1",
     "NICO_REQUESTER_PREFILL_RETENTION_VERIFIED": "1",
     "NICO_REQUESTER_ORIGIN": ORIGIN,
@@ -35,6 +36,8 @@ CONFIG = {
 
 class RuntimeMount(unittest.TestCase):
     def setUp(self):
+        # Keep the serving flag explicit after the scoped startup fixture exits.
+        self.enterContext(patch.dict(os.environ, {"NICO_REQUESTER_ENTRY_ENABLED": "1"}))
         self.app = FastAPI()
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -79,6 +82,27 @@ class RuntimeMount(unittest.TestCase):
         self.assertFalse(self.install({**CONFIG, "NICO_REQUESTER_PREFILL_RETENTION_VERIFIED": ""}))
         self.assertEqual(self.calls, 0)
         self.assertEqual(self.routes(), set())
+
+    def test_closed_entry_prevents_mount_even_with_prefill_configured(self):
+        config = dict(CONFIG)
+        del config["NICO_REQUESTER_ENTRY_ENABLED"]
+        self.assertFalse(self.install(config))
+        for invalid in ("", "0", "true", "01"):
+            self.assertFalse(self.install({**CONFIG, "NICO_REQUESTER_ENTRY_ENABLED": invalid}))
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(self.routes(), set())
+
+    def test_closed_entry_denies_already_mounted_requester_routes(self):
+        self._commission_reports(prepared=True)
+        client = TestClient(self.app, base_url=BACKEND, headers=HEADERS)
+        calls = self.calls
+        with patch.dict(os.environ, {"NICO_REQUESTER_ENTRY_ENABLED": "0"}):
+            for step in ("sign-in", "complete", "prefill", "recover", "accept", "progress", "download"):
+                response = client.request("GET" if step == "prefill" else "POST", PREFIX + "/" + step)
+                self.assertEqual(response.status_code, 404, step)
+                self.assertIn("no-store", response.headers["cache-control"])
+            self.assertEqual(client.post(BASE + "/railway-start").status_code, 404)
+        self.assertEqual(self.calls, calls)
 
     def test_regular_api_cannot_mount_requester_with_pilot_configuration(self):
         for mode in ("1", "", "true", "01"):

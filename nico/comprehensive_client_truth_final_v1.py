@@ -408,8 +408,10 @@ def _sync_stages(canonical: dict[str, Any]) -> None:
             stage["evidence"] = _clean_evidence(stage.get("evidence"))
         if stage_id == "dependency_security_static_analysis":
             from nico.scanner_applicability_v1 import scanner_execution_summary
+            from nico.report_scanner_outcomes import display_records
+            records = canonical.get("requested_scanner_records") or canonical.get("scanner_execution_records") or []
             stage["summary"] = (
-                scanner_execution_summary(canonical.get("requested_scanner_records") or canonical.get("scanner_execution_records") or []) + " "
+                scanner_execution_summary(display_records(canonical, records)) + " "
                 f"Candidate triage is separate: {_int(totals.get('review_required'))} review-required "
                 f"candidates and {_int(totals.get('material'))} confirmed material findings are retained."
             )

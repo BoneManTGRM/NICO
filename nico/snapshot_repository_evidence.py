@@ -420,6 +420,18 @@ def _text_file(client: Any, repository: str, path: str, ref: str) -> tuple[str |
     return (raw.decode('utf-8', errors='replace') if raw is not None else None), error
 
 
+def _api_deadlines(client):
+    from nico import assessment_network_budget as budget, hosted_assessment
+
+    method = getattr(getattr(client, "get_json", None), "__func__", None)
+    if method is budget._bounded_get_json and getattr(client, "_nico_collection_deadline", None):
+        return dict(client_budget_seconds=budget.GITHUB_COLLECTION_BUDGET_SECONDS,
+                    request_ceiling_seconds=budget.GITHUB_REQUEST_TIMEOUT_SECONDS)
+    if getattr(method, "__code__", None) is hosted_assessment.GitHubAssessmentClient._plain_get_json_code:
+        return dict(request_ceiling_seconds=hosted_assessment.GITHUB_READ_SECONDS)
+    return {}  # Unknown client. Never infer a budget from an installed module.
+
+
 def _profile(client: Any, repository: str, snapshot: dict[str, Any]) -> dict[str, Any]:
     commit_sha = str(snapshot.get("commit_sha") or "")
     tree_ref = str(snapshot.get("tree_sha") or commit_sha)
@@ -437,7 +449,7 @@ def _profile(client: Any, repository: str, snapshot: dict[str, Any]) -> dict[str
     invalid_paths: set[str] = set()
     inventory_paths: set[str] = set()
     seen: set[str] = set()
-    inventory_valid = True
+    inventory_valid = isinstance(tree_value, dict) and tree_value.get("truncated") is False
     for item in tree:
         path = item.get("path") if isinstance(item, dict) else None
         if (not isinstance(path, str) or not path or path.startswith("/")
@@ -497,6 +509,8 @@ def _profile(client: Any, repository: str, snapshot: dict[str, Any]) -> dict[str
         "raw_input_records": raw_records,
         "raw_input_selected_paths": sorted(candidates[:MAX_TEXT_FILES]),
         "raw_blob_inventory": valid_entries,
+        "acquisition_limits": dict(file_limit=MAX_TEXT_FILES, per_file_bytes=MAX_FILE_BYTES,
+                                   **_api_deadlines(client)),
         "tree_paths": sorted(inventory_paths),
         "root_items": root_items,
         "unavailable": sorted(set(unavailable)),
@@ -570,12 +584,15 @@ def _public_git_profile(
             if not history_observation["inventory_complete"]:
                 return None, "public_git_history_size_unverified"
 
+            stages = dict(init_seconds=snapshot_capture.GIT_INIT_SECONDS,
+                          fetch_seconds=snapshot_capture.GIT_FETCH_SECONDS,
+                          identity_seconds=20, listing_seconds=30, batch_seconds=90)
             identity = subprocess.run(
                 ["git", "show", "-s", "--format=%H%x00%T", "FETCH_HEAD"],
                 cwd=str(git_dir),
                 capture_output=True,
                 text=True,
-                timeout=20,
+                timeout=stages["identity_seconds"],
                 check=False,
                 shell=False,
                 env=environment,
@@ -598,7 +615,7 @@ def _public_git_profile(
                 ["git", "ls-tree", "-r", "-z", "-l", "FETCH_HEAD"],
                 cwd=str(git_dir),
                 capture_output=True,
-                timeout=30,
+                timeout=stages["listing_seconds"],
                 check=False,
                 shell=False,
                 env=environment,
@@ -611,7 +628,8 @@ def _public_git_profile(
             symlink_paths: set[str] = set()
             submodules: list[dict[str, str]] = []
             inventory_paths: set[str] = set()
-            inventory_complete = True
+            inventory_complete = not listing.stdout or listing.stdout.endswith(b"\0")
+            entries = {}
             for raw_record in listing.stdout.split(b"\x00"):
                 if not raw_record:
                     continue
@@ -634,6 +652,7 @@ def _public_git_profile(
                     continue
                 inventory_paths.add(path)
                 if fields[0] == b"160000" and fields[1] == b"commit":
+                    entries[path] = dict(type="commit", mode="160000", sha=object_id)
                     submodules.append({"path": path, "commit_sha": object_id})
                     continue
                 if fields[1] != b"blob" or fields[0] not in {b"100644", b"100755", b"120000"}:
@@ -646,6 +665,7 @@ def _public_git_profile(
                     continue
                 if path and "\x00" not in path and size >= 0:
                     sizes[path] = size
+                    entries[path] = dict(type="blob", mode=fields[0].decode("ascii"), sha=object_id, size=size)
                     blob_ids[path] = object_id
                     if fields[0] == b'120000':
                         symlink_paths.add(path)
@@ -689,7 +709,7 @@ def _public_git_profile(
                 # and process-per-file overhead; requested byte sizes are bounded.
                 batch = subprocess.run(['git', 'cat-file', '--batch'], cwd=str(git_dir),
                     input=('\n'.join(blob_ids[path] for path in ordered) + '\n').encode('ascii'),
-                    capture_output=True, timeout=90, check=False, shell=False, env=environment)
+                    capture_output=True, timeout=stages["batch_seconds"], check=False, shell=False, env=environment)
                 import io
                 stream = io.BytesIO(batch.stdout if batch.returncode == 0 else b'')
                 for path in ordered:
@@ -717,6 +737,13 @@ def _public_git_profile(
                 "files": files,
                 "raw_input_records": raw_records,
                 "raw_input_selected_paths": ordered,
+                "raw_blob_inventory": entries,
+                "acquisition_limits": dict(
+                    priority_files=MAX_TEXT_FILES, priority_file_bytes=MAX_FILE_BYTES,
+                    source_files=source_policy.MAX_SOURCE_FILES,
+                    source_file_bytes=source_policy.MAX_SOURCE_FILE_BYTES,
+                    source_total_bytes=source_policy.MAX_TOTAL_SOURCE_BYTES,
+                    history_bytes=history_observation["git_history_byte_limit"], **stages),
                 "tree_paths": paths,
                 "root_items": sorted({path.split("/", 1)[0] for path in paths}),
                 "unavailable": unavailable,
@@ -824,14 +851,14 @@ def _workflow_summary(workflows: dict[str, str], runs: list[dict[str, Any]], ci:
     }
 
 
-def _persist(bundle: dict[str, Any], store: StorageAdapter, filename: str) -> None:
+def _persist(bundle: dict[str, Any], store: StorageAdapter, filename: str, receipt: dict) -> None:
     encoded = json.dumps(bundle, sort_keys=True, default=str).encode()
     store.put("evidence_items", str(bundle["evidence_id"]), {
         "evidence_id": bundle["evidence_id"], "customer_id": bundle.get("customer_id") or "default_customer",
         "project_id": bundle.get("project_id") or "default_project", "run_id": bundle.get("run_id") or "",
         "filename": filename, "content_type": "application/json", "size_bytes": len(encoded),
         "source": bundle.get("source") or "github_api_read_only", "repository": bundle.get("repository") or "",
-        "evidence": bundle,
+        "evidence": bundle, "acquisition_execution_v1": receipt,
     })
 
 
@@ -848,10 +875,11 @@ def collect_snapshot_repository_evidence(
     complexity_id = _id("snapshot_complexity", run_id, repository, snapshot_id)
     existing = active_store.get("evidence_items", evidence_id)
     existing_complexity = active_store.get("evidence_items", complexity_id)
-    if isinstance(existing, dict) and isinstance(existing.get("evidence"), dict) and isinstance(existing_complexity, dict) and isinstance(existing_complexity.get("evidence"), dict):
-        bundle, complexity = dict(existing["evidence"]), dict(existing_complexity["evidence"])
-        bundle["idempotent_reuse"] = complexity["idempotent_reuse"] = True
-        return bundle, complexity
+    if existing is not None or existing_complexity is not None:
+        from nico.source_acquisition_truth import reuse
+        if not existing or not existing_complexity:
+            raise ValueError("source_acquisition_pair_missing")
+        return reuse(context, snapshot, existing, existing_complexity)
 
     if not (snapshot.get("status") == "attached" and snapshot.get("run_id") == run_id and snapshot.get("repository") == repository and snapshot.get("commit_sha")):
         unavailable = {
@@ -918,6 +946,8 @@ def collect_snapshot_repository_evidence(
             "source": "github_api_snapshot_bound_complexity",
         }
 
+    from uuid import uuid4
+    execution_id = uuid4().hex
     captured_at = _parse_iso(snapshot.get("captured_at")) or datetime.now(timezone.utc)
     timeframe_days = max(30, min(int(context.get("timeframe_days") or DEFAULT_TIMEFRAME_DAYS), 365))
     since = captured_at - timedelta(days=timeframe_days)
@@ -1012,14 +1042,6 @@ def collect_snapshot_repository_evidence(
         tree_sha,
         paths,
         list(files),
-    )
-    required_source_evidence_complete = bool(
-        snapshot_sha
-        and paths
-        and source_fingerprint
-        and exact_source_locators
-        and profile.get("tree_collection_succeeded") is True
-        and profile.get("tree_truncated") is not True
     )
     pagination_limitation = (
         "GitHub operational collections are bounded to one provider page; "
@@ -1175,7 +1197,7 @@ def collect_snapshot_repository_evidence(
         "provider_access_binding_consistent": True,
         "provider_access_mode": access_mode,
         "provider_credential_used": credential_used,
-        "required_source_evidence_complete": required_source_evidence_complete,
+        "required_source_evidence_complete": False,
         "provider_pagination_complete": False,
         "provider_rate_limit_state": {
             "limited": rate_limited,
@@ -1226,8 +1248,6 @@ def collect_snapshot_repository_evidence(
         "retention_note": "Only summarized repository evidence and bounded sampled-file analysis are retained; credentials and raw CI logs are not retained.",
         "idempotent_reuse": False, "human_review_required": True,
     }
-    from nico.snapshot_execution_inputs import execution_input_manifest
-    bundle['execution_input_manifest'] = execution_input_manifest(profile, snapshot)
     bundle["architecture_evidence"]["source_observation"] = analyze_source_architecture(
         files, run_id=run_id, repository=repository, commit_sha=snapshot_sha, snapshot_id=snapshot_id,
     )
@@ -1244,13 +1264,18 @@ def collect_snapshot_repository_evidence(
         "idempotent_reuse": False, "human_review_required": True,
         "guardrail": "Complexity measurements cover only readable sampled source files from the exact captured commit.",
     }
+    from nico.source_acquisition_truth import attach, execution_receipt
+    attach(context, snapshot, profile, bundle, complexity)
+    from nico.ordinary_score_policy import bind_workflows
+    bind_workflows(bundle, profile, workflows, context)
+    receipt = execution_receipt(bundle, execution_id, profile.get("acquisition_limits", {}))
     from nico.source_function_measurements_v1 import bind_measurements
     bind_measurements(complexity)
     from nico.source_function_collection_v1 import bind_collection
     bind_collection(complexity)
     if profile["unavailable"]:
         complexity["unavailable_data_notes"] = sorted(set(list(complexity.get("unavailable_data_notes") or []) + [f"{len(profile['unavailable'])} captured-commit profile item(s) were unavailable; complexity coverage is limited to readable sampled files."]))
-    _persist(bundle, active_store, "snapshot-repository-evidence.json")
-    _persist(complexity, active_store, "snapshot-complexity-evidence.json")
+    _persist(bundle, active_store, "snapshot-repository-evidence.json", receipt)
+    _persist(complexity, active_store, "snapshot-complexity-evidence.json", receipt)
     active_store.audit("assessment.snapshot_repository_evidence_collected", {"run_id": run_id, "repository": repository, "snapshot_id": snapshot_id, "snapshot_commit_sha": snapshot_sha, "files_profiled": len(files), "workflow_files": len(workflows), "complexity_files": complexity.get("files_analyzed") or 0}, customer_id=bundle["customer_id"], project_id=bundle["project_id"])
     return bundle, complexity

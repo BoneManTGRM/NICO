@@ -151,7 +151,7 @@ def _insert_register(markdown: str, register_markdown: str) -> str:
     )
 
 
-def _scanner_records(canonical: Mapping[str, Any]) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
+def _retained_scanner_records(canonical: Mapping[str, Any]) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
     assessment = canonical.get("assessment") if isinstance(canonical.get("assessment"), Mapping) else {}
     # The authoritative population includes exclusions. Split aliases can be
     # absent or stale in retained presentation views; never use them to override
@@ -173,6 +173,12 @@ def _scanner_records(canonical: Mapping[str, Any]) -> tuple[list[Mapping[str, An
             not_applicable.append(item)
     return required, not_applicable
 
+
+
+def _scanner_records(canonical: Mapping[str, Any]) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
+    from nico.report_scanner_outcomes import display_records
+    required, excluded = _retained_scanner_records(canonical)
+    return display_records(canonical, required), excluded
 
 
 def scanner_provenance_markdown(canonical: Mapping[str, Any], *, spanish: bool) -> str:
@@ -233,6 +239,8 @@ def scanner_provenance_markdown(canonical: Mapping[str, Any], *, spanish: bool) 
         exact = "yes" if item.get("exact_commit_match") is True else "no"
         artifact = _text(item.get("artifact_hash")) or "missing"
         findings = len(item.get("findings") or [])
+        if not findings and item.get("finding_count_unverified"):
+            findings = "sin verificar" if spanish else "unverified"
         reason = _text(item.get("failure_reason") or item.get("reason"))
         line = (
             f"- {name}: state={state}; verified={verified}; exact_sha={exact}; "

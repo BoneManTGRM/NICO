@@ -497,6 +497,36 @@ class RequesterHandoffTest(unittest.TestCase):
         self.assertEqual(self.recover(browser, run_id, "resume").status_code, 404)
         self.assertEqual((self.starts, self.jobs), ([run_id], [run_id]))
 
+    def test_automatic_unnamed_request_preserves_contact_and_retries_same_handoff(self):
+        from nico.phase3_engagement_intake_v1 import validate_and_enrich_intake
+        from nico.self_serve_candidate.github_requester_standing import Standing
+        from nico.self_serve_candidate.ordinary_intake import OrdinaryIntakePending
+        from nico.self_serve_candidate.pending_intake import PendingIntake
+        from starlette.requests import Request
+
+        policy = IssuerPolicy(policy="ordinary-zero-review-en-es-MX-v3", repository_id="accepted_request",
+                              commit_source="accepted_request", recipient_actor_id=OWNER,
+                              app_id=APP, installation_id=INSTALLATION)
+        intake = PendingIntake(FORM["repository"], "", True, FORM["terms_shown"], "es-MX", "c" * 32)
+        request = Request({"type": "http", "app": self.app, "headers": []})
+        args = dict(run_id="comprun_5251" + "2" * 28, source_commit=COMMIT, intake=intake,
+                    authority=Standing(OWNER, APP, INSTALLATION, REPOSITORY))
+        with patch("nico.self_serve_candidate.ordinary_intake.current_native_policy", return_value=policy), \
+                patch.object(ordinary, "_intake", side_effect=OrdinaryIntakePending("stop before work")) as submit:
+            self.app.state.requester_issuer_status = "unavailable"
+            with self.assertRaises(OrdinaryIntakePending):
+                accept_ordinary_request(request, **args)
+            submit.assert_not_called()
+            self.app.state.requester_issuer_status = "ready"
+            with self.assertRaises(OrdinaryIntakePending):
+                accept_ordinary_request(request, **args)
+            submit.assert_called_once()
+            payload = validate_and_enrich_intake(submit.call_args.args[1])
+            evidence = payload["human_evidence"]["stakeholder_context"]["evidence"]
+            self.assertEqual(evidence["primary_technical_contact"], [f"github-user-{OWNER}"])
+            self.assertEqual(payload["run_id"], args["run_id"])
+            self.assertNotIn(intake.launch_id, repr(payload))
+
     def test_callback_replay_and_concurrent_accept_share_one_bound_ordinary_run(self):
         handoff, params = self.sign_in(self.owner)
         self.assertEqual(self.owner.get(PREFIX + "/callback", params=params).status_code, 403)

@@ -208,6 +208,8 @@ jobs:
               if source_marker != expected_marker or derived_state == "pending":
                   raise SystemExit("Spanish source or acceptance state changed before publication.")
 
+          if derived_state == "success":
+              raise SystemExit("Protected bilingual reconciliation unavailable. No green status published.")
           target_url = f"https://github.com/{repository}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
           request(
               "POST",

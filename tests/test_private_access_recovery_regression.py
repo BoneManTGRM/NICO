@@ -22,22 +22,25 @@ def test_contents_only_private_fixture_preserves_optional_access_limits(monkeypa
     snapshot.update(provider_access_observed=True, access_mode='authenticated_read_only', credential_used=True)
     client = FakeSnapshotClient(credential_used=True, pull_error='403: Resource not accessible')
     client.files = {'README.md': '# Synthetic private access fixture\n'}
+    snapshot["tree_sha"] = client.tree_sha
     client.get_workflow_runs = lambda *args: ([], '403: Resource not accessible')
     bundle, _ = collect_snapshot_repository_evidence(context, snapshot, client=client)
     assert _github_access_report_snapshot(snapshot, bundle) is not None
     states = {item['capability']: item['state'] for item in bundle['provider_capability_states']}
     assert states['change_requests'] != 'supported'
     assert states['ci_runs'] != 'supported'
+    assert bundle['source_acquisition_v1']['state'] == 'not_applicable'
+    assert bundle['required_source_evidence_complete'] is False
     before = deepcopy(bundle)
-    bundle['required_source_evidence_complete'] = False
+    bundle['required_source_evidence_complete'] = True
     assert _github_access_report_snapshot(snapshot, bundle) is None
+    bundle['required_source_evidence_complete'] = False
     diagnostic = _github_access_diagnostics(snapshot, bundle)
     assert diagnostic['required_source_evidence_complete'] is False
     assert diagnostic['provider_access_observed'] is True
     assert diagnostic['provider_access_binding_consistent'] is True
     assert diagnostic['retained_source_locator_count'] == 1
     assert all(isinstance(value, (bool, int)) for value in diagnostic.values())
-    bundle['required_source_evidence_complete'] = True
     assert bundle == before
 
 
@@ -63,6 +66,7 @@ def test_bounded_private_collection_rejects_incomplete_tree(monkeypatch, tree_ca
     bundle, _ = collect_snapshot_repository_evidence(context, snapshot, client=client)
     assert bundle['required_source_evidence_complete'] is False
     assert _github_access_report_snapshot(snapshot, bundle) is None
+    assert bundle['source_acquisition_v1']['state'] == 'unavailable'
     if tree_case == 'truncated':
         assert any('truncated' in note for note in bundle['provider_collection_limitations'])
 

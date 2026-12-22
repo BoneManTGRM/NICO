@@ -6,6 +6,9 @@ _COMPLETE = {"complete", "completed", "completed_clean", "completed_with_finding
 
 
 def outcomes(assessment, identity=None):
+    assurance = assessment.get("source_security_assurance") or {}
+    if assurance.get("acquisition") in ("unavailable", "incomplete", "not_applicable"):
+        return None
     provenance = assessment.get("nico_release_provenance")
     if not isinstance(provenance, Mapping):
         return None
@@ -25,7 +28,7 @@ def outcomes(assessment, identity=None):
     rows = evidence.get("scanner_records")
     if not isinstance(rows, list) or not rows or evidence.get("selected_scanner"):
         return None
-    grouped = {k: [] for k in ("current", "ci", "failed", "timed_out", "other")}
+    grouped = {k: [] for k in ("current", "ci", "failed", "timed_out", "other", "zero")}
     seen = set()
     for row in rows:
         if not isinstance(row, Mapping):
@@ -38,11 +41,46 @@ def outcomes(assessment, identity=None):
             continue
         native = row.get("execution_evidence_verified") is True and row.get("execution_observed") is True
         retained = row.get("retained_ci_evidence_verified") is True and row.get("execution_observed") is False
-        group = ("current" if native and status in _COMPLETE else
+        complete = (native and status in _COMPLETE and row.get("applicable") is not False
+                    and row.get("output_capture_complete") is True and row.get("returncode_valid") is True
+                    and row.get("timed_out") is False and row.get("output_truncated") is False)
+        count = row.get("observed_finding_count")
+        if complete and type(count) is int and count == 0 and status != "completed_with_findings":
+            grouped["zero"].append(name)
+        group = ("current" if complete else
                  "ci" if retained and status in _COMPLETE else
                  status if native and status in ("failed", "timed_out") else "other")
         grouped[group].append(name)
     return grouped
+
+
+def display_records(canonical, records):
+    """Qualify display copies only. Keep the raw scan and frozen provenance intact."""
+    from nico.source_acquisition_truth import report_state
+
+    assessment = canonical.get("assessment") or {}
+    identity = canonical.get("identity") or {}
+    stages = canonical.get("stage_summaries") or assessment.get("stage_summaries") or []
+    state = report_state(stages, identity)
+    assurance = canonical.get("source_security_assurance") or assessment.get("source_security_assurance") or {}
+    if state is None and "acquisition" not in assurance:
+        return records  # pre-contract renderings
+    groups = outcomes(assessment, identity) if state == "complete" else None
+    verified = set(groups["current"] + groups["ci"]) if groups else set()
+    result = []
+    for row in records:
+        name = row.get("scanner_name") or row.get("tool") or row.get("scanner")
+        if row.get("applicable") is not False:
+            status = row.get("execution_state") or row.get("state") or row.get("status")
+            if name not in verified:
+                row = dict(row, completed=False, verified=False, verified_complete=False,
+                           finding_count_unverified=True)
+                if status in _COMPLETE or status in ("success", "passed", None):
+                    row.update(state="unavailable", status="unavailable", execution_state="unavailable")
+            elif name not in groups["zero"] and not row.get("findings"):
+                row = dict(row, finding_count_unverified=True)
+        result.append(row)
+    return result
 
 
 def failed_scan_boundary(spanish):

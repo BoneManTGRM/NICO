@@ -1,17 +1,53 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
+from copy import deepcopy
 from datetime import datetime, timezone
 from urllib.parse import unquote
 from uuid import uuid4
+
+import pytest
 
 from nico.snapshot_repository_evidence import (
     _public_git_profile,
     _workflows,
     collect_snapshot_repository_evidence,
 )
+from nico.snapshot_execution_inputs import raw_input_record, execution_input_manifest
+from nico.source_acquisition_truth import KEY, _root, _binding, _projection, reuse
+
+
+def git_profile(files):
+    raw = {path: raw_input_record(text if isinstance(text, bytes) else text.encode()) for path, text in files.items()}
+    entries = {path: dict(type="blob", mode="100644", sha=r["blob_sha"], size=r["bytes"])
+               for path, r in raw.items()}
+    return dict(files=files, tree_paths=sorted(files), tree_sha=_root(entries),
+                root_items=sorted({path.split("/")[0] for path in files}),
+                raw_input_records=raw, raw_blob_inventory=entries, unavailable=[],
+                tree_truncated=False, tree_collection_succeeded=True)
+
+
+def report_coverage(identity, files, analyzed, *, sampled=None):
+    """Build the actual stage projection, keeping acquisition separate from analysis."""
+    from nico.repository_profile_coverage_v1 import profile_coverage
+    from nico.snapshot_repository_evidence import _exact_source_identity
+
+    profile = git_profile(files)
+    if sampled is not None:
+        profile["files"] = {p: files[p] for p in sampled}
+        profile["raw_input_records"] = {p: profile["raw_input_records"][p] for p in sampled}
+    coverage = profile_coverage(profile, dict(files_analyzed=len(analyzed), analyzed_source_paths=analyzed))
+    tree = profile["tree_sha"]
+    manifest = execution_input_manifest(profile, dict(identity, tree_sha=tree))
+    fingerprint, _ = _exact_source_identity(identity["repository"], identity["commit_sha"],
+                                             tree, list(files), list(profile["files"]))
+    binding = _binding(dict(provider="github", repository=identity["repository"], run_id=identity["run_id"],
+                            snapshot_commit_sha=identity["commit_sha"], snapshot_tree_sha=tree,
+                            fingerprint=fingerprint), "credential_free_exact_sha_git", manifest, coverage)
+    coverage[KEY] = binding["state"]
+    coverage["acquisition_identity"] = _projection(binding)
+    return coverage
 
 
 class FakeSnapshotClient:
@@ -25,7 +61,6 @@ class FakeSnapshotClient:
     ) -> None:
         self.calls: list[tuple[str, dict | None]] = []
         self.commit_sha = "a" * 40
-        self.tree_sha = "b" * 40
         self.credential_used = credential_used
         self.access_mode = (
             "authenticated_read_only"
@@ -49,7 +84,13 @@ class FakeSnapshotClient:
             ".github/workflows/ci.yml": "permissions: read-all\njobs:\n  test:\n    timeout-minutes: 10\n    steps:\n      - run: pytest\n",
         }
 
+    @property
+    def tree_sha(self):
+        return git_profile(self.files)["tree_sha"]
+
     def repo_url(self, repository: str, path: str = "") -> str:
+        if path.startswith("/zipball/"):
+            raise OSError("Archives are outside this API fixture")
         return f"https://api.github.test/repos/{repository}{path}"
 
     def get_json(self, url: str, params: dict | None = None):
@@ -61,11 +102,8 @@ class FakeSnapshotClient:
             return {
                 "sha": self.tree_sha,
                 "truncated": self.tree_truncated,
-                "tree": [
-                    {"type": "blob", "mode": "100644", "path": path, "size": len(content.encode()),
-                     "sha": hashlib.sha1(f"blob {len(content.encode())}\0".encode() + content.encode()).hexdigest()}
-                    for path, content in self.files.items()
-                ],
+                "tree": [dict(entry, path=path) for path, entry in
+                         git_profile(self.files)["raw_blob_inventory"].items()],
             }, None
         if suffix == "/contents":
             return [{"name": "README.md"}, {"name": "app.py"}, {"name": "tests"}, {"name": ".github"}], None
@@ -176,7 +214,8 @@ def _snapshot(context: dict) -> dict:
         "captured_at": "2026-07-11T20:00:00Z",
         "default_branch": "main",
         "commit_sha": "a" * 40,
-        "tree_sha": "b" * 40,
+        "tree_sha": FakeSnapshotClient().tree_sha,
+        "provider": "github", "exact_commit_verified": True,
         "repository_visibility": "private",
         "repository_pushed_at": "2026-07-11T19:59:00Z",
     }
@@ -298,6 +337,51 @@ def test_snapshot_repository_evidence_is_idempotent_without_refetching():
     assert len(client.calls) == call_count
 
 
+def test_reuse_rejects_mixed_generations_and_stale_request():
+    from nico.hosted_provider_comprehensive_runtime_v1 import _github_access_report_snapshot
+    from tests.test_hosted_provider_comprehensive_runtime_v1 import MemoryStore
+
+    context = _context()
+    snapshot = _snapshot(context)
+    store = MemoryStore()
+    repo, comp = collect_snapshot_repository_evidence(context, snapshot, client=FakeSnapshotClient(), store=store)
+    pair = [store.get("evidence_items", row["evidence_id"]) for row in (repo, comp)]
+    assert repo[KEY] == comp[KEY] and repo[KEY]["state"] == "complete"
+    assert reuse(context, snapshot, *pair)[0]["required_source_evidence_complete"] is True
+    with pytest.raises(ValueError, match="source_acquisition_binding_mismatch"):
+        reuse(dict(context, authorized_by="owner;expected_commit_sha=" + "c" * 40), snapshot, *pair)
+
+    # The pre-execution-ID generation had membership but no origin receipt.
+    prior = deepcopy(pair)
+    for item in prior:
+        del item["acquisition_execution_v1"]
+    with pytest.raises(ValueError, match="source_acquisition_binding_mismatch"):
+        reuse(context, snapshot, pair[0], prior[1])
+    previous, _ = reuse(context, snapshot, *prior)
+    assert previous["required_source_evidence_complete"] is False
+    assert _github_access_report_snapshot(snapshot, previous) is not None
+
+    # V22 GitHub already retained an execution manifest, without the paired stamps.
+    legacy = deepcopy(prior)
+    for envelope in legacy:
+        row = envelope["evidence"]
+        del row[KEY]
+        coverage = row.get("file_evidence", row)["profile_coverage"]
+        coverage.pop(KEY, None)
+        coverage.pop("acquisition_identity", None)
+    for mixed in ((legacy[0], pair[1]), (pair[0], legacy[1])):
+        with pytest.raises(ValueError, match="source_acquisition_binding_mismatch"):
+            reuse(context, snapshot, *mixed)
+    limited, analysis = reuse(context, snapshot, *legacy)
+    assert limited["required_source_evidence_complete"] is False
+    assert analysis["profile_coverage"]["inventory_complete"] is False
+    assert analysis["profile_coverage"][KEY] == "unavailable"
+    assert _github_access_report_snapshot(snapshot, limited) is not None
+    assert _github_access_report_snapshot(snapshot, dict(repo, required_source_evidence_complete=False)) is None
+    limited["provider_access_binding_consistent"] = False
+    assert _github_access_report_snapshot(snapshot, limited) is None
+
+
 def test_authenticated_access_truth_is_boolean_and_never_persists_secret() -> None:
     context = _context()
     snapshot = _snapshot(context)
@@ -352,7 +436,9 @@ def test_snapshot_collection_access_drift_fails_closed_without_api_calls() -> No
     assert client.calls == []
 
 
-def test_truncated_source_tree_is_not_claimed_as_complete() -> None:
+def test_truncated_source_tree_is_not_claimed_as_complete(monkeypatch) -> None:
+    monkeypatch.setattr("nico.snapshot_repository_evidence._public_git_profile",
+                        lambda *args: (None, "no fallback in this fixture"))
     context = _context()
     snapshot = _snapshot(context)
     repository, _ = collect_snapshot_repository_evidence(
@@ -409,16 +495,9 @@ def test_anonymous_required_source_uses_exact_git_when_api_tree_is_rate_limited(
             "credential_used": False,
         }
     )
-    fallback_profile = {
-        "files": {"README.md": "# Exact public snapshot\n", "app.py": "value = 1\n"},
-        "tree_paths": ["README.md", "app.py"],
-        "root_items": ["README.md", "app.py"],
-        "unavailable": [],
-        "tree_sha": snapshot["tree_sha"],
-        "tree_truncated": False,
-        "tree_collection_succeeded": True,
-        "public_git_fallback_used": True,
-    }
+    fallback_profile = git_profile({"README.md": "# Exact public snapshot\n", "app.py": "value = 1\n"})
+    fallback_profile["public_git_fallback_used"] = True
+    snapshot["tree_sha"] = fallback_profile["tree_sha"]
     observed: list[tuple[str, str, str]] = []
 
     def public_profile(repository: str, commit_sha: str, tree_sha: str):
@@ -470,16 +549,9 @@ def test_explicit_anonymous_collection_prefers_exact_git_before_api_quota_is_exh
     )
     snapshot = _snapshot(context)
     client = FakeSnapshotClient()
-    fallback_profile = {
-        "files": {"README.md": "# Exact public snapshot\n", "app.py": "value = 1\n"},
-        "tree_paths": ["README.md", "app.py"],
-        "root_items": ["README.md", "app.py"],
-        "unavailable": [],
-        "tree_sha": snapshot["tree_sha"],
-        "tree_truncated": False,
-        "tree_collection_succeeded": True,
-        "public_git_fallback_used": True,
-    }
+    fallback_profile = git_profile({"README.md": "# Exact public snapshot\n", "app.py": "value = 1\n"})
+    fallback_profile["public_git_fallback_used"] = True
+    snapshot["tree_sha"] = fallback_profile["tree_sha"]
     observed: list[tuple[str, str, str]] = []
 
     def public_profile(repository: str, commit_sha: str, tree_sha: str):
@@ -528,16 +600,9 @@ def test_explicit_anonymous_collection_ignores_configured_runtime_credential(
         credential_used=True,
         tree_error="GitHub returned 403: API rate limit exceeded",
     )
-    fallback_profile = {
-        "files": {"README.md": "# Exact public snapshot\n", "app.py": "value = 1\n"},
-        "tree_paths": ["README.md", "app.py"],
-        "root_items": ["README.md", "app.py"],
-        "unavailable": [],
-        "tree_sha": snapshot["tree_sha"],
-        "tree_truncated": False,
-        "tree_collection_succeeded": True,
-        "public_git_fallback_used": True,
-    }
+    fallback_profile = git_profile({"README.md": "# Exact public snapshot\n", "app.py": "value = 1\n"})
+    fallback_profile["public_git_fallback_used"] = True
+    snapshot["tree_sha"] = fallback_profile["tree_sha"]
 
     monkeypatch.setattr(
         "nico.snapshot_repository_evidence.GitHubAssessmentClient",

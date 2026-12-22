@@ -146,17 +146,61 @@ def test_verified_size_limit_continues_as_limited_evidence_without_execution_cre
         assert native.scanner_suite_provider(context)["status"] == "blocked"
 
 
+def _profile(identity, analyzed, *, limited=False):
+    from tests.test_snapshot_repository_evidence import report_coverage
+
+    eligible = [f"src/file{i}.py" for i in range(137)]
+    files = {path: "pass" for path in eligible}
+    files.update({f"tests/example{i}.py": "pass" for i in range(347)})
+    return report_coverage(identity, files, eligible[:analyzed], sampled=eligible[:analyzed] if limited else None)
+
+
+def _scanner_control(analyzed):
+    identity = dict(repository="example/control", run_id="control", commit_sha=SHA)
+    row = dict(scanner_name="bandit", applicable=True, execution_status="completed_clean",
+               execution_evidence_verified=True, execution_observed=True, output_capture_complete=True,
+               returncode_valid=True, timed_out=False, output_truncated=False, observed_finding_count=0)
+    provenance = dict(assessment_run_id=identity["run_id"], assessed_repository_commit=SHA,
+                      scanner_execution_evidence=dict(identity, verification_status="verified", scanner_records=[row]))
+    return {"identity": identity,
+            "assessment": {"maturity_signal": {"score": 74, "evidence_readiness_score": 62},
+                           "nico_release_provenance": provenance},
+            "stage_summaries": [{"profile_coverage": _profile(identity, analyzed)}],
+            "requested_scanner_records": [{"scanner_name": "bandit", "applicable": True,
+                "applicability_state": "applicable", "completed": True, "verified_complete": True,
+                "verified": True, "execution_state": "complete", "state": "completed", "findings": []}]}
+
+
+@pytest.mark.parametrize("spanish", [False, True])
+def test_bilingual_completion_needs_execution_and_explicit_zero(spanish):
+    from nico.client_report_completion_v1 import scanner_provenance_markdown
+    from nico.comprehensive_score_assurance_ledger_v45 import bind_source_security_assurance, assurance_headline
+
+    original = _scanner_control(137)
+    evidence = original["assessment"]["nico_release_provenance"]["scanner_execution_evidence"]
+    zero = "Cero hallazgos verificados en bandit" if spanish else "Verified zero findings for bandit"
+    unverified = "findings=sin verificar" if spanish else "findings=unverified"
+    label = "Ejecuciones requeridas completadas" if spanish else "Completed required executions"
+    verified = bind_source_security_assurance(original)
+    assert zero in assurance_headline(verified, spanish=spanish)
+    assert label + ": 1" in scanner_provenance_markdown(verified, spanish=spanish)
+    evidence["scanner_records"][0]["observed_finding_count"] = None
+    omitted = bind_source_security_assurance(original)
+    assert zero not in assurance_headline(omitted, spanish=spanish)
+    assert unverified in scanner_provenance_markdown(omitted, spanish=spanish)
+    del original["assessment"]["nico_release_provenance"]["scanner_execution_evidence"]
+    absent = bind_source_security_assurance(original)
+    headline = assurance_headline(absent, spanish=spanish)
+    assert ("Ejecución no verificada en su totalidad" if spanish else "Analyzer execution not fully verified") in headline
+    assert zero not in headline
+    rows = scanner_provenance_markdown(absent, spanish=spanish)
+    assert label + ": 0" in rows and unverified in rows and "findings=0" not in rows
+
+
 @pytest.mark.parametrize("analyzed,expected", [(5, "limited"), (137, "supported_scope")])
 def test_assurance_preserves_score_and_distinguishes_supported_control(analyzed, expected):
     from nico.comprehensive_score_assurance_ledger_v45 import bind_source_security_assurance
-    coverage = {"version": "nico.repository_profile_coverage.v1", "inventory_complete": True,
-        "observed_source_files": 484, "eligible_source_files": 137, "analyzed_source_files": analyzed,
-        "unsampled_eligible_source_files": 137-analyzed, "eligible_source_coverage_percent": round(100*analyzed/137, 2),
-        "whole_repository_coverage_percent": round(100*analyzed/484, 2)}
-    original = {"assessment": {"maturity_signal": {"score": 74, "evidence_readiness_score": 62}},
-        "stage_summaries": [{"profile_coverage": coverage}],
-        "requested_scanner_records": [{"applicable": True, "applicability_state": "applicable",
-            "completed": True, "verified_complete": True, "execution_state": "complete"}]}
+    original = _scanner_control(analyzed)
     result = bind_source_security_assurance(original)
     assert result["assessment"]["maturity_signal"] == original["assessment"]["maturity_signal"]
     assurance = result["source_security_assurance"]
@@ -252,12 +296,11 @@ def test_limited_coverage_is_visible_on_score_cover_and_matches_csv(spanish):
     from nico.v2_dark_branded_cover import _cover
     from nico.comprehensive_report_package import _source_markdown
     from nico.comprehensive_decision_grade_csv_v6 import _evidence_csv
+    identity = dict(repository="example/control", run_id="cover", commit_sha=SHA)
     stage = {"stage_id": "repository_and_delivery_evidence", "title": "Source evidence", "status": "complete",
-        "profile_coverage": {"version": "nico.repository_profile_coverage.v1", "inventory_complete": True,
-            "observed_source_files": 484, "eligible_source_files": 137, "analyzed_source_files": 5,
-            "unsampled_eligible_source_files": 132, "eligible_source_coverage_percent": 3.65,
-            "whole_repository_coverage_percent": 1.03}}
-    canonical = bind_source_security_assurance({"identity": {"repository": "example/control", "commit_sha": SHA},
+             "profile_coverage": _profile(identity, 5, limited=True)}
+    canonical = bind_source_security_assurance({"identity": identity,
+        "live_scanner_evidence": {"execution_limit": _limited_scan()["execution_limit"]},
         "stage_summaries": [stage], "assessment": {"technical_score": 74, "evidence_adjusted_score": 62}})
     page = PdfReader(io.BytesIO(_cover(canonical, spanish=spanish))).pages[0].extract_text()
     for fact in ("5 / 137", "5 / 484", "3.65%", "1.03%", "132"):
@@ -358,10 +401,7 @@ def test_public_report_builder_retains_limited_truth_across_artifacts(monkeypatc
         "run_id": "synthetic_truth_report", "evidence_ledger_id": "synthetic_ledger", "customer_id": "customer",
         "project_id": "project", "authorization_confirmed": True, "report_language": language,
         "generated_at": "2026-09-19T00:00:00Z"}
-    coverage = {"version": "nico.repository_profile_coverage.v1", "inventory_complete": True,
-        "observed_source_files": 484, "eligible_source_files": 137, "analyzed_source_files": 5,
-        "unsampled_eligible_source_files": 132, "eligible_source_coverage_percent": 3.65,
-        "whole_repository_coverage_percent": 1.03}
+    coverage = _profile(context, 5, limited=True)
     scanner_records = [
         {**_limited_scan()["scanner_results"][0], "tool": name, "scanner_name": name}
         for name in ("bandit", "pip-audit", "npm-audit", "osv-scanner")

@@ -17,6 +17,9 @@ concurrency:
 
 jobs:
   qt_applicability:
+    permissions:
+      contents: read
+      pull-requests: read
     name: qt-applicability
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -33,6 +36,10 @@ jobs:
 
     - name: Verify the fixture scope for the checked-out change
       id: route
+      env:
+        NICO_MIRROR_ROUTE: ${{ vars.NICO_ORDINARY_MIRROR_ROUTE }}
+        NICO_LANDED_ROUTE: ${{ vars.NICO_ORDINARY_LANDED_ROUTE }}
+        NICO_PR_READ: ${{ github.token }}
       shell: bash
       run: |
         set -euo pipefail
@@ -40,6 +47,9 @@ jobs:
         case "$owned" in true|false) ;; *) exit 1 ;; esac
         release_qt=$(python3 scripts/ordinary_release_fixture_scope.py)
         case "$release_qt" in true|false) ;; *) exit 1 ;; esac
+        # The admitted main squash also touches requester paths. Use the full
+        # release job set only after the separate push and PR checks succeeded.
+        if [[ "$release_qt" = true && "$GITHUB_REF" = refs/heads/main ]]; then owned=false; fi
         if [[ "$release_qt" = true && "$owned" != false ]]; then exit 1; fi
         if [[ "$release_qt" = true ]]; then
           echo "release_tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
@@ -134,6 +144,7 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
+        ref: ${{ github.sha }}
         persist-credentials: ${{ env.NICO_OWNED_QUALIFICATION == 'false' && needs.qt_applicability.outputs.release_tree == '' }}
 
     - name: Require the exact Ordinary release tree
@@ -365,6 +376,7 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
+        ref: ${{ github.sha }}
         persist-credentials: ${{ env.NICO_OWNED_QUALIFICATION == 'false' && needs.qt_applicability.outputs.release_tree == '' }}
 
     - name: Require the exact Ordinary release tree
@@ -638,7 +650,7 @@ jobs:
 
     - name: Read immutable PDF comparison source
       id: v6_source
-      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.created == true && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && github.ref == 'refs/heads/release/ordinary-production-promotion-v22' && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' }}
+      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && ((github.event.created == true && (github.ref == 'refs/heads/release/ordinary-production-promotion-v22' || github.ref == 'refs/heads/release/ordinary-test-merge')) || (github.event.created == false && github.ref == 'refs/heads/main')) && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' }}
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         ref: ${{ github.sha }}
@@ -648,7 +660,7 @@ jobs:
 
     - name: Read immutable PDF comparison control-production
       id: v6_control_production
-      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.created == true && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && github.ref == 'refs/heads/release/ordinary-production-promotion-v22' && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' }}
+      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && ((github.event.created == true && (github.ref == 'refs/heads/release/ordinary-production-promotion-v22' || github.ref == 'refs/heads/release/ordinary-test-merge')) || (github.event.created == false && github.ref == 'refs/heads/main')) && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' }}
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         ref: bb832500af802c18477fbc24eb6577930008a257
@@ -658,7 +670,7 @@ jobs:
 
     - name: Read immutable PDF comparison control-staging
       id: v6_control_staging
-      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.created == true && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && github.ref == 'refs/heads/release/ordinary-production-promotion-v22' && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' }}
+      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && ((github.event.created == true && (github.ref == 'refs/heads/release/ordinary-production-promotion-v22' || github.ref == 'refs/heads/release/ordinary-test-merge')) || (github.event.created == false && github.ref == 'refs/heads/main')) && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' }}
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         ref: 164486315ffe153828874ae0598281c2233c02bd
@@ -668,10 +680,12 @@ jobs:
 
     - name: Require immutable PDF replay and bound release parity
       id: v6_exact_pdf_comparison
-      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.created == true && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && github.ref == 'refs/heads/release/ordinary-production-promotion-v22' && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' && steps.v6_source.outcome == 'success' && steps.v6_control_production.outcome == 'success' && steps.v6_control_staging.outcome == 'success' }}
+      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && ((github.event.created == true && (github.ref == 'refs/heads/release/ordinary-production-promotion-v22' || github.ref == 'refs/heads/release/ordinary-test-merge')) || (github.event.created == false && github.ref == 'refs/heads/main')) && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' && steps.v6_source.outcome == 'success' && steps.v6_control_production.outcome == 'success' && steps.v6_control_staging.outcome == 'success' }}
       timeout-minutes: 16
       shell: bash
       env:
+        NICO_MIRROR_ROUTE: ${{ vars.NICO_ORDINARY_MIRROR_ROUTE }}
+        NICO_LANDED_ROUTE: ${{ vars.NICO_ORDINARY_LANDED_ROUTE }}
         NICO_OBSERVED_QT_TREE: ${{ needs.qt_applicability.outputs.release_tree }}
       run: |
         set -euo pipefail

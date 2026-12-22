@@ -5,13 +5,14 @@ import hashlib
 import json
 import os
 import sys
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from nico.production_release_gate import build_production_release_manifest, safe_origin
+from nico.production_release_gate import build_production_release_manifest, reconciled_proofs, safe_origin
 
 DEFAULT_GITHUB_API = "https://api.github.com"
 
@@ -157,6 +158,43 @@ def collect_deployment_evidence(
     }
 
 
+def _create_confirmed(
+    collection: str, payload: dict[str, Any], expected: dict[str, str], *,
+    token: str, timeout_seconds: int,
+) -> tuple[int | None, str | None]:
+    """POST exactly once. Never follow a response-supplied object URL."""
+    object_id = None
+    try:
+        body, result = _request_json(collection, token=token, github=True, method="POST",
+                                     payload=payload, timeout_seconds=timeout_seconds)
+        value = body.get("id") if isinstance(body, dict) else None
+        if type(value) is int and value > 0:
+            object_id = value
+        if result.get("status") != "ok" or result.get("status_code") != 201:
+            return object_id, "creation_unconfirmed"
+        if object_id is None:
+            return None, "invalid_id"
+        url = f"{collection}/{object_id}"
+        required = {**expected, "url": url}
+        # Status responses may omit environment, but cannot override production.
+        if body.get("environment", "production") != "production":
+            return object_id, "identity_mismatch"
+        # A missing field can be recovered. A contrary assertion cannot.
+        if any(body[key] != val for key, val in required.items() if key in body):
+            return object_id, "identity_mismatch"
+        if not required.keys() <= body.keys():
+            body, result = _request_json(url, token=token, github=True, timeout_seconds=timeout_seconds)
+            if result.get("status") != "ok" or result.get("status_code") != 200:
+                return object_id, "readback_unavailable"
+            if (not isinstance(body, dict) or type(body.get("id")) is not int
+                    or body["id"] != object_id or body.get("environment", "production") != "production"
+                    or any(body.get(k) != v for k, v in required.items())):
+                return object_id, "readback_mismatch"
+        return object_id, None
+    except (OSError, HTTPException, ValueError):
+        return object_id, "response_unavailable"
+
+
 def record_last_known_good(
     *,
     repository: str,
@@ -164,12 +202,20 @@ def record_last_known_good(
     frontend_url: str,
     backend_url: str,
     release_identity_sha256: str,
+    manifest_proofs: dict[str, Any],
     token: str,
     api_base: str = DEFAULT_GITHUB_API,
     timeout_seconds: int = 30,
 ) -> dict[str, Any]:
     if not token:
         return {"status": "blocked", "error_type": "github_token_missing"}
+    if api_base != DEFAULT_GITHUB_API or repository != "BoneManTGRM/NICO" or not manifest_proofs:
+        return {"status": "blocked", "error_type": "unverified_production_proofs"}
+    # Re-read the current attempts and protected binding at the write boundary.
+    current = collect_github_evidence(repository, release_sha, token=token, timeout_seconds=timeout_seconds)
+    proofs = reconciled_proofs(repository, release_sha, current["workflow_runs"])
+    if not proofs or proofs != manifest_proofs or current["main_head_sha"] != release_sha:
+        return {"status": "blocked", "error_type": "production_proof_drift"}
     deployment_payload = {
         "ref": release_sha,
         "environment": "production",
@@ -186,18 +232,15 @@ def record_last_known_good(
             "backend_origin": safe_origin(backend_url),
         },
     }
-    deployment, deployment_status = _request_json(
-        _github_url(api_base, repository, "deployments"),
-        token=token,
-        github=True,
-        method="POST",
-        payload=deployment_payload,
-        timeout_seconds=timeout_seconds,
+    repo_url = _github_url(api_base, repository, "").rstrip("/")
+    deployment_id, error = _create_confirmed(
+        f"{repo_url}/deployments", deployment_payload,
+        {"repository_url": repo_url, "sha": release_sha, "environment": "production"},
+        token=token, timeout_seconds=timeout_seconds,
     )
-    deployment_value = deployment if isinstance(deployment, dict) else {}
-    deployment_id = deployment_value.get("id")
-    if deployment_status.get("status") != "ok" or not deployment_id:
-        return {"status": "blocked", "error_type": deployment_status.get("error_type") or "deployment_record_failed"}
+    if error:
+        return {"status": "write_unverified", "stage": "deployment", "error_type": error,
+                "deployment_id": deployment_id}
 
     server = os.getenv("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
     run_id = os.getenv("GITHUB_RUN_ID", "").strip()
@@ -211,26 +254,21 @@ def record_last_known_good(
     }
     if log_url:
         status_payload["log_url"] = log_url
-    status_record, status_result = _request_json(
-        _github_url(api_base, repository, f"deployments/{deployment_id}/statuses"),
-        token=token,
-        github=True,
-        method="POST",
-        payload=status_payload,
-        timeout_seconds=timeout_seconds,
+    deployment_url = f"{repo_url}/deployments/{deployment_id}"
+    status_id, error = _create_confirmed(
+        f"{deployment_url}/statuses", status_payload,
+        {"repository_url": repo_url, "deployment_url": deployment_url, "state": "success"},
+        token=token, timeout_seconds=timeout_seconds,
     )
-    status_value = status_record if isinstance(status_record, dict) else {}
-    if status_result.get("status") != "ok":
-        return {
-            "status": "blocked",
-            "error_type": status_result.get("error_type") or "deployment_status_failed",
-            "deployment_id": deployment_id,
-        }
+    if error:
+        return {"status": "write_unverified", "stage": "deployment_status", "error_type": error,
+                "deployment_id": deployment_id, "deployment_status_id": status_id}
     return {
         "status": "recorded",
         "record_type": "github_production_deployment",
         "deployment_id": deployment_id,
-        "deployment_status_id": status_value.get("id") or "",
+        "deployment_status_id": status_id,
+        "repository": repository,
         "release_sha": release_sha,
         "release_identity_sha256": release_identity_sha256,
         "environment": "production",
@@ -303,6 +341,7 @@ def main(argv: list[str] | None = None) -> int:
                 release_sha=str(manifest.get("release_sha") or ""),
                 frontend_url=args.frontend_url,
                 backend_url=args.backend_url,
+                manifest_proofs=manifest["reconciled_proofs"],
                 release_identity_sha256=str(manifest.get("release_identity_sha256") or ""),
                 token=token,
                 api_base=args.github_api,
@@ -313,7 +352,11 @@ def main(argv: list[str] | None = None) -> int:
                 manifest["release_ready"] = False
                 manifest["last_known_good_eligible"] = False
                 manifest.setdefault("blockers", []).append("last_known_good_record")
-                manifest["next_action"] = "Fix GitHub deployment-record permissions and rerun the complete release gate."
+                manifest["next_action"] = (
+                    "Stop and reconcile the attempted write with GitHub. Do not retry."
+                    if manifest["last_known_good_record"]["status"] == "write_unverified"
+                    else "No deployment write attempted. Resolve the recording precondition."
+                )
         else:
             manifest["last_known_good_record"] = {"status": "not_recorded", "reason": "release_gate_blocked"}
 

@@ -9,6 +9,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any, Callable, Mapping
 
+from nico.requester_activity import guarded_target
 from nico.comprehensive_stage_watchdog_v1 import STALL_REASON
 from nico.storage import STORE
 
@@ -491,16 +492,26 @@ def _start_task(
         finally:
             event.set()
 
-    threading.Thread(
-        target=heartbeat,
-        name=f"nico-stage-heartbeat-{stage_id}",
-        daemon=True,
-    ).start()
-    threading.Thread(
-        target=invoke,
-        name=f"nico-stage-background-{stage_id}",
-        daemon=True,
-    ).start()
+    try:
+        work = guarded_target(invoke)
+        threading.Thread(
+            target=guarded_target(heartbeat),
+            name=f"nico-stage-heartbeat-{stage_id}",
+            daemon=True,
+        ).start()
+        threading.Thread(
+            target=work,
+            name=f"nico-stage-background-{stage_id}",
+            daemon=True,
+        ).start()
+    except BaseException:
+        # Stop a heartbeat whose worker never launched. Do not retire any
+        # durable attempt here, even if start() appeared to fail.
+        event.set()
+        with _TASK_LOCK:
+            if _TASKS.get(task_id) is state:
+                _TASKS.pop(task_id)
+        raise
     return state
 
 

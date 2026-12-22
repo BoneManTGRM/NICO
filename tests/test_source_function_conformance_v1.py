@@ -248,3 +248,39 @@ def test_valid_explicit_external_inventories_are_not_function_credit(monkeypatch
     coverage['submodule_entries'].append(deepcopy(coverage['submodule_entries'][0]))
     inputs[1]['file_evidence']['profile_coverage']=deepcopy(coverage)
     assert build_conformance(*inputs)['status']=='unavailable'
+
+
+def test_unknown_python_imports_reach_cycle_evaluation():
+    from nico.ordinary_score_policy import _cycle_ratio, collect
+    files = {"a.py": "import b", "b.py": "import c", "c.py": "import vendor\nfrom other import x"}
+    graph = collect(files, [{"path": p, "status": "analyzed"} for p in files])
+    assert graph["unresolved_imports"] == 2
+    assert graph["abstention_reason"] == "indeterminate_return_path"
+    with pytest.raises(ValueError):
+        _cycle_ratio(graph)
+    assert graph["edges"] == 2 and graph["outside_cycles"] == 0
+
+
+def test_bare_web_import_cannot_clear_a_return_path():
+    from nico.ordinary_score_policy import _cycle_ratio, collect
+    files = {"a.ts": 'import "./b";', "b.js": 'import "vendor";'}
+    row = dict(status="analyzed", method="typescript_compiler_ast", parser_diagnostic_count=0)
+    rows = [dict(row, path="a.ts", imports=["./b"], internal_imports=["b.js"]),
+            dict(row, path="b.js", imports=["vendor"], internal_imports=[])]
+    graph = collect(files, rows)
+    assert graph["unresolved_imports"] == 1
+    assert graph["abstention_reason"] == "indeterminate_return_path"
+    with pytest.raises(ValueError):
+        _cycle_ratio(graph)
+    assert graph["outside_cycles"] == 0
+
+
+def test_closed_import_graph_preserves_measured_pairs():
+    from nico.ordinary_score_policy import _cycle_ratio, collect
+    files = {"a.py": "import b", "b.py": "import a", "c.py": "import b"}
+    graph = collect(files, [{"path": p, "status": "analyzed"} for p in files])
+    assert graph["abstention_reason"] is None and graph["unresolved_imports"] == 0
+    assert _cycle_ratio(graph) == [1, 3]
+    del graph["unresolved_imports"]
+    with pytest.raises(ValueError):
+        _cycle_ratio(graph)

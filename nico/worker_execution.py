@@ -355,6 +355,8 @@ def run_command(
                 capture.pump(min(.05, max(0, drain_deadline - time.monotonic())))
             raw_stdout, raw_stderr = map(bytes, capture.buffers)
         except BaseException as exc:
+            from nico.requester_activity import retain_attempt
+            retain_attempt()
             _CLEANUP_UNCERTAIN.set()
             raise WorkerCleanupError("worker cleanup or output drain unconfirmed") from exc
         # Decode only after cleanup. Normal text capture retains Python's strict
@@ -387,6 +389,8 @@ def run_command(
             try:
                 _cleanup_group(process, process.pid)
             except BaseException as cleanup_error:
+                from nico.requester_activity import retain_attempt
+                retain_attempt()
                 _CLEANUP_UNCERTAIN.set()
                 raise WorkerCleanupError("exception cleanup unconfirmed; further launches blocked") from cleanup_error
         raise
