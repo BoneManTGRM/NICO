@@ -23,12 +23,13 @@ def checked_source(root, environment, independently_approved_sha):
     # The exact SHA arrives from a separately protected release decision,
     # never from event fields alone or a candidate-controlled status output.
     env = environment
-    from squash_admission import MAIN, MIRROR, checked_push
-    integration = env.get("GITHUB_REF") in (MAIN, MIRROR)
+    from squash_admission import CANDIDATE_REF, MAIN, MIRROR, checked_candidate, checked_push
+    candidate = env.get("GITHUB_REF") == CANDIDATE_REF
+    successor = candidate or env.get("GITHUB_REF") in (MAIN, MIRROR)
     fixed = {"GITHUB_REPOSITORY": REPO, "GITHUB_REPOSITORY_ID": REPO_ID,
              "GITHUB_ACTOR_ID": OWNER_ID, "GITHUB_ACTOR": "BoneManTGRM",
              "GITHUB_TRIGGERING_ACTOR": "BoneManTGRM", "GITHUB_EVENT_NAME": "push",
-             "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": env["GITHUB_REF"] if integration else REF, "ImageOS": "ubuntu24"}
+             "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": env["GITHUB_REF"] if successor else REF, "ImageOS": "ubuntu24"}
     if (not _object(independently_approved_sha)
             or env.get("GITHUB_SHA") != independently_approved_sha
             or any(env.get(k) != v for k, v in fixed.items())):
@@ -41,7 +42,7 @@ def checked_source(root, environment, independently_approved_sha):
     if not 0 < len(raw) <= 1024 * 1024:
         raise ValueError("comparison-event-size")
     event = json.loads(raw)
-    if not integration and (event.get("ref") != REF or event.get("before") != "0" * 40
+    if not successor and (event.get("ref") != REF or event.get("before") != "0" * 40
             or event.get("after") != independently_approved_sha
             or event.get("created") is not True or event.get("forced") is not False
             or event.get("deleted") is not False
@@ -61,15 +62,16 @@ def checked_source(root, environment, independently_approved_sha):
             timeout=12,
         ).decode("utf-8").strip()
 
-    if integration:
+    if successor:
         def raw_git(*args):
             return subprocess.check_output(
                 ["/usr/bin/git", "--no-optional-locks", *args], cwd=root, env=local_env,
                 stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
-        checked_push(env, event, raw_git)
+        guard = checked_candidate if candidate else checked_push
+        guard(env, event, raw_git)
     if (git("rev-parse", "--show-toplevel") != str(root)
             or git("rev-parse", "HEAD") != independently_approved_sha
-            or (not integration and git("show", "-s", "--format=%P", "HEAD") != BASE)
+            or (not successor and git("show", "-s", "--format=%P", "HEAD") != BASE)
             or git("status", "--porcelain=v1", "--untracked-files=all") or git("clean", "-ndx")):
         raise ValueError("comparison-clean-checkout")
     observed = env.get("NICO_OBSERVED_QT_TREE")

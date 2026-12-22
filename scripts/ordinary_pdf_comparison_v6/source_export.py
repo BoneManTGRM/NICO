@@ -47,8 +47,8 @@ def pinned_manifest(root, role, lease):
             or sha1(b"commit " + str(len(commit)).encode() + b"\0" + commit).hexdigest() != sha):
         raise ValueError("source-commit-tree")
     if role == "current":
-        from squash_admission import MAIN, MIRROR, PRODUCT
-        expected = (PRODUCT if lease.env["GITHUB_REF"] in (MAIN, MIRROR)
+        from squash_admission import CANDIDATE_REF, MAIN, MIRROR, PRODUCT
+        expected = (PRODUCT if lease.env["GITHUB_REF"] in (CANDIDATE_REF, MAIN, MIRROR)
                     else "49c35bb95ed3deee2f5ac8d3447b096bde65e4b2")
         if git("rev-parse", tree + ":nico").strip() != expected.encode("ascii"):
             raise ValueError("release-product-tree")
