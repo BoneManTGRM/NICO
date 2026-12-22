@@ -1,6 +1,7 @@
 """Transactional grants for immutable, recipient-bound automated PDF editions."""
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
+from hashlib import sha256
 import json
 import re
 
@@ -115,7 +116,7 @@ class RequesterReportStore:
         with self._transaction() as cur:
             cur.execute((_SELECT_RUN + " LIMIT 0").replace("?", self.p), ("",))
 
-    def _bound(self, cur, run_id, *, lock=False):
+    def _bound(self, cur, run_id, *, lock=False, automatic_only=None):
         if not is_requester_run_id(run_id):
             raise DownloadUnavailable()
         # Serialize issuance against canonical revision changes and other issuers.
@@ -124,16 +125,26 @@ class RequesterReportStore:
         row = cur.fetchone()
         if row is None:
             raise DownloadUnavailable()
-        intake = _decode_json_object_payload(row[8])
+        try:
+            intake = _decode_json_object_payload(row[8])
+        except ValueError:
+            # Reject this reservation without starving the rest of the page.
+            raise DownloadUnavailable() from None
         binding = intake.get("requester_binding")
         if not isinstance(binding, dict) or binding.get("pilot", False) is not self.pilot:
+            raise DownloadUnavailable()
+        if "automatic_report" in binding and binding["automatic_report"] is not True:
+            raise DownloadUnavailable()
+        if automatic_only is not None and (
+            automatic_only != (binding.get("automatic_report") is True) or (automatic_only and self.pilot)
+        ):
             raise DownloadUnavailable()
         actor, app, installation, repo = (binding.get(k) for k in (
             "actor_id", "app_id", "installation_id", "repository_id"))
         request_digest = binding.get("request_sha256")
         if (any(type(n) is not int or n <= 0 for n in (actor, app, installation, repo))
                 or type(request_digest) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", request_digest)
-                or not re.fullmatch(r"[0-9a-f]{40}", row[1]) or binding.get("source_commit") != row[1]
+                or type(row[1]) is not str or not re.fullmatch(r"[0-9a-f]{40}", row[1]) or binding.get("source_commit") != row[1]
                 or intake.get("run_id") != run_id or intake.get("provider") != "github"
                 or intake.get("repository") != row[0]
                 or intake.get("customer_id") != row[2] or row[2] != f"github-user-{actor}"
@@ -158,7 +169,7 @@ class RequesterReportStore:
                        LEFT JOIN nico_self_serve_report_grants g
                          ON g.run_id=r.run_id AND g.revision=r.revision
                        WHERE i.status='accepted' AND r.status='review_required' AND r.terminal
-                         AND r.customer_id=? AND r.project_id=? AND r.commit_sha=COALESCE(?,r.commit_sha) AND r.run_id>?
+                         AND r.customer_id=? AND r.project_id=COALESCE(?,r.project_id) AND r.commit_sha=COALESCE(?,r.commit_sha) AND r.run_id>?
                          AND r.run_id MATCHES ? AND (g.state IS NULL OR g.state='prepared')
                        ORDER BY r.run_id LIMIT 17"""
         with self._transaction() as cur:
@@ -167,13 +178,14 @@ class RequesterReportStore:
             comparison, pattern = (("~", r"^comprun_5251[0-9a-f]{28}$") if self.dialect == "postgres"
                                    else ("GLOB", "comprun_5251" + "[0-9a-f]" * 28))
             cur.execute(statement.replace("MATCHES", comparison).replace("?", self.p), (
-                f"github-user-{policy.recipient_actor_id}", f"github-repository-{policy.repository_id}",
+                f"github-user-{policy.recipient_actor_id}",
+                None if policy.from_installation else f"github-repository-{policy.repository_id}",
                 policy.commit_sha, after or "", pattern))
             ids = [row[0] for row in cur.fetchall()]
             candidates = []
             for run_id in ids[:16]:
                 try:
-                    run = self._bound(cur, run_id)
+                    run = self._bound(cur, run_id, automatic_only=policy.from_installation)
                 except DownloadUnavailable:
                     continue
                 if policy.matches(run):
@@ -185,7 +197,13 @@ class RequesterReportStore:
         if self.pilot and policy is None:
             raise DownloadUnavailable()
         identity = record["identity"]
-        run = self._bound(cur, identity.get("run_id"), lock=lock)
+        run = self._bound(cur, identity.get("run_id"), lock=lock,
+                          automatic_only=policy.from_installation if policy is not None else None)
+        if (policy is not None and policy.from_installation and (
+            identity.get("customer_id") != f"github-user-{run.actor_id}"
+            or identity.get("project_id") != f"github-repository-{run.scope.repository_id}"
+        )):
+            raise DownloadUnavailable()
         if (run.principal != recipient or (policy is not None and not policy.matches(run))
                 or run.status != "review_required" or not run.terminal
                 or record.get("status") != run.status or record.get("terminal") is not True
@@ -303,7 +321,8 @@ class RequesterReportStore:
     def revoke_pair(self, *, run_id, revision, policy=None, authorize=None):
         with self._transaction(write=True) as cur:
             if policy is not None:
-                run = self._bound(cur, run_id, lock=True)
+                run = self._bound(cur, run_id, lock=True,
+                                  automatic_only=True if policy.from_installation else None)
                 if run.revision != revision or not policy.matches(run):
                     raise DownloadUnavailable()
                 # NICO may withdraw an exact-scope historical grant without
@@ -323,6 +342,19 @@ class RequesterReportStore:
                 return self._bound(cur, run.run_id) == run and self._grant(cur, run) == grant
         except DownloadUnavailable:
             return False
+
+    def require_current_delivery(self, run: BoundRun, principal: Principal, edition: Edition, content: bytes):
+        if (run.principal != principal or edition.run_id != run.run_id or edition.locale not in LOCALES
+                or not run.terminal or run.status != "review_required"):
+            raise DownloadUnavailable()
+        # Finish hashing the buffered response before opening the final read snapshot.
+        seal = SealedPdf(sha256(content).hexdigest(), len(content))
+        with self._transaction() as cur:
+            if self._bound(cur, edition.run_id) != run:
+                raise DownloadUnavailable()
+            grant = self._grant(cur, run)
+            if not grant or grant[0] != "active" or grant[1][edition.locale] != seal:
+                raise DownloadUnavailable()
 
     def available_locales(self, run, *, buffered_pdf=None):
         if not run.terminal or run.status != "review_required":

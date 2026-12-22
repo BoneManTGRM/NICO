@@ -166,7 +166,8 @@ def test_inventory_is_get_only_and_rejects_caller_supplied_storage_selection(inv
 
 
 @pytest.mark.parametrize('cached', [False, True])
-@pytest.mark.parametrize("change", [None, "missing", "corrupt", "wrong_run", "wrong_digest", 'failed', 'timed_out', 'missing_capture'])
+@pytest.mark.parametrize("change", [None, "missing", "corrupt", "wrong_run", "wrong_digest", 'failed', 'timed_out', 'missing_capture',
+    'source_checkout_verified', 'returncode_valid', 'output_truncated', 'timed_out_missing'])
 def test_existing_status_route_rechecks_bytes_before_crediting_cached_scanner(inventory, monkeypatch, change, cached):
     """A persisted green summary cannot hide a now-invalid retained artifact."""
     from nico import comprehensive_api_routes as routes
@@ -187,6 +188,10 @@ def test_existing_status_route_rechecks_bytes_before_crediting_cached_scanner(in
     if change == "missing": inventory.blob.unlink()
     if change == "corrupt": inventory.blob.write_bytes(b"corrupt retained scanner bytes")
     if change == "wrong_run": inventory.scan["run_id"] = "comprun_other_owner"
+    scanner = inventory.scan["scanner_results"][0]
+    scanner.update(source_checkout_verified=True, returncode_valid=True, timed_out=False, output_truncated=False)
+    if change in ('source_checkout_verified', 'returncode_valid', 'output_truncated', 'timed_out_missing'):
+        scanner.pop('timed_out' if change == 'timed_out_missing' else change)
     if change == "wrong_digest": response["scanner_evidence_binding"]["scanner_artifact_sha256s"]["semgrep"] = "0" * 64
     if change == 'failed': inventory.scan['scanner_results'][0]['status'] = 'failed'
     if change == 'timed_out': inventory.scan['scanner_results'][0]['timed_out'] = True

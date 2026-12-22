@@ -7,6 +7,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any, Mapping
 
+from nico.requester_activity import guarded_target
 from nico.comprehensive_report_worker_runtime_v90 import (
     install_report_worker_runtime_v90,
     report_stage,
@@ -307,7 +308,7 @@ class ComprehensiveStagePublicationCoordinator:
                     _LOCAL_TASKS.pop(lease_id, None)
 
         threading.Thread(
-            target=invoke,
+            target=guarded_target(invoke),
             name=f"nico-comprehensive-stage-{stage_id[:24]}-{lease_id[-8:]}",
             daemon=True,
         ).start()

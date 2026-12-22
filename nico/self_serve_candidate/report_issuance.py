@@ -60,7 +60,7 @@ class _Revocation(BaseModel):
     revision: Annotated[int, Field(gt=0, lt=2**31)]
 
 
-def _sealed_pair(record, payload, *, pilot=False):
+def _sealed_pair(record, payload, *, pilot=False, verified_scores=None):
     source = record["identity"]["report_language"]
     if source not in _LANGUAGES:
         raise ValueError("invalid_report_language")
@@ -71,6 +71,10 @@ def _sealed_pair(record, payload, *, pilot=False):
         {**record["identity"], "reports": package}, package["json"],
     )["report_id"]
     localized = _assemble_target(package["json"], other)
+    if verified_scores is not None:
+        from nico.ordinary_score_policy import _seven
+        if _seven(localized["json"]["assessment"]) != verified_scores:
+            raise DownloadUnavailable()
     # The locale renderer returns a package built from canonical JSON. Carry
     # the validated source report ID when the outer envelope omits that field.
     localized.setdefault("report_id", source_id)
@@ -103,6 +107,7 @@ def _sealed_pair(record, payload, *, pilot=False):
         printed = _verify_certificate(
             content, locale=language, run_id=record["identity"]["run_id"], pilot=pilot,
             repository=record["identity"]["repository"], commit_sha=record["identity"]["commit_sha"],
+            require_disclosure=verified_scores is not None,
         )
         if (printed != source_digest or prepared.authorization["source_pdf_sha256"] != source_digest
                 or prepared.authorization["source_report_artifact_digest"] != identity["report_artifact_digest"]):
@@ -112,18 +117,44 @@ def _sealed_pair(record, payload, *, pilot=False):
     return tuple(pair)
 
 
+def _verify_automatic_report(record, store):
+    """Reconcile the exact sealed source with retained scanner bytes, without a browser assertion."""
+    from nico.complete_assessment_gate_v1 import require_retained_assessment, scanner_execution_summary
+    from nico.comprehensive_scanner_inventory_v1 import scanner_evidence_binding, verify_status_scanner_evidence
+
+    identity = record["identity"]
+    canonical = report_package_from_record(record)["json"]
+    expected = {"expected_commit": identity["commit_sha"], "expected_run": identity["run_id"]}
+    projection = {
+        **{key: identity[key] for key in ("run_id", "customer_id", "project_id", "repository", "commit_sha")},
+        "terminal": record["terminal"], "revision": record["revision"],
+        "scanner_execution_summary": scanner_execution_summary(canonical, **expected),
+        "scanner_evidence_binding": scanner_evidence_binding(record, canonical),
+    }
+    status = verify_status_scanner_evidence(projection)
+    require_retained_assessment(canonical, status, **expected)
+    from nico.ordinary_score_policy import verify_issue
+    try:
+        return verify_issue(record, canonical, store)
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        raise DownloadUnavailable() from None
+
+
 def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRouter:
     router = APIRouter(prefix="/internal/requester-reports", include_in_schema=False)
 
     if not automatic or store.pilot != pilot:
         return router
 
-    def source(request, run_id):
+    def source(request, run_id, policy):
         if not is_requester_run_id(run_id):
             raise DownloadUnavailable()
         service = ordinary._service(ordinary._controller(request))
         reservation = service.load_public_intake(run_id) or {}
         binding = reservation.get("payload", {}).get("requester_binding", {})
+        if (policy.from_installation != (binding.get("automatic_report") is True)
+                or (policy.from_installation and pilot)):
+            raise DownloadUnavailable()
         actor = binding.get("actor_id")
         if reservation.get("status") != "accepted" or type(actor) is not int or actor <= 0:
             raise DownloadUnavailable()
@@ -143,7 +174,7 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
                                      authorize=lambda: bound_native_policy(request, policy)):
                 raise DownloadUnavailable()
             return {"state": "revoked"}
-        record, actor = source(request, run_id)
+        record, actor = source(request, run_id, policy)
         if actor != policy.recipient_actor_id:
             raise DownloadUnavailable()
         recipient = Principal("https://github.com", str(actor))
@@ -157,6 +188,10 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
         payload = form.model_dump()
         identity = assert_expected_review_artifact_identity(record, form.expected_artifact_identity)
         ordinary.require_automated_delivery_authorization(record, payload)
+        verified_scores = None
+        if policy.from_installation and operation in ("prepare", "activate"):
+            from nico.source_function_witness_v1 import STORE_STATE_KEY
+            verified_scores = _verify_automatic_report(record, getattr(request.app.state, STORE_STATE_KEY, None))
         if operation.startswith("read-"):
             locale = operation.removeprefix("read-")
             if locale not in _LANGUAGES:
@@ -175,6 +210,7 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
                 item.locale: _verify_certificate(
                     item.content, locale=item.locale, run_id=run_id, pilot=pilot,
                     repository=record["identity"]["repository"], commit_sha=record["identity"]["commit_sha"],
+                    require_disclosure=verified_scores is not None,
                 ) for item in pair
             }
             if (sources[record["identity"]["report_language"]] != identity["artifact_digests"]["pdf"]["sha256"]
@@ -188,7 +224,7 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
         def render():
             if not bound_native_policy(request, form.policy_scope):
                 raise DownloadUnavailable()
-            pair = _sealed_pair(record, payload, pilot=pilot)
+            pair = _sealed_pair(record, payload, pilot=pilot, verified_scores=verified_scores)
             if not bound_native_policy(request, form.policy_scope):
                 raise DownloadUnavailable()
             return pair

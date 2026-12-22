@@ -116,6 +116,7 @@ def _record(name: str, *, completed: bool = True, source: str = "json") -> dict:
         "verified": completed,
         "verified_for_this_report": completed,
         "exact_commit_match": True,
+        "commit_sha": "a" * 40,
         "artifact_hash": hashlib.sha256(name.encode("utf-8")).hexdigest(),
         "finding_count": 0,
         "execution_source": source,
@@ -129,17 +130,27 @@ def _record(name: str, *, completed: bool = True, source: str = "json") -> dict:
 ])
 def test_reconciliation_refreshes_existing_assurance_from_final_applicability(paths, expected_count, expected_status):
     from nico.comprehensive_score_assurance_ledger_v45 import bind_source_security_assurance
+    from tests.test_snapshot_repository_evidence import report_coverage
 
     raw = _record("semgrep")
     raw.update(applicable=None, applicability_state="applicability_unproven", verified_complete=True)
+    identity = dict(repository="example/applicability", run_id="run-1", commit_sha=raw["commit_sha"])
+    # Keep acquisition and execution verified in both arms. A C header
+    # alone supplies no positive Python/Node applicability signal for Semgrep.
+    files = {path: "const x = 1;" for path in paths} or {"src/main.h": "int x;"}
+    coverage = report_coverage(identity, files, list(files))
+    observed = dict(scanner_name="semgrep", execution_status="completed_clean",
+                    execution_evidence_verified=True, execution_observed=True,
+                    output_capture_complete=True, returncode_valid=True, timed_out=False,
+                    output_truncated=False, observed_finding_count=0)
+    provenance = dict(assessment_run_id=identity["run_id"], assessed_repository_commit=identity["commit_sha"],
+                      scanner_execution_evidence=dict(identity, verification_status="verified",
+                                                      scanner_records=[observed]))
     canonical = bind_source_security_assurance({
-        "repository_evidence": {"file_evidence": {"sampled_paths": paths}},
-        "assessment": {"technical_score": 74},
-        "stage_summaries": [{"profile_coverage": {
-            "inventory_complete": True, "observed_source_files": 1,
-            "eligible_source_files": 1, "analyzed_source_files": 1,
-            "unsampled_eligible_source_files": 0,
-        }}],
+        "identity": identity,
+        "repository_evidence": {"file_evidence": {"sampled_paths": list(files)}},
+        "assessment": {"technical_score": 74, "nico_release_provenance": provenance},
+        "stage_summaries": [{"profile_coverage": coverage}],
         "requested_scanner_records": [raw],
         "scanner_execution_records": [raw],
         "live_scanner_evidence": {"tools_requested": ["semgrep"], "tools_run": ["semgrep"]},
@@ -478,3 +489,17 @@ def test_report_runtime_reconciles_after_authoritative_projection_without_redesi
     assert '"redesign_performed": False' in source
     assert '"existing_report_renderer_preserved": True' in mobile
     assert '"report_redesign_performed": False' in mobile
+
+@pytest.mark.parametrize("binding", [{}, {"target_sha": "a" * 40}, {"commit_sha": "b" * 40}])
+def test_authoritative_completion_requires_matching_observed_revision(binding):
+    from nico.comprehensive_authoritative_scanner_truth_v62 import _authoritative_truth, _phase14_records
+
+    target = "a" * 40
+    raw = _record("bandit")
+    raw.pop("commit_sha")
+    raw.update(binding)
+    truth, _ = _authoritative_truth({"commit_sha": target, "requested_scanner_records": [raw]})
+    assert truth["bandit"]["status"] == "incomplete"
+    assert truth["bandit"]["completed"] is False
+    [projected] = _phase14_records([raw], commit_sha=target)
+    assert not (projected["status"] == "completed" and projected["commit_sha"] == target)

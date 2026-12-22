@@ -4,7 +4,7 @@ import base64
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 
 import requests
 
@@ -65,11 +65,14 @@ def _bounded_get_json(self: Any, url: str, params: dict[str, Any] | None = None)
         return None, "GitHub returned a non-JSON response."
 
 
+_T = TypeVar("_T")
+
+
 def _serial_fetch(
     ordered: list[str],
-    fetcher: Callable[[str], tuple[str | None, str | None]],
-) -> dict[str, tuple[str | None, str | None]]:
-    results: dict[str, tuple[str | None, str | None]] = {}
+    fetcher: Callable[[str], tuple[_T | None, str | None]],
+) -> dict[str, tuple[_T | None, str | None]]:
+    results: dict[str, tuple[_T | None, str | None]] = {}
     for path in ordered:
         try:
             results[path] = fetcher(path)
@@ -80,13 +83,13 @@ def _serial_fetch(
 
 def _parallel_fetch(
     paths: list[str],
-    fetcher: Callable[[str], tuple[str | None, str | None]],
-) -> dict[str, tuple[str | None, str | None]]:
+    fetcher: Callable[[str], tuple[_T | None, str | None]],
+) -> dict[str, tuple[_T | None, str | None]]:
     ordered = list(dict.fromkeys(str(path) for path in paths if str(path)))
     if not ordered:
         return {}
     workers = max(1, min(GITHUB_FILE_FETCH_WORKERS, len(ordered)))
-    results: dict[str, tuple[str | None, str | None]] = {}
+    results: dict[str, tuple[_T | None, str | None]] = {}
     try:
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="nico-github-file") as executor:
             future_paths = {executor.submit(fetcher, path): path for path in ordered}
@@ -166,7 +169,7 @@ def _bounded_workflows(client: Any, repo: str) -> tuple[dict[str, str], list[str
     return workflows, unavailable
 
 
-def _snapshot_text_file(client: Any, repository: str, path: str, ref: str) -> tuple[str | None, str | None]:
+def _snapshot_bytes(client: Any, repository: str, path: str, ref: str) -> tuple[bytes | None, str | None]:
     value, error = snapshot_evidence._contents(client, repository, path, ref)
     if error:
         return None, error
@@ -175,7 +178,7 @@ def _snapshot_text_file(client: Any, repository: str, path: str, ref: str) -> tu
     if int(value.get("size") or 0) > hosted.MAX_FILE_BYTES:
         return None, f"{path} exceeds the hosted text-inspection limit."
     try:
-        return base64.b64decode(value.get("content") or "").decode("utf-8", errors="replace"), None
+        return base64.b64decode(value.get("content") or ""), None
     except Exception:
         return None, f"{path} could not be decoded at the captured commit."
 
@@ -203,12 +206,26 @@ def _bounded_snapshot_profile(client: Any, repository: str, snapshot: dict[str, 
     candidates = [path for path in hosted.KNOWN_FILE_PATHS if path in sizes]
     candidates.extend(path for path in sizes if path not in candidates and hosted.should_fetch_path(path, sizes[path]))
     selected = candidates[: hosted.MAX_TEXT_FILES]
-    fetched = _parallel_fetch(selected, lambda path: _snapshot_text_file(client, repository, path, commit_sha))
+    from nico.snapshot_execution_inputs import matches_tree, raw_input_record
+    from nico.full_source_archive_profile_v1 import lfs_pointer_entry
+    entries = {row["path"]: row for row in tree if isinstance(row, dict) and isinstance(row.get("path"), str)}
+    modes = {"blob": ("100644", "100755", "120000"), "tree": ("040000",), "commit": ("160000",)}
+    valid = (len(entries) == len(tree) and isinstance(tree_value, dict) and tree_value.get("truncated") is False
+             and all(row.get("mode") in modes.get(row.get("type"), ())
+                     and isinstance(row.get("sha"), str)
+                     and (row["type"] != "blob" or type(row.get("size")) is int and row["size"] >= 0)
+                     for row in entries.values()))
+    records = {}
+    fetched = _parallel_fetch(selected, lambda path: _snapshot_bytes(client, repository, path, commit_sha))
     files: dict[str, str] = {}
     for path in selected:
-        text, error = fetched.get(path, (None, "Captured-commit collection did not return a result."))
-        if text is not None:
-            files[path] = text
+        raw, error = fetched.get(path, (None, "Captured-commit collection did not return a result."))
+        if raw is not None:
+            files[path] = raw.decode("utf-8", errors="replace")
+            record = raw_input_record(raw)
+            if (matches_tree(record, entries.get(path, {}))
+                    and lfs_pointer_entry(path, files[path]) is None):
+                records[path] = record
         elif path in hosted.KNOWN_FILE_PATHS:
             unavailable.append(snapshot_evidence._safe_note(f"Captured-commit file {path}", error))
     budget = collection_budget_status(client)
@@ -216,7 +233,14 @@ def _bounded_snapshot_profile(client: Any, repository: str, snapshot: dict[str, 
         unavailable.append("Captured-commit collection reached its bounded runtime; remaining files are unavailable for this run.")
     return {
         "files": files,
-        "tree_paths": list(sizes),
+        "raw_input_records": records,
+        "raw_input_selected_paths": selected,
+        "acquisition_limits": dict(file_limit=hosted.MAX_TEXT_FILES, per_file_bytes=hosted.MAX_FILE_BYTES,
+                                   **snapshot_evidence._api_deadlines(client)),
+        "raw_blob_inventory": entries,
+        "tree_paths": list(sizes) + [p for p, row in entries.items() if row.get("type") == "commit"],
+        "submodule_entries": [dict(path=p, commit_sha=row.get("sha")) for p, row in entries.items()
+                              if row.get("type") == "commit"],
         "root_items": root_items,
         "unavailable": sorted(set(unavailable)),
         "collection_budget": budget,
@@ -231,7 +255,7 @@ def _bounded_snapshot_profile(client: Any, repository: str, snapshot: dict[str, 
             else False
         ),
         "tree_collection_succeeded": (
-            tree_error is None
+            valid and tree_error is None
             and isinstance(tree_value, dict)
             and isinstance(tree_value.get("tree"), list)
         ),

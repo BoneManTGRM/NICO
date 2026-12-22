@@ -131,6 +131,11 @@ jobs:
           assert 'async function retry()' in controller
           PY
 
+  post-promotion:
+    if: github.event_name == 'workflow_run'
+    permissions: {}
+    uses: ./.github/workflows/require-post-promotion.yml
+
   live-production:
     name: Observe one completed deployed run twice
     if: >-
@@ -142,7 +147,7 @@ jobs:
       actions: read
       statuses: write
       id-token: write
-    needs: contract
+    needs: [contract, post-promotion]
     runs-on: ubuntu-latest
     timeout-minutes: 330
     environment: production-smoke

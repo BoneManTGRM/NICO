@@ -4,6 +4,7 @@ import threading
 from copy import deepcopy
 from typing import Any, Callable
 
+from nico.requester_activity import guarded_target, scanner_retry
 from nico.storage import STORE, StorageAdapter, utc_now
 
 SNAPSHOT_SCANNER_RESILIENCE_VERSION = "nico.snapshot_scanner_resilience.v1"
@@ -110,8 +111,6 @@ def _resume_snapshot_scanner_run(
     thread_factory: Callable[..., threading.Thread] = threading.Thread,
 ) -> dict[str, Any]:
     from nico import scanner_recovery as recovery
-    from nico import scanner_worker as base
-    from nico import snapshot_scanner_worker
 
     active = recovery._store(store)
     normalized_scan_id = str(scan_id or "").strip()
@@ -160,6 +159,15 @@ def _resume_snapshot_scanner_run(
             "automatic_resume": False,
             "client_delivery_allowed": False,
         }
+
+    with scanner_retry(active, current):
+        return _launch_resume(active, normalized_scan_id, current, actor, thread_factory)
+
+
+def _launch_resume(active, normalized_scan_id, current, actor, thread_factory):
+    from nico import scanner_recovery as recovery
+    from nico import scanner_worker as base
+    from nico import snapshot_scanner_worker
 
     existing_recovery = current.get("recovery") if isinstance(current.get("recovery"), dict) else {}
     now_text = utc_now()
@@ -214,11 +222,14 @@ def _resume_snapshot_scanner_run(
             "client_delivery_allowed": False,
         }
 
+    identity = ("run_id", "snapshot_id", "snapshot_commit_sha", "repository", "customer_id", "project_id")
+    if any(claimed.get(field) != current.get(field) for field in identity):
+        raise RuntimeError("scanner_resume_identity_changed")
     payload = _snapshot_resume_payload(claimed)
     try:
         base.SCAN_JOBS[normalized_scan_id] = deepcopy(claimed)
         thread = thread_factory(
-            target=snapshot_scanner_worker._run_snapshot_scan,
+            target=guarded_target(snapshot_scanner_worker._run_snapshot_scan),
             args=(normalized_scan_id, payload),
             daemon=True,
             **({'kwargs': {'execution_record': deepcopy(claimed)}} if claimed.get('cpp_worker_child') else {}),

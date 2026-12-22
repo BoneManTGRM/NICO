@@ -138,13 +138,11 @@ def test_measured_python_nesting_keeps_existing_score_contract():
 def test_cpp_architecture_and_analysis_use_the_same_source_population(monkeypatch):
     from nico import snapshot_repository_evidence as module
     from nico.storage import MemoryAdapter
-    from tests.test_snapshot_repository_evidence import FakeSnapshotClient, _context, _snapshot
+    from tests.test_snapshot_repository_evidence import FakeSnapshotClient, _context, _snapshot, git_profile
     client = FakeSnapshotClient()
     client.files = {'src/value.cpp': 'int value(int x) { return x; }\n',
                     'include/value.hpp': 'int value(int x);\n'}
-    profile = {'files': client.files, 'tree_paths': sorted(client.files), 'root_items': ['src', 'include'],
-               'unavailable': [], 'unavailable_paths': [], 'tree_sha': 'b' * 40,
-               'tree_collection_succeeded': True, 'tree_truncated': False}
+    profile = git_profile(client.files)
     monkeypatch.setattr(module, '_profile', lambda *args: profile)
     monkeypatch.setattr(module, '_public_git_profile', lambda *args: (profile, ''))
     class SyntheticStore(MemoryAdapter):
@@ -152,7 +150,7 @@ def test_cpp_architecture_and_analysis_use_the_same_source_population(monkeypatc
             return None
     store = SyntheticStore()
     context = _context()
-    snapshot = _snapshot(context)
+    snapshot = dict(_snapshot(context), tree_sha=profile["tree_sha"])
     repository, complexity = module.collect_snapshot_repository_evidence(context, snapshot, client=client, store=store)
     assert repository['snapshot_commit_sha'] == complexity['snapshot_commit_sha'] == snapshot['commit_sha']
     assert complexity['cpp_files_analyzed'] == 2

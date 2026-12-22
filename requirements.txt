@@ -9,6 +9,7 @@ reportlab==5.1.0
 pillow==13.0.0
 idna==3.20
 pypdf==6.21.4
+PyYAML==6.0.3
 python-multipart==0.0.32
 psycopg[binary]>=3.3.4,<4
 pip-audit==2.10.1

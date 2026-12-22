@@ -120,6 +120,11 @@ jobs:
             tests/test_proof_runner_mask_channel.py \
             tests/test_mobile_visibility_lifecycle_proof_v1.py::test_installed_headed_chromium_observes_real_browser_visibility
 
+  post-promotion:
+    if: github.event_name == 'workflow_run'
+    permissions: {}
+    uses: ./.github/workflows/require-post-promotion.yml
+
   live-production:
     name: Reload mobile assessment and download the exact review PDF
     if: >-
@@ -131,7 +136,7 @@ jobs:
       actions: read
       statuses: write
       id-token: write
-    needs: contract
+    needs: [contract, post-promotion]
     runs-on: ubuntu-latest
     timeout-minutes: 180
     environment: production-smoke

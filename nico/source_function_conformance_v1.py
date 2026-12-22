@@ -68,7 +68,7 @@ def _qualified_coverage(repository: dict, complexity: dict, value: dict) -> dict
     unsampled = _coverage_counts(coverage, paths, sampled, analyzed)
     if not complete:
         raise _QualificationUnavailable('source_inventory_incomplete')
-    if unsampled:
+    if unsampled or coverage.get("source_acquisition_v1") != "complete":
         raise _QualificationUnavailable('eligible_acquisition_incomplete')
     _parser_population(coverage, files, supported)
     return deepcopy(coverage)

@@ -150,12 +150,23 @@ importlib.import_module(BOOTSTRAP)
 test = runpy.run_path(TEST_FILE)
 from nico import v2_pipeline_adapter as adapter
 from nico.complete_assessment_gate_v1 import complete_assessment_evidence
+from nico.comprehensive_report_package import _stage_summary
 from nico.comprehensive_retained_scanner_evidence_v1 import compact_scanner_records
 raw = test['source_records']()
+from tests.test_snapshot_repository_evidence import report_coverage
 sha, run = test['SHA'], test['RUN']
+identity = dict(repository='example/projection-fixture', commit_sha=sha, run_id=run)
+coverage = report_coverage(identity, {'standalone.js':'console.log(1)'}, ['standalone.js'])
+stage = _stage_summary('architecture_and_data_flow', {
+    'status': 'complete', 'findings': [], 'unavailable': [],
+    'evidence': {'profile_coverage': coverage},
+})
+assert stage['findings'] == [] and stage['unavailable'] == []
+assert stage['profile_coverage'] == coverage
 compact = compact_scanner_records({'scan_id':'scan_projection_fixture','scanner_results':raw},commit_sha=sha)
 result = adapter.apply_v2_pipeline({'status':'complete','report_package':{'json':{
- 'identity':{'repository':'example/projection-fixture','commit_sha':sha,'run_id':run,
+ 'stage_summaries':[stage],
+ 'identity':{**identity,
  'evidence_ledger_id':'ledger_projection_fixture','customer_id':'fixture','project_id':'fixture',
  'report_language':LOCALE,'generated_at':'2026-09-05T00:00:00Z'},
  'generated_at':'2026-09-05T00:00:00Z',
@@ -165,6 +176,8 @@ result = adapter.apply_v2_pipeline({'status':'complete','report_package':{'json'
 canonical = result['report_package']['json']
 verdict = complete_assessment_evidence(canonical,expected_commit=sha,expected_run=run)
 assert verdict['passed'],verdict['failures']
+assert any(stage.get('profile_coverage', {}).get('acquisition_identity') == coverage['acquisition_identity']
+           for stage in canonical['stage_summaries'])
 assert result['client_delivery_allowed'] is False
 assert result['report_package']['pdf_base64']
 '''

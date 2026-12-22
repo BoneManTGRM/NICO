@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass
 from typing import Callable
 from uuid import uuid4
 
+from nico.requester_activity import ACTIVITY_TABLE_OK
 from nico.storage import PostgresAdapter
 
 WORKFLOW = "assessment_worker_job.v1"
@@ -149,6 +150,14 @@ class WorkerJobs:
             if contract is not None:
                 payload["contract"] = contract
             if scan is not None:
+                from nico.requester_activity import retain_attempt
+
+                # Same primary, same transaction as the insert-only job identity.
+                # Do not ship the local activity key in the public worker projection.
+                attempt = retain_attempt()
+                if attempt is not None:
+                    payload["requester_attempt"] = attempt
+                    self._require_original_attempt(connection, payload)
                 payload["source_access"] = {"mode": scan.get("provider_access_mode"),
                                             "credential_used": scan.get("provider_credential_used")}
             connection.execute(
@@ -159,6 +168,7 @@ class WorkerJobs:
             )
             existing = self._read(connection, identity, lock=True)
             if (existing is None or existing["limits"] != asdict(limits)
+                    or existing.get("requester_attempt") != payload.get("requester_attempt")
                     or existing.get("contract") != contract
                     or existing.get("source_access") != payload.get("source_access")):
                 raise JobConflict("worker_job_enqueue_conflict")
@@ -216,7 +226,31 @@ class WorkerJobs:
                                        "WHERE scan_id=%s", (scan["status"], self.adapter._jsonb(scan), identity.scan_id))
             return result
 
-    def reserve_dispatch(self, identity: JobIdentity, repository: str, *, authentication_mode=None) -> str | None:
+    @staticmethod
+    def _require_original_attempt(connection, payload):
+        # A restarted process must not adopt an old requester job as a
+        # specialist job. A matching ID prefix alone does not imply requester.
+        from nico.self_serve_candidate.run_identity import is_requester_run_id
+
+        run_id = payload["identity"]["run_id"]
+        if "requester_attempt" in payload:
+            if connection.execute(
+                "SELECT 1 FROM nico_requester_activity WHERE attempt=%s "
+                f"AND {ACTIVITY_TABLE_OK} FOR KEY SHARE",
+                (payload["requester_attempt"],),
+            ).fetchone() is None:
+                raise JobConflict("worker_activity_unconfirmed")
+        elif is_requester_run_id(run_id):
+            row = connection.execute(
+                "SELECT NOT row_security_active('nico_comprehensive_intake_reservations') "
+                "AND NOT EXISTS (SELECT 1 FROM nico_comprehensive_intake_reservations "
+                "WHERE run_id=%s AND payload ? 'requester_binding') AS unbound", (run_id,),
+            ).fetchone()
+            if not row or row["unbound"] is not True:
+                raise JobConflict("worker_activity_missing")
+
+    def reserve_dispatch(self, identity: JobIdentity, repository: str, *, authentication_mode=None,
+                         repository_id=None) -> str | None:
         """Commit one launch reservation before any external submission.
 
         A crashed pending reservation is ambiguous, never permission to resend.
@@ -230,10 +264,15 @@ class WorkerJobs:
             if (payload.get('dispatch') is not None or payload['status'] != 'queued'
                     or now >= payload['deadline_epoch']):
                 return None, False
+            self._require_original_attempt(_connection, payload)
             nonce = uuid4().hex
             payload['dispatch'] = {'nonce': nonce, 'repository': repository,
                 'state': 'pending', 'reserved_epoch': now, 'run_id': None,
                 'authentication_mode': authentication_mode}
+            if 'requester_attempt' in payload:
+                if not isinstance(repository_id, str) or not re.fullmatch(r'[1-9][0-9]{0,19}', repository_id):
+                    raise JobConflict('worker_dispatch_repository_unconfirmed')
+                payload['dispatch']['repository_id'] = repository_id
             return nonce, True
         return self._change(identity, operation)
 
@@ -246,20 +285,26 @@ class WorkerJobs:
 
         def operation(payload, now, _connection):
             dispatch = payload.get('dispatch') or {}
+            outcome = state
+            if 'requester_attempt' in payload and state == 'accepted':
+                expected = f"github:{dispatch.get('repository_id')}:{run_id}:1"
+                if run_id is None or dispatch.get('oidc_worker', expected) != expected:
+                    outcome = 'unknown'
             if dispatch.get('nonce') != nonce:
                 raise JobConflict('worker_dispatch_reservation_conflict')
             if dispatch.get('state') != 'pending':
-                if dispatch.get('state') == state and dispatch.get('run_id') == run_id:
+                if dispatch.get('state') == outcome and dispatch.get('run_id') == run_id:
                     return payload, False
                 raise JobConflict('worker_dispatch_result_conflict')
             # Mutate the freshly locked row; never replace a racing lease or receipt.
-            payload['dispatch'] = {**dispatch, 'state': state, 'finished_epoch': now, 'run_id': run_id}
+            payload['dispatch'] = {**dispatch, 'state': outcome, 'finished_epoch': now, 'run_id': run_id}
             if state == 'rejected' and payload['status'] == 'queued' and payload['attempts'] == 0:
                 payload.update(status='failed', failure_code='worker_dispatch_rejected')
             return payload, True
         return self._change(identity, operation)
 
-    def claim(self, identity: JobIdentity, worker_id: str, *, claim_nonce: str | None = None) -> dict | None:
+    def claim(self, identity: JobIdentity, worker_id: str, *, claim_nonce: str | None = None,
+              authority=None) -> dict | None:
         if not isinstance(worker_id, str) or not worker_id.strip() or len(worker_id) > 256:
             raise ValueError("worker_id_invalid")
 
@@ -267,6 +312,36 @@ class WorkerJobs:
             raise ValueError("worker_nonce_invalid")
 
         def operation(payload, now, _connection):
+            self._require_original_attempt(_connection, payload)
+            if "requester_attempt" in payload:
+                # Only the job-scoped, release-checked GitHub OIDC claim supplies
+                # run_attempt. Neither a dispatch response nor a lease count does.
+                from nico.assessment_worker_auth import WorkerAuthority
+
+                dispatch = payload.get("dispatch") or {}
+                if (not isinstance(authority, WorkerAuthority) or not claim_nonce
+                        or authority != WorkerAuthority(identity.job_id, identity.release_revision,
+                                                        worker_id, claim_nonce)
+                        or not re.fullmatch(r"github:[1-9][0-9]{0,19}:[1-9][0-9]{0,19}:1", worker_id)):
+                    raise JobConflict("worker_authority_unconfirmed")
+                _, repository_id, run_id, _ = worker_id.split(":")
+                if (dispatch.get("repository_id") != repository_id
+                        or dispatch.get("state") not in {"pending", "unknown", "accepted"}
+                        or dispatch.get("run_id") not in (None, int(run_id))
+                        or dispatch.get("oidc_worker", worker_id) != worker_id):
+                    raise JobConflict("worker_dispatch_identity_conflict")
+                # Preserve even an early or late authenticated observation without
+                # upgrading ambiguous dispatch to acceptance or issuing a lease.
+                first = "oidc_worker" not in dispatch
+                dispatch["oidc_worker"] = worker_id
+                if (dispatch.get("state") != "accepted" or dispatch.get("run_id") is None
+                        or payload["status"] in TERMINAL or now >= payload["deadline_epoch"]):
+                    return None, first
+                if payload["attempts"]:
+                    if (payload["status"] == "running" and now < payload["lease_until_epoch"]
+                            and payload.get("claim_nonce") == claim_nonce and payload["worker_id"] == worker_id):
+                        return payload, False
+                    return None, False
             if payload["status"] in TERMINAL:
                 return None, False
             if now >= payload["deadline_epoch"]:
@@ -305,7 +380,8 @@ class WorkerJobs:
                                lease_until_epoch=0)
             elif payload["status"] == "running" and now >= payload["lease_until_epoch"]:
                 exhausted = payload["attempts"] >= payload["limits"]["max_attempts"]
-                payload.update(status="failed" if exhausted else "queued", lease_until_epoch=0,
+                payload.update(status="failed" if exhausted or "requester_attempt" in payload else "queued",
+                               lease_until_epoch=0,
                                failure_code="attempt_budget_exhausted" if exhausted else "worker_lease_expired")
             else:
                 return payload, False
@@ -413,7 +489,9 @@ class WorkerJobs:
 
         def operation(payload, now, _connection):
             self._owned(payload, lease_id, now, worker_id)
-            payload.update(status=("queued" if retryable and payload["attempts"] < payload["limits"]["max_attempts"] else "failed"),
+            requeue = (retryable and "requester_attempt" not in payload
+                       and payload["attempts"] < payload["limits"]["max_attempts"])
+            payload.update(status=("queued" if requeue else "failed"),
                            failure_code=failure_code, lease_until_epoch=0)
             return payload, True
         return self._change(identity, operation)

@@ -128,6 +128,13 @@ def _scanner_metadata(record: Mapping[str, Any], *, scan: Mapping[str, Any], com
     return {
         "scanner_name": _scanner_name(record),
         "execution_status": state if state in _STATES else "unknown",
+        # Omitted details and an explicit empty result are different observations.
+        "observed_finding_count": (
+            _number(record.get("findings_count"))
+            if isinstance(record.get("findings"), list)
+            and len(record["findings"]) == _number(record.get("findings_count"))
+            else None
+        ),
         "exit_code": record.get("exit_code", record.get("returncode")) if type(record.get("exit_code", record.get("returncode"))) is int else None,
         "source_identity_verified": source_matches,
         "source_checkout_verified": record.get('source_checkout_verified') if type(record.get('source_checkout_verified')) is bool else None,
@@ -327,7 +334,7 @@ def verify_status_scanner_evidence(response: Mapping[str, Any]) -> dict[str, Any
     Only derived execution credit changes; historical reports and approvals do not.
     """
     import json
-    from nico.complete_assessment_gate_v1 import REQUIRED_TOOLS
+    from nico.complete_assessment_gate_v1 import REQUIRED_TOOLS, observed_execution_complete
 
     result = deepcopy(dict(response))
     if result.get("terminal") is not True or not isinstance(result.get("scanner_execution_summary"), Mapping):
@@ -352,11 +359,12 @@ def verify_status_scanner_evidence(response: Mapping[str, Any]) -> dict[str, Any
         state_valid = (
             item.get('execution_status') == 'not_applicable' and item.get('applicable') is False
             and item.get('applicability_observation_verified') is True
-        ) or (
-            item.get('execution_status') in {'complete', 'completed', 'completed_clean', 'completed_with_findings'}
-            and (item.get('execution_observed') is True or (
-                name == 'typescript' and item.get('coverage_basis') == 'authenticated_retained_typescript_ci'
-            )) and item.get('output_capture_complete') is True
+        ) or observed_execution_complete(item) or (
+            # Retained TypeScript CI is separate from observed execution.
+            name == 'typescript' and item.get('coverage_basis') == 'authenticated_retained_typescript_ci'
+            and item.get('execution_observed') is False
+            and item.get('execution_status') in {'complete', 'completed', 'completed_clean', 'completed_with_findings'}
+            and item.get('output_capture_complete') is True
             and item.get('output_truncated') is not True and item.get('timed_out') is not True
             and item.get('returncode_valid') is not False and item.get('applicable') is not False
             and item.get('source_checkout_verified') is not False

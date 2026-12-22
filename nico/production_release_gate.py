@@ -11,7 +11,12 @@ from nico.operations_readiness import OPERATIONS_READINESS_SCHEMA
 
 PRODUCTION_RELEASE_GATE_SCHEMA = "nico.production_release_gate.v1"
 FRONTEND_DEPLOYMENT_SCHEMA = "nico.frontend_deployment.v1"
+PRODUCTION_PROOFS = {
+    "Frontend Production Release Proof": ".github/workflows/frontend-production-release-proof.yml",
+    "Spanish Comprehensive Production Proof": ".github/workflows/spanish-comprehensive-production-proof.yml",
+}
 REQUIRED_WORKFLOWS = (
+    *PRODUCTION_PROOFS,
     "NICO CI",
     "Node.js CI",
     "CodeQL Advanced",
@@ -118,12 +123,54 @@ def _run_order(run: dict[str, Any]) -> tuple[int, int, int]:
     return number("run_number"), number("run_attempt"), number("id")
 
 
+def _protected_reconciliation(repository: str, sha: str) -> dict[str, tuple[int, int, int]] | None:
+    # No authenticated Atlas reader is available. Never populate this from CLI
+    # arguments, workflow inputs, statuses or the candidate's environment.
+    # A future reader must authenticate the same rollout approval, landed tree,
+    # independent verdict and ordered provider receipts before returning IDs.
+    return None
+
+
+def reconciled_proofs(repository: str, sha: str, runs: list[Any]) -> dict[str, dict[str, Any]]:
+    if repository != "BoneManTGRM/NICO" or not normalize_sha(sha) or sha == "0" * 40:
+        return {}
+    approved = _protected_reconciliation(repository, sha)
+    if not approved or set(approved) != set(PRODUCTION_PROOFS):
+        return {}
+    matched = {}
+    for name, path in PRODUCTION_PROOFS.items():
+        ids = approved[name]
+        if (type(ids) is not tuple or len(ids) != 3
+                or any(type(value) is not int or value <= 0 for value in ids)):
+            return {}
+        workflow_id, run_id, attempt = ids
+        rows = [row for row in runs if _dict(row).get("id") == run_id]
+        if len(rows) != 1:
+            return {}
+        run = rows[0]
+        if (any(type(run.get(key)) is not int for key in ("workflow_id", "id", "run_attempt"))
+                or run.get("workflow_id") != workflow_id or run.get("run_attempt") != attempt
+                or run.get("name") != name or run.get("path") != path
+                or _dict(run.get("repository")).get("full_name") != repository
+                or _dict(run.get("head_repository")).get("full_name") != repository
+                or run.get("head_sha") != sha or run.get("head_branch") != "main"
+                or run.get("event") != "workflow_dispatch" or run.get("status") != "completed"
+                or run.get("conclusion") != "success"):
+            return {}
+        matched[name] = {"workflow_id": workflow_id, "id": run_id, "run_attempt": attempt,
+                         "name": name, "path": path, "head_sha": sha, "event": "workflow_dispatch",
+                         "status": "completed", "conclusion": "success"}
+    if any(len({row[key] for row in matched.values()}) != 2 for key in ("workflow_id", "id")):
+        return {}
+    return matched
+
+
 def workflow_summary(workflow_runs: list[Any]) -> dict[str, dict[str, Any]]:
     latest: dict[str, dict[str, Any]] = {}
     for raw in workflow_runs:
         run = _dict(raw)
         name = str(run.get("name") or "").strip()
-        if not name:
+        if not name or name in PRODUCTION_PROOFS:
             continue
         current = latest.get(name)
         if current is None or _run_order(run) >= _run_order(current):
@@ -215,6 +262,8 @@ def build_production_release_manifest(
     backend_origin = safe_origin(backend_url)
     frontend_origin = safe_origin(frontend_url)
     workflows = workflow_summary(workflow_runs)
+    proofs = reconciled_proofs(repository, expected, workflow_runs)
+    workflows.update(proofs)
     providers = provider_summary(check_runs, commit_statuses)
 
     backend_deployment = _dict(backend.get("deployment"))
@@ -275,7 +324,9 @@ def build_production_release_manifest(
                     "head_sha": run.get("head_sha") or "missing",
                 },
                 {"status": "completed", "conclusion": "success", "head_sha": expected or expected_sha},
-                f"Run {name} for the exact release SHA and require a successful conclusion.",
+                ("Require authenticated post-promotion reconciliation of both exact proof attempts."
+                 if name in PRODUCTION_PROOFS else
+                 f"Run {name} for the exact release SHA and require a successful conclusion."),
             )
         )
 
@@ -376,6 +427,7 @@ def build_production_release_manifest(
         "frontend_origin": frontend_origin,
         "backend_commit": backend_commit,
         "frontend_commit": frontend_commit,
+        "reconciled_proofs": proofs,
         "workflow_states": {
             name: {
                 "status": _dict(workflows.get(name)).get("status") or "missing",
@@ -425,6 +477,7 @@ def build_production_release_manifest(
             "deployment_status": frontend.get("status") or "missing",
             "provider": frontend.get("provider") or "unknown",
         },
+        "reconciled_proofs": proofs,
         "workflows": workflows,
         "providers": providers,
         "checks": checks,

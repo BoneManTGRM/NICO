@@ -232,6 +232,11 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  post-promotion:
+    if: github.event_name == 'workflow_run'
+    permissions: {}
+    uses: ./.github/workflows/require-post-promotion.yml
+
   live-production:
     name: Prove iPhone WebKit intake, failure layout, exact-run recovery, and review PDF download
     if: >-
@@ -243,7 +248,7 @@ jobs:
       actions: read
       statuses: write
       id-token: write
-    needs: contract
+    needs: [contract, post-promotion]
     runs-on: ubuntu-latest
     timeout-minutes: 180
     environment: production-smoke

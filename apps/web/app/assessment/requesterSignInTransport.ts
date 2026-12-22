@@ -13,7 +13,7 @@ export type RequesterProgress = {
   total_stages: number;
   available_locales: RequesterLocale[];
 };
-export type RequesterPrefill = (RequesterForm & {recovered?: false; handoff_id?: string; request_run_id?: string; run_id?: string})
+export type RequesterPrefill = (RequesterForm & {recovered?: false; launch_id?: string; handoff_id?: string; request_run_id?: string; run_id?: string})
   | {recovered: true; run_id: string};
 
 type RecoveryRequest =
@@ -46,8 +46,9 @@ export async function requesterAuthorizationLaunch(
   form: RequesterForm,
   locale: RequesterLocale,
   terms: string,
+  launchId?: string,
 ): Promise<RailwayLaunch> {
-  return await prepareLaunch(request, "/sign-in", {...form, locale, terms_shown: terms});
+  return await prepareLaunch(request, "/sign-in", {...form, locale, terms_shown: terms, launch_id: launchId});
 }
 
 export function requesterRecoveryLaunch(request: typeof fetch, recovery: RecoveryRequest): Promise<RailwayLaunch> {
@@ -103,9 +104,22 @@ export async function readRequesterPrefill(
     }
     return {recovered: true, run_id: data.run_id};
   }
+  const launch = data?.launch_id;
+  if (launch !== undefined && (typeof launch !== "string" || !/^[a-f0-9]{32}$/.test(launch))) {
+    throw new Error("requester_prefill_unavailable");
+  }
+  const draft = data?.automatic_draft === true;
+  if (draft && (launch !== undefined || data.permission_attested !== false ||
+      data.handoff_id !== undefined || data.request_run_id !== undefined || data.run_id !== undefined)) {
+    throw new Error("requester_prefill_unavailable");
+  }
+  if (launch && (typeof data.handoff_id !== "string" || typeof data.request_run_id !== "string" ||
+      !/^comprun_5251[0-9a-f]{28}$/.test(data.request_run_id))) {
+    throw new Error("requester_prefill_unavailable");
+  }
   if (data?.locale !== locale || typeof data.repository !== "string" ||
       data.repository.length === 0 || data.repository.length > 160 ||
-      typeof data.full_name !== "string" || !data.full_name.trim() || data.full_name.length > 400 ||
+      typeof data.full_name !== "string" || (!launch && !draft && !data.full_name.trim()) || data.full_name.length > 400 ||
       typeof data.permission_attested !== "boolean" || typeof data.terms_shown !== "string") {
     throw new Error("requester_prefill_unavailable");
   }
@@ -122,6 +136,7 @@ export async function readRequesterPrefill(
       throw new Error("requester_prefill_unavailable");
     }
     if (restored.permission_attested) {
+      if (launch) restored.launch_id = launch;
       restored.handoff_id = data.handoff_id;
       if (data.request_run_id !== undefined) restored.request_run_id = data.request_run_id;
       if (data.run_id !== undefined) restored.run_id = data.run_id;

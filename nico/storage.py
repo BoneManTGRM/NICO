@@ -186,6 +186,12 @@ class StorageAdapter(Protocol):
     def list(self, table: str, customer_id: str | None = None, project_id: str | None = None) -> list[dict[str, Any]]: ...
 
 
+def _acquisition_key(table: str, key: str) -> bool:
+    return table == "evidence_items" and key.startswith(
+        ("evidence_snapshot_repo_", "evidence_snapshot_complexity_")
+    )
+
+
 class MemoryAdapter:
     def __init__(self, persistence_note: str | None = None) -> None:
         self.persistence_note = persistence_note or "DATABASE_URL is not configured; using in-memory fallback and marking persistence unavailable."
@@ -223,7 +229,11 @@ class MemoryAdapter:
         if table not in self._tables:
             self._tables[table] = {}
         item = _with_default_metadata(item_id, payload)
-        self._tables[table][item_id] = item
+        if _acquisition_key(table, item_id):
+            if self._tables[table].setdefault(item_id, item) is not item:
+                raise ValueError("source_acquisition_already_stored")
+        else:
+            self._tables[table][item_id] = item
         return _copy(item)
 
     def get(self, table: str, item_id: str) -> dict[str, Any] | None:
@@ -387,12 +397,18 @@ class PostgresAdapter:
             )
             return
         if table == "evidence_items":
+            # A conflicting first insert must abort, never report success or relabel
+            # an old pair. Other evidence retains the existing upsert behavior.
+            conflict = "" if _acquisition_key(table, item_id) else (
+                "ON CONFLICT (evidence_id) DO UPDATE SET customer_id=EXCLUDED.customer_id, "
+                "project_id=EXCLUDED.project_id, run_id=EXCLUDED.run_id, filename=EXCLUDED.filename, "
+                "content_type=EXCLUDED.content_type, size_bytes=EXCLUDED.size_bytes, metadata=EXCLUDED.metadata"
+            )
             self._execute(
                 """
                 INSERT INTO evidence_items (evidence_id, customer_id, project_id, run_id, filename, content_type, size_bytes, metadata, created_at)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (evidence_id) DO UPDATE SET customer_id=EXCLUDED.customer_id, project_id=EXCLUDED.project_id, run_id=EXCLUDED.run_id, filename=EXCLUDED.filename, content_type=EXCLUDED.content_type, size_bytes=EXCLUDED.size_bytes, metadata=EXCLUDED.metadata
-                """,
+                """ + conflict,
                 (item_id, item.get("customer_id") or "default_customer", item.get("project_id") or "default_project", item.get("run_id"), item.get("filename") or item_id, item.get("content_type"), int(item.get("size_bytes") or 0), json_payload, item.get("created_at")),
             )
             return

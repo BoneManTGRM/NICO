@@ -51,6 +51,13 @@ class PendingIntakeRoundTrip(unittest.TestCase):
                              binding_cookies=[cookie], exchange_verified=exchange or self.exchange,
                              current_terms=terms)
 
+    def test_automatic_request_survives_oauth_without_a_contact_name(self):
+        self.draft = PendingIntake("Example/Project", "", True, "ordinary-v1", "es-MX", "b" * 32)
+        state, cookie = self.start()
+        self.assertEqual(self.finish(state, cookie).intake, self.draft)
+        self.assertIsNone(self.finish(state, cookie))
+        self.assertFalse(self.draft.with_current_terms("ordinary-v2").permission_attested)
+
     def test_independent_connection_restores_fields_once_to_bound_browser(self):
         state, cookie = self.start()
         self.assertIsNone(self.finish(state, "Q" * 43))

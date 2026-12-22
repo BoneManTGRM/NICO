@@ -7,10 +7,12 @@ from time import monotonic, sleep, time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from uuid import UUID
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from nico.requester_activity import ACTIVITY_TABLE_OK
 from nico.self_serve_candidate.oauth_state_store import SQLITE_SCHEMA as STATE_SCHEMA
 from nico.self_serve_candidate.prefill_store import SQLITE_SCHEMA as PREFILL_SCHEMA
 from nico.self_serve_candidate.runtime_mount import install_requester_prefill
@@ -19,8 +21,10 @@ ORIGIN = "https://nico.front.test"
 BACKEND = "https://nico.back.test"
 BASE = "/requester/self-serve"
 PREFIX = BASE + "/direct-v1"
+ACTIVITY_SCHEMA = "CREATE TABLE nico_requester_activity (attempt TEXT NOT NULL PRIMARY KEY)"
 HEADERS = {"X-Nico-Requester-Protocol": "direct-return-v1", "Origin": ORIGIN}
 CONFIG = {
+    "NICO_REQUESTER_ENTRY_ENABLED": "1",
     "NICO_REQUESTER_PREFILL_ENABLED": "1",
     "NICO_REQUESTER_PREFILL_RETENTION_VERIFIED": "1",
     "NICO_REQUESTER_ORIGIN": ORIGIN,
@@ -35,6 +39,8 @@ CONFIG = {
 
 class RuntimeMount(unittest.TestCase):
     def setUp(self):
+        # Keep the serving flag explicit after the scoped startup fixture exits.
+        self.enterContext(patch.dict(os.environ, {"NICO_REQUESTER_ENTRY_ENABLED": "1"}))
         self.app = FastAPI()
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -42,19 +48,40 @@ class RuntimeMount(unittest.TestCase):
         self.calls = 0
 
         class Cursor(sqlite3.Cursor):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                self.close()
+
             def execute(self, statement, parameters=()):
                 if statement == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY":
                     statement = "BEGIN"
+                elif statement == "SET LOCAL synchronous_commit = on":
+                    statement = "BEGIN"
+                elif ACTIVITY_TABLE_OK in statement:
+                    # Model a commissioned PostgreSQL catalog in this SQLite
+                    # fixture only. Keep real UUID writes, commits and row counts.
+                    (attempt,) = parameters
+                    assert isinstance(attempt, UUID)
+                    parameters = (str(attempt),)
+                    statement = statement.replace(ACTIVITY_TABLE_OK, "1")
                 return super().execute(statement.replace("%s", "?"), parameters)
 
         class Connection(sqlite3.Connection):
+            autocommit = False
+
             def cursor(self):
                 return super().cursor(factory=Cursor)
 
         def connect():
             self.calls += 1
-            return sqlite3.connect(self.path, factory=Connection)
-
+            conn = sqlite3.connect(self.path, factory=Connection)
+            conn.create_function("has_table_privilege", 2, lambda table, privilege:
+                                 (table, privilege) == ("nico_requester_activity", "DELETE"))
+            conn.create_function("has_column_privilege", 3, lambda table, column, privilege:
+                                 (table, column, privilege) == ("nico_requester_activity", "attempt", "SELECT"))
+            return conn
 
         store = SimpleNamespace(_dialect="postgres", _connection_factory=connect)
         self.app.state.comprehensive_api_controller = SimpleNamespace(
@@ -79,6 +106,27 @@ class RuntimeMount(unittest.TestCase):
         self.assertFalse(self.install({**CONFIG, "NICO_REQUESTER_PREFILL_RETENTION_VERIFIED": ""}))
         self.assertEqual(self.calls, 0)
         self.assertEqual(self.routes(), set())
+
+    def test_closed_entry_prevents_mount_even_with_prefill_configured(self):
+        config = dict(CONFIG)
+        del config["NICO_REQUESTER_ENTRY_ENABLED"]
+        self.assertFalse(self.install(config))
+        for invalid in ("", "0", "true", "01"):
+            self.assertFalse(self.install({**CONFIG, "NICO_REQUESTER_ENTRY_ENABLED": invalid}))
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(self.routes(), set())
+
+    def test_closed_entry_denies_already_mounted_requester_routes(self):
+        self._commission_reports(prepared=True)
+        client = TestClient(self.app, base_url=BACKEND, headers=HEADERS)
+        calls = self.calls
+        with patch.dict(os.environ, {"NICO_REQUESTER_ENTRY_ENABLED": "0"}):
+            for step in ("sign-in", "complete", "prefill", "recover", "accept", "progress", "download"):
+                response = client.request("GET" if step == "prefill" else "POST", PREFIX + "/" + step)
+                self.assertEqual(response.status_code, 404, step)
+                self.assertIn("no-store", response.headers["cache-control"])
+            self.assertEqual(client.post(BASE + "/railway-start").status_code, 404)
+        self.assertEqual(self.calls, calls)
 
     def test_regular_api_cannot_mount_requester_with_pilot_configuration(self):
         for mode in ("1", "", "true", "01"):
@@ -131,6 +179,7 @@ class RuntimeMount(unittest.TestCase):
 
     def test_commissioned_route_shape_is_idempotent_and_not_an_assessment(self):
         with closing(sqlite3.connect(self.path)) as con:
+            con.execute(ACTIVITY_SCHEMA)
             con.execute(STATE_SCHEMA)
             con.execute(PREFILL_SCHEMA)
         self.assertTrue(self.install(CONFIG))
@@ -141,12 +190,15 @@ class RuntimeMount(unittest.TestCase):
         paths = {PREFIX + suffix for suffix in ("/sign-in", "/complete", "/prefill")}
         self.assertEqual(self.routes(), paths)
         self.assertEqual(TestClient(self.app, base_url=BACKEND, headers=HEADERS).get(PREFIX + "/prefill").status_code, 204)
+        with closing(sqlite3.connect(self.path)) as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM nico_requester_activity").fetchone(), (0,))
 
     def _commission_reports(self, *, prepared, extra_config=None):
         from nico.comprehensive_run_store import ComprehensiveRunStore
         from nico.self_serve_candidate.bilingual_seal import SQLITE_SCHEMA as EDITIONS_SCHEMA
         from nico.self_serve_candidate.report_store import GRANT_SCHEMA
         with closing(sqlite3.connect(self.path)) as connection:
+            connection.execute(ACTIVITY_SCHEMA)
             connection.execute(STATE_SCHEMA)
             connection.execute(PREFILL_SCHEMA)
             if prepared:
@@ -225,6 +277,7 @@ class RuntimeMount(unittest.TestCase):
                 return tuple(con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in (oauth, prefill))
 
         with closing(sqlite3.connect(self.path)) as con:
+            con.execute(ACTIVITY_SCHEMA)
             con.execute(STATE_SCHEMA)
             con.execute(PREFILL_SCHEMA)
         insert(b"expired-before-boot", time() - 1)

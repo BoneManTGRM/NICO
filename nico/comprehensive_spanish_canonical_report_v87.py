@@ -33,6 +33,10 @@ _CANONICAL_PARITY_EXACT = {
     'All listed verification requirements pass on the exact remediation commit, the exact-SHA rerun no longer reports the condition as unresolved material risk, and no new material regression is introduced.': 'Todos los requisitos de verificación indicados se cumplen en el commit exacto de la corrección, la nueva ejecución sobre el SHA exacto ya no detecta la condición como riesgo material pendiente y no se introduce ninguna regresión material nueva.',
     "Bandit reported analysis errors for one or more selected files.": "Bandit indicó errores de análisis en uno o más archivos seleccionados.",
     "NOT_ASSESSED": "NO EVALUADO",
+    "Automated evidence-based assessment by NICO. No independent certification.": "Evaluación automatizada de NICO basada en evidencia. Sin certificación independiente.",
+    "Static module dependencies and function maintainability in measured Python and JavaScript/TypeScript source.": "Dependencias estáticas entre módulos y mantenibilidad de funciones en el código medido de Python y JavaScript/TypeScript.",
+    "Capacity estimate from static architecture (60%) and same-revision workflow configuration (40%). Delivery speed is unmeasured.": "Estimación de capacidad según la arquitectura estática (60 %) y la configuración de flujos de la misma revisión (40 %). No se midió la velocidad de entrega.",
+    "Complete workflow evidence on the assessed tree is unavailable.": "Falta evidencia completa de los flujos del árbol evaluado.",
     "Architecture is not scored without a verified calibrated rubric and exact-source measurements; retained complexity evidence is not an architecture grade.": "La arquitectura no se puntúa sin una rúbrica calibrada y verificada y sin mediciones vinculadas a la fuente exacta; las mediciones de complejidad conservadas no constituyen una calificación de arquitectura.",
     "Unscored controls are excluded from maturity; any resulting mean change is not evidence of improved source quality.": "Los controles sin puntuación se excluyen de la madurez; cualquier cambio resultante en la media no demuestra una mejora de la calidad del código fuente.",
     "Architecture is not scored because a valid exact-source score input is unavailable; measured complexity evidence remains retained.": "La arquitectura no se puntúa porque no se dispone de una entrada de puntuación válida vinculada a la fuente exacta; se conservan las mediciones de complejidad.",
@@ -76,6 +80,7 @@ _CANONICAL_PARITY_EXACT = {
     "The analyzer was not assessed.": "El analizador no se evaluó.",
     "Disclose the unassessed scope and collect complete exact-SHA evidence only within the authorized worker boundary.": "Declare el alcance no evaluado y recopile evidencia completa vinculada al SHA exacto únicamente dentro del entorno autorizado del trabajador.",
     "Analyzer execution evidence is incomplete.": "La evidencia de ejecución del analizador está incompleta.",
+    "Analyzer completion has no matching retained revision.": "La evidencia conservada de la ejecución del analizador no coincide con la revisión evaluada.",
     "Coverage remains incomplete; no client defect is inferred.": "La cobertura sigue incompleta; no se infiere un defecto del cliente.",
     "Reconcile the missing execution evidence within the authorized worker boundary and retain complete exact-SHA artifacts.": "Concilie la evidencia de ejecución faltante dentro del entorno autorizado del trabajador y conserve artefactos completos vinculados al SHA exacto.",
     "Comprehensive": "Integral",
@@ -1953,6 +1958,7 @@ _SCANNER_STATUS_ES = {
     "completed_with_findings": "completada con hallazgos",
     "error": "con error",
     "failed": "fallida",
+    "incomplete": "incompleta",
     "missing": "faltante",
     "not_applicable": "no aplicable",
     "partial": "parcial",
@@ -2884,6 +2890,16 @@ def _translate_presentation(value: Any) -> str:
             if segment != ""
         )
     stripped = text.strip()
+    binding_incomplete = re.fullmatch(
+        r"(?P<scanner>[A-Za-z0-9_.+-]{1,80}): Analyzer completion has no matching retained revision\.",
+        stripped,
+    )
+    if binding_incomplete:
+        return text.replace(
+            stripped,
+            f"{binding_incomplete['scanner']}: La evidencia conservada de la ejecución del analizador no coincide con la revisión evaluada.",
+            1,
+        )
     from nico.monetary_report_presentation import generated_cost_spanish
     cost = generated_cost_spanish(stripped)
     if cost is not None:

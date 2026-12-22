@@ -169,7 +169,7 @@ def _certificate_pdf(
     if automated and authorizer == "NICO":
         if spanish_automated:
             policy_statement = (
-                "NICO autoriza la entrega de esta edición según la política configurada para el solicitante. "
+                "Evaluación automatizada de NICO basada en evidencia. Sin certificación independiente. "
                 "Ningún especialista humano en ciberseguridad revisó ni certificó este informe."
             )
             authorization_reason = (
@@ -179,7 +179,7 @@ def _certificate_pdf(
             )
         else:
             policy_statement = (
-                "NICO authorizes delivery of this edition under its policy for the authorized requester. "
+                "Automated evidence-based assessment by NICO. No independent certification. "
                 "No human cybersecurity specialist reviewed or certified this report."
             )
     table = Table(rows, colWidths=[155, 315])

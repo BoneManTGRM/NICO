@@ -216,6 +216,20 @@ def report_tables(assessment, *, spanish=False, expected_identity=None):
                        'El rendimiento de entrega no está medido: no se han establecido eventos vinculados, fechas verificadas, período ni tamaño de muestra. La configuración de CI y la complejidad no son velocidad de entrega.')
         if architecture and section.get('score') is not None:
             missing = 'Retained measurements do not change the existing scoring contract.' if not spanish else 'Las mediciones conservadas no cambian el contrato de puntuación existente.'
+        proof = section.get("score_input_provenance") or {}
+        if architecture and proof.get("version") == "nico.ordinary-static-architecture.v1":
+            labels = {
+                "acyclic_static_pairs": ("Static pairs outside cycles", "Pares estáticos fuera de ciclos"),
+                "cc": ("Functions with complexity up to 20", "Funciones con complejidad de hasta 20"),
+                "nesting": ("Functions nested up to 4 levels", "Funciones con hasta 4 niveles de anidación"),
+                "nico.declared-python.v2": ("Declared import rules", "Reglas de importación declaradas"),
+            }
+            for key, (passed, total) in proof["components"].items():
+                rows.append([labels[key][int(spanish)], f"{passed}/{total}", proof["version"]])
+            missing = ("Evaluación automatizada de NICO basada en evidencia. Sin certificación independiente. "
+                       "Cada proporción tiene el mismo peso. Se evalúa la estructura estática, no la ejecución."
+                       if spanish else "Automated evidence-based assessment by NICO. No independent certification. "
+                       "Each ratio has equal weight. Scope is limited to static structure.")
         rows.append(['Limitaciones' if spanish else 'Limitations', missing, ''])
         tables.append({'measurement_contract': VERSION, 'title': ('Mediciones de arquitectura conservadas' if architecture else 'Configuración de CI y evidencia de entrega') if spanish else
                        ('Retained architecture measurements' if architecture else 'CI configuration and delivery evidence'),

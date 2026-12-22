@@ -170,3 +170,20 @@ test("hiding the page cancels a pending progress retry and a download 503 is sin
   await assert.rejects(readRequesterPdf(transient, run, "en"), /requester_read_unavailable/);
   assert.equal(calls, 2);
 });
+
+test("automatic return restores the same intent only with unchanged permission and terms", async () => {
+  const id = "comprun_5251" + "1".repeat(28);
+  const pending = {...form, full_name: "", launch_id: "d".repeat(32), handoff_id: launch,
+    request_run_id: id, locale: "en", terms_shown: "v1"};
+  const read = (fields, terms) => readRequesterPrefill(async () => Response.json(fields), "en", terms);
+  assert.equal((await read(pending, "v1")).launch_id, pending.launch_id);
+  assert.equal((await read(pending, "v2")).launch_id, undefined);
+  assert.equal((await read({...pending, permission_attested: false}, "v1")).handoff_id, undefined);
+  await assert.rejects(read({...pending, launch_id: "invalid"}, "v1"), /prefill_unavailable/);
+  await assert.rejects(read({...pending, request_run_id: undefined}, "v1"), /prefill_unavailable/);
+  await assert.rejects(read({...pending, request_run_id: "comprun_" + "0".repeat(32)}, "v1"), /prefill_unavailable/);
+  const draft = {...pending, automatic_draft: true, permission_attested: false,
+    launch_id: undefined, request_run_id: undefined, handoff_id: undefined};
+  assert.deepEqual(await read(draft, "v2"), {repository: form.repository, full_name: "", permission_attested: false});
+  await assert.rejects(read({...draft, handoff_id: launch}, "v2"), /prefill_unavailable/);
+});

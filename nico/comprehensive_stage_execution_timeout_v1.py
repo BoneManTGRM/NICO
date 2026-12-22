@@ -7,6 +7,7 @@ import time
 from copy import deepcopy
 from typing import Any, Callable, Mapping
 
+from nico.requester_activity import guarded_target
 from nico.comprehensive_stage_watchdog_v1 import STALL_REASON
 
 VERSION = "nico.comprehensive_stage_execution_timeout.v2"
@@ -100,7 +101,7 @@ def execute_stage_with_timeout(
                 pass
 
     worker = threading.Thread(
-        target=invoke,
+        target=guarded_target(invoke),
         name=f"nico-stage-{stage_id}",
         daemon=True,
     )

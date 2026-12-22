@@ -524,6 +524,19 @@ def test_bitbucket_cloud_internal_provider_value_has_client_facing_label(
     assert "bitbucket_cloud" not in "\n".join(lines)
 
 
+def _frozen_github_pair():
+    from tests.test_snapshot_repository_evidence import FakeSnapshotClient, _context, _snapshot
+    from nico.snapshot_repository_evidence import collect_snapshot_repository_evidence
+
+    context = _context()
+    snapshot = dict(_snapshot(context), snapshot_id="snapshot-github")
+    repo, comp = collect_snapshot_repository_evidence(context, snapshot, client=FakeSnapshotClient(),
+                                                       store=MemoryStore())
+    assert repo["source_acquisition_v1"] == comp["source_acquisition_v1"]
+    assert repo["required_source_evidence_complete"] is True
+    return snapshot, repo
+
+
 @pytest.mark.parametrize(
     "language,expected_lines",
     (
@@ -562,53 +575,7 @@ def test_frozen_github_access_truth_projects_into_bilingual_report(
     from nico import hosted_provider_comprehensive_runtime_v1 as runtime
     from nico.comprehensive_report_package import _stage_summary
 
-    commit_sha = "e" * 40
-    snapshot = {
-        "provider": "github",
-        "repository": "BoneManTGRM/NICO",
-        "commit_sha": commit_sha,
-        "snapshot_id": "snapshot-github",
-    }
-    repository_evidence = {
-        "repository_provider": "github",
-        "repository_provider_instance": "github.com",
-        "provider_access_observed": True,
-        "provider_access_binding_consistent": True,
-        "provider_access_mode": "anonymous_public",
-        "provider_credential_used": False,
-        "required_source_evidence_complete": True,
-        "provider_pagination_complete": False,
-        "provider_rate_limit_state": {"limited": False, "reason": ""},
-        "provider_collection_limitations": [
-            "Complete pagination proof was not retained."
-        ],
-        "provider_source_fingerprint": "sha256:" + "a" * 64,
-        "exact_source_locators": [
-            (
-                "https://github.com/BoneManTGRM/NICO/blob/"
-                f"{commit_sha}/nico/main.py"
-            )
-        ],
-        "exact_source_locator_count": 1,
-        "assessment_snapshot_id": "snapshot-github",
-        "snapshot_id": "snapshot-github",
-        "repository": "BoneManTGRM/NICO",
-        "snapshot_commit_sha": commit_sha,
-        "provider_capability_states": [
-            {"capability": "tree", "state": "supported", "reason": ""},
-            {
-                "capability": "ci_runs",
-                "state": "supported_empty",
-                "reason": "",
-            },
-            {
-                "capability": "source_links",
-                "state": "supported",
-                "reason": "",
-            },
-        ],
-    }
-
+    snapshot, repository_evidence = _frozen_github_pair()
     projected = runtime._github_access_report_snapshot(
         snapshot,
         repository_evidence,
@@ -658,39 +625,8 @@ def test_github_report_projection_rejects_missing_or_legacy_access_truth(
 ) -> None:
     from nico import hosted_provider_comprehensive_runtime_v1 as runtime
 
-    commit_sha = "e" * 40
-    snapshot = {
-        "provider": "github",
-        "repository": "BoneManTGRM/NICO",
-        "commit_sha": commit_sha,
-        "snapshot_id": "snapshot-github",
-    }
-    repository_evidence = {
-        "repository_provider": "github",
-        "repository_provider_instance": "github.com",
-        "provider_access_observed": True,
-        "provider_access_binding_consistent": True,
-        "provider_access_mode": "anonymous_public",
-        "provider_credential_used": False,
-        "required_source_evidence_complete": True,
-        "provider_pagination_complete": False,
-        "provider_rate_limit_state": {"limited": False},
-        "provider_collection_limitations": [],
-        "provider_source_fingerprint": "sha256:" + "a" * 64,
-        "exact_source_locators": [
-            (
-                "https://github.com/BoneManTGRM/NICO/blob/"
-                f"{commit_sha}/nico/main.py"
-            )
-        ],
-        "exact_source_locator_count": 1,
-        "assessment_snapshot_id": "snapshot-github",
-        "repository": "BoneManTGRM/NICO",
-        "snapshot_commit_sha": commit_sha,
-        "provider_capability_states": [
-            {"capability": "tree", "state": "supported", "reason": ""}
-        ],
-    }
+    snapshot, repository_evidence = _frozen_github_pair()
+    assert runtime._github_access_report_snapshot(snapshot, repository_evidence) is not None
     repository_evidence.pop(missing_field)
 
     assert runtime._github_access_report_snapshot(

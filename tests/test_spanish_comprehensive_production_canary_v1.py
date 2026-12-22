@@ -70,8 +70,17 @@ def test_spanish_production_workflow_is_an_exact_main_release_gate() -> None:
     compile(authenticated, str(AUTHENTICATED_SCRIPT), "exec")
 
     assert "name: Spanish Comprehensive Production Proof" in text
-    assert "branches:\n      - main" in text
-    assert "workflow_dispatch:" in text
+    import yaml
+    workflow = yaml.load(text, Loader=yaml.BaseLoader)
+    assert set(workflow["on"]) == {"workflow_dispatch"}
+    gate = workflow["jobs"]["post-promotion"]
+    assert gate["uses"] == "./.github/workflows/require-post-promotion.yml"
+    assert gate["if"] == "${{ github.event_name == 'workflow_dispatch' && !inputs.diagnostic_run_id }}"
+    assert workflow["jobs"]["spanish-comprehensive"]["needs"] == "post-promotion"
+    assert workflow["jobs"]["spanish-comprehensive"]["env"]["RELEASE_SHA"] == "${{ github.sha }}"
+    guard = (WORKFLOW.parent / "require-post-promotion.yml").read_text(encoding="utf-8")
+    assert 'test "$GITHUB_REF" = refs/heads/main' in guard
+    assert 'test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"' in guard
     assert "statuses: write" in text
     assert "id-token: write" in text
     assert "group: nico-spanish-comprehensive-production" in text

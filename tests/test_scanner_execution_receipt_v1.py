@@ -178,7 +178,8 @@ def test_tool_payload_and_compact_projection_keep_only_summary(tmp_path, monkeyp
     assert summary['full_configuration_verified'] is False
 
 
-def test_npm_receipts_cover_each_project_with_its_own_cwd_and_inputs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("truncate_first", [False, True], ids=["clean", "first-truncated"])
+def test_npm_receipts_cover_each_project_with_its_own_cwd_and_inputs(tmp_path, monkeypatch, truncate_first):
     ws = workspace(tmp_path)
     for project in ('apps/a', 'apps/b'):
         folder = ws.repo_dir / project
@@ -187,11 +188,19 @@ def test_npm_receipts_cover_each_project_with_its_own_cwd_and_inputs(tmp_path, m
         (folder / 'package-lock.json').write_text(json.dumps({'name': project, 'lockfileVersion': 3}))
     monkeypatch.setattr('nico.scanner_evidence_pipeline_v1.shutil.which', lambda tool: '/tools/' + tool)
     monkeypatch.setattr('nico.scanner_evidence_pipeline_v1._scanner_version', lambda *args: '10.0.0')
+    calls = []
     def runner(args, *, stdout_path, **kwargs):
+        calls.append(kwargs["cwd"])
         stdout_path.write_text('{"vulnerabilities": {}}')
-        return WorkerCommandResult(args=args, returncode=0, stdout='', stderr='')
+        return WorkerCommandResult(args=args, returncode=0, stdout='', stderr='',
+                                   output_truncated=truncate_first and len(calls) == 1)
     payload = _run_npm_audit(ScannerToolSpec('npm-audit', ('npm',), 'dependency'), ws, runner)
     invocations = payload['scanner_invocation_receipts']
+    assert calls == [ws.repo_dir / "apps/a", ws.repo_dir / "apps/b"]
+    assert payload["output_truncated"] is truncate_first
+    assert payload["output_capture_complete"] is (not truncate_first)
+    assert payload["verified_for_this_report"] is (not truncate_first)
+    assert payload["status"] == ("failed" if truncate_first else "completed")
     assert len(invocations) == 2
     assert {row['cwd'] for row in invocations} == {str(ws.repo_dir / p) for p in ('apps/a', 'apps/b')}
     for row in invocations:

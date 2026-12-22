@@ -11,6 +11,8 @@ import tempfile
 import time
 import traceback
 from pathlib import Path
+
+from nico.isolated_render_clock import observe, phase as render_phase, snapshot
 from threading import Event
 from typing import Any, Mapping, MutableMapping
 
@@ -131,17 +133,19 @@ def execute_child(input_path: Path, output_path: Path, *, bootstrap: str) -> int
         )
         if not callable(executor):
             raise RuntimeError("isolated_final_report_provider_unavailable")
-        result = executor(dict(context))
-        _atomic_json(
-            output_path,
-            {
-                "kind": "result",
-                "value": result,
-                "worker_schema": VERSION,
-                "bootstrap": bootstrap,
-                "pid": os.getpid(),
-            },
-        )
+        with render_phase("provider", resume=False):
+            result = executor(dict(context))
+        with render_phase("handoff", resume=False):
+            _atomic_json(
+                output_path,
+                {
+                    "kind": "result",
+                    "value": result,
+                    "worker_schema": VERSION,
+                    "bootstrap": bootstrap,
+                    "pid": os.getpid(),
+                },
+            )
         return 0
     except BaseException as exc:
         payload = {
@@ -270,6 +274,8 @@ def run_isolated_final_report(
         root = Path(directory)
         input_path = root / "context.json"
         output_path = root / "result.json"
+        clock_path = root / "render-clock.json"
+        state["read_render_clock"] = lambda: snapshot(clock_path)
         _atomic_json(input_path, dict(context))
         env = dict(os.environ)
         env[_CHILD_ENV] = "1"
@@ -367,6 +373,9 @@ def run_isolated_final_report(
                 started_monotonic=started,
                 max_render_seconds=max_render_seconds,
             )
+            # Parent observation at process exit, before decoding or cleanup.
+            if return_code is not None:
+                state["exit_elapsed_seconds"] = completed_deadline["elapsed_seconds"]
             if completed_deadline["overdue"]:
                 state["deadline_expired"] = True
                 state["local_render_deadline_expired"] = True
@@ -443,6 +452,8 @@ def run_isolated_final_report(
             else:
                 state["worker_process"] = None
                 state["physical_worker_exit_confirmed"] = True
+            state["render_clock"] = snapshot(clock_path)
+            state.pop("read_render_clock", None)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -458,7 +469,8 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if not args.child or args.input is None or args.output is None:
         raise SystemExit("isolated final-report worker requires --child --input --output")
-    return execute_child(args.input, args.output, bootstrap=args.bootstrap)
+    with observe(args.output.with_name("render-clock.json")):
+        return execute_child(args.input, args.output, bootstrap=args.bootstrap)
 
 
 if __name__ == "__main__":  # pragma: no cover
