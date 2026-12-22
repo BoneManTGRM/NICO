@@ -4,6 +4,7 @@ Only a protected publisher caller supplies the admission and short-lived
 credentials for App 6298756 / Installation 194858508. This module does not
 create tokens or keys, execute candidate code, or publish check runs.
 """
+from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
 from urllib.parse import urlsplit
@@ -84,7 +85,9 @@ def _read(opener, path, bearer, **query):
         value = json.loads(payload, object_pairs_hook=_unique_fields)
     except (UnicodeError, ValueError):
         raise ReadbackDenied("invalid-json") from None
-    if type(value) is not dict:
+    is_list = (path == _PREFIX + "/activity" or path.startswith(_PREFIX + "/rules/branches/")
+               or path.endswith("/comments"))
+    if type(value) is not (list if is_list else dict):
         raise ReadbackDenied("unexpected-response-shape")
     return value
 
@@ -526,6 +529,58 @@ def _review_receipts(repo, opener, token, p, jobs):
         raise ReadbackDenied("changed-artifact-set")
 
 
+@dataclass(frozen=True)
+class PendingVerdict:
+    """Evidence only. The protected issuer must separately authorize and serialize issuance."""
+    admission: MergeAdmission
+    context: str
+    external_id: str
+    qualified = False
+
+
+def _binding(target, run, suite):
+    return f"nico-ordinary:1282576027:1948:{target}:307341347:{run}:1:{suite}"
+
+
+def _require_mirror(repo, p):
+    if (p.pr != 1948 or p.merge != "74159b83bac3ca002d8e68983c85763246f54279"
+            or p.workflow_id != 307341347 or type(p.check_suite_id) is not int
+            or p.check_suite_id <= 0):
+        raise ReadbackDenied("wrong-commissioning-target")
+    mirror = (51101242975, 138063962025)
+    if p.landed is None:
+        if (p.run_id, p.check_suite_id) != mirror:
+            raise ReadbackDenied("wrong-mirror-run")
+    elif (p.run_id == mirror[0] or p.check_suite_id == mirror[1]
+          or type(p.merge_verdict_id) is not int or p.merge_verdict_id <= 0):
+        raise ReadbackDenied("reused-mirror-evidence")
+    ref = "refs/heads/release/ordinary-test-merge"
+    rows = repo("/activity", ref=ref, per_page=100)
+    if len(rows) != 1:
+        raise ReadbackDenied("ambiguous-mirror-activity")
+    row = rows[0]
+    if (row["id"] != 55995715879 or row["timestamp"] != "2026-12-22T15:51:17Z"
+            or row["ref"] != ref or row["activity_type"] != "branch_creation"
+            or row["before"] != "0"*40 or row["after"] != p.merge
+            or row["actor"]["id"] != _OWNER_ID or row["actor"]["login"] != "BoneManTGRM"):
+        raise ReadbackDenied("mirror-activity-mismatch")
+
+
+def _check_slot(repo, target, context, external_id, expected_id):
+    page = repo(f"/commits/{target}/check-runs", check_name=context, filter="all", per_page=100)
+    count = 0 if expected_id is None else 1
+    rows = _bounded_page(page, "check_runs", count)["check_runs"]
+    if count:
+        check = repo(f"/check-runs/{expected_id}")
+        for row in (rows[0], check):
+            if (row["id"] != expected_id or row["app"]["id"] != _APP_ID
+                    or row["head_sha"] != target or row["name"] != context
+                    or row["external_id"] != external_id or row["status"] != "completed"
+                    or row["conclusion"] != "success"):
+                raise ReadbackDenied("wrong-protected-check")
+        return check
+
+
 def read_and_verify(admission: MergeAdmission, *, app_jwt: str,
                     installation_token: str, verdict_id: int) -> EvidenceVerdict:
     """Acceptance requires the independently issued check on this exact target."""
@@ -536,7 +591,14 @@ def read_and_verify(admission: MergeAdmission, *, app_jwt: str,
 
 def review_ci(admission: MergeAdmission, *, app_jwt: str, installation_token: str) -> tuple[str, ...]:
     """Pre-issuance holds only. Never return an acceptance receipt here."""
-    return _snapshot(admission, app_jwt, installation_token, None).holds
+    result = prepare_verdict(admission, app_jwt=app_jwt, installation_token=installation_token)
+    return ("protected-verdict-not-issued",) if isinstance(result, PendingVerdict) else result.holds
+
+
+def prepare_verdict(admission: MergeAdmission, *, app_jwt: str,
+                    installation_token: str) -> PendingVerdict | EvidenceVerdict:
+    """Read-only. Only the protected caller supplies admission and App authentication."""
+    return _snapshot(admission, app_jwt, installation_token, None)
 
 
 def _snapshot(admission, app_jwt, installation_token, verdict_id):
@@ -558,12 +620,13 @@ def _snapshot(admission, app_jwt, installation_token, verdict_id):
         opener = build_opener(_NoRedirect())
         app = _read(opener, "/app", app_jwt)
         install = _read(opener, f"/app/installations/{_INSTALLATION_ID}", app_jwt)
-        if (app["id"] != _APP_ID or install["app_id"] != _APP_ID
+        if (app["id"] != _APP_ID or app["owner"]["id"] != _OWNER_ID
+                or app["permissions"] != _PERMISSIONS or install["app_id"] != _APP_ID
                 or install["id"] != _INSTALLATION_ID
                 or install["account"]["id"] != _OWNER_ID
                 or install["account"]["login"] != "BoneManTGRM"
                 or install["repository_selection"] != "selected"
-                or install.get("suspended_at") is not None
+                or install["suspended_at"] is not None
                 or install["permissions"] != _PERMISSIONS):
             raise ReadbackDenied("app-or-installation-policy-mismatch")
 
@@ -581,6 +644,7 @@ def _snapshot(admission, app_jwt, installation_token, verdict_id):
         pr_path = f"/pulls/{p.pr}"
 
         def require_exact_ref():
+            _require_mirror(repo, p)
             refs = {"heads/main": p.base if p.landed is None else p.target}
             if p.landed is None:
                 refs.update({"heads/" + p.ref: p.merge, "heads/" + p.pr_head_ref: p.head,
@@ -646,8 +710,22 @@ def _snapshot(admission, app_jwt, installation_token, verdict_id):
         except Exception:
             # Do not surface redirect URLs, archive data or XML parse details.
             raise ReadbackDenied("receipt-unreadable-or-malformed") from None
-        # This review draft has no commissioned acceptance or write authority.
-        raise ReadbackDenied("upload-evidence-matched-reader-uncommissioned")
+        # A token may be down-scoped. Check the App's repository binding too.
+        bound = _read(opener, _PREFIX + "/installation", app_jwt)
+        if (bound["account"]["id"] != _OWNER_ID or bound["account"]["login"] != "BoneManTGRM"
+                or any(bound[key] != install[key] for key in
+                       ("id", "app_id", "repository_selection", "suspended_at", "permissions"))):
+            raise ReadbackDenied("installation-binding-drift")
+        if p.landed is not None:
+            _check_slot(repo, p.merge, result.context, _binding(p.merge, 51101242975, 138063962025),
+                        p.merge_verdict_id)
+        external_id = _binding(p.target, p.run_id, p.check_suite_id)
+        _check_slot(repo, p.target, result.context, external_id, verdict_id)
+        if time() >= p.expires_at_epoch:
+            raise ReadbackDenied("review-authorization-expired")
+        if verdict_id is None:
+            return PendingVerdict(p, result.context, external_id)
+        return result
     except ReadbackDenied as exc:
         return EvidenceVerdict(False, (str(exc),))
     except (AttributeError, KeyError, TypeError, ValueError):

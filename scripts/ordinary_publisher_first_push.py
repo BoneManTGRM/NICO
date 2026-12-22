@@ -11,19 +11,22 @@ REF = f"refs/heads/{BRANCH}"
 REPO_ID = 1282576027
 OWNER = "BoneManTGRM"
 OWNER_ID = 235159333
-COMMISSIONING_PARENT = "b186ad6b65c4d73da15d0b74fb8706221a037709"
+COMMISSIONING_PARENT = "704c65ac21d59b609bf32e263db0484f9440faa6"
 
 # Route CI only. The independent commissioning record must pin this
 # selector's containing commit and tree outside the publisher checkout.
 # Freeze the verifier (including the routing head, tree, payload and CI
 # digest) and reader as reviewed Git blobs, without executing either.
 COMMISSIONING_BLOBS = {
-    ".github/workflows/ordinary-ci-publisher.yml": "17bbf0e83fb98883908ad46b3bc0ddbec1166e57",
+    ".github/workflows/ordinary-ci-publisher.yml": "6130da5d1238b8f1d0dd40001a45f958e2faf528",
+    ".github/workflows/ordinary-mirror-1948.yml": "2016d1e496f52317f27e5dfb3c8c9fb984f739a3",
+    "scripts/ordinary_issue_1948.py": "5d6034aaf73f74a8edb581c048ddd4caf93c7f98",
     "scripts/ordinary_merge_verdict.py": "9f1272f6cad54db8253dc5b4ee7077fab2f8ef99",
-    "scripts/ordinary_github_evidence_reader.py": "be97a48a9eca2abb24976cdd71520ef572fa9311",
-    "tests/test_owned_ci_receipts.py": "a694d37f728e9a718839949e8fb5320dff83a7b1",
+    "scripts/ordinary_github_evidence_reader.py": "303d0479955fcd52f36b2c1143edf85a403efed9",
+    "tests/test_owned_ci_receipts.py": "717c11987479943dbdc54fed2cc03789b61dad5b",
 }
-COMMISSIONING_PATHS = set(COMMISSIONING_BLOBS) | {"scripts/ordinary_publisher_first_push.py"}
+CHANGED = set(COMMISSIONING_BLOBS) - {"scripts/ordinary_merge_verdict.py"}
+COMMISSIONING_PATHS = CHANGED | {"scripts/ordinary_publisher_first_push.py"}
 
 
 def git(*args: str) -> str:
@@ -61,7 +64,7 @@ def main() -> bool:
         or os.environ.get("GITHUB_WORKFLOW_SHA") != head
         or os.environ.get("GITHUB_WORKFLOW_REF") not in {
             f"{REPO}/.github/workflows/{name}.yml@{REF}"
-            for name in ("ordinary-ci-publisher", "nico-ci")
+            for name in ("ordinary-ci-publisher", "nico-ci", "ordinary-mirror-1948")
         }
     ):
         raise SystemExit("Ordinary publisher event or production parent mismatch")
