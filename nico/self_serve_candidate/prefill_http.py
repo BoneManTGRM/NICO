@@ -31,7 +31,8 @@ _PREFIX = "/requester/self-serve"
 class IntakeForm(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     repository: Annotated[str, Field(min_length=1, max_length=160)]
-    full_name: Annotated[str, Field(min_length=1, max_length=200)]
+    full_name: Annotated[str, Field(max_length=200)] = ""
+    launch_id: Annotated[str, Field(pattern="^[0-9a-f]{32}$")] | None = None
     permission_attested: bool
     terms_shown: Annotated[str, Field(min_length=1, max_length=64)]
     locale: Literal["en", "es-MX"] = "en"
@@ -133,7 +134,12 @@ def requester_prefill_router(
         if form.terms_shown != terms:
             return _error(409, "terms_changed")
         try:
-            draft = PendingIntake(form.repository, form.full_name, form.permission_attested, terms, form.locale)
+            if form.launch_id is not None and (
+                ordinary is None or not await run_in_threadpool(ordinary.automatic_available)
+            ):
+                return _error(400, "automatic_intake_unavailable")
+            draft = PendingIntake(form.repository, form.full_name, form.permission_attested,
+                                  terms, form.locale, form.launch_id)
             if draft.permission_attested is not True:
                 return _error(400, "attestation_required")
             if direct is None:

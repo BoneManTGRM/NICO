@@ -132,6 +132,10 @@ def _git_environment(workspace: Path) -> dict[str, str]:
     return environment
 
 
+GIT_INIT_SECONDS = 20
+GIT_FETCH_SECONDS = 60
+
+
 def _git_init_bare(
     git_dir: Path,
     environment: dict[str, str],
@@ -143,7 +147,7 @@ def _git_init_bare(
         cwd=str(git_dir),
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=GIT_INIT_SECONDS,
         check=False,
         shell=False,
         env=environment,
@@ -181,7 +185,7 @@ def _git_fetch_exact_sha(
         input=f"{expected_sha}\n",
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=GIT_FETCH_SECONDS,
         check=False,
         shell=False,
         env=environment,

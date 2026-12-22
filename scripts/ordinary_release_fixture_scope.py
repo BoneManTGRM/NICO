@@ -45,6 +45,12 @@ def release_only():
     ref = os.environ.get("GITHUB_REF")
     repo = os.environ.get("GITHUB_REPOSITORY")
     head_ref = os.environ.get("GITHUB_HEAD_REF")
+    if ref in (MAIN, "refs/heads/release/ordinary-test-merge"):
+        from ordinary_pdf_comparison_v6.squash_admission import checked_push, require_current_pr
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+        binding = checked_push(os.environ, event, git)
+        require_current_pr(os.environ, binding)
+        return True
     review = ref == "refs/heads/" + REVIEW
     # This release branch must never run as a PR, main push, or rerun.
     if not review or head_ref or not first_review_event(kind, os.environ.get("GITHUB_RUN_ATTEMPT")):

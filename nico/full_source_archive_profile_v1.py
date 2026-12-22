@@ -14,6 +14,7 @@ import requests
 
 VERSION = "nico.full_source_archive_profile.v1"
 _PATCH_MARKER = "_nico_full_source_archive_profile_v1"
+ARCHIVE_TIMEOUT = (15, 90)
 MAX_ARCHIVE_BYTES = int(os.getenv("NICO_MAX_SOURCE_ARCHIVE_BYTES", str(120 * 1024 * 1024)))
 MAX_SOURCE_FILES = int(os.getenv("NICO_MAX_ARCHIVE_SOURCE_FILES", "2500"))
 MAX_SOURCE_FILE_BYTES = int(os.getenv("NICO_MAX_ARCHIVE_SOURCE_FILE_BYTES", str(600_000)))
@@ -48,7 +49,7 @@ def _eligible(path: str) -> bool:
 
 def _download_archive(client: Any, repository: str, ref: str) -> bytes:
     url = client.repo_url(repository, f"/zipball/{quote(ref, safe='')}")
-    response = requests.get(url, headers=client.headers, timeout=(15, 90), stream=True, allow_redirects=True)
+    response = requests.get(url, headers=client.headers, timeout=ARCHIVE_TIMEOUT, stream=True, allow_redirects=True)
     response.raise_for_status()
     buffer = io.BytesIO()
     for chunk in response.iter_content(chunk_size=1024 * 1024):
@@ -158,6 +159,10 @@ def install_full_source_archive_profile_v1() -> dict[str, Any]:
             }
             return result
 
+        result.setdefault("acquisition_limits", {}).update(
+            archive_bytes=MAX_ARCHIVE_BYTES, archive_connect_seconds=ARCHIVE_TIMEOUT[0],
+            archive_read_seconds=ARCHIVE_TIMEOUT[1], source_files=MAX_SOURCE_FILES,
+            source_file_bytes=MAX_SOURCE_FILE_BYTES, source_total_bytes=MAX_TOTAL_SOURCE_BYTES)
         existing = result.get("files") if isinstance(result.get("files"), dict) else {}
         unavailable_content = set(result.get("symlink_paths_not_followed") or []) | {
             row["path"] for row in result.get("submodule_entries") or []} | {

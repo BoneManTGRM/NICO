@@ -9,6 +9,7 @@ import threading
 import time
 from typing import Any, Mapping
 
+from nico.requester_activity import guarded_target
 from nico.comprehensive_final_report_compact_base_v1 import (
     install_comprehensive_final_report_compact_base_v1,
 )
@@ -274,7 +275,7 @@ def _execute_bounded(
                 pass
 
     worker = threading.Thread(
-        target=invoke,
+        target=guarded_target(invoke),
         name="nico-atomic-final-report",
         daemon=True,
     )

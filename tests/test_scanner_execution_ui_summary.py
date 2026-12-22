@@ -4,6 +4,7 @@ import pytest
 
 from nico.complete_assessment_gate_v1 import scanner_execution_summary
 from tests.test_scanner_completion_gate import good, SHA, RUN
+from tests.test_snapshot_repository_evidence import report_coverage
 
 
 def summary(value):
@@ -38,20 +39,16 @@ def test_valid_native_evidence_is_complete_without_approval_credit():
     assert result['client_delivery_allowed'] is False
 
 
-def retained_source_stage():
-    # The source-text sample is JS/TS; the observed Python paths were excluded
-    # from complexity measurement, not from scanner applicability.
+def retained_source_stage(data):
+    identity = data['identity']
+    identity['repository'] = 'example/retained'
+    path = 'apps/web/app/page.tsx'
+    files = {'pyproject.toml': '', 'requirements.txt': '', 'apps/web/package.json': '{}',
+             'apps/web/tsconfig.json': '{}', path: 'export const page = 1;',
+             'tests/test_widget.py': 'pass'}
     return {
         'stage_id': 'architecture_and_data_flow',
-        'profile_coverage': {
-            'version': 'nico.repository_profile_coverage.v1',
-            'inventory_complete': True,
-            'sampled_paths': ['pyproject.toml', 'requirements.txt', 'apps/web/package.json',
-                              'apps/web/tsconfig.json', 'apps/web/app/page.tsx'],
-            'complexity_excluded_paths': ['tests/test_widget.py'],
-            'analyzed_source_files': 1,
-            'eligible_source_files': 100,
-        },
+        'profile_coverage': report_coverage(identity, files, [path]),
         'coverage_reconciliation': {
             'version': 'nico.report-coverage-reconciliation.v1',
             'assessed_commit': SHA,
@@ -63,7 +60,7 @@ def retained_source_stage():
 def test_retained_report_source_inventory_preserves_applicability(nested):
     data = good()
     target = data.setdefault('assessment', {}) if nested else data
-    target['stage_summaries'] = [retained_source_stage()]
+    target['stage_summaries'] = [retained_source_stage(data)]
     before = deepcopy(data)
     result = summary(data)
     assert result['applicable_count'] == 9
@@ -78,7 +75,7 @@ def test_retained_report_source_inventory_preserves_applicability(nested):
                                    'wrong_stage', 'prose_only', 'malformed_paths'])
 def test_unbound_or_noninventory_report_paths_do_not_establish_applicability(change):
     data = good()
-    stage = retained_source_stage()
+    stage = retained_source_stage(data)
     if change == 'wrong_commit':
         stage['coverage_reconciliation']['assessed_commit'] = 'c' * 40
     elif change == 'missing_binding':
@@ -91,18 +88,36 @@ def test_unbound_or_noninventory_report_paths_do_not_establish_applicability(cha
         stage['recommendation'] = stage.pop('profile_coverage')
         stage['evidence'] = ['Add package.json, src/index.ts, and requirements.txt.']
     else:
+        stage['profile_coverage']['analyzed_source_paths'] = [None]
         stage['profile_coverage']['sampled_paths'] = {'path': 'package.json'}
         stage['profile_coverage']['complexity_excluded_paths'] = [None, {'path': 'src/core.py'}]
     data['stage_summaries'] = [stage]
     result = summary(data)
+    if change == 'prose_only':
+        assert result['status'] == 'unknown'
+        assert result['completed_count'] == result['applicable_count'] == 0
+        assert result['applicability_unproven_count'] == 9
+        return
     assert result['applicable_count'] == 2
     assert result['applicability_unproven_count'] == 7
     assert result['completed_count'] == 9
 
 
+def test_legacy_profile_cannot_promote_completed_scanner_flags():
+    data = good()
+    stage = retained_source_stage(data)
+    profile = stage["profile_coverage"]
+    profile.pop("acquisition_identity")
+    profile.update(source_acquisition_v1="unavailable", inventory_complete=False)
+    data["stage_summaries"] = [stage]
+    result = summary(data)
+    assert result["status"] == "unknown"
+    assert result["completed_count"] == 0 and result["percent"] is None
+
+
 def test_source_inventory_does_not_grant_missing_execution_credit():
     data = good()
-    data['stage_summaries'] = [retained_source_stage()]
+    data['stage_summaries'] = [retained_source_stage(data)]
     data['requested_scanner_records'][0].update(state='failed', completed=False, verified=False)
     result = summary(data)
     assert result['applicable_count'] == 9
@@ -113,7 +128,7 @@ def test_source_inventory_does_not_grant_missing_execution_credit():
 @pytest.mark.parametrize('field,value', [('run_id', 'another_run'), ('commit_sha', 'c' * 40)])
 def test_retained_source_paths_cannot_rebind_another_assessment(field, value):
     data = good()
-    data['stage_summaries'] = [retained_source_stage()]
+    data['stage_summaries'] = [retained_source_stage(data)]
     data['identity'][field] = value
     result = summary(data)
     assert result['status'] == 'unknown'

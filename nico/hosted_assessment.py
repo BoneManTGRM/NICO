@@ -16,6 +16,7 @@ import requests
 GITHUB_API = "https://api.github.com"
 OSV_API = "https://api.osv.dev/v1/querybatch"
 SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+GITHUB_READ_SECONDS = 25
 MAX_TEXT_FILES = 90
 MAX_FILE_BYTES = 240_000
 TEXT_SUFFIXES = {
@@ -120,7 +121,7 @@ class GitHubAssessmentClient:
 
     def get_json(self, url: str, params: dict[str, Any] | None = None) -> tuple[Any | None, str | None]:
         try:
-            response = requests.get(url, headers=self.headers, params=params, timeout=25)
+            response = requests.get(url, headers=self.headers, params=params, timeout=GITHUB_READ_SECONDS)
         except requests.RequestException as exc:
             return None, f"GitHub request failed: {exc}"
         if response.status_code >= 400:
@@ -129,6 +130,9 @@ class GitHubAssessmentClient:
             return response.json(), None
         except ValueError:
             return None, "GitHub returned a non-JSON response"
+
+    # Stable identity for the original method even when the budget patch is installed.
+    _plain_get_json_code = get_json.__code__
 
     def repo_url(self, repo: str, path: str = "") -> str:
         return f"{GITHUB_API}/repos/{repo}{path}"

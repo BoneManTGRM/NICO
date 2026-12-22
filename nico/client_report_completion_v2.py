@@ -439,7 +439,8 @@ def finalize_client_report_package(package: Mapping[str, Any]) -> dict[str, Any]
             )
 
         with report_delivery_phase_scope("finalize_binding"):
-            page_count = len(PdfReader(io.BytesIO(pdf)).pages)
+            # Validation just parsed this exact single PDF and checked its text population.
+            page_count = validation["client_pdf_page_count"]
             review_page_count = len(PdfReader(io.BytesIO(review_pdf)).pages)
             completion = deepcopy(dict(result.get("client_report_completion") or {}))
             if compatibility_prepared:

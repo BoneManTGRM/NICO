@@ -145,8 +145,8 @@ def test_automated_certificate_rejects_inconsistent_retained_language(boundary, 
 
 
 @pytest.mark.parametrize(("locale", "disclosure", "purpose"), [
-    ("en", "Human reviewed NO", "NICO authorizes delivery"),
-    ("es-MX", "Revisión humana NO", "NICO autoriza la entrega"),
+    ("en", "Human reviewed NO", "Authorizer NICO"),
+    ("es-MX", "Revisión humana NO", "Autorizado por NICO"),
 ])
 def test_native_requester_certificate_names_its_own_issuer(locale, disclosure, purpose):
     record, _ = _fixture(locale)
@@ -158,6 +158,12 @@ def test_native_requester_certificate_names_its_own_issuer(locale, disclosure, p
     assert prepared.authorization["authorizer_identity"] == "NICO"
     assert prepared.authorization["human_reviewed"] is False
     assert disclosure in cover and purpose in cover and "SARA" not in cover
+    if locale == "es-MX":
+        assert "Entrega al cliente AUTORIZADA" in cover
+        assert "Evaluación automatizada de NICO basada en evidencia. Sin certificación independiente." in cover
+    else:
+        assert "Client delivery AUTHORIZED" in cover
+        assert "Automated evidence-based assessment by NICO. No independent certification." in cover
 
 
 def test_untrusted_language_preference_does_not_translate_english_edition():

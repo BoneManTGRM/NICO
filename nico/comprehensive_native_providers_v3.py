@@ -288,7 +288,19 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
     )
 
     architecture = sections.get("architecture_debt") or {}
-    architecture_score = architecture.get("presented_score")
+    from nico import ordinary_score_policy as rubric
+    from nico.source_function_witness_v1 import current_witness
+    decision = rubric.architecture(context, repo, legacy._complexity(context), witness=current_witness())
+    architecture_score = None
+    if decision is not None:
+        workflow = rubric.verified_workflow(repo, workflow)
+        architecture_score = decision["accepted_score"]
+        architecture.clear()
+        architecture.update(legacy._section(
+            "architecture_debt", "Architecture & Technical Debt", architecture_score,
+            rubric.SCOPE, [rubric.VERSION, decision["evidence_sha256"]],
+        ))
+        architecture["score_input_provenance"] = decision
     ci_score, ci_evidence, ci_findings, ci_contract = _immutable_ci_score(
         workflow,
         str(context.get("commit_sha") or ""),
@@ -300,10 +312,15 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
         velocity_contract,
     ) = _immutable_delivery_score(
         architecture_score,
-        ci_score,
+        rubric.same_tree_ci(repo, decision, ci_score, ci_contract) if decision else None,
         activity,
         workflow,
     )
+    if decision:
+        velocity_contract.update(version=rubric.CAPACITY, architecture_sha256=decision["evidence_sha256"],
+                                 workflow_sha256=rubric._digest(repo.get("ordinary_workflow_binding")))
+        velocity_evidence = [rubric.CAPACITY_SCOPE]
+        velocity_findings = [] if velocity_score is not None else [rubric.CI_MISSING]
 
     ci_section = legacy._section(
         "ci_cd",
@@ -330,6 +347,8 @@ def canonical_scoring_provider(context: dict[str, Any]) -> dict[str, Any]:
         velocity_evidence,
         velocity_findings,
     )
+    if decision:
+        velocity_section["summary"] = rubric.CAPACITY_SCOPE
     velocity_section["score_contract"] = velocity_contract
     if velocity_score is None:
         velocity_section.update(source_score=None, score_value=None, score_status="NOT_SCORED")

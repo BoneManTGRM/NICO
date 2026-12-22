@@ -123,7 +123,7 @@ def test_incomplete_or_changed_summary_gets_no_new_approvals(approved,field,valu
 
 
 @pytest.mark.parametrize('which',['report','summary'])
-@pytest.mark.parametrize('raw',[b'',b'{',b'\xff',b'{"x":1,"x":2}',b'[NaN]',b'x'*(subject.LIMIT+1)])
+@pytest.mark.parametrize('raw',[b'',b'{',b'\xff',b'{"x":1,"x":2}',b'[NaN]',pytest.param(b'x'*(subject.LIMIT+1), id='oversized')])
 def test_raw_invalid_truncated_duplicate_or_oversized_capture(approved,which,raw):
     meta=summary(len(approved));report=subject._canonical(approved);meta_raw=subject._canonical(meta)
     assert not subject.approved_indices(raw if which=='report'else report,

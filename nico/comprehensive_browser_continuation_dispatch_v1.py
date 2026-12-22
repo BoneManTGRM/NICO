@@ -6,6 +6,8 @@ import threading
 from contextlib import contextmanager
 from typing import Any, Iterator, Mapping
 
+from nico.requester_activity import guarded_target
+
 VERSION = "nico.comprehensive_browser_continuation_dispatch.v1"
 
 _ACTIVE_RUNS: set[str] = set()
@@ -147,11 +149,16 @@ def dispatch_browser_continuation(
             with _ACTIVE_RUNS_LOCK:
                 _ACTIVE_RUNS.discard(normalized_run_id)
 
-    threading.Thread(
-        target=invoke,
-        name=f"nico-browser-continuation-{normalized_run_id[-12:]}",
-        daemon=True,
-    ).start()
+    try:
+        threading.Thread(
+            target=guarded_target(invoke),
+            name=f"nico-browser-continuation-{normalized_run_id[-12:]}",
+            daemon=True,
+        ).start()
+    except BaseException:
+        with _ACTIVE_RUNS_LOCK:
+            _ACTIVE_RUNS.discard(normalized_run_id)
+        raise
     return {
         "artifact_schema": VERSION,
         "status": "dispatched",

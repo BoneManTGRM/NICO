@@ -8,7 +8,7 @@ on:
 permissions:
   contents: read
   statuses: read
-  issues: write
+  issues: read
 
 concurrency:
   group: nico-production-acceptance-green-notifier
@@ -56,6 +56,8 @@ jobs:
 
 
           def api_request(method: str, path: str, payload: dict | None = None):
+              if method != "GET":
+                  raise SystemExit("Protected bilingual reconciliation unavailable. No notification sent.")
               body = None
               if payload is not None:
                   body = json.dumps(payload).encode("utf-8")

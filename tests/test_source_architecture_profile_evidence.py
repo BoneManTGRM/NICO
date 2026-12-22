@@ -4,10 +4,16 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
+import subprocess
+from pathlib import Path
+from tempfile import mkdtemp
 from types import SimpleNamespace
 from urllib.parse import unquote
 
 import pytest
+
+from tests.test_snapshot_repository_evidence import git_profile
 
 from nico import snapshot_repository_evidence as snapshot_collector
 from nico import hosted_provider_comprehensive_runtime_v1 as hosted_collector
@@ -58,9 +64,9 @@ class SnapshotClient:
     def get_json(self, url, params=None):
         path = url.split("/repos/owner/repository", 1)[-1]
         if path.startswith("/git/trees/"):
-            return {"sha": "b" * 40, "truncated": self.truncated,
-                    "tree": [{"type": "blob", "mode": "100644", "sha": "d" * 40, "path": p, "size": len(t.encode())}
-                             for p, t in self.files.items()]}, None
+            profile = git_profile(self.files)
+            return {"sha": profile["tree_sha"], "truncated": self.truncated,
+                    "tree": [dict(row, path=p) for p, row in profile["raw_blob_inventory"].items()]}, None
         if path == "/contents":
             return [{"name": p} for p in self.files], None
         if path.startswith("/contents/"):
@@ -105,19 +111,50 @@ def collect(kind, monkeypatch, tmp_path, files=None, *, truncated=False, missing
     context, snapshot = identities()
     store = Store()
     if kind == "snapshot":
+        snapshot.update(provider="github", exact_commit_verified=True, tree_sha=git_profile(files)["tree_sha"])
         repository, complexity = snapshot_collector.collect_snapshot_repository_evidence(
             context, snapshot, store=store,
             client=SnapshotClient(files, truncated=truncated, missing=missing))
     else:
+        # Commit first, then let the production reader inspect HEAD and the actual checkout.
+        checkout = Path(mkdtemp(dir=tmp_path))
+        env = dict(PATH=os.environ["PATH"], HOME=str(tmp_path), GIT_CONFIG_NOSYSTEM="1",
+                   GIT_AUTHOR_DATE="2026-09-08T10:00:00Z", GIT_COMMITTER_DATE="2026-09-08T10:00:00Z")
+
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c",
+                                            "user.email=fixture@example.invalid", *args],
+                                           cwd=checkout, env=env, text=True).strip()
+
+        git("init", "-q", "--object-format=sha1")
         for path, value in files.items():
-            target = tmp_path / path
+            target = checkout / path
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(value, encoding="utf-8")
-        snapshot["provider"] = "gitlab"
+            target.write_bytes(value.encode())
+            target.chmod(0o644)
+        git("add", "--all")
+        git("commit", "-qm", "Fixture", "--allow-empty")
+        revision = git("rev-parse", "HEAD")
+        assert git("rev-parse", "HEAD^{tree}") == git_profile(files)["tree_sha"]
+        for path in missing:
+            (checkout / path).unlink()
+        provider = "gitlab" if kind == "hosted" else kind
+        host = {"gitlab": "gitlab.com", "bitbucket_cloud": "bitbucket.org", "azure_devops": "dev.azure.com"}[provider]
+        manifest = json.dumps([provider, "42", revision, sorted(files)]).encode()
+        fingerprint = "sha256:" + hashlib.sha256(manifest).hexdigest()
+        context.update(commit_sha=revision, repository_provider=provider)
+        snapshot.update(provider=provider, commit_sha=revision, exact_commit_verified=True,
+                        provider_instance="https://" + host, provider_repository_id="42",
+                        tree_identity_type="provider_snapshot_manifest_sha256", tree_sha=fingerprint,
+                        provider_source_fingerprint=fingerprint, access_mode="authenticated_read_only",
+                        credential_used=True)
         monkeypatch.setattr(hosted_collector, "checkout_hosted_provider_snapshot",
-                            lambda *args, **kwargs: (tmp_path, SHA, []))
+                            lambda *args, **kwargs: (checkout, revision, []))
         monkeypatch.setattr(hosted_collector, "_load_collection", lambda *args: {})
         envelope = SimpleNamespace(collection_limitations=(), ci_runs=(), ci_jobs=(),
+                                   access=SimpleNamespace(read_only=True),
+                                   snapshot=SimpleNamespace(revision=revision, source_fingerprint=fingerprint),
+                                   identity=SimpleNamespace(repository_id="42"),
                                    deployments=(), change_requests=(), exact_source_locators=(),
                                    capability_status=())
         monkeypatch.setattr(hosted_collector, "_adapt_payload",
@@ -139,7 +176,7 @@ def test_actual_collectors_and_providers_use_source_bound_observations(kind, mon
     observation = repository["architecture_evidence"]["source_observation"]
     assert observation["run_id"] == context["run_id"]
     assert observation["snapshot_id"] == "snapshot_test"
-    assert observation["commit_sha"] == SHA
+    assert observation["commit_sha"] == context["commit_sha"] == repository["snapshot_commit_sha"]
     assert observation["repository"] == context["repository"]
     assert observation["runtime_topology_verified"] is False
     assert any(row["kind"] == "http_call" for row in observation["interactions"])
@@ -161,7 +198,7 @@ def test_actual_collectors_and_providers_use_source_bound_observations(kind, mon
     assert complexity["profile_coverage"]["analyzed_source_files"] <= complexity["profile_coverage"]["sampled_eligible_source_files"]
 
 
-@pytest.mark.parametrize("kind", ["snapshot", "hosted"])
+@pytest.mark.parametrize("kind", ["snapshot", "hosted", "bitbucket_cloud", "azure_devops"])
 def test_nested_source_keeps_exact_observation_identity(kind, monkeypatch, tmp_path):
     monkeypatch.setenv("NICO_ALLOW_PROJECT_COMMANDS", "false")
     path = "services/custom/handler.py"
@@ -171,12 +208,23 @@ def test_nested_source_keeps_exact_observation_identity(kind, monkeypatch, tmp_p
     observation = repository["architecture_evidence"]["source_observation"]
     assert observation["run_id"] == context["run_id"]
     assert observation["snapshot_id"] == "snapshot_test"
-    assert observation["commit_sha"] == SHA
+    assert observation["commit_sha"] == context["commit_sha"] == repository["snapshot_commit_sha"]
     assert observation["repository"] == context["repository"]
     assert any(row["observed_text_sha256"] == hashlib.sha256(source.encode()).hexdigest()
                for row in observation["input_inventory"])
     assert observation["runtime_topology_verified"] is False
     coverage = complexity["profile_coverage"]
+    from nico.source_acquisition_truth import reuse
+    snapshot = context["prior_stage_results"]["immutable_repository_snapshot"]["snapshot"]
+    pair = [store.get("evidence_items", row["evidence_id"]) for row in (repository, complexity)]
+    cached, paired = reuse(context, snapshot, *pair)
+    assert cached["source_acquisition_v1"] == paired["source_acquisition_v1"] == repository["source_acquisition_v1"]
+    assert cached["required_source_evidence_complete"] is True
+    if kind != "snapshot":
+        assert cached["source_acquisition_v1"]["git_tree"] != snapshot["provider_source_fingerprint"]
+    assert repository["source_acquisition_v1"] == complexity["source_acquisition_v1"]
+    assert repository["required_source_evidence_complete"] is True
+    assert repository["execution_input_manifest"]["members"][path]["sha256"] == hashlib.sha256(source.encode()).hexdigest()
     assert coverage["eligible_source_files"] == 1
     assert coverage["sampled_eligible_source_files"] == 1
     assert coverage["analyzed_source_files"] == 1
@@ -228,6 +276,16 @@ def test_real_provider_rejects_wrong_identity_and_corrupt_observations(damage, m
         assert not result["evidence"].get("source_observation")
         assert_rejected_observation_tables(result, provider)
         assert result["unavailable_data_notes"]
+
+
+@pytest.mark.parametrize("kind", ["hosted", "bitbucket_cloud", "azure_devops"])
+def test_missing_checkout_member_stays_eligible(kind, monkeypatch, tmp_path):
+    _, repo, comp, _ = collect(kind, monkeypatch, tmp_path,
+                               {"app.py": "a = 1", "other.py": "b = 2"}, missing=("other.py",))
+    assert comp["profile_coverage"]["eligible_source_files"] == 2
+    assert set(repo["execution_input_manifest"]["members"]) == {"app.py"}
+    assert repo["source_acquisition_v1"]["state"] == "incomplete"
+    assert repo["required_source_evidence_complete"] is False
 
 
 def test_incomplete_inventory_and_unreadable_named_source_cannot_claim_whole_coverage(monkeypatch, tmp_path):

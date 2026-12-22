@@ -14,6 +14,7 @@ export default function RequesterAssessmentEntry({locale}: {locale: RequesterLoc
   const spanish = locale === "es-MX";
   return <main lang={locale}>
     <RequesterSignInForm pilotOnly={mode === "pilot"} locale={locale} terms={terms}
+      automaticEnabled={mode === "ordinary" && process.env.NICO_REQUESTER_AUTOMATIC_START === "1"}
       handoffEnabled={process.env.NICO_REQUESTER_HANDOFF_ENABLED === "1"} />
     <nav aria-label={spanish ? "Otras opciones" : "Other options"}>
       <p><a href={spanish ? "/requester/assessment" : "/es/requester/assessment"}

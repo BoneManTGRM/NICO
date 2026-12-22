@@ -145,6 +145,8 @@ def v2_publication_failure_diagnostic(value):
 
 
 def renderer_failure_diagnostic(stage, language):
+    from nico.isolated_render_clock import retained_clock
+
     stage = object_value(stage)
     execution = object_value(stage.get('stage_execution'))
     package = object_value(stage.get('report_package'))
@@ -175,8 +177,12 @@ def renderer_failure_diagnostic(stage, language):
         'historical_delta_generated_only_when_comparable')
     def flag(value):
         return 'true' if value is True else 'false' if value is False else 'missing' if value is None else 'other'
+    timing = retained_clock(execution.get('render_clock')) if (
+        stage.get('status') == 'blocked' and execution.get('publication_lease_id')
+    ) else {}
     return {
         'schema': 'nico.renderer-failure-diagnostic.v1',
+        **({'render_clock': timing} if timing else {}),
         'language': classification(language, ('en', 'es-MX')),
         'status': classification(stage.get('status'), ('blocked', 'failed', 'error')),
         'reason': classification(stage.get('reason'), reasons),

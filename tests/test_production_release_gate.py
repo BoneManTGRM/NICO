@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+import pytest
+
+from nico import production_release_gate as gate
 from nico.operations_readiness import OPERATIONS_READINESS_SCHEMA
 from nico.production_release_gate import (
     FRONTEND_DEPLOYMENT_SCHEMA,
@@ -11,6 +14,7 @@ from nico.production_release_gate import (
     safe_origin,
     sha_matches,
 )
+from scripts import check_production_release as recorder
 
 
 RELEASE_SHA = "a" * 40
@@ -20,8 +24,27 @@ FRONTEND_URL = "https://app.example.com"
 GENERATED_AT = "2026-07-12T17:30:00Z"
 
 
+REPO = "BoneManTGRM/NICO"
+EN = "Frontend Production Release Proof"
+ES = "Spanish Comprehensive Production Proof"
+# Synthetic protected-reader output, independent of the observed run list.
+PAIR = {EN: (401, 71, 1), ES: (402, 77, 2)}
+
+
+@pytest.fixture
+def authorized_pair(monkeypatch):
+    evidence = dict(PAIR)
+
+    def read(repository, sha):
+        assert (repository, sha) == (REPO, RELEASE_SHA)
+        return evidence
+
+    monkeypatch.setattr(gate, "_protected_reconciliation", read)
+    return evidence
+
+
 def _workflow_runs(sha: str = RELEASE_SHA) -> list[dict]:
-    return [
+    runs = [
         {
             "id": index + 1,
             "name": name,
@@ -33,8 +56,17 @@ def _workflow_runs(sha: str = RELEASE_SHA) -> list[dict]:
             "run_attempt": 1,
             "html_url": f"https://github.com/example/actions/runs/{index + 1}",
         }
-        for index, name in enumerate(REQUIRED_WORKFLOWS)
+        for index, name in enumerate(REQUIRED_WORKFLOWS) if name not in (EN, ES)
     ]
+    for name, path, workflow, run, attempt in (
+        (EN, "frontend-production-release-proof.yml", 401, 71, 1),
+        (ES, "spanish-comprehensive-production-proof.yml", 402, 77, 2),
+    ):
+        runs.append(dict(name=name, path=".github/workflows/" + path, workflow_id=workflow,
+                         id=run, run_attempt=attempt, event="workflow_dispatch", head_branch="main",
+                         head_sha=sha, repository={"full_name": REPO}, head_repository={"full_name": REPO},
+                         status="completed", conclusion="success"))
+    return runs
 
 
 def _check_runs() -> list[dict]:
@@ -99,8 +131,175 @@ def _failed_ids(manifest: dict) -> set[str]:
     return {item["id"] for item in manifest["checks"] if not item["passed"]}
 
 
-def test_complete_exact_release_is_ready_and_last_known_good_eligible():
+def test_green_dispatches_without_protected_approval_are_blocked():
     manifest = _manifest()
+    assert manifest["reconciled_proofs"] == {}
+    assert not manifest["release_ready"] and not manifest["last_known_good_eligible"]
+    assert {"workflow_frontend_production_release_proof",
+            "workflow_spanish_comprehensive_production_proof"} <= _failed_ids(manifest)
+
+
+@pytest.mark.parametrize("railway_verified", [None, "2026-07-12T17:29:01Z"])
+def test_current_readiness_cannot_authorize_an_earlier_vercel_build(railway_verified):
+    # Untrusted observations cannot establish the protected ordering receipt.
+    # The current reader denies all requests; it cannot yet validate chronology.
+    backend, frontend = _backend(), _frontend()
+    backend["deployment"]["verified_at"] = railway_verified
+    frontend["build_started_at"] = "2026-07-12T17:29:00Z"
+    manifest = _manifest(backend_readiness=backend, frontend_deployment=frontend)
+    assert "backend_semantic_readiness" not in _failed_ids(manifest)
+    assert not manifest["release_ready"] and not manifest["reconciled_proofs"]
+
+
+@pytest.mark.parametrize("name", [EN, ES])
+@pytest.mark.parametrize(("field", "wrong"), [
+    ("head_sha", STALE_SHA), ("workflow_id", 999), ("path", ".github/workflows/other.yml"),
+    ("id", 999), ("run_attempt", 3), ("event", "pull_request"), ("conclusion", "skipped"),
+])
+def test_exact_proof_identity_required(authorized_pair, name, field, wrong):
+    runs = _workflow_runs()
+    row = next(run for run in runs if run["name"] == name)
+    row[field] = wrong
+    runs.append(dict(row, id=1001, run_number=999, conclusion="success"))
+    manifest = _manifest(workflow_runs=runs)
+    assert not manifest["release_ready"] and not manifest["reconciled_proofs"]
+
+
+@pytest.mark.parametrize("binding", [None, (402, 77, 1), (402, 78, 2), (403, 77, 2)])
+def test_incomplete_or_conflicting_reconciliation_blocks_both(authorized_pair, binding):
+    if binding is None:
+        del authorized_pair[ES]
+    else:
+        authorized_pair[ES] = binding
+    manifest = _manifest()
+    assert not manifest["reconciled_proofs"] and not manifest["last_known_good_eligible"]
+
+
+@pytest.mark.parametrize("drift", ["withdrawn", "different_pair", "rerun"])
+def test_recording_rechecks_reconciliation_before_post(authorized_pair, monkeypatch, drift):
+    manifest = _manifest()
+    assert manifest["release_ready"]
+    current = _workflow_runs()
+    if drift == "withdrawn":
+        authorized_pair.clear()
+    else:
+        current[-1]["run_attempt"] = 3
+        if drift == "different_pair":
+            authorized_pair[ES] = (402, 77, 3)
+    monkeypatch.setattr(recorder, "collect_github_evidence", lambda *a, **kw: {
+        "main_head_sha": RELEASE_SHA, "workflow_runs": current,
+    })
+    monkeypatch.setattr(recorder, "_request_json", lambda *a, **kw: pytest.fail("unexpected request"))
+    result = recorder.record_last_known_good(
+        repository=REPO, release_sha=RELEASE_SHA, frontend_url=FRONTEND_URL, backend_url=BACKEND_URL,
+        release_identity_sha256=manifest["release_identity_sha256"],
+        manifest_proofs=manifest["reconciled_proofs"], token="synthetic",
+    )
+    assert result == {"status": "blocked", "error_type": "production_proof_drift"}
+
+
+_REPOSITORY_URL = f"https://api.github.com/repos/{REPO}"
+_DEPLOYMENTS = f"{_REPOSITORY_URL}/deployments"
+_DEPLOYMENT = {"id": 41, "url": f"{_DEPLOYMENTS}/41", "repository_url": _REPOSITORY_URL,
+               "sha": RELEASE_SHA, "environment": "production"}
+_STATUSES = f"{_DEPLOYMENTS}/41/statuses"
+_STATUS = {"id": 52, "url": f"{_STATUSES}/52", "repository_url": _REPOSITORY_URL,
+           "deployment_url": _DEPLOYMENT["url"], "state": "success"}
+
+
+@pytest.fixture
+def record_script(authorized_pair, monkeypatch):
+    manifest = _manifest()
+    assert manifest["release_ready"]
+    monkeypatch.setattr(recorder, "collect_github_evidence", lambda *a, **kw: {
+        "main_head_sha": RELEASE_SHA, "workflow_runs": _workflow_runs(),
+    })
+
+    def record(*responses):
+        pending = list(responses)
+
+        def request(url, *, method="GET", **kwargs):
+            expected_url, response = pending.pop(0)
+            assert url == expected_url
+            assert method == ("POST" if url in (_DEPLOYMENTS, _STATUSES) else "GET")
+            if isinstance(response, Exception):
+                raise response
+            return response, {"status": "ok", "status_code": 201 if method == "POST" else 200}
+
+        monkeypatch.setattr(recorder, "_request_json", request)
+        result = recorder.record_last_known_good(
+            repository=REPO, release_sha=RELEASE_SHA, frontend_url=FRONTEND_URL, backend_url=BACKEND_URL,
+            release_identity_sha256=manifest["release_identity_sha256"],
+            manifest_proofs=manifest["reconciled_proofs"], token="synthetic",
+        )
+        assert not pending
+        return result
+
+    return record
+
+
+@pytest.mark.parametrize("invalid", [{}, {"id": True}, {"id": 0}, {"id": -1}, {"id": "52"}])
+def test_missing_or_invalid_ids_stop_at_the_attempted_write(record_script, invalid):
+    first = record_script((_DEPLOYMENTS, invalid))
+    assert first["status"] == "write_unverified" and first["stage"] == "deployment"
+    second = record_script((_DEPLOYMENTS, _DEPLOYMENT), (_STATUSES, invalid))
+    assert second["status"] == "write_unverified" and second["stage"] == "deployment_status"
+    assert second["deployment_id"] == 41 and second["deployment_status_id"] is None
+
+
+@pytest.mark.parametrize("field,value", [
+    ("repository_url", "https://api.github.com/repos/other/NICO"),
+    ("sha", STALE_SHA), ("environment", "preview"), ("url", f"{_DEPLOYMENTS}/42"),
+])
+def test_wrong_deployment_never_receives_success(record_script, field, value):
+    result = record_script((_DEPLOYMENTS, {**_DEPLOYMENT, field: value}))
+    assert result["status"] == "write_unverified" and result["error_type"] == "identity_mismatch"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("state", "pending"), ("state", "failure"), ("environment", "preview"),
+    ("deployment_url", f"{_DEPLOYMENTS}/42"),
+    ("repository_url", "https://api.github.com/repos/other/NICO"), ("url", f"{_STATUSES}/53"),
+])
+def test_wrong_status_cannot_record_release(record_script, field, value):
+    result = record_script((_DEPLOYMENTS, _DEPLOYMENT), (_STATUSES, {**_STATUS, field: value}))
+    assert result["status"] == "write_unverified" and result["error_type"] == "identity_mismatch"
+
+
+@pytest.mark.parametrize("response", [TimeoutError(), {"id": 52}, {**_STATUS, "id": 53},
+                                      {**_STATUS, "state": "error"}])
+def test_inconclusive_exact_readback_never_reposts(record_script, response):
+    result = record_script((_DEPLOYMENTS, _DEPLOYMENT), (_STATUSES, {"id": 52}),
+                           (_STATUS["url"], response))
+    assert result["status"] == "write_unverified" and result["deployment_status_id"] == 52
+
+
+def test_lost_post_is_not_a_no_write_or_a_retry(record_script):
+    first = record_script((_DEPLOYMENTS, TimeoutError()))
+    assert first["status"] == "write_unverified" and first["deployment_id"] is None
+    second = record_script((_DEPLOYMENTS, _DEPLOYMENT), (_STATUSES, TimeoutError()))
+    assert second["status"] == "write_unverified" and second["deployment_id"] == 41
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_exact_deployment_and_success_status_required(record_script, partial):
+    responses = []
+    for collection, obj in ((_DEPLOYMENTS, _DEPLOYMENT), (_STATUSES, _STATUS)):
+        responses.append((collection, {"id": obj["id"]} if partial else obj))
+        if partial:
+            responses.append((obj["url"], obj))
+    result = record_script(*responses)
+    assert result["status"] == "recorded" and result["repository"] == REPO
+    assert result["release_sha"] == RELEASE_SHA
+    assert (result["deployment_id"], result["deployment_status_id"]) == (41, 52)
+
+
+def test_complete_exact_release_is_ready_and_last_known_good_eligible(authorized_pair):
+    runs = _workflow_runs()
+    runs.append(dict(runs[-1], id=900, run_number=999))
+    manifest = _manifest(workflow_runs=runs)
+    assert {name: (row["workflow_id"], row["id"], row["run_attempt"])
+            for name, row in manifest["reconciled_proofs"].items()} == PAIR
 
     assert manifest["status"] == "ready"
     assert manifest["release_ready"] is True
@@ -114,7 +313,7 @@ def test_complete_exact_release_is_ready_and_last_known_good_eligible():
     assert manifest["client_delivery_allowed"] is False
 
 
-def test_exact_commit_still_requires_vercel_production_identity():
+def test_exact_commit_still_requires_vercel_production_identity(authorized_pair):
     for field, value in (("provider", "unknown"), ("deployment_environment", "preview"),
                          ("deployment_environment", None)):
         frontend = _frontend()
@@ -127,7 +326,7 @@ def test_exact_commit_still_requires_vercel_production_identity():
         assert manifest["last_known_good_eligible"] is False
 
 
-def test_stale_frontend_blocks_release_and_cross_deployment_alignment():
+def test_stale_frontend_blocks_release_and_cross_deployment_alignment(authorized_pair):
     manifest = _manifest(frontend_deployment=_frontend(STALE_SHA))
 
     assert manifest["status"] == "blocked"
@@ -135,14 +334,14 @@ def test_stale_frontend_blocks_release_and_cross_deployment_alignment():
     assert {"frontend_release_sha", "frontend_backend_alignment"} <= _failed_ids(manifest)
 
 
-def test_non_head_release_is_blocked_even_when_deployments_match_it():
+def test_non_head_release_is_blocked_even_when_deployments_match_it(authorized_pair):
     manifest = _manifest(main_head_sha=STALE_SHA)
 
     assert manifest["status"] == "blocked"
     assert "release_is_main_head" in manifest["blockers"]
 
 
-def test_missing_required_workflow_is_not_treated_as_success():
+def test_missing_required_workflow_is_not_treated_as_success(authorized_pair):
     runs = [run for run in _workflow_runs() if run["name"] != "Security Audit Evidence"]
     manifest = _manifest(workflow_runs=runs)
 
@@ -150,7 +349,7 @@ def test_missing_required_workflow_is_not_treated_as_success():
     assert "workflow_security_audit_evidence" in manifest["blockers"]
 
 
-def test_latest_failed_workflow_attempt_overrides_older_success():
+def test_latest_failed_workflow_attempt_overrides_older_success(authorized_pair):
     runs = _workflow_runs()
     runs.append(
         {
@@ -170,7 +369,7 @@ def test_latest_failed_workflow_attempt_overrides_older_success():
     assert "workflow_nico_ci" in manifest["blockers"]
 
 
-def test_provider_failure_or_missing_provider_blocks_release():
+def test_provider_failure_or_missing_provider_blocks_release(authorized_pair):
     failed = deepcopy(_check_runs())
     failed[0]["conclusion"] = "failure"
     manifest = _manifest(check_runs=failed)
@@ -182,7 +381,7 @@ def test_provider_failure_or_missing_provider_blocks_release():
     assert "provider_railway" in missing["blockers"]
 
 
-def test_commit_status_success_can_supply_provider_evidence():
+def test_commit_status_success_can_supply_provider_evidence(authorized_pair):
     manifest = _manifest(
         check_runs=[],
         commit_statuses=[
@@ -194,7 +393,7 @@ def test_commit_status_success_can_supply_provider_evidence():
     assert manifest["status"] == "ready"
 
 
-def test_real_railway_style_context_matches_safe_target_origin_only():
+def test_real_railway_style_context_matches_safe_target_origin_only(authorized_pair):
     statuses = [
         {
             "context": "Vercel",
@@ -243,7 +442,7 @@ def test_unrelated_domain_does_not_impersonate_railway():
     assert providers["railway"]["passed"] is False
 
 
-def test_malformed_or_degraded_backend_readiness_blocks_release():
+def test_malformed_or_degraded_backend_readiness_blocks_release(authorized_pair):
     malformed = _manifest(backend_readiness={"status": "ready", "operational_ready": True})
     assert "backend_readiness_schema" in malformed["blockers"]
 
@@ -283,7 +482,7 @@ def _warning_manifest(warnings, *, status="degraded", operational_ready=False):
     return _manifest(backend_readiness=backend)
 
 
-def test_readiness_warning_diagnostics_remain_fail_closed():
+def test_readiness_warning_diagnostics_remain_fail_closed(authorized_pair):
     manifest = _warning_manifest(["backup_restore_verified"])
     assert manifest["backend"]["readiness_warnings"] == {
         "ids": ["backup_restore_verified"], "omitted": False,
@@ -310,7 +509,7 @@ def test_warning_summary_never_copies_unknown_payloads():
     assert manifest["backend"]["readiness_warnings"] == {"ids": [], "omitted": True}
 
 
-def test_warning_diagnostics_preserve_readiness_acceptance_semantics():
+def test_warning_diagnostics_preserve_readiness_acceptance_semantics(authorized_pair):
     values = [None, {}, "", False, 1, ["backup_restore_verified"], ["unknown"], [{}]]
     for status in ("ready", "blocked", "degraded", "missing"):
         for operational_ready in (True, False, None, 1, "true"):

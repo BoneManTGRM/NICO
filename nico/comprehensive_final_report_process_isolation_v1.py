@@ -11,6 +11,7 @@ from fastapi import FastAPI
 
 from nico import comprehensive_final_report_background_v1 as background
 from nico import comprehensive_final_report_execution_boundary_v4 as boundary
+from nico.requester_activity import guarded_target
 from nico.comprehensive_api_controller import ComprehensiveApiController
 from nico.comprehensive_run_service import ComprehensiveRunService
 from nico.comprehensive_final_report_process_worker_v1 import (
@@ -143,7 +144,13 @@ def _process_worker_failure(
         if worker_error_type not in {"WorkerProcessExit", "WorkerPayloadError"}
         else "worker_process_exit"
     )
+    from nico.isolated_render_clock import retained_clock
+
+    # A signal can end the child without a result file or a deadline exception.
+    timing = retained_clock(state.get("render_clock"))
     process_execution = {
+        **({"render_clock": timing} if timing else {}),
+        **({"elapsed_seconds": state["exit_elapsed_seconds"]} if "exit_elapsed_seconds" in state else {}),
         "process_isolation_schema": VERSION,
         "worker_model": "isolated_subprocess",
         "killable_worker": True,
@@ -589,18 +596,35 @@ def _isolated_start_worker(
                 if not state.get("recovery_pending"):
                     supervisor_stop.set()
 
+    def renderer_stopped() -> bool:
+        if (state.get("physical_worker_exit_confirmed") is not True
+                or state.get("worker_terminated") is not True
+                or state.get("worker_termination_failed")):
+            return False
+        # A signal sent to a process group is not confirmation of group exit.
+        group = state.get("worker_process_group")
+        if os.name != "posix" or type(group) is not int or group <= 1:
+            return False
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        return False
+
     heartbeat_thread = threading.Thread(
-        target=heartbeat,
+        target=guarded_target(heartbeat),
         name=f"nico-final-report-heartbeat-{lease_id[-8:]}",
         daemon=True,
     )
     watchdog_thread = threading.Thread(
-        target=watchdog,
+        target=guarded_target(watchdog),
         name=f"nico-final-report-watchdog-{lease_id[-8:]}",
         daemon=True,
     )
     invoke_thread = threading.Thread(
-        target=invoke,
+        target=guarded_target(invoke, stopped=renderer_stopped),
         name=f"nico-final-report-process-{lease_id[-8:]}",
         daemon=True,
     )

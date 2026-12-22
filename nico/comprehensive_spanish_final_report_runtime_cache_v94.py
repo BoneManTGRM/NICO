@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from nico.isolated_render_clock import phase as render_phase
+
 import os
 import threading
 from collections import OrderedDict
@@ -125,7 +127,8 @@ def _cached_render_inputs(
                 _RENDER_INPUT_HITS += 1
                 return cached[1]
 
-        rendered = current(canonical)
+        with render_phase("localization"):
+            rendered = current(canonical)
         with _RENDER_INPUT_LOCK:
             _RENDER_INPUT_MISSES += 1
             _RENDER_INPUT_CACHE[cache_key] = (canonical, rendered)

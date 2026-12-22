@@ -281,9 +281,17 @@ def report_render(mode, mark, expected_native):
     sys.meta_path.insert(0, finder)
     try:
         result = render(mode, mark, expected_native)
+        mark(99)
+        # Receipt imports now occur only on scoring paths. Bind the exact
+        # deferred module explicitly for PDF-only fixtures, after rendering
+        # so the historical import order and native closure are unchanged.
+        # Never repair a failed, replaced or removed import.
+        if (not finder.failed and finder.module is None and name not in sys.modules
+                and "ordinary_workflow_receipt" not in vars(sys.modules["nico"])):
+            from importlib import import_module
+            import_module(name)
     finally:
         sys.meta_path.remove(finder)
-    mark(99)
     if (finder.failed or finder.module is None or sys.modules.get(name) is not finder.module
             or vars(sys.modules["nico"]).get("ordinary_workflow_receipt") is not finder.module):
         raise ValueError("receipt-binding")

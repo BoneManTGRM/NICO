@@ -7,8 +7,8 @@ import type {RequesterLocale, RequesterProgress} from "./requesterSignInTranspor
 
 const copy = {
   en: {
-    waiting: "Processing is complete. At the last check, no approved PDFs were available for download. Use “Refresh progress” to check again without restarting the assessment.",
-    title: "Assessment progress", stages: "Stages completed", review: "Human reviewed: No",
+    waiting: "Analysis finished. The PDFs are not cleared for download. Both editions must pass verification. Refresh progress to check again without restarting the assessment.",
+    title: "Assessment progress", stages: "Stages completed", review: "Automated report · No human review",
     queued: "Queued", running: "Running", completed: "Completed", blocked: "Blocked", failed: "Failed",
     checking: "Checking progress…", retry: "Refresh progress", signIn: "Verify with GitHub to see progress",
     error: "Progress is unavailable. You can retry or verify your GitHub access.",
@@ -17,8 +17,8 @@ const copy = {
     authError: "Could not open GitHub. Try again.",
   },
   "es-MX": {
-    waiting: "El procesamiento terminó. En la última consulta, no había PDF aprobados disponibles para descargar. Usa “Actualizar progreso” para volver a consultar sin reiniciar la evaluación.",
-    title: "Progreso de la evaluación", stages: "Etapas completadas", review: "Revisión humana: No",
+    waiting: "Terminó el análisis. Los PDF aún no están autorizados para descarga. Ambas versiones deben pasar la verificación. Actualiza el progreso para consultar el estado sin reiniciar la evaluación.",
+    title: "Progreso de la evaluación", stages: "Etapas completadas", review: "Informe automatizado · Sin revisión humana",
     queued: "En espera", running: "En curso", completed: "Completada", blocked: "Bloqueada", failed: "Fallida",
     checking: "Consultando el progreso…", retry: "Actualizar progreso", signIn: "Verificar con GitHub para ver el progreso",
     error: "El progreso no está disponible. Inténtalo de nuevo o verifica tu acceso con GitHub.",

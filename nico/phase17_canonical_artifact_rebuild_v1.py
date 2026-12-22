@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from nico.isolated_render_clock import phase as render_phase
+
 import base64
 import hashlib
 import io
@@ -634,7 +636,7 @@ def rebuild_client_artifacts(package: Mapping[str, Any]) -> dict[str, Any]:
     try:
         source_tables = capture_source_table_evidence(package.get("json") or {})
         prepared = _prepare_client_artifact_package(package)
-        with report_delivery_phase_scope("artifact_render"):
+        with render_phase("artifact_render"), report_delivery_phase_scope("artifact_render"):
             rendered = rebuild_single_pass_premium_artifacts(prepared)
         record_pdf_boundary('premium_return', rendered.get('pdf_base64'), encoded=True)
 
@@ -656,7 +658,7 @@ def rebuild_client_artifacts(package: Mapping[str, Any]) -> dict[str, Any]:
         # preparation/rendering. Reassert the terminal language producer and validator at
         # the exact last mutable boundary, immediately before client-report finalization.
         _reassert_terminal_report_language_authority()
-        with report_delivery_phase_scope("artifact_finalize"):
+        with render_phase("finalization"), report_delivery_phase_scope("artifact_finalize"):
             finalized = completion.finalize_client_report_package(sanitized)
         final_canonical = (
             finalized.get("json")
