@@ -52,17 +52,21 @@ def release():
     return row["id"], epoch(row["created_at"])
 
 
-def locked():
+def locked(*, restoring=False):
     require(get("/git/ref/heads/" + route.BRANCH)["object"]["sha"] == SHA)
     rules = get("/rules/branches/release%2Fordinary-ci-publisher")
-    require({r["type"] for r in rules if r["ruleset_id"] == 29968133}
-            >= {"creation", "update", "deletion", "non_fast_forward"})
+    effective = {r["type"] for r in rules if r["ruleset_id"] == 29968133}
+    required = {"creation", "update", "deletion", "non_fast_forward"}
+    require(effective >= required or (restoring and effective == required - {"update"}))
     detail = get("/rulesets/29968133")
     require(detail["id"] == 29968133 and detail["enforcement"] == "active")
     # GitHub hides bypasses from read-only roles. Owner must verify zero
     # bypasses before the exact release comment. Never infer zero from omission.
     if "bypass_actors" in detail:
         require(detail["bypass_actors"] == [])
+    restored = effective >= required and {r["type"] for r in detail["rules"]} >= required
+    require(restoring or restored)
+    return restored
 
 
 def publisher(token, approved):
@@ -163,19 +167,48 @@ def suite(token, expected):
     require(page["total_count"] == len(expected) and [c["id"] for c in page["check_runs"]] == expected)
 
 
-def issue(key, authorization):
+def wait_for_publisher(token):
+    for _ in range(60):
+        locked()
+        complete = True
+        for wid in (307341347, 460669493):
+            page = get(f"/actions/workflows/{wid}/runs", token, branch=route.BRANCH,
+                       head_sha=SHA, event="push", per_page=100)
+            if page["total_count"] == 0 and page["workflow_runs"] == []:
+                complete = False
+                continue
+            run, = reader._bounded_page(page, "workflow_runs", 1)["workflow_runs"]
+            require(run["run_attempt"] == 1 and run["head_sha"] == SHA)
+            if run["status"] == "completed":
+                require(run["conclusion"] == "success")
+            else:
+                complete = False
+        if complete:
+            return
+        time.sleep(45)
+    raise TimeoutError()
+
+
+def reconcile(key, authorization=None):
+    preview = authorization is None
+    permissions = {**reader._PERMISSIONS, "checks": "read"} if preview else reader._PERMISSIONS
     jwt = authenticate(key)
     # No repository_ids filter: the installation itself must enumerate only NICO.
     grant = mutate(f"/app/installations/{reader._INSTALLATION_ID}/access_tokens", jwt,
-                   {"permissions": reader._PERMISSIONS})
+                   {"permissions": permissions})
     token = grant["token"]
     try:
-        deadline = authorization[1] + 900
-        require(grant["permissions"] == reader._PERMISSIONS and epoch(grant["expires_at"]) > deadline)
+        require(grant["permissions"] == permissions)
         repos = reader._read(OPEN, "/installation/repositories", token, per_page=100)
         repo, = reader._bounded_page(repos, "repositories", 1)["repositories"]
         require(repo["id"] == route.REPO_ID and repo["full_name"] == route.REPO)
-        publisher(token, authorization[1])
+        if preview:
+            wait_for_publisher(token)
+            jwt = authenticate(key)
+        cutoff = int(time.time()) if preview else authorization[1]
+        deadline = cutoff + (480 if preview else 900)
+        require(epoch(grant["expires_at"]) > deadline and time.time() < deadline)
+        publisher(token, cutoff)
         admission = policy.MergeAdmission(
             pr=1948, head="1b65f5e4bf22903ffe883b2a54ce02e3df662af0",
             base="bb832500af802c18477fbc24eb6577930008a257", merge=MERGE,
@@ -188,10 +221,13 @@ def issue(key, authorization):
         auth = dict(app_jwt=jwt, installation_token=token)
         pending = reader.prepare_verdict(admission, **auth)
         require(isinstance(pending, reader.PendingVerdict) and pending.admission == admission)
-        publisher(token, authorization[1])
+        publisher(token, cutoff)
         locked()
-        require(release() == authorization)
         suite(token, [])
+        if preview:
+            require(time.time() < deadline and release() is None)
+            return
+        require(release() == authorization)
         require(time.time() < deadline)
         print("Issuing one protected check. On any interruption reconcile read-only. Never retry.", flush=True)
         check = mutate(PREFIX + "/check-runs", token,
@@ -215,12 +251,28 @@ def main():
     key = os.environ.pop("APP_KEY", "").encode()
     require(route.main() and os.environ["GITHUB_WORKFLOW_REF"] ==
             f"{route.REPO}/.github/workflows/ordinary-mirror-1948.yml@{route.REF}")
+    if sys.argv[1:] == ["relock"]:
+        require(not key)
+        for _ in range(40):
+            if locked(restoring=True):
+                return
+            time.sleep(15)
+        raise TimeoutError()
+    if sys.argv[1:] == ["readiness"]:
+        require(key)
+        locked()
+        reconcile(key)
+        return
     if sys.argv[1:] == ["wait"]:
         require(not key)
+        locked()
+        require(release() is None)
+        opened = int(time.time())
         print(f"After restoration and fresh publisher checks, owner commit comment: NICO-1948 {SHA} {RUN} 51101242975/1 RESTORED ISSUE-ONCE", flush=True)
         for _ in range(100):
             authorization = release()
             if authorization:
+                require(authorization[1] > opened)
                 locked()
                 with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                     print("authorization=" + str(authorization[0]), file=out)
@@ -231,7 +283,7 @@ def main():
     locked()
     authorization = release()
     require(authorization and str(authorization[0]) == os.environ["AUTHORIZATION"])
-    issue(key, authorization)
+    reconcile(key, authorization)
 
 
 if __name__ == "__main__":

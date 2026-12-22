@@ -20,7 +20,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 704c65ac21d59b609bf32e263db0484f9440faa6
+          test "$(git rev-parse HEAD^)" = aacfeabebbac67676f416f4f18f4f8a85617bc9e
           test "$(python3 -I scripts/ordinary_publisher_first_push.py)" = true
           python3 -I - <<'PY'
           import ast

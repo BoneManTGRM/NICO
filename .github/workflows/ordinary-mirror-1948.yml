@@ -8,12 +8,46 @@ concurrency:
   group: nico-ordinary-mirror-1948-74159b83
   cancel-in-progress: false
 jobs:
-  release:
+  relock:
     if: >-
       github.repository_id == '1282576027' && github.actor_id == '235159333' &&
       github.triggering_actor == 'BoneManTGRM' && github.run_attempt == 1 &&
-      github.event.before == '704c65ac21d59b609bf32e263db0484f9440faa6' &&
+      github.event.before == 'aacfeabebbac67676f416f4f18f4f8a85617bc9e' &&
       !github.event.forced && !github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Require restored publisher restrictions
+        env:
+          READ_TOKEN: ${{ github.token }}
+        run: python3 -IS scripts/ordinary_issue_1948.py relock
+  readiness:
+    needs: relock
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    environment:
+      name: nico-ordinary-ci-publisher
+      deployment: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify publisher CI and bootstrap, App scope and mirror receipts
+        env:
+          READ_TOKEN: ${{ github.token }}
+          APP_KEY: ${{ secrets.NICO_RELEASE_GATE_PRIVATE_KEY }}
+        run: python3 -IS scripts/ordinary_issue_1948.py readiness
+  release:
+    needs: readiness
+    if: github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 80
     outputs:

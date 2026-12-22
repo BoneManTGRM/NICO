@@ -11,21 +11,23 @@ REF = f"refs/heads/{BRANCH}"
 REPO_ID = 1282576027
 OWNER = "BoneManTGRM"
 OWNER_ID = 235159333
-COMMISSIONING_PARENT = "704c65ac21d59b609bf32e263db0484f9440faa6"
+COMMISSIONING_PARENT = "aacfeabebbac67676f416f4f18f4f8a85617bc9e"
 
 # Route CI only. The independent commissioning record must pin this
 # selector's containing commit and tree outside the publisher checkout.
 # Freeze the verifier (including the routing head, tree, payload and CI
 # digest) and reader as reviewed Git blobs, without executing either.
 COMMISSIONING_BLOBS = {
-    ".github/workflows/ordinary-ci-publisher.yml": "6130da5d1238b8f1d0dd40001a45f958e2faf528",
-    ".github/workflows/ordinary-mirror-1948.yml": "2016d1e496f52317f27e5dfb3c8c9fb984f739a3",
-    "scripts/ordinary_issue_1948.py": "5d6034aaf73f74a8edb581c048ddd4caf93c7f98",
+    ".github/workflows/ordinary-ci-publisher.yml": "820774864e647b93d93fe37aa20204db4697b11d",
+    ".github/workflows/ordinary-mirror-1948.yml": "0c69d1b3b82ac8ff9a6b0dd113c3ba3ce8eb0e38",
+    "scripts/ordinary_issue_1948.py": "7125e94fe9738c9d86eb105582a262a6fb879035",
     "scripts/ordinary_merge_verdict.py": "9f1272f6cad54db8253dc5b4ee7077fab2f8ef99",
     "scripts/ordinary_github_evidence_reader.py": "303d0479955fcd52f36b2c1143edf85a403efed9",
-    "tests/test_owned_ci_receipts.py": "717c11987479943dbdc54fed2cc03789b61dad5b",
+    "tests/test_owned_ci_receipts.py": "f918d99b9fe8d4eb65b413bab7f1de567c16d035",
 }
-CHANGED = set(COMMISSIONING_BLOBS) - {"scripts/ordinary_merge_verdict.py"}
+CHANGED = set(COMMISSIONING_BLOBS) - {
+    "scripts/ordinary_merge_verdict.py", "scripts/ordinary_github_evidence_reader.py",
+}
 COMMISSIONING_PATHS = CHANGED | {"scripts/ordinary_publisher_first_push.py"}
 
 
