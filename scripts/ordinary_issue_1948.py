@@ -135,21 +135,72 @@ def encode(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=")
 
 
+def sign(key, raw):
+    # Diagnose the original bytes only. Never repair, unwrap or print input.
+    stage("pem-not-text-envelope")
+    lines = key.strip().splitlines()
+    require(lines and lines[0].startswith(b"-----BEGIN "))
+    stage("pem-literal-escapes")
+    require(b"\\n" not in key and b"\\r" not in key)
+    stage("pem-incomplete-envelope")
+    require(lines[0].endswith(b"-----") and len(lines) >= 3
+            and lines[-1] == lines[0].replace(b"BEGIN ", b"END ", 1))
+    stage("pem-unsupported-format")
+    require(lines[0] in (b"-----BEGIN " + label + b"-----" for label in (b"RSA PRIVATE KEY", b"PRIVATE KEY"))
+            and not lines[1].startswith(b"Proc-Type:"))
+    stage("pem-invalid-or-truncated-base64")
+    require(base64.b64decode(b"".join(lines[1:-1]), validate=True))
+
+    deadline = time.monotonic() + 10
+
+    def openssl(*args, data, fds=()):
+        stage("openssl-execution")
+        remaining = deadline - time.monotonic()
+        require(remaining > 0)
+        result = subprocess.run(
+            ["/usr/bin/openssl", *args], pass_fds=fds, input=data, env={},
+            stdout=subprocess.PIPE if fds else subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=remaining)
+        require(result.returncode >= 0)
+        return result
+
+    # Validate via stdin independently of the descriptor used for signing.
+    check = openssl("pkey", "-inform", "PEM", "-passin", "pass:", "-check", "-noout", data=key)
+    stage("openssl-key-validation")
+    require(check.returncode == 0)
+    rsa = openssl("rsa", "-inform", "PEM", "-passin", "pass:", "-noout", data=key)
+    stage("openssl-rsa-required")
+    require(rsa.returncode == 0)
+    stage("memfd-create")
+    fd = os.memfd_create("sign")
+    try:
+        stage("memfd-write")
+        require(os.write(fd, key) == len(key))
+        stage("memfd-readback")
+        os.lseek(fd, 0, 0)
+        path = f"/proc/self/fd/{fd}"
+        with open(path, "rb") as stream:
+            require(stream.read(len(key) + 1) == key)
+        result = openssl("dgst", "-sha256", "-passin", "pass:", "-sign", path,
+                         data=raw, fds=(fd,))
+        stage("openssl-rs256-sign")
+        require(result.returncode == 0 and result.stdout)
+        return result.stdout
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            print("Signing descriptor cleanup failed", flush=True)
+            raise
+
+
 def authenticate(key):
-    stage("pem-sign")
+    stage("jwt-input")
     now = int(time.time())
     claims = {"iat": now - 60, "exp": now + 540, "iss": reader._APP_ID}
     raw = encode(b'{"alg":"RS256","typ":"JWT"}') + b"." + encode(json.dumps(claims).encode())
-    # Anonymous file descriptor only. Never put a key on disk or in argv.
-    fd = os.memfd_create("sign")
-    try:
-        require(os.write(fd, key) == len(key))
-        os.lseek(fd, 0, 0)
-        sig = subprocess.check_output(
-            ["/usr/bin/openssl", "dgst", "-sha256", "-sign", f"/proc/self/fd/{fd}"],
-            pass_fds=(fd,), input=raw, env={}, stderr=subprocess.DEVNULL, timeout=10)
-    finally:
-        os.close(fd)
+    sig = sign(key, raw)
+    stage("jwt-encode")
     jwt = (raw + b"." + encode(sig)).decode()
     stage("app-read")
     app = reader._read(OPEN, "/app", jwt)
@@ -161,6 +212,8 @@ def authenticate(key):
             and install["id"] == reader._INSTALLATION_ID and install["suspended_at"] is None
             and install["repository_selection"] == "selected"
             and install["permissions"] == app["permissions"] == reader._PERMISSIONS)
+    if sys.argv[1:] == ["readiness"]:
+        print("RS256 and App installation policy verified", flush=True)
     return jwt
 
 

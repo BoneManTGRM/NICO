@@ -263,6 +263,6 @@ def test_ordinary_publisher_bootstrap_has_no_publication_or_environment():
         "ref": "${{ github.sha }}", "fetch-depth": "2", "persist-credentials": "false",
     }
     assert set(source) == {"name", "shell", "run"}
-    assert 'test "$(git rev-parse HEAD^)" = 714f969e8144b99ee9781deba0d24070766f1f11' in source["run"]
+    assert 'test "$(git rev-parse HEAD^)" = a278c71c1fbbf7e361af86292b294388b48701dc' in source["run"]
     assert "ordinary_publisher_first_push.py" in source["run"]
     assert "ast.parse" in source["run"]
