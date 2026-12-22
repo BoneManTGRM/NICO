@@ -8,8 +8,12 @@ REPO = "BoneManTGRM/NICO"
 MIRROR = "refs/heads/release/ordinary-test-merge"
 MAIN = "refs/heads/main"
 CANDIDATE = "release/ordinary-candidate-recovery"
+CANDIDATE_REF = "refs/heads/" + CANDIDATE
 WORKFLOW = ".github/workflows/nico-ci.yml"
-PRODUCT = "5b16cc4bac1a392aa5594e4fd3c169115e3d8912"
+PAYLOAD = "6f824f91ce0068d0e36296cc0595c44595eada29"
+PAYLOAD_TREE = "50dbacb6a6f41da4357fae261562527755f8b234"
+PRODUCT = "6381c38a6dbb86512ec9fc2534d1572c2addc9a5"
+FIXTURES = "ddc4adaf554b05fa3105927c5f44fd23e91794d4"
 
 
 def checked_push(env, event, git):
@@ -32,6 +36,24 @@ def checked_push(env, event, git):
             or any(not re.fullmatch("[0-9a-f]{40}", x) or x == "0"*40 for x in [*revisions, tree])
             or not re.fullmatch("[0-9a-f]{64}", digest)):
         raise ValueError("release-identities")
+    _verify_checkout(env, event, git, ref, sha, tree, digest,
+                     base if landed else "0"*40, [base] if landed else [base, head])
+    return number, base, head, sha, tree
+
+
+def checked_candidate(env, event, git):
+    # External routing pin only. Neither the event nor this checkout authorizes a push.
+    pin = env.get("NICO_CANDIDATE_ROUTE", "")
+    if not re.fullmatch(r"[0-9a-f]{40}:[0-9a-f]{40}:[0-9a-f]{64}", pin):
+        raise ValueError("candidate-route")
+    sha, tree, digest = pin.split(":")
+    if env["GITHUB_REF"] != CANDIDATE_REF or any(not field.strip("0") for field in (sha, tree, digest)):
+        raise ValueError("candidate-identity")
+    # Read raw parent headers even in the depth-one Qt checkout.
+    _verify_checkout(env, event, git, CANDIDATE_REF, sha, tree, digest, "0"*40, [PAYLOAD])
+
+
+def _verify_checkout(env, event, git, ref, sha, tree, digest, before, expected_parents):
     fixed = {"GITHUB_REPOSITORY": REPO, "GITHUB_REPOSITORY_ID": "1282576027",
              "GITHUB_EVENT_NAME": "push", "GITHUB_RUN_ATTEMPT": "1",
              "GITHUB_ACTOR": "BoneManTGRM", "GITHUB_ACTOR_ID": "235159333",
@@ -40,19 +62,19 @@ def checked_push(env, event, git):
     if (any(env.get(k) != v for k, v in fixed.items()) or env.get("GITHUB_HEAD_REF")
             or event["repository"]["full_name"] != REPO or event["repository"]["id"] != 1282576027
             or event["sender"]["id"] != 235159333 or event["sender"]["login"] != "BoneManTGRM"
-            or event["ref"] != ref or event["created"] is not (not landed)
+            or event["ref"] != ref or event["created"] is not (ref != MAIN)
             or event["forced"] is not False or event["deleted"] is not False
-            or event["before"] != (base if landed else "0"*40) or event["after"] != sha):
+            or event["before"] != before or event["after"] != sha):
         raise ValueError("release-push")
     headers = git("cat-file", "commit", "HEAD").split(b"\n\n", 1)[0].splitlines()
     parents = [line[7:].decode("ascii") for line in headers if line.startswith(b"parent ")]
     if (git("rev-parse", "HEAD").strip().decode() != sha
-            or parents != ([base] if landed else [base, head])
+            or parents != expected_parents
             or git("rev-parse", "HEAD^{tree}").strip().decode() != tree
             or git("rev-parse", "HEAD:nico").strip().decode() != PRODUCT
+            or git("rev-parse", "HEAD:tests").strip().decode() != FIXTURES
             or sha256(git("cat-file", "blob", "HEAD:" + WORKFLOW)).hexdigest() != digest):
         raise ValueError("release-checkout")
-    return number, base, head, sha, tree
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -61,7 +83,7 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 def require_current_pr(env, binding):
-    number, base, head, sha, _ = binding
+    number, base, head, sha, tree = binding
     landed = env["GITHUB_REF"] == MAIN
     token = env["NICO_PR_READ"]
     if not token:
@@ -85,6 +107,14 @@ def require_current_pr(env, binding):
         require_ref(MIRROR, sha)
         require_ref(f"refs/pull/{number}/merge", sha)
         require_ref("refs/heads/" + CANDIDATE, head)
+    # Squash checkouts need not contain the original head or its parent.
+    candidate = read("git/commits/" + head)
+    payload = read("git/commits/" + PAYLOAD)
+    if (candidate["sha"] != head or candidate["tree"]["sha"] != tree
+            or [p["sha"] for p in candidate["parents"]] != [PAYLOAD]
+            or payload["sha"] != PAYLOAD or payload["tree"]["sha"] != PAYLOAD_TREE
+            or [p["sha"] for p in payload["parents"]] != ["e89df9c2bf70870a813984e1f9b754c2ddb782e0"]):
+        raise ValueError("release-payload-lineage")
     pr = read("pulls/" + number)
     if (pr["number"] != int(number) or pr["draft"] is not False or pr["merged"] is not landed
             or pr["state"] != ("closed" if landed else "open") or pr["merge_commit_sha"] != sha
