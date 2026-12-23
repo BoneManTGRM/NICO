@@ -1,4 +1,4 @@
-"""Protected commissioning evidence only. Never creates or accepts a verdict."""
+"""PR 1948 mirror verdict only. Require successful protected readback before acceptance."""
 import hashlib
 import json
 import os
@@ -13,7 +13,7 @@ import ordinary_publisher_first_push as route
 
 PATH = ".github/workflows/ordinary-mirror-1948.yml"
 WID = 464258705
-ARTIFACT = "nico-1948-mirror-commissioning-v1"
+ARTIFACT = "nico-1948-mirror-verdict-v1"
 MERGE = "74159b83bac3ca002d8e68983c85763246f54279"
 
 
@@ -77,7 +77,7 @@ def approval(repo, sha, run, mode):
          and sorted(r["type"] for r in rules) == ["branch_policy", "required_reviewers"])
     rule, = [r for r in rules if r["type"] == "required_reviewers"]
     reviewer, = rule["reviewers"]
-    need(rule["prevent_self_review"] is False and reviewer["type"] == "User"
+    need(rule["id"] == 77890782 and rule["prevent_self_review"] is False and reviewer["type"] == "User"
          and reviewer["reviewer"]["id"] == route.OWNER_ID)
     reviews = repo(f"/actions/runs/{run}/approvals")
     if mode == "readiness":
@@ -110,7 +110,7 @@ def approval(repo, sha, run, mode):
     ready = by_name["readiness"]
     step, = [s for s in ready["steps"] if s["name"] == "Verify protected publisher and mirror evidence"]
     need(step["status"] == "completed" and step["conclusion"] == "success")
-    return dict(scope="shadow-only", environment=target["id"], owner=user["id"],
+    return dict(scope="mirror-verdict-only", environment=target["id"], owner=user["id"],
                 rule=rule["id"], run=run, attempt=1, state=review["state"],
                 jobs={name: by_name[name]["id"] for name in order[:3]},
                 ready_at=ready["completed_at"], evidence_sha256=os.environ["READY_DIGEST"])
@@ -118,13 +118,14 @@ def approval(repo, sha, run, mode):
 
 def payload(sha, tree, run, suite, authorization, evidence):
     return json.dumps(dict(kind=ARTIFACT, repo=route.REPO_ID, ref=route.REF,
+                           decision="pass" if authorization else "pending",
                            publisher=sha, tree=tree, workflow=WID, run=run, attempt=1,
                            suite=suite, authorization=authorization, evidence=evidence),
                       sort_keys=True, separators=(",", ":")).encode()
 
 
 def readback(repo, opener, token, sha, tree, run, suite, auth, evidence):
-    """Verify an uploaded shadow receipt. Never returns an accepting verdict."""
+    """Match the exact mirror verdict to its protected upload step and bytes."""
     page = repo(f"/actions/runs/{run}/attempts/1/jobs", per_page=100)
     jobs = reader._bounded_page(page, "jobs", 4)["jobs"]
     need({j["name"] for j in jobs} == {"relock", "readiness", "record", "readback"})
@@ -142,7 +143,7 @@ def readback(repo, opener, token, sha, tree, run, suite, auth, evidence):
          and source["id"] == run and source["head_sha"] == sha
          and source["head_branch"] == route.BRANCH
          and source["repository_id"] == source["head_repository_id"] == route.REPO_ID)
-    step, = [s for s in job["steps"] if s["name"] == "Retain commissioning receipt"]
+    step, = [s for s in job["steps"] if s["name"] == "Retain protected mirror verdict"]
     number = step["number"]
     need(type(number) is int and number > 0 and step["conclusion"] == "success"
          and step["status"] == "completed" and sum(s["number"] == number for s in job["steps"]) == 1)
@@ -151,7 +152,7 @@ def readback(repo, opener, token, sha, tree, run, suite, auth, evidence):
     reader._match_upload(log.decode("utf-8-sig"), row, run)
     with reader.ZipFile(reader.BytesIO(reader._artifact_bytes(opener, token, row))) as archive:
         item, = archive.infolist()
-        need(item.orig_filename == item.filename == "commissioning.json" and item.file_size <= 8192)
+        need(item.orig_filename == item.filename == "mirror-verdict.json" and item.file_size <= 8192)
         need(archive.read(item) == payload(sha, tree, run, suite, auth, evidence))
     need(repo(f"/actions/runs/{run}/artifacts", per_page=100) == page)
     return row["id"], row["digest"]
@@ -177,6 +178,9 @@ def main():
     gate.publisher(gate.READ, cutoff)
     print("Protected publisher CI and environment reconciled", flush=True)
     evidence = mirror(repo, gate.OPEN, gate.READ, deadline)
+    # Pin the commissioned mirror evidence, never its shadow authorization.
+    canonical = json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
+    need(hashlib.sha256(canonical).hexdigest() == "8980280bafec77905fd9dd3e942de10e43a3e6903a9cbd6f5f8aebdce4abba1f")
     print("Authenticated mirror uploads and contents reconciled", flush=True)
     gate.publisher(gate.READ, cutoff)
     gate.locked()
@@ -197,7 +201,7 @@ def main():
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
             print("evidence=" + digest, file=out)
     else:
-        with open("commissioning.json", "xb") as out:
+        with open("mirror-verdict.json", "xb") as out:
             out.write(payload(sha, tree, run, row["check_suite_id"], auth, evidence))
 
 
@@ -210,6 +214,6 @@ if __name__ == "__main__":
                    "invalid-upload-step", "upload-log-metadata-conflict",
                    "github-http-403", "github-http-404", "receipt-binding",
                    "stale-receipt-snapshot", "required-case-missing"}
-        sys.exit(str(error) if str(error) in allowed else "Unverified commissioning evidence")
+        sys.exit(str(error) if str(error) in allowed else "Unverified mirror evidence")
     except Exception:
-        sys.exit("Commissioning evidence unavailable. No verdict.")
+        sys.exit("Mirror evidence unavailable. No verdict.")
