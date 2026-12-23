@@ -46,7 +46,7 @@ def prior_mirror(repo, opener, token):
     prior = repo(path)
     need(prior["id"] == run and prior["run_attempt"] == 1 and prior["event"] == "push"
          and prior["repository"]["id"] == prior["head_repository"]["id"] == route.REPO_ID
-         and prior["head_branch"] == route.BRANCH and prior["head_sha"] == route.COMMISSIONING_PARENT
+         and prior["head_branch"] == route.BRANCH and prior["head_sha"] == "889bbb2f851d2d5f930f0cf0d857537e32bb53f8"
          and prior["workflow_id"] == WID and prior["path"] == PATH
          and prior["actor"]["id"] == prior["triggering_actor"]["id"] == route.OWNER_ID
          and prior["check_suite_id"] == 138708058311 and prior["conclusion"] == "success")
@@ -80,9 +80,10 @@ def prior_mirror(repo, opener, token):
 
 
 def squash_event(repo, p):
-    events = repo("/activity", ref="refs/heads/main", per_page=100)
+    events = repo("/activity", ref="refs/heads/main", time_period="month", per_page=100)
     event, = [e for e in events if e["after"] == p.target]
-    need(event["id"] == 56196710414 and event["activity_type"] == "pr_merge"
+    need(event["id"] == 56196710414 and event["timestamp"] == "2026-12-23T13:32:48Z"
+         and event["activity_type"] == "pr_merge"
          and event["ref"] == "refs/heads/main" and event["before"] == p.base
          and event["actor"]["id"] == route.OWNER_ID and event["actor"]["login"] == route.OWNER)
     return event["id"]
