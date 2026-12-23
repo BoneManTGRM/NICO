@@ -264,7 +264,8 @@ def _download(opener, token, path, limit):
             link = error.headers["Location"]
     dest = urlsplit(link)
     if (dest.scheme != "https" or dest.fragment or
-            not re.fullmatch(r"[a-z0-9]+\.blob\.core\.windows\.net", dest.netloc)):
+            (dest.netloc != "results-receiver.actions.githubusercontent.com" and
+             not re.fullmatch(r"[a-z0-9]+\.blob\.core\.windows\.net", dest.netloc))):
         raise ReadbackDenied("unverified-archive-download-host")
     with opener.open(Request(link), timeout=20) as response:
         if response.status != 200 or response.geturl() != link:

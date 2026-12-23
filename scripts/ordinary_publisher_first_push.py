@@ -11,7 +11,7 @@ REF = f"refs/heads/{BRANCH}"
 REPO_ID = 1282576027
 OWNER = "BoneManTGRM"
 OWNER_ID = 235159333
-COMMISSIONING_PARENT = "ed221615444613b44ef7edaa4daeed217c0477ea"
+COMMISSIONING_PARENT = "7c6b021276e1999790dd6c42c98e4a83ad6cdcb4"
 
 # Route CI only. The independent commissioning record must pin this
 # selector's containing commit and tree outside the publisher checkout.
@@ -19,14 +19,17 @@ COMMISSIONING_PARENT = "ed221615444613b44ef7edaa4daeed217c0477ea"
 # digest) and reader as reviewed Git blobs, without executing either.
 COMMISSIONING_BLOBS = {
     "scripts/ordinary_receipt_1948.py": "58afd42f4f5ba2d998f840f11215cc1ae33886ba",
-    ".github/workflows/ordinary-ci-publisher.yml": "9d31b823280a4695155adb8ca1047ac324417751",
-    ".github/workflows/ordinary-mirror-1948.yml": "efc11942ab403cefcd6068ba98d8b614faa41c89",
+    ".github/workflows/ordinary-ci-publisher.yml": "12b381089257c5044505103b407a890ece2c155a",
+    ".github/workflows/ordinary-mirror-1948.yml": "723cd7902e9fe2ca40993fd2945e3c525dd184d6",
     "scripts/ordinary_issue_1948.py": "c03cfca19a49092a52897a7f56014192490fc294",
     "scripts/ordinary_merge_verdict.py": "437ee8e041a9e57035e9a07518f18ac1a5a139ce",
-    "scripts/ordinary_github_evidence_reader.py": "b837c30e2c8f2a1b6f3a0e31171d47413b0eecd7",
-    "tests/test_owned_ci_receipts.py": "b5d1d1c7c3ca43ace775e0cccb4dc49919b72160",
+    "scripts/ordinary_github_evidence_reader.py": "a0b3a9fedcda05fb111f6fc6f0f24fd882950aba",
+    "tests/test_owned_ci_receipts.py": "d64f803ede067b77a001869fec5d4c850e0e2b7d",
 }
-CHANGED = set(COMMISSIONING_BLOBS) - {"scripts/ordinary_issue_1948.py"}
+CHANGED = set(COMMISSIONING_BLOBS) - {
+    "scripts/ordinary_issue_1948.py", "scripts/ordinary_merge_verdict.py",
+    "scripts/ordinary_receipt_1948.py",
+}
 COMMISSIONING_PATHS = CHANGED | {"scripts/ordinary_publisher_first_push.py"}
 
 
