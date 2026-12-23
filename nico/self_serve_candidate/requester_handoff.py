@@ -12,6 +12,7 @@ from .download_binding import DownloadUnavailable, Principal
 from .github_requester_standing import Standing
 from .github_target import VerifiedTarget
 from .intake_binding import verified_request_digest
+from .issuer_policy import current_native_policy
 from .oauth_state import TOKEN
 from .pending_intake import PendingIntake, PendingRecovery
 from .prefill_store import PREFILL_TTL_SECONDS, SqlRequesterPrefill
@@ -119,11 +120,21 @@ class OrdinaryRequesterHandoff:
                             secure=True, httponly=True, samesite="strict")
         return response
 
+    def automatic_available(self, target=None):
+        if self._pinned_scope is not None or self.reports is None or not self.reports.delivery_ready:
+            return False
+        policy = current_native_policy()
+        return bool(policy and policy.from_installation and (
+            target is None or policy.matches_scope(target.standing.actor_id, target.standing, target.commit)
+        ))
+
     def _authorized_target(self, session, intake, record=None):
         if self._recheck is not None and record is not None and is_requester_run_id(record.get("run_id")):
             target = self._recheck(session, intake, record)
         else:
             target = self._resolve(session, intake)
+        if intake.launch_id is not None and (target is None or not self.automatic_available(target)):
+            return None
         if self._pinned_scope is not None and (
             target is None or target.standing.actor_id != session.actor_id
             or not self._pinned_scope.allows_pinned_request(session.actor_id, target.standing, target.commit)
@@ -141,10 +152,14 @@ class OrdinaryRequesterHandoff:
             intent = verified_request_digest(
                 authority=target.standing, source_commit=target.commit,
                 full_name=intake.full_name, permission_attested=True, terms_revision=intake.terms_shown,
+                automatic=intake.launch_id is not None,
             )
             message = (intent + "/" + intake.locale).encode("ascii")
             run_id = new_requester_run_id(hmac.digest(self._key, message, "sha256"))
-        record = {"intake": asdict(intake), "target": asdict(target), "locale": intake.locale,
+        draft = asdict(intake)
+        if intake.launch_id is None:
+            draft.pop("launch_id")
+        record = {"intake": draft, "target": asdict(target), "locale": intake.locale,
                   "handoff_id": token_urlsafe(32), "run_id": run_id, "accepted": False}
         return self._issue(resumed.session, record, intake.assessment_path)
 
@@ -193,6 +208,13 @@ class OrdinaryRequesterHandoff:
             return None
         intake = PendingIntake(**record["intake"]).with_current_terms(terms_revision())
         payload = asdict(intake)
+        if intake.launch_id is None:
+            payload.pop("launch_id", None)
+        elif not intake.permission_attested:
+            # Preserve an unnamed draft without a launch capability. No
+            # handoff or run locator is returned until fresh consent.
+            payload.pop("launch_id")
+            payload["automatic_draft"] = True
         if intake.permission_attested:
             payload["handoff_id"] = record["handoff_id"]
             payload["request_run_id"] = record["run_id"]

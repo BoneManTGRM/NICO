@@ -54,7 +54,7 @@ def normalized_requester_name(value: str) -> str:
 
 
 def verified_request_digest(*, authority: Standing, source_commit: str, full_name: str,
-                            permission_attested: bool, terms_revision: str) -> str:
+                            permission_attested: bool, terms_revision: str, automatic: bool = False) -> str:
     """Canonical intent for reservation and subsequent requester-bound retries."""
     if (
         type(authority) is not Standing
@@ -70,10 +70,11 @@ def verified_request_digest(*, authority: Standing, source_commit: str, full_nam
     ):
         raise ValueError("invalid self-serve intake")
     name = normalized_requester_name(full_name)
-    if not name:
+    if type(automatic) is not bool or (not name and not (automatic and full_name == "")):
         raise ValueError("invalid self-serve intake")
     encoded = json.dumps(
-        ["nico-self-serve-intent-v1", authority.actor_id, authority.app_id,
+        ["nico-self-serve-automatic-v1" if automatic else "nico-self-serve-intent-v1",
+         authority.actor_id, authority.app_id,
          authority.installation_id, authority.repository_id, source_commit,
          name, True, terms_revision],
         ensure_ascii=False, separators=(",", ":"),
@@ -83,7 +84,7 @@ def verified_request_digest(*, authority: Standing, source_commit: str, full_nam
 
 def bind_verified_intake(run_id: str, *, authority: Standing, source_commit: str,
                          full_name: str, permission_attested: bool,
-                         terms_revision: str) -> IntakeBinding:
+                         terms_revision: str, automatic: bool = False) -> IntakeBinding:
     """Bind a reservation to exact intent after independently verifying authority.
 
     The caller supplies fresh verified commissioning authority, the resolved
@@ -92,7 +93,7 @@ def bind_verified_intake(run_id: str, *, authority: Standing, source_commit: str
     """
     digest = verified_request_digest(
         authority=authority, source_commit=source_commit, full_name=full_name,
-        permission_attested=permission_attested, terms_revision=terms_revision,
+        permission_attested=permission_attested, terms_revision=terms_revision, automatic=automatic,
     )
     binding = IntakeBinding(
         run_id, Principal("https://github.com", str(authority.actor_id)),

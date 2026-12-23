@@ -90,7 +90,12 @@ def install_comprehensive_decision_summary_truth_v1() -> dict[str, Any]:
             )
         else:
             execution = ""
-        scanner_summary = summary(outcomes(assessment, identity), spanish)
+        groups = outcomes(assessment, identity)
+        scanner_summary = summary(groups, spanish)
+        assurance = assessment.get("source_security_assurance") or {}
+        if groups is None and "acquisition" in assurance:
+            scanner_summary = ("Evidencia de ejecución no disponible para acreditar la finalización."
+                               if spanish else "Execution evidence unavailable for completion credit.")
         execution = " ".join(part for part in (execution, scanner_summary) if part)
         if spanish:
             limited_sections = (

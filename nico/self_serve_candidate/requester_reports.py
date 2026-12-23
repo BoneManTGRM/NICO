@@ -136,6 +136,9 @@ class RequesterReports:
             raise DownloadUnavailable()
         if current_session is not None and current_session(run_id) != session:
             raise PermissionError()
+        if action == "download":
+            principal = Principal("https://github.com", str(session.actor_id))
+            self.store.require_current_delivery(run, principal, Edition(run_id, locale), response.body)
         return response
 
     def router(self, ordinary, *, browser_origin, direct=None):

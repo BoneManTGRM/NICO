@@ -17,7 +17,11 @@ SCAN = 'scan_snapshot_acceptance'
 
 
 def evidence():
-    canonical = {'identity': {'run_id': RUN, 'commit_sha': SHA}, 'requested_scanner_records': []}
+    from tests.test_snapshot_repository_evidence import report_coverage
+    identity = {'run_id': RUN, 'commit_sha': SHA, 'repository': 'example/authorized'}
+    coverage = report_coverage(identity, {'standalone.js': 'console.log(1)'}, ['standalone.js'])
+    canonical = {'identity': identity, 'requested_scanner_records': [],
+                 'stage_summaries': [{'stage_id': 'architecture_and_data_flow', 'profile_coverage': coverage}]}
     receipt = {'schema': 'nico.scanner-retention-verification.v1', 'run_id': RUN,
                'commit_sha': SHA, 'scan_id': SCAN, 'run_revision': 7,
                'read_only': True, 'failures': [], 'scanner_records': []}
@@ -29,7 +33,8 @@ def evidence():
             'raw_artifact_retention_complete': True, 'raw_artifact_sha256': 'b' * 64})
         receipt['scanner_records'].append({
             'scanner_name': name, 'execution_status': 'completed', 'source_identity_verified': True,
-            'commit_sha': SHA, 'output_capture_complete': True,
+            'commit_sha': SHA, 'output_capture_complete': True, 'source_checkout_verified': True,
+            'returncode_valid': True, 'output_truncated': False, 'timed_out': False,
             'execution_observed': True, 'raw_artifact': {'availability': 'verified', 'sha256': 'b' * 64}})
     return canonical, {'run_id': RUN, 'commit_sha': SHA, 'revision': 7,
                        'scanner_evidence_verification': receipt}
@@ -51,7 +56,8 @@ class Response:
     'corrupt_bytes', 'wrong_hash', 'secondary_hash', 'wrong_run', 'wrong_scan',
     'wrong_reference', 'secondary_source', 'stale_receipt', 'prepared_input_changed',
     'unsupported_inapplicability', 'excluded', 'unexecuted', 'timed_out',
-    'standalone_good', 'standalone_missing_observation', 'standalone_wrong_inventory'])
+    'source_checkout_verified', 'returncode_valid', 'output_truncated', 'missing_timeout',
+    'duplicate_scanner', 'missing_acquisition', 'standalone_good', 'standalone_missing_observation', 'standalone_wrong_inventory'])
 def test_actual_release_entrypoints_require_native_retention(monkeypatch, tmp_path, entrypoint, control):
     monkeypatch.syspath_prepend(str(Path('scripts').resolve()))
     canonical, status = evidence()
@@ -80,6 +86,10 @@ def test_actual_release_entrypoints_require_native_retention(monkeypatch, tmp_pa
             if control == 'standalone_missing_observation': observed['applicability_observation_verified'] = False
             if control == 'standalone_wrong_inventory': inventory['inventory_sha256'] = 'c' * 64
     if control == 'missing_receipt': status.pop('scanner_evidence_verification')
+    elif control == 'duplicate_scanner': receipt['scanner_records'].append(deepcopy(receipt['scanner_records'][0]))
+    elif control == 'missing_acquisition': canonical.pop('stage_summaries')
+    elif control in ('source_checkout_verified', 'returncode_valid', 'output_truncated', 'missing_timeout'):
+        receipt['scanner_records'][0].pop('timed_out' if control == 'missing_timeout' else control)
     elif control == 'missing_scanner': receipt['scanner_records'].pop()
     elif control == 'failed_scanner': receipt['scanner_records'][0]['execution_status'] = 'failed'
     elif control == 'corrupt_bytes': receipt['scanner_records'][0]['raw_artifact']['availability'] = 'checksum_mismatch'

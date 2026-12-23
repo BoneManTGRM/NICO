@@ -59,7 +59,8 @@ for (const backend of ['https://backend.test', '']) {
     assert.equal(calls.length, 0, 'mount must not resume automatically');
     panel.find(n => n.type === 'button' && n.props.children === 'Reload exact run state')[0].props.onClick();
     await settle();
-    assert.equal(calls[0].url, '/api/nico/assessment/comprehensive-run/comprun_saved');
+    assert.equal(calls[0].url, '/api/nico/assessment/comprehensive-run/comprun_saved?renderer_receipt=1');
+    assert.equal(calls[0].init.headers['X-NICO-Browser-Projection'], 'terminal-manifest-v1');
     assert.equal(calls[0].init.credentials, 'same-origin');
     const resume = panel.find(n => n.type === 'button' && n.props.children === 'Resume same Comprehensive run ID')[0];
     assert.equal(resume.props.disabled, false);

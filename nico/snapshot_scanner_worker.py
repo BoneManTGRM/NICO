@@ -15,6 +15,7 @@ from typing import Any
 from uuid import uuid4
 
 from nico import scanner_tool_runners as tool_runners
+from nico.requester_activity import guarded_target, retain_attempt, scanner_retry
 from nico.dependency_materiality import classify_dependency_finding
 from nico import scanner_worker as base
 from nico.storage import STORE
@@ -453,6 +454,7 @@ def _run_snapshot_scan(scan_id: str, payload: dict[str, Any], *, execution_recor
                     job['candidate_source_observations'] = capture_workspace(
                         repo_path, payload, actual_commit_sha, results, env=env)
         except WorkerCleanupError:
+            retain_attempt()
             # A control-plane abort must not become an ordinary per-tool failure,
             # nor strand a durable running job after its daemon thread exits.
             # Persist the exact-key admission block first. It also blocks a retry
@@ -694,16 +696,17 @@ def start_snapshot_scan(payload: dict[str, Any], *, worker_contract: dict | None
         "max_repo_bytes": base.MAX_REPO_BYTES,
         "human_review_required": True,
     }
-    if worker_contract is not None:
-        # Internal profile selection only. Public payload fields cannot
-        # choose a contract or cause a serving process to execute assessed code.
-        from nico.assessment_worker_receipts import enqueue_snapshot_scan
-        job = enqueue_snapshot_scan(job, worker_contract, STORE.adapter)
-        base.SCAN_JOBS[job["scan_id"]] = job
-        return job
-    if cpp_contract is not None:
-        from nico.assessment_cpp_integration import enqueue_cpp_child
-        job, created = enqueue_cpp_child(job, cpp_contract, STORE.adapter)
+    if worker_contract is not None or cpp_contract is not None:
+        # Resolve durable requester scope on recovery even without a browser context.
+        with scanner_retry(STORE, job):
+            retain_attempt()
+            if worker_contract is not None:
+                from nico.assessment_worker_receipts import enqueue_snapshot_scan
+                job = enqueue_snapshot_scan(job, worker_contract, STORE.adapter)
+                base.SCAN_JOBS[job["scan_id"]] = job
+                return job
+            from nico.assessment_cpp_integration import enqueue_cpp_child
+            job, created = enqueue_cpp_child(job, cpp_contract, STORE.adapter)
         scan_id = job['scan_id']
         if not created:
             return base.get_scan(scan_id)
@@ -724,7 +727,10 @@ def start_snapshot_scan(payload: dict[str, Any], *, worker_contract: dict | None
         project_id=job["project_id"],
     )
     thread_options = {'kwargs': {'execution_record': deepcopy(job)}} if job.get('cpp_worker_child') else {}
-    threading.Thread(target=_run_snapshot_scan, args=(scan_id, dict(payload)), daemon=True, **thread_options).start()
+    threading.Thread(
+        target=guarded_target(_run_snapshot_scan), args=(scan_id, dict(payload)),
+        daemon=True, **thread_options,
+    ).start()
     return job
 
 

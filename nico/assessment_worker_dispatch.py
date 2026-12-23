@@ -171,7 +171,8 @@ def submit_once(job_id, repository, repository_id, *, deadline_epoch, mode):
 def dispatch_existing_job(jobs, job, repository, repository_id, *, submit=submit_once):
     identity = JobIdentity(**job['identity'])
     mode = authentication_mode()
-    reservation = jobs.reserve_dispatch(identity, repository, authentication_mode=mode)
+    options = {'repository_id': repository_id} if 'requester_attempt' in job else {}
+    reservation = jobs.reserve_dispatch(identity, repository, authentication_mode=mode, **options)
     if reservation is None:
         return jobs.get(identity)
     try:

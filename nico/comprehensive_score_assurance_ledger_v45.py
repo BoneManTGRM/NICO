@@ -18,6 +18,8 @@ def bind_source_security_assurance(payload: Mapping[str, Any]) -> dict[str, Any]
     output = deepcopy(dict(payload))
     profiles = [stage["profile_coverage"] for stage in output.get("stage_summaries") or []
         if isinstance(stage, Mapping) and isinstance(stage.get("profile_coverage"), Mapping)]
+    from nico.source_acquisition_truth import report_state
+    acquisition = report_state(output.get("stage_summaries") or [], output.get("identity") or {})
     metrics = source_coverage_metrics(profiles[0]) if profiles else {}
     consistent = bool(profiles) and all(source_coverage_metrics(p) == metrics for p in profiles)
     profile = profiles[0] if consistent else {}
@@ -38,7 +40,7 @@ def bind_source_security_assurance(payload: Mapping[str, Any]) -> dict[str, Any]
         ):
             fact = source_coverage_percentage(profile, denominator, stored)
             metrics[name]["percentage"] = None if isinstance(fact, str) else fact
-    source_known = full_population and counts[1] > 0
+    source_known = full_population and counts[1] > 0 and acquisition == "complete"
     source_limited = source_known and counts[0] < counts[1]
     assessment = output.get("assessment") or {}
     records = output.get("requested_scanner_records") or assessment.get("requested_scanner_records") or []
@@ -66,6 +68,19 @@ def bind_source_security_assurance(payload: Mapping[str, Any]) -> dict[str, Any]
         "repository_wide_security_rating": False, "technical_score_modified": False,
         "missing_evidence_is_pass": False, "missing_evidence_is_fail": False,
     }
+    if acquisition is not None:
+        from nico.report_scanner_outcomes import outcomes
+        groups = outcomes(assessment, output.get("identity")) if acquisition == "complete" else None
+        assurance = output["source_security_assurance"]
+        assurance["acquisition"] = acquisition
+        names = [r.get("scanner_name") or r.get("tool") or r.get("scanner") for r in required]
+        if (groups is None or groups["other"] or groups["failed"] or groups["timed_out"]
+                or len(set(names)) != len(names) or set(names) != set(groups["current"] + groups["ci"])):
+            if assurance["status"] == "supported_scope":
+                assurance["status"] = "unverified"
+            assurance["reasons"].append("verified_execution_incomplete")
+        if groups is not None:
+            assurance["verified_zero_scanners"] = groups["zero"]
     output.setdefault("assessment", {})["source_security_assurance"] = deepcopy(output["source_security_assurance"])
     return output
 
@@ -79,6 +94,22 @@ def assurance_headline(canonical: Mapping[str, Any], *, spanish: bool) -> str:
         "La madurez técnica no es una calificación de seguridad del repositorio en su conjunto. " if spanish else
         f"Source/security evidence assurance: {labels.get(state, labels['unverified'])}. "
         "Technical maturity is not a repository-wide security rating. ")
+    acquisition = assurance.get("acquisition")
+    if acquisition is not None:
+        labels = {
+            "unavailable": ("Source acquisition evidence unavailable.", "Evidencia de adquisición no disponible."),
+            "incomplete": ("Source acquisition incomplete.", "Adquisición de código incompleta."),
+            "not_applicable": ("Not applicable. No eligible files.", "No aplica. No hay archivos elegibles."),
+            "complete": ("Eligible source acquired.", "Código elegible adquirido."),
+        }
+        text += labels[acquisition][int(spanish)] + " "
+        if "verified_execution_incomplete" in assurance["reasons"]:
+            text += ("Ejecución no verificada en su totalidad. " if spanish
+                     else "Analyzer execution not fully verified. ")
+        zero = assurance.get("verified_zero_scanners")
+        if zero:
+            text += ("Cero hallazgos verificados en " if spanish else "Verified zero findings for ")
+            text += ", ".join(zero) + ". "
     metrics = assurance.get("coverage_metrics") or {}
     eligible, observed = metrics.get("eligible_source_analysis") or {}, metrics.get("observed_supported_source_analysis") or {}
     if eligible.get("numerator") is not None and eligible.get("denominator") is not None:

@@ -202,6 +202,41 @@ def _automatic_recovery_budget_available(
     ) < _MAX_AUTOMATIC_RECOVERY_ATTEMPTS_PER_SOURCE_STAGE
 
 
+def _render_receipt(execution):
+    """Keep the clock and parent observation together on their original lease."""
+    import re
+    from nico.isolated_render_clock import retained_clock
+
+    if not isinstance(execution, Mapping):
+        return {}
+    lease = execution.get("publication_lease_id")
+    elapsed = execution.get("elapsed_seconds")
+    clock = retained_clock(execution.get("render_clock"))
+    if (not clock or type(lease) is not str or not re.fullmatch(r"frpub_[0-9a-f]{32}", lease)
+            or type(elapsed) not in (int, float) or not 0 <= elapsed < 2**53):
+        return {}
+    return {"publication_lease_id": lease, "elapsed_seconds": elapsed, "render_clock": clock}
+
+
+def renderer_failure_receipts(record):
+    """Never complete a partial attempt with fields from another revision."""
+    rows = []
+    history = record.get("recovery_history")
+    for item in history if isinstance(history, list) else ():
+        if isinstance(item, Mapping) and item.get("source_failed_stage") == _FINAL_REPORT_STAGE:
+            receipt = _render_receipt(item)
+            if receipt:
+                rows.append(receipt)
+    stage = _failed_stage_result(record)
+    if _current_failed_stage(record) == _FINAL_REPORT_STAGE and stage.get("status") == "blocked":
+        receipt = _render_receipt(stage.get("stage_execution"))
+        if receipt:
+            rows.append(receipt)
+    if len({row["publication_lease_id"] for row in rows}) != len(rows):
+        return []
+    return rows
+
+
 def final_renderer_retry_status(record: Mapping[str, Any]) -> str | None:
     """Project only the existing retry budget for exact terminal renderer failures."""
     if not is_recoverable_final_artifact_failure(record):
@@ -305,6 +340,17 @@ def rewind_blocked_run_for_final_artifact_recovery(
             "recovered_at": recovered_at,
         }
     )
+    if (source_failed_stage == _FINAL_REPORT_STAGE
+            and history[-1]["source_reason"] in {
+                "final_report_publication_deadline_exceeded", "detached_stage_execution_failed",
+            }):
+        from nico.isolated_render_clock import retained_clock
+
+        execution = _failed_stage_result(record).get("stage_execution")
+        timing = retained_clock(execution.get("render_clock")) if isinstance(execution, Mapping) else {}
+        if timing:
+            history[-1]["render_clock"] = timing
+            history[-1].update(_render_receipt(execution))
     updated["recovery_history"] = history
     updated["updated_at"] = recovered_at
     updated["revision"] = previous_revision + 1

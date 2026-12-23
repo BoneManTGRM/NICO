@@ -54,10 +54,11 @@ function rememberRun(locatorKey: string, id: string) {
   try { window.localStorage.setItem(locatorKey, id); } catch { /* Storage can be unavailable. */ }
 }
 
-export default function RequesterSignInForm({locale, terms, handoffEnabled = false, pilotOnly = false}: {
+export default function RequesterSignInForm({locale, terms, handoffEnabled = false, pilotOnly = false, automaticEnabled = false}: {
   locale: RequesterLocale;
   terms: string;
   handoffEnabled?: boolean;
+  automaticEnabled?: boolean;
   pilotOnly?: boolean;
 }) {
   const pilot = pilotOnly ? pilotCopy[locale] : undefined;
@@ -74,6 +75,9 @@ export default function RequesterSignInForm({locale, terms, handoffEnabled = fal
   const [runId, setRunId] = useState<string>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const automatic = automaticEnabled && handoffEnabled && !pilotOnly;
+  const formElement = useRef<HTMLFormElement>(null);
+  const pendingLaunch = useRef<string | undefined>(undefined);
   const edited = useRef(false);
   const submitting = useRef(false);
   // React may repeat an effect. Never request the one-time prefill twice for
@@ -101,8 +105,12 @@ export default function RequesterSignInForm({locale, terms, handoffEnabled = fal
           } catch { /* Direct progress reads remain available when storage is disabled. */ }
         } else {
           const {handoff_id, request_run_id, repository, full_name, permission_attested} = restored;
+          // Never let an old manual handoff borrow the new automatic consent
+          // wording, or an automatic handoff continue under manual mode.
+          if (!restored.run_id && handoff_id && Boolean(restored.launch_id) !== automatic) return;
           setForm({repository, full_name, permission_attested});
           setHandoffId(handoff_id);
+          pendingLaunch.current = !restored.run_id && permission_attested ? restored.launch_id : undefined;
           setRequestRun(request_run_id);
         }
       }
@@ -110,9 +118,32 @@ export default function RequesterSignInForm({locale, terms, handoffEnabled = fal
       // A missing or expired prefill does not prevent a new sign-in.
     });
     return () => { active = false; };
-  }, [locale, terms, handoffEnabled, locatorKey]);
+  }, [locale, terms, handoffEnabled, locatorKey, automatic]);
+
+  // Only a fresh return to the initiating tab may submit automatically.
+  // The server still authenticates the session, authority, terms and exact run.
+  useEffect(() => {
+    const launch = pendingLaunch.current;
+    if (!automatic || !launch || !handoffId || !requestRun || runId || busy || edited.current) return;
+    pendingLaunch.current = undefined;
+    try {
+      const value = window.sessionStorage.getItem("nico.requester.launch");
+      if (!value) return;
+      if (!/^[0-9a-f]{32}\.[0-9]{13}$/.test(value)) return;
+      const [id, started] = value.split(".");
+      if (id !== launch) return;
+      window.sessionStorage.removeItem("nico.requester.launch");
+      const age = Date.now() - Number(started);
+      if (age >= 0 && age < 600_000) formElement.current?.requestSubmit();
+    } catch { /* Manual confirmation remains available for this same handoff. */ }
+  }, [automatic, handoffId, requestRun, runId, busy]);
 
   function update(updateFields: Partial<RequesterForm>) {
+    // Editing invalidates the pending automatic submission even after reload.
+    if (automatic) {
+      try { window.sessionStorage.removeItem("nico.requester.launch"); } catch { /* No stored intent. */ }
+    }
+    pendingLaunch.current = undefined;
     edited.current = true;
     setHandoffId(undefined);
     setRequestRun(undefined);
@@ -123,7 +154,7 @@ export default function RequesterSignInForm({locale, terms, handoffEnabled = fal
   async function start(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitting.current || !form.permission_attested ||
-        !form.repository.trim() || !form.full_name.trim()) return;
+        !form.repository.trim() || (!automatic && !form.full_name.trim())) return;
     submitting.current = true;
     setBusy(true);
     setError("");
@@ -145,7 +176,16 @@ export default function RequesterSignInForm({locale, terms, handoffEnabled = fal
         submitting.current = false;
         return;
       }
-      postRequesterLaunch(window, await requesterAuthorizationLaunch(fetch, form, locale, terms));
+      const launch = automatic ? crypto.randomUUID().replaceAll("-", "") : undefined;
+      const target = await requesterAuthorizationLaunch(fetch, {
+        ...form, full_name: form.full_name.trim() ? form.full_name : "",
+      }, locale, terms, launch);
+      if (launch) {
+        try {
+          window.sessionStorage.setItem("nico.requester.launch", launch + "." + Date.now());
+        } catch { /* Continue with explicit same-request confirmation. */ }
+      }
+      postRequesterLaunch(window, target);
     } catch (failure) {
       if (failure instanceof RequesterAuthenticationRequired && requestRun && handoffId) {
         try {
@@ -189,24 +229,31 @@ export default function RequesterSignInForm({locale, terms, handoffEnabled = fal
     {runId ? <>
       <p role="status">{labels.accepted} <code>{runId}</code></p>
       <RequesterRunPanel pilotOnly={pilotOnly} runId={runId} locale={locale} initial={initialProgress} />
-    </> : <form onSubmit={start} noValidate>
+    </> : <form ref={formElement} onSubmit={start} noValidate>
       <fieldset disabled={busy}>
+        {automatic && <p>{locale === "en"
+          ? "Enter a public GitHub repository you can authorize. NICO checks the evidence and prepares English and Mexican Spanish PDFs. Downloads appear here when both editions pass verification."
+          : "Ingresa un repositorio público de GitHub que puedas autorizar. NICO revisa la evidencia y prepara los PDF en inglés y español de México. Podrás descargarlos aquí cuando ambas versiones pasen la verificación."}</p>}
         <label>{labels.repository}
-          <input required maxLength={160} value={form.repository}
+          <input required placeholder="owner/repository" autoCapitalize="none" spellCheck={false} maxLength={160} value={form.repository}
             onChange={(e) => update({repository: e.target.value})} />
         </label>
-        <label>{labels.name}
-          <input required autoComplete="name" maxLength={200} value={form.full_name}
+        <label>{labels.name}{automatic && (locale === "en" ? " (optional)" : " (opcional)")}
+          <input required={!automatic} autoComplete="name" maxLength={200} value={form.full_name}
             onChange={(e) => update({full_name: e.target.value})} />
         </label>
         <label>
           <input type="checkbox" checked={form.permission_attested}
             onChange={(e) => update({permission_attested: e.target.checked})} />
           {labels.permission}
+          {automatic && (locale === "en"
+            ? " Start after GitHub verifies my access. If I leave my name blank, use my GitHub account ID as the technical contact in the report."
+            : " Inicia la evaluación cuando GitHub verifique mi acceso. Si omito mi nombre, usa el ID de mi cuenta de GitHub como contacto técnico en el informe.")}
         </label>
         <button type="submit" disabled={!form.permission_attested ||
-          !form.repository.trim() || !form.full_name.trim()}>
-          {handoffId ? (busy ? labels.accepting : labels.accept) : (busy ? labels.starting : labels.signIn)}
+          !form.repository.trim() || (!automatic && !form.full_name.trim())}>
+          {handoffId ? (busy ? labels.accepting : labels.accept) : busy ? labels.starting :
+            automatic ? (locale === "en" ? "Verify with GitHub and start" : "Verificar con GitHub e iniciar") : labels.signIn}
         </button>
       </fieldset>
       {handoffEnabled && returnRun && !handoffId ?

@@ -601,7 +601,7 @@ def capture_hosted_provider_snapshot(
             "credential_used": collection.credential_used,
             "provider_access_mode": collection.access_mode,
             "provider_credential_used": collection.credential_used,
-            "required_source_evidence_complete": True,
+            "required_source_evidence_complete": False,
             "provider_capability_states": list(safe_payload.get("capability_status") or []),
             "pagination_complete": collection.pagination_complete,
             "provider_rate_limit_state": dict(collection.rate_limit_state or {}),
@@ -728,7 +728,10 @@ def _clone_spec(repository: str) -> tuple[ProviderKind, str, str, str] | None:
     return None
 
 
-def _git_run(command: list[str], *, cwd: Path | None, env: Mapping[str, str], timeout: int = 90, runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> subprocess.CompletedProcess[str]:
+_CHECKOUT_SECONDS = dict(command_seconds=90, fetch_seconds=300, rev_parse_seconds=30)
+
+
+def _git_run(command: list[str], *, cwd: Path | None, env: Mapping[str, str], timeout: int = _CHECKOUT_SECONDS["command_seconds"], runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> subprocess.CompletedProcess[str]:
     return runner(command, cwd=str(cwd) if cwd else None, capture_output=True, text=True, timeout=timeout, check=False, shell=False, env=dict(env))
 
 
@@ -816,7 +819,7 @@ def checkout_hosted_provider_snapshot(
     clone = _git_run(git_command("init", str(repo_path)), cwd=None, env=git_env, runner=runner)
     if clone.returncode != 0:
         return None, "", [f"{provider.value} snapshot-bound git clone failed safely."]
-    fetch = _git_run(git_command("fetch", "--no-tags", clone_url, commit_sha), cwd=repo_path, env=git_env, timeout=300, runner=runner)
+    fetch = _git_run(git_command("fetch", "--no-tags", clone_url, commit_sha), cwd=repo_path, env=git_env, timeout=_CHECKOUT_SECONDS["fetch_seconds"], runner=runner)
     if fetch.returncode != 0:
         shutil.rmtree(repo_path, ignore_errors=True)
         return None, "", [f"{provider.value} exact snapshot revision could not be fetched."]
@@ -824,12 +827,12 @@ def checkout_hosted_provider_snapshot(
     if checkout.returncode != 0:
         shutil.rmtree(repo_path, ignore_errors=True)
         return None, "", [f"{provider.value} exact snapshot revision could not be checked out."]
-    resolved = _git_run(git_command("rev-parse", "HEAD"), cwd=repo_path, env=git_env, timeout=30, runner=runner)
+    resolved = _git_run(git_command("rev-parse", "HEAD"), cwd=repo_path, env=git_env, timeout=_CHECKOUT_SECONDS["rev_parse_seconds"], runner=runner)
     actual = (resolved.stdout or "").strip().casefold()
     if resolved.returncode != 0 or actual != commit_sha.casefold():
         shutil.rmtree(repo_path, ignore_errors=True)
         return None, actual, ["Provider scanner checkout did not match the immutable assessment revision."]
-    history = _git_run(git_command("rev-parse", "--is-shallow-repository"), cwd=repo_path, env=git_env, timeout=30, runner=runner)
+    history = _git_run(git_command("rev-parse", "--is-shallow-repository"), cwd=repo_path, env=git_env, timeout=_CHECKOUT_SECONDS["rev_parse_seconds"], runner=runner)
     if history.returncode != 0 or (history.stdout or "").strip().casefold() != "false":
         shutil.rmtree(repo_path, ignore_errors=True)
         return None, actual, ["Provider checkout did not establish complete exact-commit ancestry."]
@@ -903,6 +906,11 @@ def _profile_checkout(repo_path: Path) -> dict[str, Any]:
         )
     )
     files: dict[str, str] = {}
+    import stat
+    from nico.snapshot_execution_inputs import raw_input_record
+    from nico.full_source_archive_profile_v1 import lfs_pointer_entry
+    records = {}
+    pointers = []
     for path in candidates[:MAX_TEXT_FILES]:
         if sizes.get(path, 0) > MAX_FILE_BYTES:
             continue
@@ -910,16 +918,24 @@ def _profile_checkout(repo_path: Path) -> dict[str, Any]:
             # Bound bytes at the actual read, including a concurrently changed
             # file. Never credit a truncated file as the full observed input.
             with (repo_path / path).open("rb") as handle:
+                observed = os.fstat(handle.fileno())
                 raw = handle.read(MAX_FILE_BYTES + 1)
             if len(raw) > MAX_FILE_BYTES:
                 raise ValueError("file_size_changed")
             files[path] = raw.decode("utf-8", errors="replace")
+            pointer = lfs_pointer_entry(path, files[path])
+            if pointer is not None:
+                pointers.append(pointer)
+            elif stat.S_ISREG(observed.st_mode) and observed.st_size == len(raw) and not (repo_path / path).is_symlink():
+                mode = "100755" if observed.st_mode & stat.S_IXUSR else "100644"
+                records[path] = dict(raw_input_record(raw), mode=mode)
         except (OSError, ValueError):
             unavailable_paths.append(path)
             unavailable.append(f"Exact provider snapshot file {path} could not be read within the profile limits.")
     if inventory_errors:
         unavailable.append("Exact provider snapshot traversal was incomplete: " + ", ".join(sorted(set(inventory_errors))))
     return {
+        "raw_input_records": records, "lfs_pointer_entries": pointers,
         "files": files, "tree_paths": sorted(tree_paths), "root_items": sorted(root_items),
         "unavailable": sorted(set(unavailable)), "unavailable_paths": sorted(set(unavailable_paths)),
         "size_excluded_paths": sorted(path for path, size in sizes.items() if size > MAX_FILE_BYTES),
@@ -957,7 +973,7 @@ def _adapt_payload(provider: str, payload: Mapping[str, Any]):
     raise ValueError("provider_payload_adapter_missing")
 
 
-def _persist_evidence(bundle: Mapping[str, Any], store: StorageAdapter, filename: str) -> None:
+def _persist_evidence(bundle: Mapping[str, Any], store: StorageAdapter, filename: str, receipt: dict) -> None:
     store.put(
         "evidence_items",
         str(bundle["evidence_id"]),
@@ -970,7 +986,7 @@ def _persist_evidence(bundle: Mapping[str, Any], store: StorageAdapter, filename
             "content_type": "application/json",
             "source": bundle.get("source") or "provider_snapshot_bound_read_only",
             "repository": bundle.get("repository") or "",
-            "evidence": dict(bundle),
+            "evidence": dict(bundle), "acquisition_execution_v1": receipt,
         },
     )
 
@@ -1012,7 +1028,7 @@ def _provider_access_report_evidence(
             f"Revisión inmutable: {_text(snapshot.get('commit_sha'))}.",
             f"Modo de acceso: {access_mode}.",
             f"Credencial del proveedor utilizada: {bool_text(snapshot.get('credential_used'))}.",
-            f"Evidencia fuente requerida completa: {bool_text(snapshot.get('required_source_evidence_complete'))}.",
+            f"Evidencia fuente requerida completa: {bool_text(repository_evidence.get('required_source_evidence_complete'))}.",
             f"Paginación completa: {bool_text(snapshot.get('pagination_complete'))}.",
             "Estado de límite de solicitudes: Se registró una limitación del proveedor."
             if rate_limited
@@ -1032,7 +1048,7 @@ def _provider_access_report_evidence(
             f"Immutable revision: {_text(snapshot.get('commit_sha'))}.",
             f"Access mode: {access_mode}.",
             f"Provider credential used: {bool_text(snapshot.get('credential_used'))}.",
-            f"Required source evidence complete: {bool_text(snapshot.get('required_source_evidence_complete'))}.",
+            f"Required source evidence complete: {bool_text(repository_evidence.get('required_source_evidence_complete'))}.",
             f"Pagination complete: {bool_text(snapshot.get('pagination_complete'))}.",
             "Rate-limit status: A provider limitation was recorded."
             if rate_limited
@@ -1153,7 +1169,14 @@ def _github_access_report_snapshot(
     pagination_complete = repository_evidence.get(
         "provider_pagination_complete"
     )
-    if required_complete is not True:
+    # Access and acquisition are separate. Still verify every original access binding.
+    coverage = (repository_evidence.get("file_evidence") or {}).get("profile_coverage") or {}
+    state = coverage.get("source_acquisition_v1")
+    if type(required_complete) is not bool or required_complete != (state == "complete"):
+        return None
+    if state not in ("complete", "incomplete", "not_applicable") and not (
+        state == "unavailable" and repository_evidence.get("legacy_limited_report") is True
+    ):
         return None
     if not isinstance(pagination_complete, bool):
         return None
@@ -1238,11 +1261,11 @@ def collect_hosted_provider_repository_evidence(
     complexity_id = _evidence_id("snapshot_complexity", run_id, repository, snapshot_id)
     existing = active_store.get("evidence_items", evidence_id)
     prior_complexity = active_store.get("evidence_items", complexity_id)
-    if isinstance(existing, Mapping) and isinstance(existing.get("evidence"), Mapping) and isinstance(prior_complexity, Mapping) and isinstance(prior_complexity.get("evidence"), Mapping):
-        bundle = dict(existing["evidence"])
-        complexity = dict(prior_complexity["evidence"])
-        bundle["idempotent_reuse"] = complexity["idempotent_reuse"] = True
-        return bundle, complexity
+    if existing is not None or prior_complexity is not None:
+        from nico.source_acquisition_truth import reuse
+        if not existing or not prior_complexity:
+            raise ValueError("source_acquisition_pair_missing")
+        return reuse(context, snapshot, existing, prior_complexity)
     if snapshot.get("status") != "attached" or _text(snapshot.get("repository")) != repository or _text(snapshot.get("run_id")) != run_id:
         unavailable = {
             "status": "unavailable",
@@ -1263,8 +1286,15 @@ def collect_hosted_provider_repository_evidence(
     if adapted.warnings:
         raise ValueError("provider_collection_canonical_warnings:" + ",".join(adapted.warnings))
     envelope = adapted.envelope
+    if (envelope.access.read_only is not True
+            or _text(envelope.snapshot.revision).casefold() != snapshot["commit_sha"]
+            or _text(envelope.snapshot.source_fingerprint) != snapshot["provider_source_fingerprint"]
+            or _text(envelope.identity.repository_id) != snapshot["provider_repository_id"]):
+        raise ValueError("provider_collection_snapshot_mismatch")
     notes = list(getattr(envelope, "collection_limitations", ()) or ())
 
+    from uuid import uuid4
+    execution_id = uuid4().hex
     with tempfile.TemporaryDirectory(prefix="nico-provider-evidence-") as temporary:
         root = Path(temporary)
         from nico import scanner_worker as scanner_base
@@ -1291,7 +1321,14 @@ def collect_hosted_provider_repository_evidence(
                 "client_delivery_allowed": False,
             }
             return unavailable, {**unavailable, "evidence_id": complexity_id}
+        from nico.source_acquisition_truth import bind_checkout
         profile = _profile_checkout(repo_path)
+        # Keep the analyzer profile and original workflow path selection intact.
+        committed = dict(profile, unavailable=list(profile["unavailable"]))
+        limits = dict(file_limit=MAX_TEXT_FILES, per_file_bytes=MAX_FILE_BYTES,
+                      checkout_bytes=scanner_base.MAX_REPO_BYTES,
+                      history_bytes=scanner_base.MAX_GIT_HISTORY_BYTES, **_CHECKOUT_SECONDS)
+        bind_checkout(committed, repo_path, actual_sha, limits=limits)
 
     files = profile["files"]
     paths = profile["tree_paths"]
@@ -1332,7 +1369,7 @@ def collect_hosted_provider_repository_evidence(
         "provider_repository_id": snapshot.get("provider_repository_id") or "",
         "provider_access_mode": snapshot.get("access_mode") or "",
         "provider_credential_used": snapshot.get("credential_used") is True,
-        "required_source_evidence_complete": snapshot.get("required_source_evidence_complete") is True,
+        "required_source_evidence_complete": False,
         "provider_pagination_complete": snapshot.get("pagination_complete") is True,
         "provider_rate_limit_state": dict(snapshot.get("provider_rate_limit_state") or {}),
         "provider_collection_limitations": list(snapshot.get("provider_collection_limitations") or []),
@@ -1439,7 +1476,7 @@ def collect_hosted_provider_repository_evidence(
         files, run_id=run_id, repository=repository, commit_sha=snapshot_sha, snapshot_id=snapshot_id,
     )
     measured = collect_complexity_evidence(files)
-    coverage = profile_coverage(profile, measured)
+    coverage = profile_coverage(committed, measured)
     bundle["file_evidence"]["profile_coverage"] = coverage
     complexity = {
         **measured,
@@ -1459,8 +1496,11 @@ def collect_hosted_provider_repository_evidence(
         "client_delivery_allowed": False,
         "guardrail": "Complexity measurements cover only readable sampled source files from the exact provider revision.",
     }
-    _persist_evidence(bundle, active_store, "provider-snapshot-repository-evidence.json")
-    _persist_evidence(complexity, active_store, "provider-snapshot-complexity-evidence.json")
+    from nico.source_acquisition_truth import attach, execution_receipt
+    attach(context, snapshot, committed, bundle, complexity)
+    receipt = execution_receipt(bundle, execution_id, limits)
+    _persist_evidence(bundle, active_store, "provider-snapshot-repository-evidence.json", receipt)
+    _persist_evidence(complexity, active_store, "provider-snapshot-complexity-evidence.json", receipt)
     return bundle, complexity
 
 

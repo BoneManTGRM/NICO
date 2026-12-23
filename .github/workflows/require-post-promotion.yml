@@ -1,0 +1,35 @@
+name: Require protected post-promotion evidence
+on:
+  workflow_call:
+permissions: {}
+jobs:
+  authorize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Reject early, stale or unapproved production work
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          SOURCE_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          SOURCE_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          SOURCE_RESULT: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = BoneManTGRM/NICO
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch) ;;
+            workflow_run)
+              test "$SOURCE_SHA" = "$GITHUB_SHA"
+              test "$SOURCE_REPO" = "$GITHUB_REPOSITORY"
+              test "$SOURCE_BRANCH" = main
+              test "$SOURCE_RESULT" = success ;;
+            *) exit 1 ;;
+          esac
+          # No protected reader for the approved final SHA/tree, independent verdict,
+          # Railway live verification before build, and exact Vercel promotion.
+          # Dispatch, branch identity and a green upstream run cannot authorize this.
+          echo "::error::Authenticated post-promotion authorization unavailable"
+          exit 1

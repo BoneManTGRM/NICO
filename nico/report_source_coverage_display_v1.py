@@ -16,6 +16,8 @@ def source_coverage_counts(coverage: Mapping[str, Any], denominator_key: str) ->
     observed = coverage.get("observed_source_files")
     if type(eligible) is int and (eligible < analyzed or (type(observed) is int and eligible > observed)):
         return None
+    if coverage.get("source_acquisition_v1") == "incomplete" and analyzed == denominator:
+        return None
     return analyzed, denominator
 
 

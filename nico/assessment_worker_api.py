@@ -43,7 +43,8 @@ def _invoke(operation, authority, body):
     if operation == "claim":
         if body:
             raise ValueError("worker_request_invalid")
-        result = jobs.claim(identity, authority.worker_id, claim_nonce=authority.nonce_sha256)
+        options = {"authority": authority} if "requester_attempt" in job else {}
+        result = jobs.claim(identity, authority.worker_id, claim_nonce=authority.nonce_sha256, **options)
         if result is None:
             raise JobConflict("worker_job_not_claimable")
     else:

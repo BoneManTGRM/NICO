@@ -255,6 +255,6 @@ from nico.review_pdf_preparation_api_v1 import install_review_pdf_preparation_ap
 install_review_pdf_preparation_api(app)
 
 # Requester form recovery is independent of the specialist and assessment routes.
-from nico.self_serve_candidate.runtime_mount import install_requester_prefill
-install_requester_prefill(app)
+from nico.self_serve_candidate.runtime_mount import install_observed_requester
+install_observed_requester(app)
 

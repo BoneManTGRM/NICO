@@ -465,6 +465,8 @@ def _build_complexity(files: dict[str, str]) -> dict[str, Any]:
         except ValueError:
             # Optional conformance proof cannot change legacy observations/acceptance.
             pass
+    from nico.ordinary_score_policy import KEY as GRAPH, observe
+    result[GRAPH] = observe(source_files, measurement_analyses)
     return result
 
 

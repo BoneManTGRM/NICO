@@ -8,6 +8,7 @@ from functools import wraps
 from typing import Any, Callable
 
 from nico import scanner_tool_runners, scanner_worker, snapshot_scanner_worker
+from nico.requester_activity import guarded_target
 from nico.storage import STORE, utc_now
 
 SNAPSHOT_SCANNER_HEARTBEAT_VERSION = "nico.snapshot_scanner_heartbeat.v4"
@@ -158,7 +159,7 @@ def install_snapshot_scanner_heartbeat() -> dict[str, Any]:
                     _write_heartbeat(scan_id, tool_name, started, timeout_seconds)
 
             heartbeat = threading.Thread(
-                target=pulse,
+                target=guarded_target(pulse),
                 daemon=True,
                 name=f"nico-heartbeat-{scan_id[:24]}",
             )

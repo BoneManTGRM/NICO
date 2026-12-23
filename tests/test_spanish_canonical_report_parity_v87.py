@@ -1106,6 +1106,17 @@ def test_terminal_spanish_report_localizes_current_scanner_ci_and_complexity_tru
 def test_same_canonical_package_has_exact_spanish_publication_parity() -> None:
     """Exercise both locales through the terminal production report stack."""
 
+    # Require the pinned PDF runtime; do not render on drift.
+    from importlib.metadata import PackageNotFoundError, version
+
+    expected_pdf_runtime = {"pytest": "9.1.1", "reportlab": "5.1.0",
+                            "Pillow": "13.0.0", "pypdf": "6.21.4"}
+    try:
+        matches = all(version(name) == pin for name, pin in expected_pdf_runtime.items())
+    except PackageNotFoundError:
+        matches = False
+    assert sys.version_info[:3] == (3, 11, 18) and matches, "V87-RUNTIME-LOCK-MISMATCH"
+
     repository_root = Path(__file__).resolve().parents[1]
     script = r'''
 import base64
@@ -1179,10 +1190,10 @@ install_comprehensive_spanish_client_surface_localization_v86()
 # Score-explanation differential against a7bb8fd: existing headings, outlines,
 # evidence, scores, gates and page counts are identical. Only the literal-safe
 # explanation and dependent artifact hashes change. All assertions remain active.
-# Exact base/current comparison: only page 19 gains the required Bandit 1/2
-# repeatability disclosure; Markdown, HTML, page counts and all other fixtures
-# are unchanged. Keep structural, manifest, identity and bilingual assertions.
 SMALL_ENGLISH_GOLDEN = {'markdown': ('dcb9df14bf3657b39b701d1a9d1a85439a7ef33b90c68be56af50d597572bf8e', 19729), 'html': ('e9c24a9426fb4d6a185909b7d29341f61b7d82107e4da6d4d099b1e5137474b9', 24142), 'pdf_base64': ('24aac15654a63f0cea6cdd040eff6c2f043b3a67e39f2185209f599d741c75d1', 185972), 'pdf_sha256': '13b8ac54713fce18d667d79ec8dd2eeec8aca75b36257cb92668733714754d1c', 'page_count': 22}
+# V21: production and current code agree on the bound input (run 50641555970).
+BOUND_SMALL_ENGLISH = {**SMALL_ENGLISH_GOLDEN, "pdf_base64": ("33be390cb5e6e6e78b63625eff3a3030f8204f8c84f4c91c5ce23a3d94eed552", 185972),
+                       "pdf_sha256": "436c2fed79ea9e02d8f65441169a28c6039eac3e7f425ba451eff54e9d5da729"}
 # PR1779: isolated 644b -> 82315628 rich EN/es comparison preserves Markdown,
 # HTML, all 47 page texts/drawing streams/media boxes, canonical truth and gates.
 # Only phase 3 moves from summary page 5 to canonical Functional QA page 26;
@@ -1538,8 +1549,8 @@ actual_goldens = {
     "phase 9": fingerprint(phase9_english[0]),
 }
 expected_goldens = {
-    "small before": SMALL_ENGLISH_GOLDEN,
-    "small after": SMALL_ENGLISH_GOLDEN,
+    "small before": BOUND_SMALL_ENGLISH,
+    "small after": BOUND_SMALL_ENGLISH,
     "rich": RICH_ENGLISH_GOLDEN,
     "phase 9": PHASE9_ENGLISH_GOLDEN,
 }
@@ -1733,7 +1744,17 @@ if os.environ.get("NICO_RETAIN_OWNED_PARITY_FIXTURES") == "1":
         json.dump({"schema": "nico.owned-parity-pdf-proof.v1", "fixtures": rows},
                   output, sort_keys=True, indent=2)
 
-assert actual_goldens == expected_goldens, "One or more synthetic fixture artifact fingerprints changed"
+assert actual_goldens == expected_goldens, "V87-L0627: synthetic fixture artifact fingerprints changed"
+for current, _, _ in (small_english_before, small_spanish, small_english_after):
+    canonical = current["json"]
+    bandit, = [r for r in canonical["requested_scanner_records"] if r["scanner_name"] == "bandit"]
+    assert bandit["commit_sha"] == canonical["identity"]["commit_sha"] == "7" * 40
+    assert all(bandit[k] is True for k in ("completed", "verified", "exact_commit_match"))
+    assert not bandit.get("source_binding_unverified")
+    assert_exact_manifest(current)
+for current, _, _ in (small_english_before, small_english_after):
+    pdf = base64.b64decode(current["pdf_base64"], validate=True)
+    assert hashlib.sha256(pdf).hexdigest() == BOUND_SMALL_ENGLISH["pdf_sha256"]
 '''
 
     returncode = _quiet_report_worker(

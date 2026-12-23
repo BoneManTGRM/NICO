@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any, Mapping
 
+from nico.requester_activity import guarded_target
 from nico.comprehensive_blocked_run_recovery_v1 import (
     rewind_blocked_run_for_final_artifact_recovery,
 )
@@ -247,6 +248,14 @@ def _overdue_result(
     deadline: Mapping[str, Any],
 ) -> dict[str, Any]:
     phase = _text(deadline.get("phase")) or "rendering"
+    timing = {}
+    if phase == "rendering":
+        with _LOCAL_TASKS_LOCK:
+            local = _LOCAL_TASKS.get(lease_id) or {}
+            read = local.get("read_render_clock")
+        # Cleanup can remove the private file after we captured its reader.
+        timing = read() if callable(read) else {}
+        timing = local.get("render_clock") or timing
     if phase == "queued":
         message = (
             "Final report publication could not acquire bounded renderer capacity before "
@@ -283,6 +292,7 @@ def _overdue_result(
             "mode": "durable_final_report_publication",
             "publication_lease_id": lease_id,
             "deadline_phase": phase,
+            **({"render_clock": timing} if timing else {}),
             "started_epoch": float(deadline.get("started_epoch") or 0.0),
             "elapsed_seconds": float(deadline.get("elapsed_seconds") or 0.0),
             "deadline_seconds": float(deadline.get("deadline_seconds") or 0.0),
@@ -718,17 +728,17 @@ class FinalReportPublicationCoordinator:
                         watchdog_stop.set()
 
         heartbeat_thread = threading.Thread(
-            target=heartbeat,
+            target=guarded_target(heartbeat),
             name=f"nico-final-report-heartbeat-{lease_id[-8:]}",
             daemon=True,
         )
         watchdog_thread = threading.Thread(
-            target=watchdog,
+            target=guarded_target(watchdog),
             name=f"nico-final-report-watchdog-{lease_id[-8:]}",
             daemon=True,
         )
         invoke_thread = threading.Thread(
-            target=invoke,
+            target=guarded_target(invoke),
             name=f"nico-final-report-publication-{lease_id[-8:]}",
             daemon=True,
         )
