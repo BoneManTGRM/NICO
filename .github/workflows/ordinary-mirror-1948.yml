@@ -1,4 +1,4 @@
-name: NICO protected mirror verdict 1948 (no merge or deployment)
+name: NICO protected landed verdict 1948 (no merge or deployment)
 on:
   push:
     branches: [release/ordinary-ci-publisher]
@@ -8,14 +8,14 @@ permissions:
   checks: read
   pull-requests: read
 concurrency:
-  group: nico-ordinary-mirror-1948-74159b83
+  group: nico-ordinary-landed-1948-16a2673f
   cancel-in-progress: false
 jobs:
   relock:
     if: >-
       github.repository_id == '1282576027' && github.actor_id == '235159333' &&
       github.triggering_actor == 'BoneManTGRM' && github.run_attempt == 1 &&
-      github.event.before == '30de43d2cd0399688b264b720ce5f7c2c29727b9' &&
+      github.event.before == '889bbb2f851d2d5f930f0cf0d857537e32bb53f8' &&
       !github.event.forced && !github.event.created && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 12
@@ -42,7 +42,7 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 2
           persist-credentials: false
-      - name: Verify protected publisher and mirror evidence
+      - name: Verify protected publisher and landed evidence
         id: verify
         env:
           READ_TOKEN: ${{ github.token }}
@@ -61,16 +61,16 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 2
           persist-credentials: false
-      - name: Reconcile exact mirror and owner authorization
+      - name: Reconcile exact landed and owner authorization
         env:
           READ_TOKEN: ${{ github.token }}
           READY_DIGEST: ${{ needs.readiness.outputs.evidence }}
         run: python3 -IS scripts/ordinary_receipt_1948.py record
-      - name: Retain protected mirror verdict
+      - name: Retain protected landed verdict
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: nico-1948-mirror-verdict-v1
-          path: mirror-verdict.json
+          name: nico-1948-landed-verdict-v1
+          path: landed-verdict.json
           if-no-files-found: error
           overwrite: false
   readback:
@@ -84,7 +84,7 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 2
           persist-credentials: false
-      - name: Verify protected mirror verdict bytes and upload job
+      - name: Verify protected landed verdict bytes and upload job
         env:
           READ_TOKEN: ${{ github.token }}
           READY_DIGEST: ${{ needs.readiness.outputs.evidence }}
