@@ -1,4 +1,5 @@
 """Protected commissioning evidence only. Never creates or accepts a verdict."""
+import hashlib
 import json
 import os
 import sys
@@ -65,22 +66,54 @@ def origin(repo, sha, tree, run_id):
     return row
 
 
-def approval_text(sha, run):
-    return f"NICO-1948 {sha} {run}/1 {MERGE} 51101242975/1 RESTORED SHADOW-ONLY"
-
-
-def approval(repo, sha, run):
-    rows = repo(f"/commits/{sha}/comments", per_page=100)
-    matches = [r for r in rows if r["user"]["id"] == route.OWNER_ID
-               and r["body"].startswith("NICO-1948 ")]
-    if not matches:
+def approval(repo, sha, run, mode):
+    # The approvals endpoint has no attempt ID or approval timestamp.
+    # Only record references this environment, after an unapproved readiness.
+    import ordinary_issue_1948 as gate
+    env = repo("/environments/" + gate.ENV)
+    rules = env["protection_rules"]
+    need(env["id"] == 31378755964 and env["name"] == gate.ENV
+         and env["can_admins_bypass"] is False
+         and sorted(r["type"] for r in rules) == ["branch_policy", "required_reviewers"])
+    rule, = [r for r in rules if r["type"] == "required_reviewers"]
+    reviewer, = rule["reviewers"]
+    need(rule["prevent_self_review"] is False and reviewer["type"] == "User"
+         and reviewer["reviewer"]["id"] == route.OWNER_ID)
+    reviews = repo(f"/actions/runs/{run}/approvals")
+    if mode == "readiness":
+        need(reviews == [])
         return None
-    row, = matches
-    need(row["commit_id"] == sha and row["user"]["login"] == route.OWNER
-         and row["user"]["type"] == "User" and row["created_at"] == row["updated_at"]
-         and type(row["id"]) is int and row["id"] > 0
-         and row["body"] == approval_text(sha, run))
-    return row["id"], row["created_at"]
+    review, = reviews
+    target, = review["environments"]
+    user = review["user"]
+    need(review["state"] == "approved" and target["id"] == env["id"]
+         and target["name"] == gate.ENV and user["type"] == "User"
+         and user["id"] == route.OWNER_ID and user["login"] == route.OWNER)
+
+    page = repo(f"/actions/runs/{run}/attempts/1/jobs", per_page=100)
+    jobs = page["jobs"]
+    by_name = {job["name"]: job for job in jobs}
+    order = ("relock", "readiness", "record", "readback")
+    need(page["total_count"] == len(jobs) == len(by_name) == len({j["id"] for j in jobs})
+         and set(order[:3]) <= set(by_name) <= set(order))
+    previous = 0
+    for name in order:
+        job = by_name[name]
+        need(job["run_id"] == run and job["head_sha"] == sha and job["run_attempt"] == 1
+             and type(job["id"]) is int and job["id"] > 0
+             and gate.epoch(job["started_at"]) >= previous)
+        if name == mode:
+            need(job["status"] == "in_progress" and job["conclusion"] is None)
+            break
+        need(job["status"] == "completed" and job["conclusion"] == "success")
+        previous = gate.epoch(job["completed_at"])
+    ready = by_name["readiness"]
+    step, = [s for s in ready["steps"] if s["name"] == "Verify protected publisher and mirror evidence"]
+    need(step["status"] == "completed" and step["conclusion"] == "success")
+    return dict(scope="shadow-only", environment=target["id"], owner=user["id"],
+                rule=rule["id"], run=run, attempt=1, state=review["state"],
+                jobs={name: by_name[name]["id"] for name in order[:3]},
+                ready_at=ready["completed_at"], evidence_sha256=os.environ["READY_DIGEST"])
 
 
 def payload(sha, tree, run, suite, authorization, evidence):
@@ -93,9 +126,9 @@ def payload(sha, tree, run, suite, authorization, evidence):
 def readback(repo, opener, token, sha, tree, run, suite, auth, evidence):
     """Verify an uploaded shadow receipt. Never returns an accepting verdict."""
     page = repo(f"/actions/runs/{run}/attempts/1/jobs", per_page=100)
-    jobs = reader._bounded_page(page, "jobs", 5)["jobs"]
-    need({j["name"] for j in jobs} == {"relock", "readiness", "release", "record", "readback"})
-    need(len({j["id"] for j in jobs}) == 5)
+    jobs = reader._bounded_page(page, "jobs", 4)["jobs"]
+    need({j["name"] for j in jobs} == {"relock", "readiness", "record", "readback"})
+    need(len({j["id"] for j in jobs}) == 4)
     for j in jobs:
         need(j["run_id"] == run and j["head_sha"] == sha and j["run_attempt"] == 1)
         if j["name"] != "readback":
@@ -134,33 +167,13 @@ def main():
     row = origin(repo, sha, tree, run)
     need(row["status"] == "in_progress" and row["conclusion"] is None)
     mode, = sys.argv[1:]
-    if mode == "wait":
-        need(approval(repo, sha, run) is None)
-        opened = int(time.time())
-        print(approval_text(sha, run), flush=True)
-        for _ in range(100):
-            auth = approval(repo, sha, run)
-            if auth:
-                issued = gate.epoch(auth[1])
-                need(opened < issued <= time.time() < issued + 900)
-                gate.locked()
-                with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-                    print("authorization=" + str(auth[0]), file=out)
-                return
-            time.sleep(45)
-        raise TimeoutError()
-    need(mode in ("readiness", "record", "readback"))
+    need(mode in ("readiness", "record", "readback") and os.environ["GITHUB_JOB"] == mode)
     if mode == "readiness":
         gate.wait_for_publisher(gate.READ)
-    auth = approval(repo, sha, run)
-    if mode in ("record", "readback"):
-        need(auth and str(auth[0]) == os.environ["AUTHORIZATION"])
-        cutoff = gate.epoch(auth[1])
-        need(cutoff <= time.time() < cutoff + 900)
-    else:
-        need(auth is None)
-        cutoff = int(time.time())
-    deadline = cutoff + (900 if auth else 480)
+    auth = approval(repo, sha, run, mode)
+    # Bound fresh evidence reads, never the owner's decision time.
+    cutoff = gate.epoch(auth["ready_at"]) if auth else int(time.time())
+    deadline = int(time.time()) + 480
     gate.publisher(gate.READ, cutoff)
     print("Protected publisher CI and environment reconciled", flush=True)
     evidence = mirror(repo, gate.OPEN, gate.READ, deadline)
@@ -168,16 +181,22 @@ def main():
     gate.publisher(gate.READ, cutoff)
     gate.locked()
     gate.suite(gate.READ, [])
-    need(origin(repo, sha, tree, run)["id"] == run and approval(repo, sha, run) == auth)
+    need(origin(repo, sha, tree, run)["id"] == run and approval(repo, sha, run, mode) == auth)
+    digest = hashlib.sha256(payload(sha, tree, run, row["check_suite_id"], None, evidence)).hexdigest()
+    if auth:
+        need(digest == auth["evidence_sha256"])
     if mode == "readback":
         readback(repo, gate.OPEN, gate.READ, sha, tree, run, row["check_suite_id"], auth, evidence)
         gate.locked()
-        need(approval(repo, sha, run) == auth and time.time() < deadline)
+        need(approval(repo, sha, run, mode) == auth and time.time() < deadline)
         return
     page = repo(f"/actions/runs/{run}/artifacts", per_page=100)
     reader._bounded_page(page, "artifacts", 0)
     need(time.time() < deadline)
-    if auth:
+    if not auth:
+        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+            print("evidence=" + digest, file=out)
+    else:
         with open("commissioning.json", "xb") as out:
             out.write(payload(sha, tree, run, row["check_suite_id"], auth, evidence))
 

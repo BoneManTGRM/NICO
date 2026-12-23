@@ -91,7 +91,7 @@ def _read(opener, path, bearer, **query):
     except (UnicodeError, ValueError):
         raise ReadbackDenied("invalid-json") from None
     is_list = (path == _PREFIX + "/activity" or path.startswith(_PREFIX + "/rules/branches/")
-               or path.endswith("/comments"))
+               or path.endswith(("/comments", "/approvals")))
     if type(value) is not (list if is_list else dict):
         raise ReadbackDenied("unexpected-response-shape")
     return value
