@@ -1,7 +1,7 @@
 """Read-only GitHub adapter for NICO's private merge-verdict draft.
 
-Only a protected publisher caller supplies the admission and short-lived
-credentials for App 6298756 / Installation 194858508. This module does not
+The App adapter requires App 6298756 / Installation 194858508. Shared CI
+reads carry no verdict authority by themselves. This module does not
 create tokens or keys, execute candidate code, or publish check runs.
 """
 from dataclasses import dataclass
@@ -56,6 +56,11 @@ def _unique_fields(pairs):
     return result
 
 
+def api_version(path):
+    # 2026-03-10 omits merge_commit_sha. Require the field on both PR reads.
+    return "2022-11-28" if path == _PREFIX + "/pulls/1948" else _REST_VERSION
+
+
 def _read(opener, path, bearer, **query):
     if not _BEARER.fullmatch(bearer):
         raise ReadbackDenied("invalid-credential-shape")
@@ -63,7 +68,7 @@ def _read(opener, path, bearer, **query):
     req = Request(url, method="GET", headers={
         "Accept": "application/vnd.github+json",
         "Authorization": "Bearer " + bearer,
-        "X-GitHub-Api-Version": _REST_VERSION,
+        "X-GitHub-Api-Version": api_version(path),
         "User-Agent": "NICO-Ordinary-Release-Reader/1",
     })
     try:
@@ -403,7 +408,7 @@ _MAX_LOG_ZIP = 128 * 1024 * 1024
 _MAX_STEP = 512 * 1024
 
 
-def _upload_log(logs, job, step_name):
+def _upload_log(logs, job, step_name, opener, token):
     # Use GitHub's attempt archive namespace, never a marker found in the
     # combined job stream. Job identity and issuer were checked by verify().
     steps = job["steps"]
@@ -426,6 +431,12 @@ def _upload_log(logs, job, step_name):
         n, _, label = leaf.partition("_")
         if ((n.isdecimal() and int(n) == number) or label == step_name + ".txt"):
             candidates.append(member)
+    # Some retained archives have only system.txt and a combined log.
+    # Only GitHub's job/step-specific API can replace an absent step file.
+    if not candidates and not any(m.filename.startswith(prefix) and m.filename[len(prefix):].partition("_")[0].isdecimal() for m in logs.infolist()):
+        return _download(opener, token,
+                         f"/actions/jobs/{job['id']}/steps/{number}/logs",
+                         _MAX_STEP).decode("utf-8-sig")
     if (len(candidates) != 1 or candidates[0].filename != target
             or not 0 < candidates[0].file_size <= _MAX_STEP):
         raise ReadbackDenied("missing-or-ambiguous-upload-log")
@@ -488,12 +499,17 @@ def _bind_uploads(opener, token, p, jobs, rows):
             shard = 0 if replay else _SHARDS[name]
             job, = (j for j in jobs if j["name"] == f"test-shard-{shard}")
             step = "Retain release PDF comparison" if replay else "Upload shard results"
-            _match_upload(_upload_log(logs, job, step), row, p.run_id)
+            _match_upload(_upload_log(logs, job, step, opener, token), row, p.run_id)
 
 
 def _review_receipts(repo, opener, token, p, jobs):
     rows = _artifact_inventory(repo, p)
     _bind_uploads(opener, token, p, jobs, rows)
+    return _review_payloads(repo, opener, token, p, rows)
+
+
+def _review_payloads(repo, opener, token, p, rows):
+    # Content alone is never an upload or issuer binding.
     expected = {key: loc for loc, keys in _CASES.items() for key in keys}
     seen = set()
     pending = set(_SUBTEST_FILES)
@@ -527,6 +543,7 @@ def _review_receipts(repo, opener, token, p, jobs):
         raise ReadbackDenied("required-case-missing")
     if rows != _artifact_inventory(repo, p):
         raise ReadbackDenied("changed-artifact-set")
+    return {k: [v["id"], v["digest"]] for k, v in rows.items()}
 
 
 @dataclass(frozen=True)
@@ -641,52 +658,10 @@ def _snapshot(admission, app_jwt, installation_token, verdict_id):
                 or repos["repositories"][0]["id"] != _REPO_ID):
             raise ReadbackDenied("installation-not-nico-only")
 
-        pr_path = f"/pulls/{p.pr}"
-
-        def require_exact_ref():
-            _require_mirror(repo, p)
-            refs = {"heads/main": p.base if p.landed is None else p.target}
-            if p.landed is None:
-                refs.update({"heads/" + p.ref: p.merge, "heads/" + p.pr_head_ref: p.head,
-                             f"pull/{p.pr}/merge": p.merge})
-            for key, sha in refs.items():
-                view = repo("/git/ref/" + key)
-                if (view["ref"] != "refs/" + key or view["object"]["type"] != "commit"
-                        or view["object"]["sha"] != sha):
-                    raise ReadbackDenied("verification-ref-drift")
-            page = _bounded_page(repo(f"/actions/workflows/{p.workflow_id}/runs",
-                                      branch=p.ref, event="push", head_sha=p.target,
-                                      per_page=100), "workflow_runs", 1)
-            if page["workflow_runs"][0]["id"] != p.run_id:
-                raise ReadbackDenied("superseded-run")
-
-        require_exact_ref()
-        before = repo(pr_path)
-        candidate = repo(f"/git/commits/{p.head}")
-        if candidate["sha"] != p.head or candidate["tree"]["sha"] != p.tree:
-            raise ReadbackDenied("candidate-tree-drift")
-        merge = repo(f"/git/commits/{p.target}")
-        test_object = repo(f"/git/commits/{p.merge}") if p.landed is not None else None
-        path = quote(p.workflow_path, safe="/")
-        workflow = _workflow_blob(repo("/contents/" + path, ref=p.target), p.workflow_path)
-        latest_path = f"/actions/runs/{p.run_id}"
-        latest_before = repo(latest_path)
-        run_path = latest_path + f"/attempts/{p.attempt}"
-        run = repo(run_path)
-        if (run["id"] != p.run_id or run["run_attempt"] != p.attempt
-                or run["status"] != "completed" or type(run["check_suite_id"]) is not int
-                or run["check_suite_id"] < 1):
-            raise ReadbackDenied("wrong-or-pending-attempt")
-        jobs = _bounded_page(repo(run_path + "/jobs", per_page=100), "jobs", 15)
-        checks = _bounded_page(repo(f"/check-suites/{run['check_suite_id']}/check-runs",
-                                    filter="all", per_page=100), "check_runs", 15)
+        evidence, require_exact_ref = ci_snapshot(repo, p)
+        (before, after, candidate, merge, workflow, run, jobs, test_object, checks, latest_before, latest_after) = evidence
         prior = repo(f"/check-runs/{p.merge_verdict_id}") if p.landed is not None else None
         verdict = repo(f"/check-runs/{verdict_id}") if verdict_id is not None else None
-        after = repo(pr_path)
-        require_exact_ref()
-        latest_after = repo(latest_path)
-        if time() >= p.expires_at_epoch:
-            raise ReadbackDenied("review-authorization-expired")
         result = verify(p, pull_before=before, pull_after=after,
                       candidate=candidate, merge_commit=merge,
                       test_object=test_object, prior_check=prior,
@@ -697,19 +672,7 @@ def _snapshot(admission, app_jwt, installation_token, verdict_id):
             raise ReadbackDenied("missing-independent-verdict-for-target")
         if not result.qualified:
             return result
-        try:
-            _review_receipts(repo, opener, installation_token, p, jobs["jobs"])
-            require_exact_ref()
-            if (repo(latest_path) != latest_after or time() >= p.expires_at_epoch
-                    or repo(run_path + "/jobs", per_page=100) != jobs
-                    or repo(f"/check-suites/{p.check_suite_id}/check-runs",
-                            filter="all", per_page=100) != checks):
-                raise ReadbackDenied("stale-receipt-snapshot")
-        except ReadbackDenied:
-            raise
-        except Exception:
-            # Do not surface redirect URLs, archive data or XML parse details.
-            raise ReadbackDenied("receipt-unreadable-or-malformed") from None
+        refresh_ci(repo, opener, installation_token, p, jobs, checks, latest_after, require_exact_ref)
         # A token may be down-scoped. Check the App's repository binding too.
         bound = _read(opener, _PREFIX + "/installation", app_jwt)
         if (bound["account"]["id"] != _OWNER_ID or bound["account"]["login"] != "BoneManTGRM"
@@ -731,3 +694,70 @@ def _snapshot(admission, app_jwt, installation_token, verdict_id):
     except (AttributeError, KeyError, TypeError, ValueError):
         return EvidenceVerdict(False, ("malformed-github-evidence",))
 
+
+def ci_snapshot(repo, p):
+    """Collect authenticated CI data separately from issuer verification."""
+    pr_path = f"/pulls/{p.pr}"
+
+    def require_exact_ref():
+        _require_mirror(repo, p)
+        refs = {"heads/main": p.base if p.landed is None else p.target}
+        if p.landed is None:
+            refs.update({"heads/" + p.ref: p.merge, "heads/" + p.pr_head_ref: p.head,
+                         f"pull/{p.pr}/merge": p.merge})
+        for key, sha in refs.items():
+            view = repo("/git/ref/" + key)
+            if (view["ref"] != "refs/" + key or view["object"]["type"] != "commit"
+                    or view["object"]["sha"] != sha):
+                raise ReadbackDenied("verification-ref-drift")
+        page = _bounded_page(repo(f"/actions/workflows/{p.workflow_id}/runs",
+                                  branch=p.ref, event="push", head_sha=p.target,
+                                  per_page=100), "workflow_runs", 1)
+        if page["workflow_runs"][0]["id"] != p.run_id:
+            raise ReadbackDenied("superseded-run")
+
+    require_exact_ref()
+    before = repo(pr_path)
+    candidate = repo(f"/git/commits/{p.head}")
+    if candidate["sha"] != p.head or candidate["tree"]["sha"] != p.tree:
+        raise ReadbackDenied("candidate-tree-drift")
+    merge = repo(f"/git/commits/{p.target}")
+    test_object = repo(f"/git/commits/{p.merge}") if p.landed is not None else None
+    path = quote(p.workflow_path, safe="/")
+    workflow = _workflow_blob(repo("/contents/" + path, ref=p.target), p.workflow_path)
+    latest_path = f"/actions/runs/{p.run_id}"
+    latest_before = repo(latest_path)
+    run_path = latest_path + f"/attempts/{p.attempt}"
+    run = repo(run_path)
+    if (run["id"] != p.run_id or run["run_attempt"] != p.attempt
+            or run["status"] != "completed" or type(run["check_suite_id"]) is not int
+            or run["check_suite_id"] < 1):
+        raise ReadbackDenied("wrong-or-pending-attempt")
+    jobs = _bounded_page(repo(run_path + "/jobs", per_page=100), "jobs", 15)
+    checks = _bounded_page(repo(f"/check-suites/{run['check_suite_id']}/check-runs",
+                                filter="all", per_page=100), "check_runs", 15)
+    after = repo(pr_path)
+    require_exact_ref()
+    latest_after = repo(latest_path)
+    if time() >= p.expires_at_epoch:
+        raise ReadbackDenied("review-authorization-expired")
+    return (before, after, candidate, merge, workflow, run, jobs, test_object, checks, latest_before, latest_after), require_exact_ref
+
+
+def refresh_ci(repo, opener, installation_token, p, jobs, checks, latest_after, require_exact_ref):
+    latest_path = f"/actions/runs/{p.run_id}"
+    run_path = latest_path + f"/attempts/{p.attempt}"
+    try:
+        receipts = _review_receipts(repo, opener, installation_token, p, jobs["jobs"])
+        require_exact_ref()
+        if (repo(latest_path) != latest_after or time() >= p.expires_at_epoch
+                or repo(run_path + "/jobs", per_page=100) != jobs
+                or repo(f"/check-suites/{p.check_suite_id}/check-runs",
+                        filter="all", per_page=100) != checks):
+            raise ReadbackDenied("stale-receipt-snapshot")
+    except ReadbackDenied:
+        raise
+    except Exception:
+        # Do not surface redirect URLs, archive data or XML parse details.
+        raise ReadbackDenied("receipt-unreadable-or-malformed") from None
+    return receipts

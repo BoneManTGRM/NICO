@@ -96,6 +96,28 @@ def verify(
 
 def _verify(p, before, after, candidate, merge, workflow, run, jobs_page, checks_page, installation,
             latest_before, latest_after, test_object, prior_check):
+    holds = ci_holds(p, before, after, candidate, merge, workflow, run, jobs_page,
+                     checks_page, latest_before, latest_after, test_object)
+
+    def need(condition, label):
+        if not condition:
+            holds.append(label)
+
+    if p.landed is not None:
+        need(prior_check["id"] == p.merge_verdict_id
+             and prior_check["head_sha"] == p.merge and prior_check["app"]["id"] == _APP_ID
+             and prior_check["name"] == _CONTEXT and prior_check["status"] == "completed"
+             and prior_check["conclusion"] == "success", "missing-test-merge-provenance")
+    need(installation["id"] == _INSTALLATION_ID
+         and installation["app_id"] == _APP_ID
+         and installation["repository_selection"] == "selected"
+         and installation["repositories"] == [_REPO], "publisher-scope")
+    return EvidenceVerdict(not holds, tuple(dict.fromkeys(holds)), admission=None if holds else p)
+
+
+def ci_holds(p, before, after, candidate, merge, workflow, run, jobs_page, checks_page,
+             latest_before, latest_after, test_object):
+    """CI evidence only. No issuer authority and no verdict."""
     holds = []
 
     def need(condition, label):
@@ -110,11 +132,7 @@ def _verify(p, before, after, candidate, merge, workflow, run, jobs_page, checks
     if landed:
         # Provenance only. All job, suite and verdict targets below are the squash.
         need(test_object["sha"] == p.merge and test_object["tree"]["sha"] == p.tree
-             and [x["sha"] for x in test_object["parents"]] == [p.base, p.head]
-             and prior_check["id"] == p.merge_verdict_id
-             and prior_check["head_sha"] == p.merge and prior_check["app"]["id"] == _APP_ID
-             and prior_check["name"] == _CONTEXT and prior_check["status"] == "completed"
-             and prior_check["conclusion"] == "success", "missing-test-merge-provenance")
+             and [x["sha"] for x in test_object["parents"]] == [p.base, p.head], "missing-test-merge-provenance")
     need(all(isinstance(x, str) and _SHA.fullmatch(x) for x in
              (p.head, p.base, p.merge, p.tree))
          and len({p.head, p.base, p.merge}) == 3
@@ -146,10 +164,6 @@ def _verify(p, before, after, candidate, merge, workflow, run, jobs_page, checks
     need(type(workflow) is bytes
          and hashlib.sha256(workflow).hexdigest() == p.workflow_sha256,
          "untrusted-workflow")
-    need(installation["id"] == _INSTALLATION_ID
-         and installation["app_id"] == _APP_ID
-         and installation["repository_selection"] == "selected"
-         and installation["repositories"] == [_REPO], "publisher-scope")
     def exact_run(view):
         return (view["id"] == p.run_id and view["workflow_id"] == p.workflow_id
                 and view["path"] == p.workflow_path and view["run_attempt"] == p.attempt
@@ -203,7 +217,8 @@ def _verify(p, before, after, candidate, merge, workflow, run, jobs_page, checks
                  and step(job, "Acquire the frozen Bitcoin corpus without executing assessed source", "skipped")
                  and step(job, "Verify complete original corpus membership and exact classification", "skipped"),
                  "unapproved-qt-corpus")
-    return EvidenceVerdict(not holds, tuple(dict.fromkeys(holds)), admission=None if holds else p)
+    return holds
+
 
 
 
