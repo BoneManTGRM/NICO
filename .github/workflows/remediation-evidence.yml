@@ -136,6 +136,10 @@ jobs:
               failure=registry-plan-definition
             elif grep -Eq '^Staged Semgrep collection failed \(stage-(rest|rule-[a-f0-9]{8})-unfinished-[0-9]+\)$' "$collect_log"; then
               failure=scanner-timeout
+            elif grep -Eq '^Staged Semgrep collection failed \(semgrep-scan-target-parse\)$' "$collect_log"; then
+              failure=scanner-target-parse
+            elif grep -Eq '^Staged Semgrep collection failed \(semgrep-scan-(rule-parse|invalid-yaml|missing-config|invalid-language)\)$' "$collect_log"; then
+              failure=scanner-config
             elif grep -Eq '^Staged Semgrep collection failed \(semgrep-scan-failed\)$' "$collect_log"; then
               failure=scanner-exit
             elif grep -Eq '^Staged Semgrep collection failed \((semgrep-plan-failed|unknown-core-(command|binary)|unsupported-rule-sharding|original-rule-scope-drift|stage-(rule|target)-drift|stage-plan-changed|full-plan-changed|stages-do-not-cover-original-plan)\)$' "$collect_log"; then

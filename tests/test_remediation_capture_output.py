@@ -67,6 +67,8 @@ def static_step(tmp_path):
                 "advisory": "invalid-registry-pro-advisory",
                 "timeout": "stage-rule-01234567-unfinished-32",
                 "scan": "semgrep-scan-failed",
+                "target": "semgrep-scan-target-parse",
+                "rule": "semgrep-scan-rule-parse",
                 "plan": "semgrep-plan-failed",
                 "input": "snapshot-changed",
                 "engine": "unexpected-semgrep-version",
@@ -112,6 +114,7 @@ def test_capture_stays_outside_checkout_and_only_commitment_is_exported(static_s
     ("registry-access", "registry-access"), ("registry-rate-limit", "registry-rate-limit"),
     ("registry-upstream", "registry-upstream"), ("registry-redirect", "registry-redirect"),
     ("timeout", "scanner-timeout"), ("scan", "scanner-exit"), ("plan", "scan-plan"),
+    ("target", "scanner-target-parse"), ("rule", "scanner-config"),
     ("input", "input-identity"), ("engine", "scanner-identity"), ("verifier", "bundle-seal"),
     ("mismatch", "commitment-mismatch"),
 ])

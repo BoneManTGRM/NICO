@@ -96,8 +96,13 @@ class Scanner:
             with stdout.open("wb") as out:
                 subprocess.run([*command, "--", *targets], cwd=self.repo, env=self.env,
                                stdout=out, stderr=subprocess.DEVNULL, check=True)
-        except subprocess.CalledProcessError:
-            raise ValueError("semgrep-plan-failed" if plan else "semgrep-scan-failed") from None
+        except subprocess.CalledProcessError as exc:
+            if plan:
+                raise ValueError("semgrep-plan-failed") from None
+            # Strict exits never produce a seal. Keep scanner text and paths private.
+            reason = {3: "target-parse", 4: "rule-parse", 5: "invalid-yaml",
+                      7: "missing-config", 8: "invalid-language"}.get(exc.returncode, "failed")
+            raise ValueError("semgrep-scan-" + reason) from None
 
     def plan(self, directory, config, paths, prefix=""):
         dest = self.evidence / directory

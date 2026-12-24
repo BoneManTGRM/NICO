@@ -193,12 +193,26 @@ def _bandit(root: Path) -> dict[str, Any]:
     )
 
 
+def semgrep_diagnostic_count(data: dict[str, Any]) -> int:
+    # The CLI also reports unfinished analysis outside the top-level errors.
+    timing = data.get("time", {})
+    timeouts = timing.get("fixpoint_timeouts", []) if isinstance(timing, dict) else None
+    if not isinstance(timeouts, list) or any(not isinstance(item, dict) for item in timeouts):
+        raise ValueError("invalid-semgrep-timing")
+    return len(data["errors"]) + len(timeouts)
+
+
 def _semgrep(root: Path) -> dict[str, Any]:
     data, error = _read_json(root, "semgrep.json")
     results = data.get("results") if isinstance(data, dict) else None
     errors = data.get("errors") if isinstance(data, dict) else None
     if error or not isinstance(results, list) or not isinstance(errors, list):
         return _record(root, "semgrep.json", "unavailable", 0, reason=error or "unexpected_json_shape")
+    try:
+        diagnostics = semgrep_diagnostic_count(data)
+    except ValueError:
+        return _record(root, "semgrep.json", "unavailable", len(results),
+                       reason="invalid-semgrep-timing", capture_complete=False)
     fatal_errors = [
         item
         for item in errors
@@ -224,8 +238,8 @@ def _semgrep(root: Path) -> dict[str, Any]:
         status,
         len(results),
         scanner_error_count=len(fatal_errors),
-        diagnostic_count=len(errors),
-        capture_complete=not errors,
+        diagnostic_count=diagnostics,
+        capture_complete=not diagnostics,
         blocking=len(blocking_items),
         needs_review=len(review_items),
         blocking_items=blocking_items[:50],

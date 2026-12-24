@@ -184,13 +184,18 @@ def semgrep_projection(raw, manifest_record, tracked_paths=frozenset()):
     dictionary_results=[item for item in results if type(item)is dict]
     # Exact existing gate policy, not a new Semgrep severity/category model.
     blocking=sum(str(item.get('check_id')or'unknown')in common.gate.SEMGREP_BLOCKING_RULES for item in dictionary_results)
+    try:
+        diagnostics=common.gate.semgrep_diagnostic_count(value)
+    except ValueError:
+        raise Invalid('semgrep') from None
     expected={'status':'failed'if levels['fatal']+levels['error']else'completed',
-              'finding_count':len(results),'diagnostic_count':len(errors),
-              'scanner_error_count':levels['fatal']+levels['error'],'capture_complete':not errors,
+              'finding_count':len(results),'diagnostic_count':diagnostics,
+              'scanner_error_count':levels['fatal']+levels['error'],'capture_complete':not diagnostics,
               'blocking':blocking,'needs_review':len(dictionary_results)-blocking}
     require(type(manifest_record)is dict and all(common.canonical(manifest_record.get(k))==common.canonical(v)for k,v in expected.items()),'manifest')
     require(manifest_record.get('artifact_hash')==common.digest(raw),'manifest')
     version=value.get('version')
+    schema=semgrep_schema.mapping(version)
     scanned = 'unavailable'
     paths = value.get('paths')
     if type(paths) is dict and 'scanned' in paths:
@@ -211,8 +216,8 @@ def semgrep_projection(raw, manifest_record, tracked_paths=frozenset()):
         *semgrep_schema.project(errors, version, tracked_paths),
         {'record':'semgrep_coverage','scanned':scanned,'skipped':'unavailable','targets':'unavailable','rules':'unavailable',
          'resolved_configuration':'unavailable','basis':'existing_nico_consumer' if type(scanned) is int else 'unavailable'},
-        {'record':'semgrep_version','reported':'matches_pinned_1_170_0'if type(version)is str and version=='1.170.0'else'unavailable',
-         'expected':'1.170.0','package_identity':'unavailable'},
+        {'record':'semgrep_version','reported':'matches_'+schema[0] if schema else 'unavailable',
+         'expected':version if schema else '1.185.0','package_identity':'unavailable'},
     ]
 
 
@@ -234,7 +239,10 @@ def emit(root):
     try:rows=common.parse_findings(raw['gitleaks'],summary)
     except Exception:raise Invalid('gitleaks_validation') from None
     manifest_raw=common.read(root/'scanner-worker-artifact.json')
-    manifest,counts=common.validate_manifest(manifest_raw,raw['gitleaks'],summary,rows)
+    try:
+        manifest,counts=common.validate_manifest(manifest_raw,raw['gitleaks'],summary,rows,root=root)
+    except ValueError:
+        raise Invalid('manifest') from None
     require(contexts['gitleaks']['bindings']['run']==common.digest(manifest['run_id'].encode()),'binding')
     common_keys=set(BINDING_KEYS)-{'tool','invocation','requested_config'}
     require(all(contexts['gitleaks']['bindings'][key]==contexts['semgrep']['bindings'][key]for key in common_keys),'binding')
@@ -331,7 +339,7 @@ def validate_console(raw):
         require(sum(row[key]for key in level_keys)==diagnostics,'output_bounds')
         row=rows[position];position+=1
         exact(row,{'record','mapping','schema_sha256','recognized_entries',*semgrep_schema.CATEGORIES})
-        require(row['record']=='semgrep_categories' and row['mapping']=='pinned_1_170_0' and row['schema_sha256']==semgrep_schema.SCHEMA_SHA256,'output_bounds')
+        require(row['record']=='semgrep_categories' and (row['mapping'],row['schema_sha256']) in semgrep_schema.SCHEMAS.values(),'output_bounds')
         for key in (*semgrep_schema.CATEGORIES,'recognized_entries'):number(row[key],diagnostics)
         require(sum(row[key]for key in semgrep_schema.CATEGORIES)==diagnostics,'output_bounds')
         require(diagnostics-row['unknown']<=row['recognized_entries'],'output_bounds')
@@ -365,7 +373,10 @@ def validate_console(raw):
         if scanned != 'unavailable':number(scanned,10000)
         require(coverage=={'record':'semgrep_coverage','scanned':scanned,'skipped':'unavailable','targets':'unavailable','rules':'unavailable','resolved_configuration':'unavailable','basis':'existing_nico_consumer' if type(scanned)is int else 'unavailable'},'output_bounds')
         row=rows[position];exact(row,('record','reported','expected','package_identity'))
-        require(row['record']=='semgrep_version'and row['reported']in ('matches_pinned_1_170_0','unavailable')and row['expected']=='1.170.0'and row['package_identity']=='unavailable','output_bounds')
+        schema=semgrep_schema.mapping(row['expected'])
+        require(schema and schema==(category_counts['mapping'],category_counts['schema_sha256']),'output_bounds')
+        require(row['record']=='semgrep_version' and row['reported'] in ('matches_'+schema[0],'unavailable')
+                and row['package_identity']=='unavailable','output_bounds')
         if row['reported']=='unavailable':
             require(category_counts['recognized_entries']==0 and grouped==0 and all(severity_counts[key]==0 for key in ('error','warning','info')),'output_bounds')
         return True

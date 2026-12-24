@@ -242,3 +242,37 @@ def test_ignored_fields_canaries_and_nonfinite_capture(capture_root):
     assert CANARY.encode()not in output and p.validate_console(output)
     finding['Entropy']=float('nan')
     with pytest.raises(p.Invalid,match='gitleaks_validation'):complete(capture_root,[finding])
+
+
+def test_emit_reconciles_current_runtime_and_rejects_changed_review(capture_root, monkeypatch):
+    original = _clean_evidence
+    runtime = capture_root / 'pip-audit-runtime.json'
+    runtime.write_bytes(b'{}')
+
+    def report(root):
+        original(root)
+        _write(root, 'pip-audit.json', {'dependencies': [{'name': 'pillow', 'vulns': [{}]}]})
+
+    def review(root, dependencies):
+        assert root == capture_root and dependencies[0]['name'] == 'pillow'
+        return {'status': 'qualified', 'runtime_audit_sha256': p.common.digest(runtime.read_bytes())}
+
+    monkeypatch.setitem(complete.__globals__, '_clean_evidence', report)
+    monkeypatch.setattr(gate, '_pillow_backport', review)
+    assert p.validate_console(complete(capture_root))
+    runtime.write_bytes(b'{"changed":true}')
+    with pytest.raises(p.Invalid, match='manifest'):
+        p.emit(capture_root)
+
+
+def test_nested_timeout_retains_findings_without_complete_credit(capture_root):
+    report = {'version': '1.185.0', 'results': [{'check_id': 'review'}], 'errors': [],
+              'time': {'fixpoint_timeouts': [{'message': CANARY}]}}
+    out = complete(capture_root, semgrep=report)
+    assert CANARY.encode() not in out and p.validate_console(out)
+    record = json.loads((capture_root / 'scanner-worker-artifact.json').read_bytes())['tools']['semgrep']
+    assert record['finding_count'] == record['diagnostic_count'] == 1
+    assert record['capture_complete'] is False
+    report['time']['fixpoint_timeouts'] = None
+    _write(capture_root, 'semgrep.json', report)
+    assert gate._semgrep(capture_root)['status'] == 'unavailable'
