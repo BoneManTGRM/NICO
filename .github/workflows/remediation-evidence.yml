@@ -12,17 +12,34 @@ jobs:
   remediation-evidence:
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    # Qualified CPython 3.11.18, glibc 2.41, amd64. Digest-pinned public artifact.
+    container: python@sha256:451ded09f0f625f8e484ce55d0652460361878e613687bd20609d83e1f3d888e
+    defaults:
+      run:
+        shell: bash
+    env:
+      NICO_WHEEL_DIR: /run/nico-qualified-pillow
     steps:
       - name: Checkout full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        with:
-          python-version: '3.11'
-          cache: pip
+      - name: Require exact checkout and qualified runtime before scanning
+        run: |
+          test "$GITHUB_REPOSITORY_ID" = 1282576027
+          workspace="$(realpath -e -- "${GITHUB_WORKSPACE:?}")"
+          test "$workspace" = /__w/NICO/NICO
+          test "$(pwd -P)" = "$workspace"
+          git config --global --add safe.directory "$workspace"
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          tree="$(git rev-parse --verify "$GITHUB_SHA^{tree}")"
+          test "$(git write-tree)" = "$tree"
+          printf 'run=%s/%s sha=%s tree=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$tree"
+          python -m venv "$RUNNER_TEMP/nico-runtime"
+          "$RUNNER_TEMP/nico-runtime/bin/python" scripts/qualified_pillow.py install "$NICO_WHEEL_DIR"
+          "$RUNNER_TEMP/nico-runtime/bin/pip" install --no-cache-dir -r requirements.txt --no-index
+          echo "$RUNNER_TEMP/nico-runtime/bin" >> "$GITHUB_PATH"
 
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -33,45 +50,20 @@ jobs:
 
       - name: Install Python dependencies and scanners
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install coverage
+          python -m venv "$RUNNER_TEMP/nico-coverage"
+          "$RUNNER_TEMP/nico-coverage/bin/pip" install coverage
           python -m venv "$RUNNER_TEMP/nico-semgrep"
           "$RUNNER_TEMP/nico-semgrep/bin/python" -m pip install --upgrade pip
           "$RUNNER_TEMP/nico-semgrep/bin/pip" install semgrep==1.185.0
+          python -m scripts.staged_semgrep_rules
           mkdir -p "$RUNNER_TEMP/nico-tools-bin"
+          ln -s "$RUNNER_TEMP/nico-coverage/bin/coverage" "$RUNNER_TEMP/nico-tools-bin/coverage"
           ln -s "$RUNNER_TEMP/nico-semgrep/bin/semgrep" "$RUNNER_TEMP/nico-tools-bin/semgrep"
           echo "$RUNNER_TEMP/nico-tools-bin" >> "$GITHUB_PATH"
 
-      - name: Install hosted scanner binaries
-        env:
-          NICO_SCANNER_INSTALL_STRICT: 'true'
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python scripts/install_hosted_scanner_binaries.py
-
-      - name: Install frontend dependencies
-        working-directory: apps/web
-        run: npm ci --ignore-scripts --no-audit --no-fund
-
-      - name: Collect dependency evidence
-        shell: bash
+      - name: Collect staged Semgrep before generating other reports
         run: |
-          mkdir -p remediation-evidence
-          set +e
-          osv-scanner scan source --format=json --verbosity=error --recursive . > remediation-evidence/osv.json 2> remediation-evidence/osv.stderr
-          echo "$?" > remediation-evidence/osv.exit
-          python -m pip_audit -r requirements.txt -f json -o remediation-evidence/pip-audit.json > remediation-evidence/pip-audit.stdout 2> remediation-evidence/pip-audit.stderr
-          echo "$?" > remediation-evidence/pip-audit.exit
-          (cd apps/web && npm audit --json --package-lock-only --ignore-scripts) > remediation-evidence/npm-audit.json 2> remediation-evidence/npm-audit.stderr
-          echo "$?" > remediation-evidence/npm-audit.exit
-          exit 0
-
-      - name: Collect static evidence
-        shell: bash
-        run: |
-          set +e
-          bandit -r . -f json -o remediation-evidence/bandit.json
-          echo "$?" > remediation-evidence/bandit.exit
+          : "${NICO_SEMGREP_CORE:?}"
           capture_dir="${RUNNER_TEMP:?}/nico-remediation-semgrep"
           collect_log="$RUNNER_TEMP/nico-remediation-semgrep-collect.log"
           failure=
@@ -99,6 +91,10 @@ jobs:
               failure=registry-plan-definition
             elif grep -Eq '^Staged Semgrep collection failed \(stage-(rest|rule-[a-f0-9]{8})-unfinished-[0-9]+\)$' "$collect_log"; then
               failure=scanner-timeout
+            elif grep -Eq '^Staged Semgrep collection failed \(semgrep-scan-target-parse\)$' "$collect_log"; then
+              failure=scanner-target-parse
+            elif grep -Eq '^Staged Semgrep collection failed \(semgrep-scan-(rule-parse|invalid-yaml|missing-config|invalid-language)\)$' "$collect_log"; then
+              failure=scanner-config
             elif grep -Eq '^Staged Semgrep collection failed \(semgrep-scan-failed\)$' "$collect_log"; then
               failure=scanner-exit
             elif grep -Eq '^Staged Semgrep collection failed \((semgrep-plan-failed|unknown-core-(command|binary)|unsupported-rule-sharding|original-rule-scope-drift|stage-(rule|target)-drift|stage-plan-changed|full-plan-changed|stages-do-not-cover-original-plan)\)$' "$collect_log"; then
@@ -119,6 +115,56 @@ jobs:
             printf 'Staged Semgrep evidence collection failed (%s)\n' "$failure" >&2
             printf 'NICO_SEMGREP_CAPTURE_SHA256=incomplete\n' >> "${GITHUB_ENV:?}" || exit 1
           fi
+
+      - name: Install hosted scanner binaries
+        env:
+          NICO_SCANNER_INSTALL_STRICT: 'true'
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python scripts/install_hosted_scanner_binaries.py
+
+      - name: Install frontend dependencies
+        working-directory: apps/web
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Collect dependency evidence
+        shell: bash
+        run: |
+          mkdir -p remediation-evidence
+          set +e
+          osv-scanner scan source --format=json --verbosity=error --recursive . > remediation-evidence/osv.json 2> remediation-evidence/osv.stderr
+          echo "$?" > remediation-evidence/osv.exit
+          python -m pip_audit -r requirements.txt --strict -f json -o remediation-evidence/pip-audit.json > remediation-evidence/pip-audit.stdout 2> remediation-evidence/pip-audit.stderr
+          echo "$?" > remediation-evidence/pip-audit.exit
+          (cd apps/web && npm audit --json --package-lock-only --ignore-scripts) > remediation-evidence/npm-audit.json 2> remediation-evidence/npm-audit.stderr
+          echo "$?" > remediation-evidence/npm-audit.exit
+          exit 0
+
+      - name: Verify installed runtime and complete advisory coverage
+        run: |
+          status=0
+          python -m pip_audit --local --strict -f json -o pip-audit-runtime.json || status=$?
+          test "$status" -le 1
+          python scripts/qualified_pillow.py verify "$NICO_WHEEL_DIR"
+          python - <<'PYTHON'
+          import json
+          from pathlib import Path
+          from nico.ci_audit_receipt import workflow_identity
+          from scripts.security_audit_gate import _pillow_backport
+          import os
+          path = Path("remediation-evidence/pip-audit.json")
+          review = _pillow_backport(Path("."), json.loads(path.read_bytes())["dependencies"])
+          if review["status"] != "qualified":
+              raise SystemExit("Unverified Pillow runtime or advisory coverage")
+          identity = workflow_identity(os.environ["GITHUB_SHA"])
+          print(json.dumps({"identity": identity, "pillow": review}, sort_keys=True))
+          PYTHON
+
+      - name: Collect static evidence
+        shell: bash
+        run: |
+          set +e
+          bandit -r . -f json -o remediation-evidence/bandit.json
+          echo "$?" > remediation-evidence/bandit.exit
           (cd apps/web && npm run lint) > remediation-evidence/typescript.log 2>&1
           echo "$?" > remediation-evidence/typescript.exit
           exit 0
@@ -175,6 +221,22 @@ jobs:
             echo "Remediation receipt verification failed" >&2
             exit 1
           fi
+
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from scripts.staged_semgrep_rules import require_engine, QUALIFICATION_REF, QUALIFIED
+          from scripts.verify_staged_semgrep import bundle_commitment
+          root = Path(os.environ["RUNNER_TEMP"]) / "nico-remediation-semgrep"
+          receipt = json.loads(Path("remediation-receipt.json").read_bytes())
+          digest = bundle_commitment(root)
+          if digest != receipt["captures"]["semgrep"]["sha256"] or digest != os.environ["NICO_SEMGREP_CAPTURE_SHA256"]:
+              raise SystemExit("Remediation capture changed")
+          core = json.loads((root / "manifest.json").read_bytes())["core_sha256"]
+          require_engine(Path(os.environ["NICO_SEMGREP_CORE"]), core)
+          print(json.dumps(dict(identity=receipt["identity"], capture=digest, core_sha256=core,
+                                matched=QUALIFIED if os.environ["GITHUB_REF"] == QUALIFICATION_REF else None)))
+          PY
 
       - name: Upload verified remediation receipt
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

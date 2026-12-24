@@ -135,3 +135,23 @@ def test_historical_frontend_overlay_members_are_exact_pinned_source():
     }
     for name in actual:
         assert pack.digest((overlay/name).read_bytes()) == known['source_inventory'][name]
+
+
+def test_reference_lock_preserves_history_and_rejects_unapproved_install_bytes(tmp_path):
+    stage_spec = spec_from_file_location('stage_typecheck_reference', TOOL/'stage_typecheck_reference.py')
+    stage = module_from_spec(stage_spec)
+    stage_spec.loader.exec_module(stage)
+    source = TOOL.parents[1]
+    lock = 'apps/web/package-lock.json'
+    baseline = TOOL/'historical_typescript_inputs.json.gz'
+    _, known = pack._baseline(baseline)
+    current = (source/lock).read_bytes()
+    reference = tmp_path/'reference'
+    assert stage.stage(source, TOOL/'historical-overlay', baseline, reference) == 210
+    archived = (reference/lock).read_bytes()
+    assert pack.digest(archived) == known['source_inventory'][lock] == known['read_inputs'][lock]
+    assert json.loads(archived)['packages']['node_modules/semver']['version'] == '7.8.5'
+    assert json.loads(current)['packages']['node_modules/semver']['version'] == '7.8.6'
+    for unapproved in (archived, current + b' '):
+        with pytest.raises(ValueError, match="unverified TypeScript install lock"):
+            stage._reference_lock(unapproved)

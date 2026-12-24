@@ -42,7 +42,7 @@ def test_comprehensive_renderer_embeds_portable_fonts_for_existing_aliases() -> 
     )
     assert PdfReader(io.BytesIO(output.getvalue())).pages[0].extract_text() == (
         "Client Evidence Summary\n"
-        "Revisión técnica — aprobación humana pendiente\n"
+        "Revisión técnica — aprobación humana pendiente"
     )
     assert state["status"] in {"installed", "already_installed"}
     assert state["regular_embedded"] is True

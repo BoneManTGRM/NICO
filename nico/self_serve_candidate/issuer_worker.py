@@ -62,7 +62,14 @@ def _verify_certificate(content, *, locale, run_id, repository, commit_sha, pilo
         if pilot and len(pages) != 1:
             raise _Ineligible()
         first_page = pages[0]
-        lines = [part.strip() for part in first_page.extract_text().splitlines() if part.strip()]
+        # ReportLab draws each table cell separately. pypdf may join adjacent
+        # columns in plain text, so retain cell boundaries for exact checks.
+        lines = []
+
+        def collect(text, *_):
+            lines.extend(part.strip() for part in text.splitlines() if part.strip())
+
+        first_page.extract_text(visitor_text=collect)
     except (PyPdfError, IndexError, KeyError, ValueError) as exc:
         raise _Ineligible() from exc
     if pilot:

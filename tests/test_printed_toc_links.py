@@ -17,6 +17,7 @@ from nico.comprehensive_printed_toc_links_v1 import bind_printed_toc_links, mark
 from nico.comprehensive_spanish_presentation_parity_v1 import _renumber_spanish
 from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
 from tests.test_v2_premium_report_renderer import _package
+from tests.pdf_text_runs import pdf_text_runs
 
 
 def pdf_bytes(writer):
@@ -55,7 +56,7 @@ def assert_contents(reader, *, first_contents, toc_pages, physical_offset=0, che
     count = 0
     for i in range(first_contents, first_contents + toc_pages):
         page = reader.pages[i]
-        lines = page.extract_text().splitlines()
+        lines = pdf_text_runs(page)
         # The four-phase overlay contains its own numbered rows below Contents.
         end = next(i for i, text in enumerate(lines) if text.startswith("NICO |"))
         lines = lines[:end]

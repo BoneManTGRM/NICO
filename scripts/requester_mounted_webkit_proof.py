@@ -102,6 +102,9 @@ def _require_render_pairs(directory, expected_jobs):
 
 
 def _backend(directory, port):
+    from uuid import UUID
+    from nico.requester_activity import ACTIVITY_TABLE_OK
+
     db = directory / "synthetic.sqlite"
     with closing(sqlite3.connect(db)) as cn:
         # The real dispatcher writes while the accepted requester reads its
@@ -110,18 +113,41 @@ def _backend(directory, port):
         assert journal == ("wal",), "fixture_concurrent_reader_journal_unavailable"
         cn.execute(STATE_SCHEMA)
         cn.execute(PREFILL_SCHEMA)
+        cn.execute("CREATE TABLE nico_requester_activity (attempt TEXT NOT NULL PRIMARY KEY)")
         cn.commit()
 
     class Cursor(sqlite3.Cursor):
-        def execute(self, statement, bindings=()):
-            return super().execute(statement.replace("%s", "?"), bindings)
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            self.close()
+
+        def execute(self, statement, parameters=()):
+            if statement == "SET LOCAL synchronous_commit = on":
+                statement = "BEGIN"
+            elif ACTIVITY_TABLE_OK in statement:
+                # Model a commissioned PostgreSQL catalog in this SQLite
+                # fixture only. Keep real UUID writes, commits and row counts.
+                (attempt,) = parameters
+                assert isinstance(attempt, UUID)
+                parameters = (str(attempt),)
+                statement = statement.replace(ACTIVITY_TABLE_OK, "1")
+            return super().execute(statement.replace("%s", "?"), parameters)
 
     class Connection(sqlite3.Connection):
+        autocommit = False
+
         def cursor(self):
             return super().cursor(factory=Cursor)
 
     def connect():
-        return sqlite3.connect(db, factory=Connection)
+        conn = sqlite3.connect(db, factory=Connection)
+        conn.create_function("has_table_privilege", 2, lambda table, privilege:
+                             (table, privilege) == ("nico_requester_activity", "DELETE"))
+        conn.create_function("has_column_privilege", 3, lambda table, column, privilege:
+                             (table, column, privilege) == ("nico_requester_activity", "attempt", "SELECT"))
+        return conn
 
     from nico import comprehensive_api_routes as ordinary
     from nico.comprehensive_api_controller import ComprehensiveApiController
@@ -754,7 +780,7 @@ def _prove_pending_download_denied(page, locale):
 def _download_pair(page, path, locale, run_id, approved):
     from playwright.sync_api import expect
     spanish = locale == "es-MX"
-    expect(page.get_by_text("Revisión humana: No" if spanish else "Human reviewed: No", exact=True)).to_be_visible()
+    expect(page.get_by_text("Informe automatizado · Sin revisión humana" if spanish else "Automated report · No human review", exact=True)).to_be_visible()
     for language, label in (
         ("en", "Descargar PDF en inglés" if spanish else "Download English PDF"),
         ("es-MX", "Descargar PDF en español de México" if spanish else "Download Mexican Spanish PDF"),

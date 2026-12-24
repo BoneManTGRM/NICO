@@ -242,6 +242,7 @@ def _overlay_pdf_summary(
         raise ValueError("incomplete-analyzer summary requires a valid PDF")
 
     from pypdf import PdfReader, PdfWriter
+    from nico.pdf_overlay import merge_report_overlay
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import letter
     from reportlab.pdfgen import canvas
@@ -274,11 +275,10 @@ def _overlay_pdf_summary(
         )
     )
     target_index = 1 if len(reader.pages) > 1 and branded_cover else 0
-    reader.pages[target_index].merge_page(overlay_page)
-
     writer = PdfWriter()
     for page in reader.pages:
         writer.add_page(page)
+    merge_report_overlay(writer.pages[target_index], overlay_page)
     output = io.BytesIO()
     writer.write(output)
     rendered = output.getvalue()

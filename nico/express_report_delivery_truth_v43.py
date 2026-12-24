@@ -5,6 +5,8 @@ from typing import Any
 
 from pypdf import PdfReader, PdfWriter
 
+from nico.pdf_overlay import merge_report_overlay
+
 VERSION = "nico.express_report_delivery_truth.v43_final_report"
 _MARKER = "_nico_express_report_delivery_truth_v43"
 
@@ -31,10 +33,10 @@ def _add_delivery_truth(pdf_bytes: bytes) -> bytes:
     overlay = PdfReader(
         io.BytesIO(_overlay(float(first.mediabox.width), float(first.mediabox.height)))
     ).pages[0]
-    first.merge_page(overlay)
 
     writer = PdfWriter()
     writer.append(reader, import_outline=True)
+    merge_report_overlay(writer.pages[0], overlay)
     output = io.BytesIO()
     writer.write(output)
     return output.getvalue()

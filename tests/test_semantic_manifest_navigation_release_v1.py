@@ -6,6 +6,8 @@ from pypdf import PdfReader, PdfWriter
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
+from tests.pdf_text_runs import pdf_text_runs
+
 
 def _semantic_fixture(*, spanish: bool) -> bytes:
     from nico.comprehensive_report_semantic_manifest_v1 import CANONICAL_TOC_SECTIONS
@@ -283,7 +285,7 @@ def test_spanish_scorecard_cells_and_wrapped_final_heading_keep_real_toc_targets
     assert by_id["human_review_exact_artifact_approval"]["source_page_index"] == 3
 
     output = semantic_renumber_and_outline(buffer.getvalue())
-    toc_lines = (PdfReader(io.BytesIO(output)).pages[1].extract_text() or "").splitlines()
+    toc_lines = pdf_text_runs(PdfReader(io.BytesIO(output)).pages[1])
 
     assert toc_lines[toc_lines.index("Auditoría de código") + 1] == "4"
     approval_title = "Registro de revisión humana y aprobación de artefactos exactos"
