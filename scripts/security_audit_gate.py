@@ -750,6 +750,96 @@ def _blocked_trufflehog_history(root: Path, commits: list[object]) -> dict[str, 
     return report
 
 
+# Published source and engine. The sorted, complete sanitized rows bind the
+# original Git commit, path, line, detector/type, verified flag, fingerprint
+# and multiplicity, including repeated observations inside nested archives.
+_ENGINE_SOURCE_COMMIT = "3daaee356fa3fc977bc88c8ebf19693f4371f659"
+_ENGINE_HISTORY_SHA256 = "e3817d5378b54f86967a782b0ff127e5f7e9c347caa63c4648f8683024acf0f1"
+
+
+def _engine_history(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    records = sorted(
+        json.dumps(row, sort_keys=True, separators=(",", ":"))
+        for row in rows
+        if row["SourceMetadata"]["Data"]["Git"].get("commit") == _ENGINE_SOURCE_COMMIT
+    )
+    if not records:
+        return {}
+    return {"count": len(records), "sha256": hashlib.sha256("\n".join(records).encode()).hexdigest()}
+
+
+# Semgrep 9240f708 and OCaml source archives pinned by opam-repository
+# 14999191. These are test inputs, including real published test keys.
+# Apply only inside the full 177-row commitment below. Keep discovery,
+# verified-secret rejection and material history accounting unchanged.
+_ENGINE_FIXTURES = {
+    "06ce56cfbd69e395fa509c437b5b56046c8e37c594bb2fab9db2d7def118c5f1",  # regression.ml
+    "0a89fdd33fb12f84f3bbe78e32c99116f190a30716854cf03377fb6b4666699c",  # priv_p521.pem
+    "0c989e0a934bb609a0f1cc0c955bc035f881b4bad3e8c4350c3387a6285f934a",  # server.key
+    "2a0cd2dca56a0c963f8828b334ac1ec032e448251d58830b515a89ce01821ffb",  # metavar_pattern_generic_gibberish.js
+    "58369e2add94552ec6130b92876a12162758da0bea7848fc9e07e72402d68c57",  # awa_test_rsa
+    "7e3192866484ede752c990844d0976fe67b9cdd2a679a8ae22612d2b6d644b55",  # priv_p256_2.pem
+    "8402a4345ec44297cf7bc6d43528e263fb844010a9d2fe7293fcff9cfff843b8",  # priv_p256.pem
+    "9ca5a0fad75f22b518f4e69d07686c32ab821ce45922077949674f6f7b3f17d6",  # gcloud.pem
+    "afb7bf35b62cb564cce2861247571bbd9765e77afa37d2b610122fcae0cc08fd",  # priv_p384.pem
+    "b0fb0795e6b892741156f524299c4495b1c064e06b8d742aabd498554277cc8e",  # rsa_priv.pem
+    "b36d93c62835b96e8ea900c893dafcdb3dc06fd4f95d7369da490821e3d98277",  # server.key
+    "ba7861d852e28fe5e9a53ff2a07d38ed544e997b4889c753d76aeb14a2aa56a5",  # foo
+    "deddbdbed99954a7c077ffb184c7b2067a2f664e5dfcf71488e6e480fba2b76c",  # awa_test_rsa
+    "fa82a48326a9203aea92c1da9b1484cea708b53c630e39c21e1112b1f64838be",  # openssl_2048.pem
+    "fc72431a1f21aefa60b9375768d4b0b714f8c4cbb42802a7c0e54ddb9828d6c0",  # key.pem
+    "0068fd0645d8f62f156fa3931e53f1e4ab44a0d8bd58baf124b720cb003c0811",  # test_error_handler.py
+    "157d90eb3c284db53c118786762c33adbd07193b6c4de9e04666781618ad49f7",  # Unit_proxy.ml
+    "1636d7c0ffa5278e853e29dd39575c9b01705521152f5f81c4123d723b023f98",  # test_executable_lookup.py
+    "1d1b42590189a8c191884bfb4188d3c119a284f93fc51079d1fe65c07f3518e8",  # test_runner.ml
+    "1e03e651103b3dca1d16eb65f1a5dec704dcac34a8d675b9a6177313ff56b691",  # test_util.py
+    "215b23dfabd7eef87b903c2c40369ff7f36d03eaff1b8afbd8f904781f0a3825",  # test_ci.py
+    "30abad56de3dbbd8b960e62b7be468e85a048fa9a24d97ab1ef05af18afe4bc3",  # test_util.py
+    "6c27b516f46afc8cdb810bd4294e60689a2d7501afbcc9f99961878348874381",  # CHANGELOG.md
+    "7a58f30e338394f4a15a0d17f3422bbeac4daa20dab2d5761c3c8a7f0fd98acb",  # test_util.py
+    "7ed192504ac751520a434c28c08182ba50341dd1ff9625968d218e44960fb00d",  # test_runner.ml
+    "9d12f8f6c8a7d8f62e4294b43ef738c68b7464f3a14872b89ba713180df268cc",  # sample.json
+    "9daf05211994478b109908f607674f9251d1fffd401bd19a503df35027c11864",  # README.md
+    "a2157d671f46352097ca3bb0af003bd81c36c3ff5f834271442ccdd4e2a184b0",  # test_metric_manager.py
+    "ae7c9f95165aff0b836da5283e9c119d1c8d7ad9d169aba95874044b1b03fd55",  # util.py
+    "b731b608fe4ffbe32ee642b71e2380c5328b293e5de84502a56ad4dc308ca400",  # test_runner.ml
+    "c1e815c8355b93647dcdceb6564f046e2c8698fedb3c368b9cd0cf8beffcef84",  # benchmark.ml
+    "d45e3aa608fc7c8241884006983c48a0bc17e4bce63f90219085a0884872369f",  # test_request.ml
+    "e816462b7cd0de484c2d6f7a0e60bfdf1dd5dbb8eb067e6b974a5f758b56b316",  # test_metric_manager.py
+    "f097378ffe9737eea6a62cb44168e1c6f69bcb32783705a453cb55c3b2a43a55",  # proxy.ml
+    "f6d4715205fad77719b831de268260a0df7e827d5f0e0685d2005ee2b98c3e04",  # test_util.py
+    "f6f874308e65c849d44bb94766fab22d7fed98d9ca401c52a746a27a400ae08f",  # test_error_handler.py
+    "ff1168f1c67356a8044485f59b485fa36d694b9b97a83b4060bb22d437bdf2a3",  # test_clean_project_url.py
+}
+
+
+def _engine_identifier(row: dict[str, Any], history: dict[str, Any]) -> str | None:
+    if history != {"count": 177, "sha256": _ENGINE_HISTORY_SHA256} or row.get("Verified") is not False:
+        return None
+    git = row["SourceMetadata"]["Data"]["Git"]
+    if git.get("commit") != _ENGINE_SOURCE_COMMIT:
+        return None
+    if row["RawSHA256"] in _ENGINE_FIXTURES:
+        if row["DetectorName"] in {"Box", "PrivateKey"}:
+            return "approved_upstream_fixture_key"
+        return "approved_upstream_fixture_input"
+    if row["DetectorName"] == "Parsers":  # compiled.sha, 19 tree-sitter documentation digests
+        return "approved_nonsecret_document_checksum"
+    if git["file"] == "artifacts/semgrep-1.185.0-2c26456ec2d2/core.xz":  # ELF symbol table
+        return "approved_nonsecret_compiler_symbol"
+    return {
+        "1ab12798b9db248eb24afe53cf06f7e74d44179dd9b2dcd68f7a1f38bc6441fc": "approved_nonsecret_document_link_id",
+        "033db55e98fb9c90fc15765a8975a552d25a282e2ccf4fc9f57b5d0c9a6f563b": "approved_nonsecret_cli_identifier",
+        "18e39120242fd9d7b899d559269a645db4f41412a187a3fce4fa685fdeb9638c": "approved_nonsecret_cli_identifier",
+        "0120b90ccf8c43bb364b6577ad5ec0346ccc5544db8c2689b8066b4061f02cd3": "approved_nonsecret_document_link_id",
+        "c2a339e1c030c70263cc8c54f45d14a0cb908ee1805adbf992a88d5d5252f971": "approved_nonsecret_receipt_filename",
+        # Semgrep 9240f708, spacegrep/perf-data/django-template.po.gz
+        # (blob fb4606a0), PLAIN gettext lines 13 and 33940 respectively.
+        "bee8f978b1158645e8891295f31d00eba782bca645dd00fa1f3ad0ee5719977e": "approved_nonsecret_gettext_header_name",
+        "1c4aff4318ec532e782e5b351185873e5e17d988215d44eb348816dc1c4d73b5": "approved_nonsecret_gettext_format_placeholder",
+    }.get(row["RawSHA256"])
+
+
 def _trufflehog(root: Path, *, require_sanitized: bool = False,
                 blocking_commits: list[object] | None = None) -> dict[str, Any]:
     findings, error = _read_json_lines(root, "trufflehog.json")
@@ -791,6 +881,7 @@ def _trufflehog(root: Path, *, require_sanitized: bool = False,
             "file": "docs/ordinary_architecture_candidate/live-acceptance.md", "line": 3,
         }}},
     }
+    history = _engine_history(findings) if sanitized_rows else {}
     unique_deployment = sanitized_rows and findings.count(deployment) == 1
     historical_keys = [_historical_gitlab_nonsecret(row) for row in findings]
     historical_counts = {key: historical_keys.count(key) for key in _HISTORICAL_GITLAB_NONSECRET}
@@ -925,6 +1016,12 @@ def _trufflehog(root: Path, *, require_sanitized: bool = False,
             # identify this exact value as the NICO service ID, not a token.
             disposition = "approved_nonsecret_service_identifier"
             approved_nonsecret_identifiers += 1
+        elif identifier := _engine_identifier(finding, history):
+            disposition = identifier
+            if disposition.startswith("approved_upstream_fixture_"):
+                approved_test_placeholders += 1
+            else:
+                approved_nonsecret_identifiers += 1
         elif historical_key is not None and historical_counts[historical_key] == 1:
             disposition = _HISTORICAL_GITLAB_NONSECRET[historical_key][1]
             approved_nonsecret_identifiers += 1
@@ -961,6 +1058,7 @@ def _trufflehog(root: Path, *, require_sanitized: bool = False,
         approved_test_placeholders=approved_test_placeholders,
         approved_nonsecret_identifiers=approved_nonsecret_identifiers,
         triage=triage[:200],
+        **({"engine_history": history} if history else {}),
         summary_artifact_hash=_digest(root, "trufflehog-summary.json"),
     )
 
@@ -1142,6 +1240,8 @@ def main() -> int:
         encoding="utf-8",
     )
     print(json.dumps(gate, sort_keys=True))
+    if args.enforce and (history := manifest["tools"]["trufflehog"].get("engine_history")):
+        print(json.dumps({"trufflehog_engine_history": history}, sort_keys=True))
     if commits:
         print(json.dumps(_blocked_trufflehog_history(root, commits), sort_keys=True))
     return 1 if args.enforce and gate["blockers"] else 0
