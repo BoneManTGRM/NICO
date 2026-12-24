@@ -25,3 +25,6 @@ coverage.xml
 htmlcov
 pytest-results.xml
 audit-results
+
+.nico-pdf-private-input
+*.whl

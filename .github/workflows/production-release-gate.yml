@@ -54,7 +54,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "${{ github.sha }}" = "${RELEASE_SHA}"
+          test "${GITHUB_SHA}" = "${RELEASE_SHA}"
           test "$(git rev-parse HEAD)" = "${RELEASE_SHA}"
 
       - name: Set up Python

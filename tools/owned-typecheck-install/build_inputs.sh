@@ -20,8 +20,12 @@ reference=/owned-reference
 baseline="$tool/historical_typescript_inputs.json.gz"
 python3 "$tool/stage_typecheck_reference.py" "$candidate" "$tool/historical-overlay" "$baseline" "$reference"
 (
-    cd "$reference/apps/web"
+    # Use the approved security lock exclusively for installation. Only the
+    # sealed historical reference retains the original lock as a read input.
+    cd "$candidate/apps/web"
     npm ci --ignore-scripts --no-audit --no-fund
+    mv node_modules "$reference/apps/web/"
+    cd "$reference/apps/web"
     # Existing protected-build proof uses this fixed framework entry, not npm scripts.
     # Build-only owned and verified public historical source, not an assessment checkout.
     node -e 'if (require("next/package.json").version !== "16.4.5" || require("typescript/package.json").version !== "6.0.3") process.exit(1)'

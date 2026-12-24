@@ -3,6 +3,18 @@ const pilotBuild = ["0", "1"].includes(requestedMode) ? requestedMode : "invalid
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  // Retired launchers must never render their selectors or submit a legacy run.
+  async redirects() {
+    const retired = [
+      "services", "easy", "guided-workflow", "start-job", "scanner-workflow",
+      "refresh-full-evidence", "mid-assessment", "full-run",
+    ];
+    return ["", "/es"].flatMap(prefix => retired.map(page => ({
+      source: prefix + "/" + page,
+      destination: prefix + "/assessment",
+      permanent: false,
+    })));
+  },
   assetPrefix: pilotBuild === "1" ? "/requester/pilot-assets" : "",
   env: {NICO_REQUESTER_PILOT_BUILD: pilotBuild},
   // NICO does not use next/image. Disable the native optimizer so the optional

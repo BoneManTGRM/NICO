@@ -11,6 +11,7 @@ from nico.comprehensive_semantic_navigation_v1 import (
 )
 from nico.v2_report_quality_repairs import _scorecard_page
 from nico.v2_localized_report_quality_repairs import _spanish_scorecard_page
+from tests.pdf_text_runs import pdf_text_runs
 
 IDS = ("architecture_technical_debt", "velocity_complexity")
 
@@ -57,7 +58,7 @@ def test_actual_scorecard_cells_do_not_steal_dedicated_section_targets(spanish, 
     final = PdfReader(io.BytesIO(rendered))
     assert len(final.pages) == 5
     outline = {item.title: final.get_destination_page_number(item) for item in final.outline}
-    toc_lines = final.pages[1].extract_text().splitlines()
+    toc_lines = pdf_text_runs(final.pages[1])
     for title, index in zip(titles, (3, 4)):
         assert outline[title] == index
         assert toc_lines[toc_lines.index(title) + 1] == str(index + 1)
@@ -90,3 +91,13 @@ def test_scorecard_color_and_unscored_cells_are_not_rich_section_statuses(status
     from nico.comprehensive_semantic_navigation_v1 import _scorecard_table_followup
     assert _scorecard_table_followup(status)
     assert not _scorecard_table_followup(status + " · 96/100")
+
+
+def test_joined_spanish_status_requires_the_complete_unscored_cell():
+    from nico.comprehensive_semantic_navigation_v1 import _scorecard_table_followup
+
+    assert _scorecard_table_followup("VERDE SIN", "PUNTUACIÓN")
+    assert _scorecard_table_followup("FUERTE 86/100 Resumen.")
+    assert not _scorecard_table_followup("FUERTE · 86/100 Resumen.")
+    assert not _scorecard_table_followup("VERDE SIN", "evidencia")
+    assert not _scorecard_table_followup("SÓLIDO · 96/100 SIN", "PUNTUACIÓN")

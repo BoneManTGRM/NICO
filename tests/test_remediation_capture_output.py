@@ -15,14 +15,17 @@ ANCHOR = "2" * 64
 def static_step(tmp_path):
     config = yaml.safe_load((ROOT / ".github/workflows/remediation-evidence.yml").read_bytes())
     steps = config["jobs"]["remediation-evidence"]["steps"]
-    shell = next(step["run"] for step in steps if step["name"] == "Collect static evidence")
+    capture, static = [step for step in steps if step["name"] in {
+        "Collect staged Semgrep before generating other reports", "Collect static evidence",
+    }]
+    assert capture["name"] == "Collect staged Semgrep before generating other reports"
+    shell = "(\n" + capture["run"] + "\n)\n" + static["run"]
     checkout = tmp_path / "checkout"
     evidence = checkout / "remediation-evidence"
     binaries = tmp_path / "bin"
     temp = tmp_path / "runner-temp"
     for path in (evidence, checkout / "apps/web", binaries, temp):
         path.mkdir(parents=True)
-    (evidence / "osv.json").write_text('{"results": []}')
     (checkout / "ordinary.py").write_text("value = 1\n")
 
     def command(name, source):
@@ -48,8 +51,9 @@ def static_step(tmp_path):
             parsed = parser.parse_args(args[2:])
             assert pathlib.Path(parsed.repo).resolve() == checkout
             assert pathlib.Path(parsed.semgrep).name == "semgrep" and parsed.config == "auto"
-            assert (checkout / "remediation-evidence/osv.json").is_file()
-            assert (checkout / "remediation-evidence/bandit.json").is_file()
+            assert not (checkout / "remediation-evidence/osv.json").exists()
+            assert not (checkout / "remediation-evidence/bandit.json").exists()
+            assert os.environ["NICO_SEMGREP_CORE"] == str(temp / "core")
             captured = pathlib.Path(parsed.output_dir)
             assert captured.is_relative_to(temp) and not captured.is_relative_to(checkout)
             captured.mkdir()
@@ -67,6 +71,8 @@ def static_step(tmp_path):
                 "advisory": "invalid-registry-pro-advisory",
                 "timeout": "stage-rule-01234567-unfinished-32",
                 "scan": "semgrep-scan-failed",
+                "target": "semgrep-scan-target-parse",
+                "rule": "semgrep-scan-rule-parse",
                 "plan": "semgrep-plan-failed",
                 "input": "snapshot-changed",
                 "engine": "unexpected-semgrep-version",
@@ -89,7 +95,7 @@ def static_step(tmp_path):
 
     def run(fault=""):
         env = {"PATH": str(binaries) + ":/usr/bin:/bin", "RUNNER_TEMP": str(temp),
-               "GITHUB_ENV": str(job_env), "FAULT": fault}
+               "NICO_SEMGREP_CORE": str(temp / "core"), "GITHUB_ENV": str(job_env), "FAULT": fault}
         return subprocess.run(["/bin/bash", "-e", "-c", shell], cwd=checkout,
                               env=env, capture_output=True, text=True, timeout=10)
 
@@ -112,6 +118,7 @@ def test_capture_stays_outside_checkout_and_only_commitment_is_exported(static_s
     ("registry-access", "registry-access"), ("registry-rate-limit", "registry-rate-limit"),
     ("registry-upstream", "registry-upstream"), ("registry-redirect", "registry-redirect"),
     ("timeout", "scanner-timeout"), ("scan", "scanner-exit"), ("plan", "scan-plan"),
+    ("target", "scanner-target-parse"), ("rule", "scanner-config"),
     ("input", "input-identity"), ("engine", "scanner-identity"), ("verifier", "bundle-seal"),
     ("mismatch", "commitment-mismatch"),
 ])
@@ -137,13 +144,25 @@ def test_receipt_command_keeps_both_process_streams_private(tmp_path, code):
     for name in ("manifest.exit", "complexity.exit"):
         (inputs / name).write_text("0\n")
     exe = tmp_path / "python"
-    exe.write_text(f"#!/bin/sh\necho private-output\necho private-warning >&2\nexit {code}\n")
+    # Only the receipt command produces private streams. The subsequent
+    # successful digest recheck emits a distinct public summary.
+    exe.write_text(f"""#!/bin/sh
+if [ "$1" = "-" ]; then
+    echo checked
+    exit 0
+fi
+[ "$1" = "-m" ] && [ "$2" = "scripts.verify_remediation_receipt" ] || exit 3
+echo private-output
+echo private-warning >&2
+exit {code}
+""")
     exe.chmod(0o755)
     env = {"PATH": str(tmp_path) + ":/usr/bin:/bin", "RUNNER_TEMP": str(tmp_path),
            "NICO_SEMGREP_CAPTURE_SHA256": ANCHOR}
     run = subprocess.run(["/bin/bash", "-e", "-c", body], cwd=tmp_path,
                          capture_output=True, text=True, env=env, timeout=10)
     assert run.returncode == code
+    assert run.stdout == ("checked\n" if code == 0 else "")
     assert "private" not in run.stdout + run.stderr
     assert (tmp_path / "nico-remediation-receipt.stderr").read_text().strip() == "private-warning"
     assert (tmp_path / "nico-remediation-receipt.stdout").read_text().strip() == "private-output"

@@ -136,9 +136,31 @@ def test_failed_scanner_with_well_formed_empty_output_stays_unavailable(tmp_path
                      else f"Path({output!r}).write_text({raw!r})\n") + "raise SystemExit(2)\n")
     stub.chmod(0o700)
     env = {"PATH": str(tmp_path) + ":" + str(Path(sys.executable).parent) + ":/usr/bin:/bin"}
+    if scanner == "semgrep":
+        # The workflow now invokes the scope collector and a three-phase
+        # freshness projection. A failing collector must never signal success.
+        temp = tmp_path / "temp"
+        temp.mkdir()
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        (scripts / "__init__.py").touch()
+        (scripts / "security_semgrep_scope.py").write_text(
+            "import os\nos.execlp('semgrep', 'semgrep')\n")
+        (scripts / "security_fresh_projection.py").write_text(
+            "from pathlib import Path\nimport sys\n"
+            "context = Path('.security-projection-semgrep.json')\n"
+            "if sys.argv[1] == 'prepare': context.touch()\n"
+            "elif sys.argv[1] == 'capture':\n"
+            "    assert context.is_file() and sys.argv[-2:] == ['--exit-code', '2']\n"
+            "    Path('captured').touch()\n"
+            "else: raise SystemExit(1)\n")
+        env.update(RUNNER_TEMP=str(temp), NICO_SEMGREP_CORE=str(stub), GITHUB_OUTPUT=str(temp / "output"))
     step = next(i["run"] for i in workflow_steps("security-audit") if i["name"] == step_name)
     subprocess.run(["bash", "-eo", "pipefail", "-c", step], cwd=tmp_path, env=env, check=True, capture_output=True)
     result = json.loads((tmp_path / ("gitleaks-summary.json" if scanner == "gitleaks" else output)).read_bytes())
+    if scanner == "semgrep":
+        assert (tmp_path / "captured").is_file()
+        assert not (temp / "output").exists()
     if field == "status":
         assert result[field] == "unavailable"
     else:

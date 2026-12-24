@@ -29,6 +29,23 @@ OVERLAYS = frozenset({
 })
 MAX_FILE = 4 * 1024 * 1024
 MAX_TOTAL = 16 * 1024 * 1024
+INSTALL_LOCK_SHA = "f3ee56293b02dd5cd3c14060ca284c1f27547f4515bef4807c939d3b5994e383"
+
+
+def _reference_lock(contents: bytes) -> bytes:
+    # Reconstruct only the archived source/read input. npm ci uses the fixed
+    # candidate lock. Both hashes are mandatory, including unchanged fields.
+    if sha256(contents).hexdigest() != INSTALL_LOCK_SHA:
+        raise ValueError("unverified TypeScript install lock")
+    return contents.replace(b'''    "node_modules/semver": {
+      "version": "7.8.6",
+      "resolved": "https://registry.npmjs.org/semver/-/semver-7.8.6.tgz",
+      "integrity": "sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==",
+''', b'''    "node_modules/semver": {
+      "version": "7.8.5",
+      "resolved": "https://registry.npmjs.org/semver/-/semver-7.8.5.tgz",
+      "integrity": "sha512-Y7/KDsb8LjooZpwaqGyulO6DQlksgCncchHGk+sZIY4SBvUocMBEFH5Ur1fI4dV+Jvl0w6cjvucaIi40puRioA==",
+''', 1)
 
 
 def stage(candidate: Path, overlay: Path, baseline: Path, destination: Path) -> int:
@@ -53,6 +70,8 @@ def stage(candidate: Path, overlay: Path, baseline: Path, destination: Path) -> 
             raise ValueError(f"reference path unavailable: {name}")
         with file.open("rb") as f:
             contents = f.read(MAX_FILE + 1)
+        if name == "apps/web/package-lock.json":
+            contents = _reference_lock(contents)
         total += len(contents)
         if len(contents) > MAX_FILE or total > MAX_TOTAL or sha256(contents).hexdigest() != digest:
             raise ValueError(f"reference bytes mismatch: {name}")

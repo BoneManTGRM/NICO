@@ -260,7 +260,8 @@ def _verify(bundle, repo):
     core = _native_core(repo, meta["core_sha256"])
     original, full_targets = bundle.plan("full")
     _require(original and (original, full_targets) == bundle.plan("final"), "full-replan")
-    from scripts.staged_semgrep_rules import read_requested, verify_rules
+    from scripts.staged_semgrep_rules import check_population, read_requested, require_engine, verify_rules
+    require_engine(core, meta["core_sha256"])
     bundle.consumed.add("requested.yaml")
     verify_rules(read_requested(bundle.root / "requested.yaml"), original)
     all_paths = {path for path, _ in full_targets.values()}
@@ -345,6 +346,8 @@ def _verify(bundle, repo):
                      if str(parent) != "."}
     actual_dirs = {p.relative_to(bundle.root).as_posix() for p in bundle.root.rglob("*") if p.is_dir()}
     _require(actual_dirs == expected_dirs, "unexpected-directory")
+    if "NICO_SEMGREP_CORE" in os.environ:
+        check_population(rules=original.items(), targets=full_targets.keys(), findings=findings)
     return findings
 
 

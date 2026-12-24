@@ -284,11 +284,12 @@ def _append_code_pages(
     appendix_reader = PdfReader(io.BytesIO(_appendix_pdf(plan, base_page_count=len(base_reader.pages), final_page_count=final_count)))
     overlay_reader = PdfReader(io.BytesIO(_page_count_overlay(identity, limitations, final_count)))
 
+    from nico.pdf_overlay import merge_report_overlay
     writer = PdfWriter()
     for index, page in enumerate(base_reader.pages):
+        target = writer.add_page(page)
         if index < len(overlay_reader.pages):
-            page.merge_page(overlay_reader.pages[index], over=True)
-        writer.add_page(page)
+            merge_report_overlay(target, overlay_reader.pages[index])
     for page in appendix_reader.pages:
         writer.add_page(page)
     output = io.BytesIO()

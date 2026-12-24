@@ -84,7 +84,8 @@ def test_compatibility_contents_retains_every_entry_and_final_page_reference(mon
                 else navigation._renumber_and_outline(output.getvalue()))
     reader = PdfReader(io.BytesIO(rendered))
     assert len(reader.pages) == 36  # cover, two contents pages, 33 sections
-    contents = "\n".join(page.extract_text() for page in reader.pages[1:3])
+    from tests.pdf_text_runs import pdf_text_runs
+    contents = "\n".join(run for page in reader.pages[1:3] for run in pdf_text_runs(page))
     for i in range(33):
         assert f"SECTION-{i:02}\n{i + 4}" in contents
         destination = next(item for item in reader.outline if item.title == f"SECTION-{i:02}")
