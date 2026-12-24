@@ -31,7 +31,7 @@ def pinned_manifest(root, role, lease):
     if role == "current":
         # The approved event and independent Qt checkout bind the release.
         sha, tree = lease.launch_sha, lease.tree
-        test = "9c7115ebe19803d9cc840040169a029929b5c673"
+        test = "af80d59b41818e3dcdaac4f27e723bc13b2480bf"
         fixture = "752b4f56b5827ccc5600d4ed6a3e95c46428f170"
     else:
         sha, tree, test, fixture = PINS[role]
