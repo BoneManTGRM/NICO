@@ -1,4 +1,4 @@
-"""PR 1948 landed verdict only. Require successful protected readback before acceptance."""
+"""PR 1953 mirror verdict only. Require successful protected readback before acceptance."""
 import hashlib
 import json
 import os
@@ -13,12 +13,8 @@ import ordinary_publisher_first_push as route
 
 PATH = ".github/workflows/ordinary-mirror-1948.yml"
 WID = 464258705
-ARTIFACT = "nico-1948-landed-verdict-v1"
-MERGE = "74159b83bac3ca002d8e68983c85763246f54279"
-
-
-LANDED = "16a2673ffc59b434402c507be8bde6082a295442"
-MIRROR_ID = 17665662234
+ARTIFACT = "nico-1953-mirror-verdict-v1"
+MERGE = "e9c352144ae502f0739fd3cb3954441b2d50d556"
 
 
 def need(ok):
@@ -28,81 +24,26 @@ def need(ok):
 
 def admission(deadline):
     return policy.MergeAdmission(
-        pr=1948, head="1b65f5e4bf22903ffe883b2a54ce02e3df662af0",
-        base="bb832500af802c18477fbc24eb6577930008a257", merge=MERGE,
-        tree="c7d8f764d2c8e21efc83f9b1100a5febb95c2728", ref="main",
-        landed=LANDED, merge_verdict_id=MIRROR_ID,
+        pr=1953, head="24e495b8576bb98be22ff865a35d637ab743cc5d",
+        base="16a2673ffc59b434402c507be8bde6082a295442", merge=MERGE,
+        tree="5226b6a336ea4cb3237c74897e3709121dd72010", ref="release/ordinary-test-merge-3",
         workflow_id=307341347, workflow_path=".github/workflows/nico-ci.yml",
-        workflow_sha256="943b4d7ad8bb49e7c631c7586120192825bb7e2f1cf0bc3eb4af846a5278649b",
-        run_id=51344817254, attempt=1, job_tree_step="Require the exact Ordinary release tree",
-        pr_head_ref="release/ordinary-candidate-recovery-3", check_suite_id=138728856819,
+        workflow_sha256="bf358add270b4aec7264c5c24ba429a5cd24fb6afb7621ffac89fe64cc140420",
+        run_id=51645207633, attempt=1, job_tree_step="Require the exact Ordinary release tree",
+        pr_head_ref="release/ordinary-candidate-recovery-8", check_suite_id=139563999813,
         actor_id=235159333, triggering_actor_id=235159333, expires_at_epoch=deadline)
 
 
-def prior_mirror(repo, opener, token):
-    """The reviewed mirror verdict is provenance only, never landed CI."""
-    run = 51337375827
-    path = f"/actions/runs/{run}"
-    prior = repo(path)
-    need(prior["id"] == run and prior["run_attempt"] == 1 and prior["event"] == "push"
-         and prior["repository"]["id"] == prior["head_repository"]["id"] == route.REPO_ID
-         and prior["head_branch"] == route.BRANCH and prior["head_sha"] == "889bbb2f851d2d5f930f0cf0d857537e32bb53f8"
-         and prior["workflow_id"] == WID and prior["path"] == PATH
-         and prior["actor"]["id"] == prior["triggering_actor"]["id"] == route.OWNER_ID
-         and prior["check_suite_id"] == 138708058311 and prior["conclusion"] == "success")
-    review, = repo(path + "/approvals")
-    target, = review["environments"]
-    need(review["state"] == "approved" and review["user"]["id"] == route.OWNER_ID
-         and target["id"] == 31378755964 and target["name"] == "nico-ordinary-ci-publisher")
-    page = repo(path + "/attempts/1/jobs", per_page=100)
-    jobs = reader._bounded_page(page, "jobs", 4)["jobs"]
-    need({j["name"]: j["id"] for j in jobs} == {
-        "relock": 158599627528, "readiness": 158599731408,
-        "record": 158608232293, "readback": 158610785148})
-    need(all(j["head_sha"] == prior["head_sha"] and j["run_id"] == run
-             and j["run_attempt"] == 1 and j["conclusion"] == "success" for j in jobs))
-    page = repo(path + "/artifacts", per_page=100)
-    row, = reader._bounded_page(page, "artifacts", 1)["artifacts"]
-    need(row["id"] == MIRROR_ID and row["name"] == "nico-1948-mirror-verdict-v1"
-         and row["expired"] is False and row["workflow_run"]["id"] == run
-         and row["workflow_run"]["head_sha"] == prior["head_sha"]
-         and row["digest"] == "sha256:9c77f8ac622da679858d1b6791f846f1edb6283006bf44069ff4af8a7bc1bde4")
-    # Exact archive and JSON previously verified against record step 4 and readback.
-    with reader.ZipFile(reader.BytesIO(reader._artifact_bytes(opener, token, row))) as archive:
-        data = archive.read("mirror-verdict.json")
-    need(hashlib.sha256(data).hexdigest() ==
-         "138b140a61c55dbde246b21bfb1087fcb158427a9f359b8db0be2c604f6560b4")
-    doc = json.loads(data)
-    need(doc["decision"] == "pass" and doc["authorization"]["scope"] == "mirror-verdict-only"
-         and doc["evidence"]["target"] == MERGE and doc["evidence"]["run"] == 51101242975)
-    need(repo(path)["run_attempt"] == 1)
-    return dict(run=run, attempt=1, artifact=MIRROR_ID, digest=row["digest"], target=MERGE)
-
-
-def squash_event(repo, p):
-    events = repo("/activity", ref="refs/heads/main", time_period="month", per_page=100)
-    event, = [e for e in events if e["after"] == p.target]
-    need(event["id"] == 56196710414 and event["timestamp"] == "2026-12-23T13:32:48Z"
-         and event["activity_type"] == "pr_merge"
-         and event["ref"] == "refs/heads/main" and event["before"] == p.base
-         and event["actor"]["id"] == route.OWNER_ID and event["actor"]["login"] == route.OWNER)
-    return event["id"]
-
-
-def landed(repo, opener, token, deadline):
+def mirror(repo, opener, token, deadline):
     p = admission(deadline)
-    need(p.valid_route() and p.target == LANDED and p.merge_verdict_id == MIRROR_ID)
-    prior = prior_mirror(repo, opener, token)
-    activity = squash_event(repo, p)
+    need(p.valid_route() and p.landed is None and p.merge_verdict_id is None)
     rows, refresh = reader.ci_snapshot(repo, p)
     before, after, candidate, merge, workflow, run, jobs, test, checks, first, last = rows
     holds = policy.ci_holds(p, before, after, candidate, merge, workflow, run, jobs,
                             checks, first, last, test)
-    need(not holds and before["merged_by"]["id"] == after["merged_by"]["id"] == route.OWNER_ID)
+    need(not holds)
     artifacts = reader.refresh_ci(repo, opener, token, p, jobs, checks, last, refresh)
-    need(squash_event(repo, p) == activity)
-    return dict(phase="landed", prior=prior, activity=activity,
-                pr=p.pr, head=p.head, base=p.base, target=p.target,
+    return dict(phase="mirror", pr=p.pr, head=p.head, base=p.base, target=p.target,
                 tree=p.tree, workflow=p.workflow_id, digest=p.workflow_sha256,
                 run=p.run_id, attempt=p.attempt, suite=p.check_suite_id, artifacts=artifacts)
 
@@ -167,9 +108,9 @@ def approval(repo, sha, run, mode):
         need(job["status"] == "completed" and job["conclusion"] == "success")
         previous = gate.epoch(job["completed_at"])
     ready = by_name["readiness"]
-    step, = [s for s in ready["steps"] if s["name"] == "Verify protected publisher and landed evidence"]
+    step, = [s for s in ready["steps"] if s["name"] == "Verify protected publisher and mirror evidence"]
     need(step["status"] == "completed" and step["conclusion"] == "success")
-    return dict(scope="landed-verdict-only", environment=target["id"], owner=user["id"],
+    return dict(scope="mirror-verdict-only", environment=target["id"], owner=user["id"],
                 rule=rule["id"], run=run, attempt=1, state=review["state"],
                 jobs={name: by_name[name]["id"] for name in order[:3]},
                 ready_at=ready["completed_at"], evidence_sha256=os.environ["READY_DIGEST"])
@@ -184,7 +125,7 @@ def payload(sha, tree, run, suite, authorization, evidence):
 
 
 def readback(repo, opener, token, sha, tree, run, suite, auth, evidence):
-    """Match the exact landed verdict to its protected upload step and bytes."""
+    """Match the exact mirror verdict to its protected upload step and bytes."""
     page = repo(f"/actions/runs/{run}/attempts/1/jobs", per_page=100)
     jobs = reader._bounded_page(page, "jobs", 4)["jobs"]
     need({j["name"] for j in jobs} == {"relock", "readiness", "record", "readback"})
@@ -202,7 +143,7 @@ def readback(repo, opener, token, sha, tree, run, suite, auth, evidence):
          and source["id"] == run and source["head_sha"] == sha
          and source["head_branch"] == route.BRANCH
          and source["repository_id"] == source["head_repository_id"] == route.REPO_ID)
-    step, = [s for s in job["steps"] if s["name"] == "Retain protected landed verdict"]
+    step, = [s for s in job["steps"] if s["name"] == "Retain protected mirror verdict"]
     number = step["number"]
     need(type(number) is int and number > 0 and step["conclusion"] == "success"
          and step["status"] == "completed" and sum(s["number"] == number for s in job["steps"]) == 1)
@@ -211,7 +152,7 @@ def readback(repo, opener, token, sha, tree, run, suite, auth, evidence):
     reader._match_upload(log.decode("utf-8-sig"), row, run)
     with reader.ZipFile(reader.BytesIO(reader._artifact_bytes(opener, token, row))) as archive:
         item, = archive.infolist()
-        need(item.orig_filename == item.filename == "landed-verdict.json" and item.file_size <= 8192)
+        need(item.orig_filename == item.filename == "mirror-verdict.json" and item.file_size <= 8192)
         need(archive.read(item) == payload(sha, tree, run, suite, auth, evidence))
     need(repo(f"/actions/runs/{run}/artifacts", per_page=100) == page)
     return row["id"], row["digest"]
@@ -236,19 +177,14 @@ def main():
     deadline = int(time.time()) + 480
     gate.publisher(gate.READ, cutoff)
     print("Protected publisher CI and environment reconciled", flush=True)
-    evidence = landed(repo, gate.OPEN, gate.READ, deadline)
-    # Require the independently reconciled first-attempt landed inventory.
+    evidence = mirror(repo, gate.OPEN, gate.READ, deadline)
+    # Pin the commissioned mirror evidence, never its shadow authorization.
     canonical = json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
-    need(hashlib.sha256(canonical).hexdigest() == "c4574f1b67c1144bb812240802914438d055ce917906150f59c791bbada7513f")
-    print("Authenticated landed uploads and contents reconciled", flush=True)
+    need(hashlib.sha256(canonical).hexdigest() == "8980280bafec77905fd9dd3e942de10e43a3e6903a9cbd6f5f8aebdce4abba1f")
+    print("Authenticated mirror uploads and contents reconciled", flush=True)
     gate.publisher(gate.READ, cutoff)
     gate.locked()
     gate.suite(gate.READ, [])
-    suite = repo("/check-suites/138728846979")
-    need(suite["app"]["id"] == reader._APP_ID and suite["head_sha"] == LANDED
-         and suite["repository"]["id"] == route.REPO_ID)
-    reader._bounded_page(repo("/check-suites/138728846979/check-runs", filter="all",
-                              per_page=100), "check_runs", 0)
     need(origin(repo, sha, tree, run)["id"] == run and approval(repo, sha, run, mode) == auth)
     digest = hashlib.sha256(payload(sha, tree, run, row["check_suite_id"], None, evidence)).hexdigest()
     if auth:
@@ -265,7 +201,7 @@ def main():
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
             print("evidence=" + digest, file=out)
     else:
-        with open("landed-verdict.json", "xb") as out:
+        with open("mirror-verdict.json", "xb") as out:
             out.write(payload(sha, tree, run, row["check_suite_id"], auth, evidence))
 
 
@@ -278,6 +214,6 @@ if __name__ == "__main__":
                    "invalid-upload-step", "upload-log-metadata-conflict",
                    "github-http-403", "github-http-404", "receipt-binding",
                    "stale-receipt-snapshot", "required-case-missing"}
-        sys.exit(str(error) if str(error) in allowed else "Unverified landed evidence")
+        sys.exit(str(error) if str(error) in allowed else "Unverified mirror evidence")
     except Exception:
-        sys.exit("Landed evidence unavailable. No verdict.")
+        sys.exit("Mirror evidence unavailable. No verdict.")

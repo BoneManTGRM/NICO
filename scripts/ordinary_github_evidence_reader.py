@@ -58,7 +58,7 @@ def _unique_fields(pairs):
 
 def api_version(path):
     # 2026-03-10 omits merge_commit_sha. Require the field on both PR reads.
-    return "2022-11-28" if path == _PREFIX + "/pulls/1948" else _REST_VERSION
+    return "2022-11-28" if path == _PREFIX + "/pulls/1953" else _REST_VERSION
 
 
 def _read(opener, path, bearer, **query):
@@ -122,14 +122,14 @@ def _workflow_blob(value, expected_path):
 # Negative checks only. The policy comes from this independent reader, never
 # from a shard manifest. Locations are specific to the reviewed test sources.
 _CASES = {
-    (0, 'pytest-file-results-0/0110-8a2d4e8add84.xml'): (
+    (0, 'pytest-file-results-0/0106-8a2d4e8add84.xml'): (
         ('tests.test_retained_typescript_status_coverage_v1', 'test_authenticated_retained_ci_gets_ordinary_coverage_not_native_execution[clean]'),
         ('tests.test_retained_typescript_status_coverage_v1', 'test_authenticated_retained_ci_gets_ordinary_coverage_not_native_execution[errors]'),
     ),
-    (0, 'pytest-file-results-0/0122-bd6a2c6eea81.xml'): (
+    (0, 'pytest-file-results-0/0127-bd6a2c6eea81.xml'): (
         ('tests.test_spanish_canonical_report_parity_v87', 'test_same_canonical_package_has_exact_spanish_publication_parity'),
     ),
-    (0, 'pytest-file-results-0/0109-23bf9890ea59.xml'): (
+    (0, 'pytest-file-results-0/0105-23bf9890ea59.xml'): (
         ('tests.test_retained_ci_report_consumers', 'test_retained_provenance_renders_in_all_report_formats[en-clean]'),
         ('tests.test_retained_ci_report_consumers', 'test_retained_provenance_renders_in_all_report_formats[en-errors]'),
         ('tests.test_retained_ci_report_consumers', 'test_retained_provenance_renders_in_all_report_formats[es-MX-clean]'),
@@ -137,14 +137,14 @@ _CASES = {
         ('tests.test_retained_ci_report_consumers', 'test_report_recognizes_retained_ci_without_claiming_current_execution[clean]'),
         ('tests.test_retained_ci_report_consumers', 'test_report_recognizes_retained_ci_without_claiming_current_execution[errors]'),
     ),
-    (1, 'pytest-file-results-1/0116-53e894297e3a.xml'): (
+    (1, 'pytest-file-results-1/0117-53e894297e3a.xml'): (
         ('tests.test_scanner_tool_runners', 'test_parse_trufflehog_json_lines'),
         ('tests.test_scanner_tool_runners', 'test_parse_bandit_findings'),
     ),
-    (7, 'pytest-file-results-7/0135-0585322b053d.xml'): (
+    (6, 'pytest-file-results-6/0136-0585322b053d.xml'): (
         ('tests.test_typescript_native_project_diagnostics_v1', 'test_capture_requires_consistent_exit_and_fully_classified_output'),
     ),
-    (10, 'pytest-file-results-10/0101-f1dd04678389.xml'): (
+    (10, 'pytest-file-results-10/0105-f1dd04678389.xml'): (
         ('tests.test_release_acceptance_scanner_retention', 'test_actual_release_entrypoints_require_native_retention[None-spanish]'),
         ('tests.test_release_acceptance_scanner_retention', 'test_actual_release_entrypoints_require_native_retention[None-unified]'),
         ('tests.test_release_acceptance_scanner_retention', 'test_actual_release_entrypoints_require_native_retention[missing_receipt-spanish]'),
@@ -198,21 +198,21 @@ _CASES = {
         ('tests.test_release_acceptance_scanner_retention', 'test_actual_release_entrypoints_require_native_retention[standalone_wrong_inventory-spanish]'),
         ('tests.test_release_acceptance_scanner_retention', 'test_actual_release_entrypoints_require_native_retention[standalone_wrong_inventory-unified]'),
     ),
-    (7, 'pytest-file-results-7/0120-bfecac0bafc9.xml'): (
+    (6, 'pytest-file-results-6/0109-bfecac0bafc9.xml'): (
         ('tests.test_scanner_execution_receipt_v1', 'test_npm_receipts_cover_each_project_with_its_own_cwd_and_inputs[clean]'),
         ('tests.test_scanner_execution_receipt_v1', 'test_npm_receipts_cover_each_project_with_its_own_cwd_and_inputs[first-truncated]'),
     ),
-    (1, 'pytest-file-results-1/0105-1d8714e0f421.xml'): (
+    (2, 'pytest-file-results-2/0114-1d8714e0f421.xml'): (
         ('tests.test_report_scanner_summary_truth.TestReportScannerTruth', 'test_mixed_en'),
         ('tests.test_report_scanner_summary_truth.TestReportScannerTruth', 'test_mixed_es_mx'),
         ('tests.test_report_scanner_summary_truth.TestReportScannerTruth', 'test_unknown_and_timeout'),
         ('tests.test_report_scanner_summary_truth.TestReportScannerTruth', 'test_unbound'),
     ),
-    (9, 'pytest-file-results-9/0120-ea9a1e7088ff.xml'): (
+    (8, 'pytest-file-results-8/0114-ea9a1e7088ff.xml'): (
         ('tests.test_scanner_live_contracts', 'test_native_osv_valid_package_results_keep_zero_and_findings_distinct[False-0]'),
         ('tests.test_scanner_live_contracts', 'test_native_osv_valid_package_results_keep_zero_and_findings_distinct[True-1]'),
     ),
-    (10, 'pytest-file-results-10/0035-be3267462405.xml'): (
+    (10, 'pytest-file-results-10/0042-be3267462405.xml'): (
         ('tests.test_comprehensive_scanner_inventory_v1', 'test_existing_status_route_rechecks_bytes_before_crediting_cached_scanner[None-False]'),
         ('tests.test_comprehensive_scanner_inventory_v1', 'test_existing_status_route_rechecks_bytes_before_crediting_cached_scanner[None-True]'),
         ('tests.test_comprehensive_scanner_inventory_v1', 'test_existing_status_route_rechecks_bytes_before_crediting_cached_scanner[missing-False]'),
@@ -238,7 +238,7 @@ _CASES = {
         ('tests.test_comprehensive_scanner_inventory_v1', 'test_existing_status_route_rechecks_bytes_before_crediting_cached_scanner[timed_out_missing-False]'),
         ('tests.test_comprehensive_scanner_inventory_v1', 'test_existing_status_route_rechecks_bytes_before_crediting_cached_scanner[timed_out_missing-True]'),
     ),
-    (5, 'pytest-file-results-5/0125-b7eb52f41401.xml'): (
+    (3, 'pytest-file-results-3/0126-b7eb52f41401.xml'): (
         ('tests.test_source_function_conformance_v1', 'test_unknown_python_imports_reach_cycle_evaluation'),
         ('tests.test_source_function_conformance_v1', 'test_bare_web_import_cannot_clear_a_return_path'),
         ('tests.test_source_function_conformance_v1', 'test_closed_import_graph_preserves_measured_pairs'),
@@ -319,18 +319,18 @@ def _artifact_inventory(repo, p):
 # Reviewed shard, file ordinal, source, method count and pytest subtest count.
 # Subtests explain suite metadata only. They never supply a required case.
 _SUBTEST_FILES = {
-    (1, 16): ("test_codeql_publication_boundary", 2, 3),
-    (1, 105): ("test_report_scanner_summary_truth", 4, 6),
-    (1, 119): ("test_self_serve_intake_binding", 10, 20),
-    (1, 120): ("test_self_serve_oauth_state", 6, 4),
-    (1, 121): ("test_self_serve_prefill_http", 13, 4),
+    (5, 16): ("test_codeql_publication_boundary", 2, 3),
+    (2, 114): ("test_report_scanner_summary_truth", 4, 6),
+    (0, 118): ("test_self_serve_intake_binding", 10, 20),
+    (6, 116): ("test_self_serve_oauth_state", 6, 4),
+    (0, 119): ("test_self_serve_prefill_http", 13, 4),
     (2, 123): ("test_self_serve_requester_handoff", 21, 25),
-    (2, 124): ("test_self_serve_standing", 7, 4),
-    (3, 105): ("test_requester_scoped_startup", 5, 11),
-    (4, 121): ("test_self_serve_commissioning", 7, 4),
-    (5, 77): ("test_ordinary_cover_text_fit", 3, 2),
-    (5, 119): ("test_self_serve_github_oauth_exchange", 4, 3),
-    (11, 120): ("test_self_serve_runtime_mount", 12, 9),
+    (9, 123): ("test_self_serve_standing", 7, 4),
+    (11, 109): ("test_requester_scoped_startup", 5, 11),
+    (10, 122): ("test_self_serve_commissioning", 7, 4),
+    (10, 88): ("test_ordinary_cover_text_fit", 3, 2),
+    (6, 115): ("test_self_serve_github_oauth_exchange", 4, 3),
+    (11, 128): ("test_self_serve_runtime_mount", 12, 9),
 }
 
 
@@ -557,27 +557,27 @@ class PendingVerdict:
 
 
 def _binding(target, run, suite):
-    return f"nico-ordinary:1282576027:1948:{target}:307341347:{run}:1:{suite}"
+    return f"nico-ordinary:1282576027:1953:{target}:307341347:{run}:1:{suite}"
 
 
 def _require_mirror(repo, p):
-    if (p.pr != 1948 or p.merge != "74159b83bac3ca002d8e68983c85763246f54279"
+    if (p.pr != 1953 or p.merge != "e9c352144ae502f0739fd3cb3954441b2d50d556"
             or p.workflow_id != 307341347 or type(p.check_suite_id) is not int
             or p.check_suite_id <= 0):
         raise ReadbackDenied("wrong-commissioning-target")
-    mirror = (51101242975, 138063962025)
+    mirror = (51645207633, 139563999813)
     if p.landed is None:
         if (p.run_id, p.check_suite_id) != mirror:
             raise ReadbackDenied("wrong-mirror-run")
     elif (p.run_id == mirror[0] or p.check_suite_id == mirror[1]
           or type(p.merge_verdict_id) is not int or p.merge_verdict_id <= 0):
         raise ReadbackDenied("reused-mirror-evidence")
-    ref = "refs/heads/release/ordinary-test-merge"
+    ref = "refs/heads/release/ordinary-test-merge-3"
     rows = repo("/activity", ref=ref, per_page=100)
     if len(rows) != 1:
         raise ReadbackDenied("ambiguous-mirror-activity")
     row = rows[0]
-    if (row["id"] != 55995715879 or row["timestamp"] != "2026-12-22T15:51:17Z"
+    if (row["id"] != 56465852644 or row["timestamp"] != "2026-12-24T18:36:42Z"
             or row["ref"] != ref or row["activity_type"] != "branch_creation"
             or row["before"] != "0"*40 or row["after"] != p.merge
             or row["actor"]["id"] != _OWNER_ID or row["actor"]["login"] != "BoneManTGRM"):
@@ -681,7 +681,7 @@ def _snapshot(admission, app_jwt, installation_token, verdict_id):
                        ("id", "app_id", "repository_selection", "suspended_at", "permissions"))):
             raise ReadbackDenied("installation-binding-drift")
         if p.landed is not None:
-            _check_slot(repo, p.merge, result.context, _binding(p.merge, 51101242975, 138063962025),
+            _check_slot(repo, p.merge, result.context, _binding(p.merge, 51645207633, 139563999813),
                         p.merge_verdict_id)
         external_id = _binding(p.target, p.run_id, p.check_suite_id)
         _check_slot(repo, p.target, result.context, external_id, verdict_id)

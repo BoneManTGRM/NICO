@@ -52,13 +52,13 @@ class MergeAdmission:
 
     def valid_route(self):
         landed = self.landed is not None
-        return (self.ref == ("main" if landed else "release/ordinary-test-merge")
-                and self.pr_head_ref == "release/ordinary-candidate-recovery-3"
-                and self.base == "bb832500af802c18477fbc24eb6577930008a257"
-                and self.head == "1b65f5e4bf22903ffe883b2a54ce02e3df662af0"
-                and self.tree == "c7d8f764d2c8e21efc83f9b1100a5febb95c2728"
+        return (self.ref == ("main" if landed else "release/ordinary-test-merge-3")
+                and self.pr_head_ref == "release/ordinary-candidate-recovery-8"
+                and self.base == "16a2673ffc59b434402c507be8bde6082a295442"
+                and self.head == "24e495b8576bb98be22ff865a35d637ab743cc5d"
+                and self.tree == "5226b6a336ea4cb3237c74897e3709121dd72010"
                 and self.workflow_path == ".github/workflows/nico-ci.yml"
-                and self.workflow_sha256 == "943b4d7ad8bb49e7c631c7586120192825bb7e2f1cf0bc3eb4af846a5278649b"
+                and self.workflow_sha256 == "bf358add270b4aec7264c5c24ba429a5cd24fb6afb7621ffac89fe64cc140420"
                 and self.job_tree_step == "Require the exact Ordinary release tree"
                 and self.actor_id == self.triggering_actor_id == 235159333
                 and type(self.workflow_id) is int and self.workflow_id > 0
@@ -127,7 +127,7 @@ def ci_holds(p, before, after, candidate, merge, workflow, run, jobs_page, check
     landed = p.landed is not None
     need(p.valid_route(), "invalid-protected-route")
     need(candidate["sha"] == p.head and candidate["tree"]["sha"] == p.tree
-         and [row["sha"] for row in candidate["parents"]] == ["4089f41d71d0851c03faf84786b5a1b56483b664"],
+         and [row["sha"] for row in candidate["parents"]] == ["0a65e394c11650196030e1b5dee044d5607ab528"],
          "candidate-payload-lineage")
     if landed:
         # Provenance only. All job, suite and verdict targets below are the squash.

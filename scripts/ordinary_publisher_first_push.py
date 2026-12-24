@@ -11,25 +11,22 @@ REF = f"refs/heads/{BRANCH}"
 REPO_ID = 1282576027
 OWNER = "BoneManTGRM"
 OWNER_ID = 235159333
-COMMISSIONING_PARENT = "463bb2205a460219064735d84068c349ab8a8c1e"
+COMMISSIONING_PARENT = "3f614464ca8f8f305ff63709aa4880ce54bc812b"
 
 # Route CI only. The independent commissioning record must pin this
 # selector's containing commit and tree outside the publisher checkout.
 # Freeze the verifier (including the routing head, tree, payload and CI
 # digest) and reader as reviewed Git blobs, without executing either.
 COMMISSIONING_BLOBS = {
-    "scripts/ordinary_receipt_1948.py": "ec77caaa1610890efe95e08817addff51441f120",
-    ".github/workflows/ordinary-ci-publisher.yml": "053ecb5ee662487d4b64bbfb61310e7d0a7ae7bf",
-    ".github/workflows/ordinary-mirror-1948.yml": "da24ed6e8630b037b29cc6936a19eb2e01579e0d",
+    "scripts/ordinary_receipt_1948.py": "34cc54d727e53823588dbd38b92bb215b1e1024c",
+    ".github/workflows/ordinary-ci-publisher.yml": "858370f02a7c7a58a6f16fd228a58ee4d59ee8b9",
+    ".github/workflows/ordinary-mirror-1948.yml": "110f4a478b513a486f74f3f1fe6134caf7355ec1",
     "scripts/ordinary_issue_1948.py": "c03cfca19a49092a52897a7f56014192490fc294",
-    "scripts/ordinary_merge_verdict.py": "437ee8e041a9e57035e9a07518f18ac1a5a139ce",
-    "scripts/ordinary_github_evidence_reader.py": "7590544c43bc057f9f4350152a14e276a4a707e2",
-    "tests/test_owned_ci_receipts.py": "4c687aab72ffc579925412073e5c013ab0d8aa71",
+    "scripts/ordinary_merge_verdict.py": "a32f01f1006d521576b285bce2639cb5763ae9f2",
+    "scripts/ordinary_github_evidence_reader.py": "5cdeb8ad487156086a07c518a59e0711cc11b1b2",
+    "tests/test_owned_ci_receipts.py": "9c8d80c1cd23926a9e3049ef231a9c6d3e9d1945",
 }
-CHANGED = set(COMMISSIONING_BLOBS) - {
-    "scripts/ordinary_issue_1948.py", "scripts/ordinary_merge_verdict.py",
-    "scripts/ordinary_github_evidence_reader.py",
-}
+CHANGED = set(COMMISSIONING_BLOBS) - {"scripts/ordinary_issue_1948.py"}
 COMMISSIONING_PATHS = CHANGED | {"scripts/ordinary_publisher_first_push.py"}
 
 
