@@ -639,6 +639,32 @@ def _markdown_manifest(
     return "\n".join(lines).strip() + "\n"
 
 
+def _preserve_outline_link_order(writer: PdfWriter) -> None:
+    """Serialize sibling links before parent links, as in the sealed editions."""
+    if "/Outlines" not in writer.root_object:
+        return
+    pending = [writer.root_object["/Outlines"]]
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            raise ValueError("Repeated PDF outline node")
+        seen.add(id(node))
+        # pypdf 7 inserts /Parent before /Prev. Keep the original indirect
+        # references and every other key in place on the new document only.
+        keys = list(node)
+        if "/Parent" in node and "/Prev" in node:
+            i, j = keys.index("/Parent"), keys.index("/Prev")
+            if i < j:
+                keys[i], keys[j] = keys[j], keys[i]
+                values = [(key, node.raw_get(key)) for key in keys]
+                node.clear()
+                node.update(values)
+        for link in ("/Next", "/First"):
+            if link in node:
+                pending.append(node[link])
+
+
 def _bind_pdf_catalog_language(pdf: bytes, locale: str) -> bytes:
     """Bind a supported canonical locale without rebuilding pages or navigation."""
     from pypdf.generic import NameObject, TextStringObject
@@ -655,6 +681,7 @@ def _bind_pdf_catalog_language(pdf: bytes, locale: str) -> bytes:
     writer.clone_document_from_reader(reader)
     writer.pdf_header = reader.pdf_header
     writer.root_object[NameObject("/Lang")] = TextStringObject(locale)
+    _preserve_outline_link_order(writer)
     output = io.BytesIO()
     writer.write(output)
     return output.getvalue()

@@ -13,6 +13,7 @@ from nico import comprehensive_manifest_navigation_v1 as navigation
 from nico.comprehensive_four_phase_pdf_v1 import (
     PHASE_BOX_TOP_Y, _overlay, apply_four_phase_pdf, four_phase_target_page_index,
 )
+from tests.pdf_text_runs import pdf_text_runs
 
 
 def _fixture(titles: list[str], spanish: bool = False) -> bytes:
@@ -56,9 +57,9 @@ def _assert_composed_geometry(navigated: bytes, titles: list[str], spanish: bool
     toc_count = len(reader.pages) - len(titles) - 1
     texts = [p.extract_text() or "" for p in reader.pages]
     toc_text = "\n".join(texts[1:1 + toc_count])
+    lines = [run for page in reader.pages[1:1 + toc_count] for run in pdf_text_runs(page)]
     for i, title in enumerate(titles, start=1):
         assert title in toc_text
-        lines = toc_text.splitlines()
         assert lines[lines.index(title) + 1] == str(i + toc_count + 1)
         assert title in texts[i + toc_count]
     destinations = {x.title: reader.get_destination_page_number(x)

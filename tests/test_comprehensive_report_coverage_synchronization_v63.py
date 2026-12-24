@@ -82,7 +82,16 @@ def test_pdf_synchronizes_full_and_split_coverage_without_touching_unrelated_val
     text = _pdf_text(repaired)
     assert count == 2
     assert "Analyzer execution coverage: 100%" in text
-    assert "Analyzer execution coverage:\n100%" in text
+    # pypdf 7 extracts the two same-baseline operands as one line.
+    assert text.splitlines().count("Analyzer execution coverage: 100%") == 2
+    page = PdfReader(io.BytesIO(repaired)).pages[0]
+    draws = [(op, list(args)) for args, op in page.get_contents().operations
+             if op in (b"Tm", b"Tj")]
+    start = draws.index((b"Tm", [1, 0, 0, 1, 72, 620]))
+    assert draws[start:start + 4] == [
+        (b"Tm", [1, 0, 0, 1, 72, 620]), (b"Tj", ["Analyzer execution coverage:"]),
+        (b"Tm", [1, 0, 0, 1, 260, 620]), (b"Tj", ["100%"]),
+    ]
     assert "Unrelated observed value: 89" in text
     assert "Analyzer execution coverage: 89%" not in text
 

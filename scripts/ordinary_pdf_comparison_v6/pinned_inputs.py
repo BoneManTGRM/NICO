@@ -9,7 +9,10 @@ from urllib.parse import quote, unquote, urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from runtime_receipt import PYTHON_ARCHIVE, PYTHON_ARCHIVE_SHA
-from wheel_pins import WHEELS
+from wheel_pins import BACKPORT, HISTORICAL, WHEELS
+import pillow_asset
+
+_PUBLIC = {k: v for k, v in (HISTORICAL | WHEELS).items() if k != BACKPORT}
 
 PYTHON_URL = (
     "https://github.com/actions/python-versions/releases/download/"
@@ -86,7 +89,7 @@ def _wheel(filename, deadline):
     row = rows[0]
     size = row.get("size")
     if (row.get("packagetype") != "bdist_wheel" or row.get("yanked") is not False
-            or row.get("digests", {}).get("sha256") != WHEELS[filename]
+            or row.get("digests", {}).get("sha256") != _PUBLIC[filename]
             or type(size) is not int or not 0 < size <= LIMIT_WHEEL):
         raise ValueError("comparison-input-wheel-metadata")
     host = {"files.pythonhosted.org"}
@@ -94,7 +97,7 @@ def _wheel(filename, deadline):
     if not path.startswith("/packages/") or unquote(path.rsplit("/", 1)[-1]) != filename:
         raise ValueError("comparison-input-wheel-url")
     raw = _read(row["url"], host, limit=size, deadline=deadline)
-    if len(raw) != size or sha256(raw).hexdigest() != WHEELS[filename]:
+    if len(raw) != size or sha256(raw).hexdigest() != _PUBLIC[filename]:
         raise ValueError("comparison-input-wheel-digest")
     return filename, raw
 
@@ -105,30 +108,41 @@ def _save(root, name, data):
         sink.write(data)
 
 
-def collect_inputs(lease, python_dir, wheel_dir):
+def collect_inputs(lease, python_dir, wheel_dir, history_dir):
     """Caller must bind the exact approval to all bytes and enforce job deadline."""
     lease.require_current("production", "baseline")
     python_dir, wheel_dir = (Path(p).resolve(strict=True) for p in (python_dir, wheel_dir))
     if python_dir == wheel_dir or any(not p.is_dir() or any(p.iterdir()) for p in (python_dir, wheel_dir)):
         raise ValueError("comparison-input-dirs")
+    if history_dir in (python_dir, wheel_dir) or any(history_dir.iterdir()):
+        raise ValueError("comparison-history-dir")
     deadline = monotonic() + 180
+    backport = pillow_asset.fetch(min(deadline, monotonic() + 60))
+    if BACKPORT != pillow_asset.WHEEL or sha256(backport).hexdigest() != WHEELS[BACKPORT]:
+        raise ValueError("comparison-input-wheel-digest")
+    _save(wheel_dir, BACKPORT, backport)
     raw = _read(PYTHON_URL, {"github.com"}, limit=128 * 1024 * 1024,
                 deadline=deadline, redirects=ARCHIVE_MIRRORS)
     if sha256(raw).hexdigest() != PYTHON_ARCHIVE_SHA:
         raise ValueError("comparison-input-cpython-digest")
     _save(python_dir, PYTHON_ARCHIVE, raw)
-    total = len(raw) + 703124  # Reserve the pinned SQLite package.
+    total = len(raw) + len(backport) + 703124  # Reserve the pinned SQLite package.
     del raw
     with ThreadPoolExecutor(max_workers=4) as pool:
         # Limit outstanding responses; do not queue or retain a full wheel set.
-        pending = sorted(WHEELS)
+        pending = sorted(_PUBLIC)
         for start in range(0, len(pending), 4):
             lease.require_current("production", "baseline")
             for filename, data in pool.map(lambda n: _wheel(n, deadline), pending[start:start + 4]):
                 total += len(data)
                 if total > LIMIT_TOTAL:
                     raise ValueError("comparison-input-total-budget")
-                _save(wheel_dir, filename, data)
+                if filename in WHEELS:
+                    _save(wheel_dir, filename, data)
+                if filename in HISTORICAL:
+                    _save(history_dir, filename, data)
+    if {p.name for p in history_dir.iterdir()} != set(HISTORICAL):
+        raise ValueError("comparison-history-closure")
     if {p.name for p in wheel_dir.iterdir()} != set(WHEELS):
         raise ValueError("comparison-input-wheel-closure")
 

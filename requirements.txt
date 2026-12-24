@@ -8,7 +8,7 @@ requests==2.34.2
 reportlab==5.1.0
 pillow==13.0.0
 idna==3.20
-pypdf==6.21.4
+pypdf==7.2.0
 PyYAML==6.0.3
 python-multipart==0.0.32
 psycopg[binary]>=3.3.4,<4
