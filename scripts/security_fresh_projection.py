@@ -314,6 +314,8 @@ def validate_console(raw):
             row=rows[position];position+=1
             exact(row,('record','index','fingerprint_sha256','shape_hash','disposition'))
             require(row['record']=='finding'and type(row['index'])is int and row['index']==index and common.sha(row['fingerprint_sha256'])and common.sha(row['shape_hash'])and row['disposition']in common.DISPOSITIONS and row['shape_hash']not in shapes,'output_bounds')
+            if row['disposition']=='approved_nonsecret_source_metadata':
+                require((row['fingerprint_sha256'],row['shape_hash']) in dispositions.REVIEWED_SOURCE_METADATA,'output_bounds')
             shapes.add(row['shape_hash']);actual[row['disposition']]+=1
         require(all(actual[key]==counts[key]for key in actual),'output_bounds')
         row=rows[position];position+=1

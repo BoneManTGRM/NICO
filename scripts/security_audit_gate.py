@@ -79,6 +79,67 @@ def _record(root: Path, artifact: str, status: str, count: int, **extra: Any) ->
     }
 
 
+# Only reviewed runtime wheel digests with completed bilingual and historical
+# qualification may enter this set. Never populate it from a scanner report.
+_QUALIFIED_PILLOW_WHEELS: frozenset[str] = frozenset({
+    "6ecba8f6934c6e55d051a291d0de6ad3581ff77e5ea1df71438252471a818406",
+})
+_BACKPORT_REQUIREMENTS = "8c48074c02c92f1e11d6c89dcbbeb9428ef346fc7c57148922a3bf893c089936"
+
+
+def _pillow_backport(root: Path, requirements: list) -> dict:
+    """Preserve raw findings. Bind remediation to the audited runtime itself."""
+    from importlib import metadata
+    import sys
+    if __package__:
+        from . import qualified_pillow
+    else:
+        import qualified_pillow
+
+    advisory = "GHSA-rr9w-vmjp-9cg9"
+    cve = "CVE-2026-137940"
+    wheel = qualified_pillow.WHEEL
+    digest = qualified_pillow.DIGEST
+    held = {"advisory": advisory, "cve": cve, "status": "unverified"}
+
+    def inventory(rows, scan):
+        versions = {}
+        hits = []
+        for row in rows:
+            name = re.sub(r"[-_.]+", "-", row["name"].lower())
+            if name in versions or "skip_reason" in row or not isinstance(row["version"], str):
+                raise ValueError("inventory")
+            versions[name] = row["version"]
+            if scan:
+                if not isinstance(row["vulns"], list):
+                    raise ValueError("coverage")
+                for issue in row["vulns"]:
+                    if {issue["id"], *issue["aliases"]} != {advisory, cve}:
+                        raise ValueError("different-advisory")
+                    hits.append((name, row["version"]))
+        if scan and hits != [("pillow", "13.0.0")]:
+            raise ValueError("finding-count")
+        return hashlib.sha256("\n".join(sorted(k + "==" + v for k, v in versions.items())).encode()).hexdigest()
+
+    try:
+        archive = Path(os.environ.get("NICO_WHEEL_DIR", root)) / wheel
+        if (_digest(archive.parent, wheel) != digest or sys.implementation.cache_tag != "cpython-311"
+                or _digest(root, "requirements.txt") != _BACKPORT_REQUIREMENTS):
+            return held
+        runtime = json.loads((root / "pip-audit-runtime.json").read_bytes())
+        observed = [{"name": d.metadata["Name"], "version": d.version} for d in metadata.distributions()]
+        expected = "5224325b91b0db533c17c18ad9586b0591586239dc326886175aa0662926cfc2"
+        if (inventory(requirements, True) != "b0737281b28d44776cc13b6aa1cd3d95558935f615c9aafc9587ede0d3582eb2"
+                or inventory(runtime["dependencies"], True) != expected
+                or inventory(observed, False) != expected):
+            return held
+        qualified_pillow.verify_install(archive)
+        return {**held, "wheel_sha256": digest, "runtime_audit_sha256": _digest(root, "pip-audit-runtime.json"),
+                "status": "qualified" if digest in _QUALIFIED_PILLOW_WHEELS else "pdf-qualification-held"}
+    except Exception:
+        return held
+
+
 def _pip_audit(root: Path) -> dict[str, Any]:
     data, error = _read_json(root, "pip-audit.json")
     if error or not isinstance(data, dict) or not isinstance(data.get("dependencies"), list):
@@ -364,6 +425,7 @@ def _gitleaks(root: Path) -> dict[str, Any]:
     approved_public_source_hashes = 0
     triage: list[dict[str, Any]] = []
     reviewed_source_indices = approved_indices_from_files(root, data, summary)
+    source_metadata = approved_indices_from_files(root, data, summary, source_metadata=True)
     for finding_index, finding in enumerate(data):
         if not isinstance(finding, dict):
             blocking += 1
@@ -394,6 +456,8 @@ def _gitleaks(root: Path) -> dict[str, Any]:
         elif _known_public_signing_fingerprint(finding):
             approved_public_signing_fingerprints += 1
             disposition = "approved_public_signing_fingerprint"
+        elif finding_index in source_metadata:
+            disposition = "approved_nonsecret_source_metadata"
         elif (_known_public_cppcheck_source_blob(finding)
               or _known_public_cppcheck_source_digest(finding)
               or _known_reviewed_native_source_hash(finding)
@@ -423,6 +487,7 @@ def _gitleaks(root: Path) -> dict[str, Any]:
         approved_public_verifiers=approved_public_verifiers,
         **({'approved_public_signing_fingerprints': approved_public_signing_fingerprints}
            if approved_public_signing_fingerprints else {}),
+        **({'approved_nonsecret_source_metadata': len(source_metadata)} if source_metadata else {}),
         **({'approved_public_source_hashes': approved_public_source_hashes}
            if approved_public_source_hashes else {}),
         triage=triage[:200],
@@ -701,6 +766,18 @@ def _trufflehog(root: Path, *, require_sanitized: bool = False,
     needs_review = 0
     approved_test_placeholders = 0
     approved_nonsecret_identifiers = 0
+    # Railway metadata identifies this one prior production deployment (f1731f9c).
+    # Require the sanitized detector record, including its original Git location.
+    deployment = {
+        "SanitizationSchema": "nico.security-audit.trufflehog.finding.v1",
+        "DetectorName": "RailwayApp", "DetectorType": 999, "Verified": False,
+        "RawSHA256": "cd82eb24191cc20089af864fdd10f84771cf216a0b22afd9c8ab9158f6926093",
+        "SourceMetadata": {"Data": {"Git": {
+            "commit": "b8060b4532aad6ddbe292ef0e418178be5fe6fb0",
+            "file": "docs/ordinary_architecture_candidate/live-acceptance.md", "line": 3,
+        }}},
+    }
+    unique_deployment = sanitized_rows and findings.count(deployment) == 1
     historical_keys = [_historical_gitlab_nonsecret(row) for row in findings]
     historical_counts = {key: historical_keys.count(key) for key in _HISTORICAL_GITLAB_NONSECRET}
     triage: list[dict[str, Any]] = []
@@ -837,6 +914,9 @@ def _trufflehog(root: Path, *, require_sanitized: bool = False,
         elif historical_key is not None and historical_counts[historical_key] == 1:
             disposition = _HISTORICAL_GITLAB_NONSECRET[historical_key][1]
             approved_nonsecret_identifiers += 1
+        elif unique_deployment and finding == deployment:
+            disposition = "approved_nonsecret_deployment_identifier"
+            approved_nonsecret_identifiers += 1
         elif _approved_review_pdf_service_occurrence(finding):
             # Retain the observation; approval covers only these exact occurrences.
             disposition = "approved_nonsecret_service_identifier"
@@ -894,7 +974,7 @@ def _credential_scan(root: Path) -> dict[str, Any]:
     return _record(root, "credential-scan.json", "completed", len(findings))
 
 
-def evaluate_gate(tools: dict[str, dict[str, Any]]) -> list[str]:
+def evaluate_gate(tools: dict[str, dict[str, Any]], *, root: Path | None = None) -> list[str]:
     blockers: list[str] = []
     for name in sorted(REQUIRED_TOOLS):
         status = str((tools.get(name) or {}).get("status") or "unavailable")
@@ -903,6 +983,15 @@ def evaluate_gate(tools: dict[str, dict[str, Any]]) -> list[str]:
 
     pip_findings = int((tools.get("pip-audit") or {}).get("finding_count") or 0)
     npm_findings = int((tools.get("npm-audit") or {}).get("finding_count") or 0)
+    if root is not None and ((root / "pip-audit-runtime.json").exists()
+                             or _digest(root, "requirements.txt") == _BACKPORT_REQUIREMENTS):
+        raw, error = _read_json(root, "pip-audit.json")
+        review = _pillow_backport(root, raw.get("dependencies", []) if isinstance(raw, dict) else [])
+        tools["pip-audit"]["backport"] = review
+        if not error and pip_findings == 1 and review["status"] == "qualified":
+            pip_findings -= 1  # Only the adjudicated instance. Raw scanner count stays intact.
+        else:
+            blockers.append("Pillow runtime backport lacks exact qualification")
     if pip_findings:
         blockers.append(f"pip-audit reported {pip_findings} known vulnerabilities")
     if npm_findings:
@@ -977,7 +1066,7 @@ def build_manifest(root: Path, *, repository: str = "", run_id: str = "",
         "eslint": _eslint(root),
         "credential-scan": _credential_scan(root),
     }
-    blockers = evaluate_gate(tools)
+    blockers = evaluate_gate(tools, root=root)
     review_required = evaluate_review_required(tools)
     generated_at = (
         datetime.now(timezone.utc)

@@ -33,7 +33,7 @@ def test_docker_node_stages_match_web_engine_requirement():
     _assert_node_stages(backend, [
         f"node:{major}-bookworm-slim AS node-runtime",
         f"node:{major}.22.3-bookworm-slim AS owned-typecheck-build",
-        "python:3.11-slim",
+        "python:3.11-slim@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d",
     ])
     _assert_node_stages(web, [
         f"node:{major}-alpine AS {stage}"

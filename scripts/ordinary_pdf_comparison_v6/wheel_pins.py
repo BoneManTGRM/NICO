@@ -56,7 +56,7 @@ WHEELS = {
     "pygments-2.21.0-py3-none-any.whl": "2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9",
     "pyjwt-2.15.1-py3-none-any.whl": "42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193",
     "pyparsing-3.3.4-py3-none-any.whl": "908d480b884e4c8418067f47abf4c4a90ac920b2b4e9436d6ca18080337b2dac",
-    "pypdf-6.21.4-py3-none-any.whl": "33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c",
+    "pypdf-7.2.0-py3-none-any.whl": "5edb9b033dd55cecead9303370e6854c1a3b979669bde1c46024cde0228405b1",
     "pytest-9.1.1-py3-none-any.whl": "37a86b45efb9a47a61a36449063e8e18d0cab3161329fc099eb21783169c4f0c",
     "python_multipart-0.0.32-py3-none-any.whl": "ff6d3f776f16878c894e52e107296ffc890e913c611b1a4ec6c44e2821fe2e23",
     "pyyaml-6.0.5-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl": "de71486f7196b2a0300b1df9688baefd98f4795ef18d9b67d0b284a62bec6fae",
@@ -76,6 +76,14 @@ WHEELS = {
 }
 FONTS = ("Vera.ttf", "VeraBd.ttf", "VeraIt.ttf", "VeraBI.ttf")
 REPORTLAB = "reportlab-5.1.0-py3-none-any.whl"
+
+# Only frozen controls receive the archived public wheel set.
+BACKPORT = "pillow-13.0.0-cp311-cp311-manylinux_2_41_x86_64.whl"
+HISTORICAL = {k: v for k, v in WHEELS.items() if not k.startswith("pypdf-")}
+HISTORICAL["pypdf-6.21.4-py3-none-any.whl"] = "33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c"
+WHEELS = {k: v for k, v in WHEELS.items() if not k.startswith("pillow-")}
+WHEELS[BACKPORT] = "6ecba8f6934c6e55d051a291d0de6ad3581ff77e5ea1df71438252471a818406"
+
 
 def verify_archives(root):
     root = Path(root)

@@ -34,6 +34,7 @@ BINDINGS=('head','tree','pr_head','base','run','attempt','tool','config','helper
 DISPOSITIONS={'blocking':'blocking','approved_test_placeholder':'approved_test_placeholders',
     'approved_public_verifier_digest':'approved_public_verifiers',
     'approved_public_signing_fingerprint':'approved_public_signing_fingerprints',
+    'approved_nonsecret_source_metadata':'approved_nonsecret_source_metadata',
     'approved_public_source_hash':'approved_public_source_hashes'}
 PHASES = frozenset({'cli', 'prepare', 'seal', 'emit'})
 REASONS = frozenset({
@@ -329,7 +330,7 @@ def validate_manifest(raw,report_raw,summary_raw,rows):
         require(type(record.get('status'))is str)
     record=tools['gitleaks']
     required={'status','finding_count','artifact','artifact_hash','blocking','needs_review','approved_test_placeholders','approved_public_verifiers','triage','summary_artifact_hash'}
-    require(required<=set(record)and set(record)<=required|{'approved_public_signing_fingerprints','approved_public_source_hashes'})
+    require(required<=set(record)and set(record)<=required|{'approved_public_signing_fingerprints','approved_public_source_hashes','approved_nonsecret_source_metadata'})
     require(record['status']=='completed'and record['artifact']==REPORT and record['artifact_hash']==digest(report_raw)and record['summary_artifact_hash']==digest(summary_raw))
     require(record['finding_count']==len(rows)and record['needs_review']==0)
     triage=record['triage'];require(type(triage)is list and len(triage)==len(rows))

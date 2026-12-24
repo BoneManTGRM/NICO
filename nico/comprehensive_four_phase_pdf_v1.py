@@ -369,6 +369,7 @@ def apply_four_phase_pdf(
     """Publish the phase matrix on the final TOC without changing page count."""
 
     from pypdf import PdfReader, PdfWriter
+    from nico.pdf_overlay import merge_report_overlay
 
     spanish = _spanish(canonical) if spanish is None else spanish
     reader = PdfReader(io.BytesIO(pdf))
@@ -397,17 +398,17 @@ def apply_four_phase_pdf(
     if matrix_present and all_bookmarks_present:
         return pdf
 
+    writer = PdfWriter()
+    writer.append(reader, import_outline=True)
     if not matrix_present:
-        target_page = reader.pages[target_index]
+        target_page = writer.pages[target_index]
         size = (
             float(target_page.mediabox.width),
             float(target_page.mediabox.height),
         )
         overlay = PdfReader(io.BytesIO(_overlay(canonical, spanish, size)))
-        target_page.merge_page(overlay.pages[0])
+        merge_report_overlay(target_page, overlay.pages[0])
 
-    writer = PdfWriter()
-    writer.append(reader, import_outline=True)
     if marker.casefold() not in existing_keys:
         parent = writer.add_outline_item(marker, target_index)
         # Page content is stable after the overlay. Extract only pages actually

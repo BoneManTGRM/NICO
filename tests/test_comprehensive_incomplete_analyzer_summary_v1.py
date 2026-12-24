@@ -249,3 +249,25 @@ def test_phase17_installs_summary_before_client_composition() -> None:
     assert "install_comprehensive_incomplete_analyzer_summary" in source
     assert "_INCOMPLETE_ANALYZER_SUMMARY" in source
     assert '"canonical_incomplete_analyzer_summary_retained": True' in source
+
+
+def test_overlay_does_not_change_the_next_pages_shared_font_resources() -> None:
+    from reportlab.pdfgen import canvas
+    from nico.comprehensive_incomplete_analyzer_summary_v1 import _overlay_pdf_summary
+
+    raw = io.BytesIO()
+    document = canvas.Canvas(raw, invariant=1)
+    for text in ("Report", "Human Review and Acceptance Gate"):
+        document.drawString(42, 704, text)
+        document.showPage()
+    document.save()
+    original = PdfReader(io.BytesIO(raw.getvalue()))
+    first, second = original.pages
+    assert first["/Resources"]["/Font"] is second["/Resources"]["/Font"]
+
+    result = _overlay_pdf_summary(raw.getvalue(), _canonical(0), spanish=False)
+    target, untouched = PdfReader(io.BytesIO(result)).pages
+    assert "Incomplete applicable analyzers: 0" in target.extract_text()
+    assert untouched.extract_text() == second.extract_text()
+    assert untouched.get_contents().get_data() == second.get_contents().get_data()
+    assert set(untouched["/Resources"]["/Font"]) == set(second["/Resources"]["/Font"])
