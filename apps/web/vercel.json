@@ -33,6 +33,10 @@
       "release/ordinary-candidate-recovery": false,
       "release/ordinary-candidate-recovery-2": false,
       "release/ordinary-candidate-recovery-3": false,
+      "release/ordinary-candidate-recovery-4": false,
+      "release/ordinary-candidate-recovery-5": false,
+      "release/ordinary-candidate-recovery-6": false,
+      "release/ordinary-test-merge-2": false,
       "release/ordinary-production-promotion-v22": false
     }
   }

@@ -71,9 +71,9 @@ def test_pypdf_security_floor_excludes_october_2026_advisories() -> None:
         for requirement in requirements
         if requirement.startswith("pypdf==")
     )
-    assert _semver_core(pinned_pypdf) >= (6, 21, 4)
+    assert _semver_core(pinned_pypdf) >= (7, 2, 0)
     assert "pypdf==6.14.2" not in requirements
-    assert '"pypdf>=6.21.4,<7"' in pyproject
+    assert '"pypdf>=7.2.0,<8"' in pyproject
     assert '"pypdf>=6.14.2,<7"' not in pyproject
 
 
@@ -135,8 +135,8 @@ def test_active_workflow_pypdf_requirements_exclude_vulnerable_versions():
     for path in (ROOT / ".github/workflows").glob("*.yml"):
         for spec in re.findall(r'pypdf((?:==|>=)[^"\s\\]+)', path.read_text()):
             accepted = SpecifierSet(spec)
-            assert "6.21.4" in accepted, (path, spec)
-            for vulnerable in ("5.9.0", "6.15.0", "6.19.0", "6.21.1", "6.21.2", "6.21.3"):
+            assert "7.2.0" in accepted, (path, spec)
+            for vulnerable in ("5.9.0", "6.15.0", "6.19.0", "6.21.1", "6.21.2", "6.21.3", "6.21.4", "7.1.1"):
                 assert vulnerable not in accepted, (path, spec, vulnerable)
 
 

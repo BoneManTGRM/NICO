@@ -55,7 +55,7 @@ def _paginate_express_pdf(pdf_bytes: bytes, result: dict[str, Any]) -> bytes:
     import re
 
     from pypdf import PdfReader, PdfWriter
-    from pypdf.generic import ContentStream
+    from nico.pdf_overlay import merge_report_overlay
     from reportlab.lib import colors
     from reportlab.lib.units import inch
     from reportlab.pdfgen import canvas
@@ -80,7 +80,8 @@ def _paginate_express_pdf(pdf_bytes: bytes, result: dict[str, Any]) -> bytes:
             return str(operands[-1])
         return ""
 
-    for index, page in enumerate(reader.pages, start=1):
+    for index, source_page in enumerate(reader.pages, start=1):
+        page = writer.add_page(source_page)
         width = float(page.mediabox.width)
         height = float(page.mediabox.height)
 
@@ -89,9 +90,8 @@ def _paginate_express_pdf(pdf_bytes: bytes, result: dict[str, Any]) -> bytes:
         # PageObject, so filtering text-show operators is the portable path.
         # This eliminates stale totals from search/extraction rather than only
         # painting over them visually.
-        contents = page.get_contents()
-        if contents is not None:
-            content_stream = ContentStream(contents, reader)
+        content_stream = page.get_contents()
+        if content_stream is not None:
             content_stream.operations = [
                 (operands, operator)
                 for operands, operator in content_stream.operations
@@ -116,8 +116,7 @@ def _paginate_express_pdf(pdf_bytes: bytes, result: dict[str, Any]) -> bytes:
         overlay.save()
         overlay_buffer.seek(0)
         overlay_page = PdfReader(overlay_buffer).pages[0]
-        page.merge_page(overlay_page)
-        writer.add_page(page)
+        merge_report_overlay(page, overlay_page)
 
     output = io.BytesIO()
     writer.write(output)

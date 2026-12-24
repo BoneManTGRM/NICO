@@ -396,3 +396,15 @@ def test_api_uses_generic_auth_scope_and_incomplete_run_errors():
     assert missing.value.status_code == 404
     assert missing.value.detail["message"] == "Mid Assessment run not found."
     assert running.value.status_code == 409
+
+
+def test_historical_pdf_read_cannot_generate_a_missing_draft():
+    run_id = _run_id()
+    _put(run_id)
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as error:
+        mid_draft_report_pdf_response(
+            run_id, customer_id="customer_report", project_id="project_report",
+            x_nico_admin_token="test-admin-token",
+        )
+    assert error.value.status_code == 404

@@ -31,7 +31,7 @@ def test_retired_marker_warm_read_reuses_complete_same_byte_text(monkeypatch):
         return original(page, *args, **kwargs)
     monkeypatch.setattr(PageObject, "extract_text", observed)
     with pdf_text_cache_scope():
-        assert extract_pdf_page_texts(raw) == ("Owned cover\n", "", "Owned evidence summary\n")
+        assert extract_pdf_page_texts(raw) == ("Owned cover", "", "Owned evidence summary")
         calls.clear()
         assert marker._retired_appendix_section_present(_package(raw)) is False
         assert calls == [], "The preceding compact text validation already extracted these exact bytes"

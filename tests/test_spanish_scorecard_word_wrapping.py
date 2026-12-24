@@ -7,12 +7,14 @@ import sys
 
 from pypdf import PdfReader
 
+from tests.pdf_text_runs import pdf_text_runs
+
 
 def _assert_words(pdf):
     reader = PdfReader(io.BytesIO(pdf))
     pages = [page for page in reader.pages if '/NICOScorecardPages' in page]
     assert pages
-    lines = '\n'.join(page.extract_text() or '' for page in pages).splitlines()
+    lines = [run for page in pages for run in pdf_text_runs(page)]
     assert 'Puntuación' in lines
     assert any(line in ('PUNTUACIÓN', 'SIN PUNTUACIÓN') for line in lines)
     assert not any(line in ('Puntuaci', 'ón', 'SIN PUNT', 'UACIÓN') for line in lines)

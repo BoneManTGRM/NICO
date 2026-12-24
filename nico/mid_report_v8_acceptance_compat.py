@@ -5,6 +5,8 @@ from typing import Any, Callable
 
 from pypdf import PdfReader, PdfWriter
 
+from nico.pdf_overlay import merge_report_overlay
+
 
 VERSION = "mid_report_v8_acceptance_compat"
 _MARKER = "_nico_mid_report_v8_acceptance_compat"
@@ -42,11 +44,11 @@ def wrap_mid_pdf(base_pdf: Callable[[dict[str, Any]], bytes]) -> Callable[[dict[
         )
         overlay.save()
         overlay_buffer.seek(0)
-        first.merge_page(PdfReader(overlay_buffer).pages[0])
 
         writer = PdfWriter()
         for page in source.pages:
             writer.add_page(page)
+        merge_report_overlay(writer.pages[0], PdfReader(overlay_buffer).pages[0])
         output = io.BytesIO()
         writer.write(output)
         return output.getvalue()

@@ -1110,7 +1110,7 @@ def test_same_canonical_package_has_exact_spanish_publication_parity() -> None:
     from importlib.metadata import PackageNotFoundError, version
 
     expected_pdf_runtime = {"pytest": "9.1.1", "reportlab": "5.1.0",
-                            "Pillow": "13.0.0", "pypdf": "6.21.4"}
+                            "Pillow": "13.0.0", "pypdf": "7.2.0"}
     try:
         matches = all(version(name) == pin for name, pin in expected_pdf_runtime.items())
     except PackageNotFoundError:
@@ -1379,7 +1379,26 @@ def assert_pdf_text_within_media_box(reader):
             if origin < left - 0.5 or edge > right + 0.5:
                 violations.append((page_number, origin, edge, value))
 
-        page.extract_text(visitor_text=visit)
+        # pypdf 7 can buffer several T* lines into a single visitor callback.
+        # Re-select the same font on a scratch stream to flush each painted
+        # line separately. No changes to the source page, text, or coordinates.
+        from copy import copy as shallow_copy
+        from pypdf.generic import ContentStream, NameObject
+        probe = shallow_copy(page)
+        stream = ContentStream(page.get_contents(), reader)
+        operations = []
+        font = None
+        for operands, operator in stream.operations:
+            if operator == b"BT":
+                font = None
+            elif operator == b"Tf":
+                font = operands
+            if operator == b"T*" and font is not None:
+                operations.append((font, b"Tf"))
+            operations.append((operands, operator))
+        stream.operations = operations
+        probe[NameObject("/Contents")] = stream
+        probe.extract_text(visitor_text=visit)
     assert not violations, violations[:10]
 
 
@@ -1467,8 +1486,11 @@ def assert_structural_parity(english, spanish):
     assert_pdf_text_within_media_box(es_reader)
 
     # Include every contents page before the first body bookmark.
-    en_toc = "\n".join(en_pages[1:en_outline[1][1] - 1])
-    es_toc = "\n".join(es_pages[1:es_outline[1][1] - 1])
+    from tests.pdf_text_runs import pdf_text_runs
+    def toc(reader, outline):
+        return "\n".join(run for page in reader.pages[1:outline[1][1] - 1] for run in pdf_text_runs(page))
+    en_toc = toc(en_reader, en_outline)
+    es_toc = toc(es_reader, es_outline)
     spanish_phase_titles = {
         SPANISH_OUTLINE[title] for title in PHASE_OUTLINE_TITLES
     }

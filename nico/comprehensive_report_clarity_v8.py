@@ -164,10 +164,11 @@ def _polish_overlay(original_bytes: bytes, assessment: dict[str, Any]) -> bytes:
 
     reader = PdfReader(io.BytesIO(original_bytes))
     correction = PdfReader(io.BytesIO(_front_matter_correction(assessment)))
-    if len(reader.pages) > 1 and len(correction.pages) > 1:
-        reader.pages[1].merge_page(correction.pages[1], over=True)
+    from nico.pdf_overlay import merge_report_overlay
     writer = PdfWriter()
     writer.append(reader, import_outline=True)
+    if len(writer.pages) > 1 and len(correction.pages) > 1:
+        merge_report_overlay(writer.pages[1], correction.pages[1])
     output = io.BytesIO()
     writer.write(output)
     return output.getvalue()

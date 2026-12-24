@@ -426,6 +426,7 @@ def generate_mid_draft_report(
     project_id: str,
     admin_token: str = "",
     store: StorageAdapter | None = None,
+    *, stored_only: bool = False,
 ) -> dict[str, Any]:
     """Generate one professional final report pending approval, bound to the current review packet."""
 
@@ -456,6 +457,9 @@ def generate_mid_draft_report(
         reused = deepcopy(existing)
         reused["idempotent_reuse"] = True
         return reused
+
+    if stored_only:
+        return {"status": "not_found", "error": "No matching stored Mid draft."}
 
     generated_at = utc_now()
     payload = _report_payload(record, packet, identity, generated_at)

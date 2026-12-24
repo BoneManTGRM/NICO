@@ -118,9 +118,10 @@ def _add_page_two_copy(pdf_bytes: bytes, identity: dict[str, Any]) -> bytes:
     overlay_canvas.drawString(42, 134, _fit_line(speed, 528, "Helvetica", 6.1))
     overlay_canvas.save()
     overlay = PdfReader(io.BytesIO(overlay_buffer.getvalue()))
-    reader.pages[1].merge_page(overlay.pages[0], over=True)
+    from nico.pdf_overlay import merge_report_overlay
     writer = PdfWriter()
     writer.append(reader, import_outline=True)
+    merge_report_overlay(writer.pages[1], overlay.pages[0])
     if reader.metadata:
         writer.add_metadata({str(key): str(value) for key, value in reader.metadata.items() if value is not None})
     output = io.BytesIO()
