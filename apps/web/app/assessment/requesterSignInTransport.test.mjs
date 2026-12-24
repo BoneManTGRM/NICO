@@ -175,7 +175,7 @@ test("automatic return restores the same intent only with unchanged permission a
   const id = "comprun_5251" + "1".repeat(28);
   const pending = {...form, full_name: "", launch_id: "d".repeat(32), handoff_id: launch,
     request_run_id: id, locale: "en", terms_shown: "v1"};
-  const read = (fields, terms) => readRequesterPrefill(async () => Response.json(fields), "en", terms);
+  const read = (fields, terms) => readRequesterPrefill(async () => globalThis.Response.json(fields), "en", terms);
   assert.equal((await read(pending, "v1")).launch_id, pending.launch_id);
   assert.equal((await read(pending, "v2")).launch_id, undefined);
   assert.equal((await read({...pending, permission_attested: false}, "v1")).handoff_id, undefined);

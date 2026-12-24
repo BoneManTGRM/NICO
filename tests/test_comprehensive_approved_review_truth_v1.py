@@ -55,7 +55,8 @@ def test_approved_edition_finalizes_review_truth_without_authorizing_delivery():
     assert 'Client-delivery authorization: Controlled separately' in result['markdown']
     assert 'Client-delivery authorization:</strong> Controlled separately' in result['html']
     pages = PdfReader(io.BytesIO(base64.b64decode(result['pdf_base64']))).pages
-    text = pages[1].extract_text()
+    from tests.pdf_text_runs import pdf_text_runs
+    text = "\n".join(pdf_text_runs(pages[1]))
     assert 'Final human approval\nAPPROVED' in text
     assert 'Client-delivery authorization\nControlled separately' in text
     assert 'Technical evidence: pending upstream remediation' in pages[0].extract_text()

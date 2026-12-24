@@ -373,6 +373,17 @@ def _rewrite_pdf(
             fragments.extend((targets, index) for index, item in enumerate(targets)
                              if isinstance(item, TextStringObject))
         for (left, left_index), (right, right_index) in zip(fragments, fragments[1:]):
+            # The phase table paints the pending-approval cell on two lines.
+            # Replace only the complete status, retaining a separate delivery gate.
+            pair = f"{left[left_index]} {right[right_index]}"
+            if pair == "BLOCKED - AUTHORIZED HUMAN APPROVAL REQUIRED":
+                left[left_index] = TextStringObject("APPROVED - DELIVERY")
+                right[right_index] = TextStringObject("NOT AUTHORIZED")
+                changed = True
+            elif pair == "BLOQUEADA - REQUIERE APROBACIÓN HUMANA AUTORIZADA":
+                left[left_index] = TextStringObject("APROBADA - ENTREGA")
+                right[right_index] = TextStringObject("NO AUTORIZADA")
+                changed = True
             if (re.search(r"la entrega al cliente permanece$", str(left[left_index]), re.IGNORECASE)
                     and str(right[right_index]).strip().casefold() == "bloqueada."):
                 left[left_index] = TextStringObject(re.sub(

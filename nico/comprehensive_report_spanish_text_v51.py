@@ -231,25 +231,7 @@ def _spanish_markdown(canonical: dict[str, Any]) -> str:
     if not findings:
         lines.append("- No se conservó un registro de hallazgos.")
     for finding in findings:
-        lines += [
-            "",
-            f"### {finding.get('priority') or 'P2'} · {_es(finding.get('title'))} · {finding.get('finding_id') or finding.get('id')}",
-            f"- **Categoría / estado:** {_es(finding.get('category'))} · {_es(finding.get('status'))}",
-            f"- **Ubicación:** {_text(finding.get('location'))}",
-            f"- **Hecho observado:** {_es(finding.get('fact') or finding.get('evidence'))}",
-            f"- **Interpretación:** {_es(finding.get('interpretation'))}",
-            f"- **Impacto empresarial:** {_es(finding.get('business_impact') or finding.get('impact'))}",
-            f"- **Recomendación:** {_es(finding.get('recommendation'))}",
-            f"- **Responsable / esfuerzo:** {_es(finding.get('owner_role'))} · {_text(finding.get('effort'))}",
-            f"- **Costo de no actuar:** {_es(finding.get('cost_of_inaction'))}",
-            f"- **Riesgo residual:** {_es(finding.get('residual_risk'))}",
-        ]
-        criteria = finding.get("acceptance_criteria") or []
-        if isinstance(criteria, str):
-            criteria = [criteria]
-        if criteria:
-            lines.append("- **Criterios de aceptación:**")
-            lines.extend(f"  - {_es(item)}" for item in criteria)
+        lines.extend(_finding_lines(finding))
 
     lines += ["", "## Hoja de ruta de seis meses"]
     for window in roadmap:
@@ -312,3 +294,26 @@ def _spanish_markdown(canonical: dict[str, Any]) -> str:
 
 
 __all__ = ["VERSION", "_es", "_spanish_markdown"]
+
+
+def _finding_lines(finding: dict[str, Any]) -> list[str]:
+    lines = [
+        "",
+        f"### {finding.get('priority') or 'P2'} · {_es(finding.get('title'))} · {finding.get('finding_id') or finding.get('id')}",
+        f"- **Categoría / estado:** {_es(finding.get('category'))} · {_es(finding.get('status'))}",
+        f"- **Ubicación:** {_text(finding.get('location'))}",
+        f"- **Hecho observado:** {_es(finding.get('fact') or finding.get('evidence'))}",
+        f"- **Interpretación:** {_es(finding.get('interpretation'))}",
+        f"- **Impacto empresarial:** {_es(finding.get('business_impact') or finding.get('impact'))}",
+        f"- **Recomendación:** {_es(finding.get('recommendation'))}",
+        f"- **Responsable / esfuerzo:** {_es(finding.get('owner_role'))} · {_text(finding.get('effort'))}",
+        f"- **Costo de no actuar:** {_es(finding.get('cost_of_inaction'))}",
+        f"- **Riesgo residual:** {_es(finding.get('residual_risk'))}",
+    ]
+    criteria = finding.get("acceptance_criteria") or []
+    if isinstance(criteria, str):
+        criteria = [criteria]
+    if criteria:
+        lines.append("- **Criterios de aceptación:**")
+        lines.extend(f"  - {_es(item)}" for item in criteria)
+    return lines

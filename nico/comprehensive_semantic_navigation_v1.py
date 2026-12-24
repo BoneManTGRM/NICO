@@ -185,7 +185,7 @@ def _section_for_visible_heading(
     return None
 
 
-def _scorecard_table_followup(next_nonempty: str) -> bool:
+def _scorecard_table_followup(next_nonempty: str, continuation: str = "") -> bool:
     """Return True when the next line looks like compact scorecard-cell content.
 
     Real semantic control sections in NICO use richer status lines such as
@@ -198,6 +198,16 @@ def _scorecard_table_followup(next_nonempty: str) -> bool:
 
     normalized = _text(next_nonempty, 180).strip().rstrip(".")
     if not normalized:
+        return True
+    # A wrapped Spanish score cell can paint its first word beside the
+    # status. pypdf 7 then extracts e.g. "VERDE SIN" followed by "PUNTUACIÓN".
+    # Require both whole cells; a heading with a similar prefix is not a row.
+    if normalized.casefold().endswith(" sin") and continuation.casefold() == "puntuación":
+        return bool(_SCORECARD_PLAIN_STATUS.fullmatch(normalized[:-4]))
+    # A scored row can also combine status, score and summary on one
+    # line. Match the whole status field, never a rich "SÓLIDO · 96/100".
+    scored = re.fullmatch(r"(.+?) [0-9]{1,3}(?:\.[0-9]+)?/100 .+", normalized)
+    if scored and _SCORECARD_PLAIN_STATUS.fullmatch(scored[1]):
         return True
     return bool(
         _SCORECARD_PLAIN_STATUS.fullmatch(normalized)
@@ -291,15 +301,12 @@ def semantic_entry_records(
             section_id = _text(section.get("section_id"), 120)
             if not section_id:
                 continue
-            next_nonempty = ""
-            for following in lines[heading_end_index + 1 :]:
-                if _text(following):
-                    next_nonempty = _text(following, 300)
-                    break
+            following = (_text(value, 300) for value in lines[heading_end_index + 1 :] if value.strip())
+            next_nonempty = next(following, "")
             if (
                 any(marker in page_folded for marker in _TECHNICAL_SCORECARD_PAGE_MARKERS)
                 and section_id in _TECHNICAL_SCORECARD_SECTION_IDS
-                and _scorecard_table_followup(next_nonempty)
+                and _scorecard_table_followup(next_nonempty, next(following, ""))
             ):
                 # Scorecard table cells repeat control names. Do not let those cells steal
                 # navigation from a real semantic heading, including when a last scorecard

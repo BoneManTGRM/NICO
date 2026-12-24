@@ -171,13 +171,13 @@ def rewrite_comprehensive_pdf_semantics(pdf_bytes: bytes) -> tuple[bytes, dict[s
     if not pdf_bytes.startswith(b"%PDF"):
         raise ValueError("Comprehensive final report did not contain a valid PDF signature.")
     reader = PdfReader(io.BytesIO(pdf_bytes))
-    replacements = _rewrite_pdf_content_streams(reader)
-    if reader.pages:
-        overlay = PdfReader(io.BytesIO(_semantic_cover_overlay()))
-        reader.pages[0].merge_page(overlay.pages[0], over=True)
-
+    from nico.pdf_overlay import merge_report_overlay
     writer = PdfWriter()
     writer.append(reader, import_outline=True)
+    replacements = _rewrite_pdf_content_streams(writer)
+    if writer.pages:
+        overlay = PdfReader(io.BytesIO(_semantic_cover_overlay()))
+        merge_report_overlay(writer.pages[0], overlay.pages[0])
     writer.add_metadata(
         {
             "/Title": _CANONICAL_TITLE,

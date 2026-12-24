@@ -1,4 +1,4 @@
-"""Bounded structural projection of the pinned Semgrep 1.170.0 JSON contract.
+"""Bounded structural projection of pinned Semgrep 1.170.0 and 1.185.0 JSON contracts.
 
 Source: https://raw.githubusercontent.com/semgrep/semgrep/v1.170.0/cli/src/semgrep/semgrep_interfaces/semgrep_output_v1.py
 SHA256: 54f031e27a17e6a3dcb640b4719bc5be6395891b54ca07b6d5e1106c91e6061b
@@ -13,6 +13,19 @@ import json
 
 SCHEMA_SHA256 = '54f031e27a17e6a3dcb640b4719bc5be6395891b54ca07b6d5e1106c91e6061b'
 # Pinned error.py SHA256 94220dbdd3e7e699b1aa87f6cc7e102518d8cc1366f4bbbecdebcf3cee4e5a23
+# Semgrep 1.185.0 wheel, semgrep_interfaces/semgrep_output_v1.py and
+# error.py (d32860ff1b516719403afc029ea7062da723e9ea6258e8ef3618b94d34af346f).
+# Both versions have the same allowlisted machine variants and exit codes.
+SCHEMAS = {
+    '1.170.0': ('pinned_1_170_0', SCHEMA_SHA256),
+    '1.185.0': ('pinned_1_185_0', '98dde83f57399a4da59a87fa575561a25742c67d803304701c27991737d29c33'),
+}
+
+
+def mapping(version):
+    return SCHEMAS.get(version) if type(version) is str else None
+
+
 # Published (non-commented) exit constants only; no meaning inferred from code.
 EXIT_CODES = frozenset({0, 1, 2, 3, 4, 5, 7, 8, 13})
 CATEGORIES = ('parse', 'lexical', 'timeout', 'resource', 'unsupported', 'configuration', 'internal', 'unknown')
@@ -109,6 +122,8 @@ def machine_type(value, tracked_paths):
 
 
 def project(errors, version, tracked_paths):
+    schema = mapping(version)
+    label, digest_pin = schema or SCHEMAS['1.185.0']
     categories = Counter({name: 0 for name in CATEGORIES})
     severities = Counter({name: 0 for name in SEVERITIES})
     groups = Counter()
@@ -117,13 +132,13 @@ def project(errors, version, tracked_paths):
     for error in errors:
         level = error.get('level') if type(error) is dict else None
         severity = {'error': 'error', 'warn': 'warning', 'info': 'info'}.get(level, 'unknown') if type(level) is str else 'unknown'
-        if version != '1.170.0':
+        if schema is None:
             severity = 'unknown'
         if type(error) is dict and 'level' not in error:
             severity = 'missing'
         severities[severity] += 1
         try:
-            if version != '1.170.0' or type(error) is not dict:
+            if schema is None or type(error) is not dict:
                 raise ValueError('unknown')
             name, category, locations = machine_type(error.get('type'), tracked_paths)
         except (ValueError, KeyError, TypeError, UnicodeError):
@@ -153,7 +168,7 @@ def project(errors, version, tracked_paths):
         except (ValueError, KeyError, TypeError, UnicodeError):
             ungrouped += 1
     return [
-        {'record': 'semgrep_categories', 'mapping': 'pinned_1_170_0', 'schema_sha256': SCHEMA_SHA256,
+        {'record': 'semgrep_categories', 'mapping': label, 'schema_sha256': digest_pin,
          'recognized_entries': recognized, **categories},
         {'record': 'semgrep_severities', 'basis': 'pinned_error_severity', **severities},
         {'record': 'semgrep_groups', 'state': 'structural_metadata', 'reported_entries': len(errors),

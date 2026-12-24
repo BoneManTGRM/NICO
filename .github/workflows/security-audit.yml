@@ -16,30 +16,84 @@ jobs:
     name: Audit evidence collection
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    # Qualified CPython 3.11.18, glibc 2.41, amd64. Digest-pinned public artifact.
+    container: python@sha256:451ded09f0f625f8e484ce55d0652460361878e613687bd20609d83e1f3d888e
+    defaults:
+      run:
+        shell: bash
+    env:
+      NICO_WHEEL_DIR: /run/nico-qualified-pillow
     steps:
       - name: Checkout repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        with:
-          python-version: "3.11"
-
-      - name: Install application audit tools
+      - name: Require exact checkout and qualified runtime before scanning
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          test "$GITHUB_REPOSITORY_ID" = 1282576027
+          workspace="$(realpath -e -- "${GITHUB_WORKSPACE:?}")"
+          test "$workspace" = /__w/NICO/NICO
+          test "$(pwd -P)" = "$workspace"
+          git config --global --add safe.directory "$workspace"
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          tree="$(git rev-parse --verify "$GITHUB_SHA^{tree}")"
+          test "$(git write-tree)" = "$tree"
+          printf 'run=%s/%s sha=%s tree=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$tree"
+          python -m venv "$RUNNER_TEMP/nico-runtime"
+          "$RUNNER_TEMP/nico-runtime/bin/python" scripts/qualified_pillow.py install "$NICO_WHEEL_DIR"
+          "$RUNNER_TEMP/nico-runtime/bin/pip" install --no-cache-dir -r requirements.txt --no-index
+          echo "$RUNNER_TEMP/nico-runtime/bin" >> "$GITHUB_PATH"
 
       - name: Install isolated pinned Semgrep
         run: |
           python -m venv "$RUNNER_TEMP/nico-semgrep"
           "$RUNNER_TEMP/nico-semgrep/bin/python" -m pip install --upgrade pip
           "$RUNNER_TEMP/nico-semgrep/bin/pip" install semgrep==1.185.0
+          python -m scripts.staged_semgrep_rules
           mkdir -p "$RUNNER_TEMP/nico-tools-bin"
           ln -s "$RUNNER_TEMP/nico-semgrep/bin/semgrep" "$RUNNER_TEMP/nico-tools-bin/semgrep"
           echo "$RUNNER_TEMP/nico-tools-bin" >> "$GITHUB_PATH"
+
+      - name: Collect Semgrep evidence
+        id: semgrep_projection
+        run: |
+          : "${NICO_SEMGREP_CORE:?}"
+          export SECURITY_PROJECTION_PREPARE_OK=0
+          export SECURITY_PROJECTION_CAPTURE_OK=0
+          if timeout --kill-after=2s 30s python scripts/security_fresh_projection.py prepare --tool semgrep; then
+            export SECURITY_PROJECTION_PREPARE_OK=1
+          fi
+          # Keep the freshness context outside the target set until capture.
+          context=.security-projection-semgrep.json
+          mv "$context" "$RUNNER_TEMP/$context"
+          status=0
+          python -m scripts.security_semgrep_scope >/dev/null 2>"$RUNNER_TEMP/semgrep.stderr.txt" || status=$?
+          mv "$RUNNER_TEMP/$context" "$context"
+          if timeout --kill-after=2s 30s python scripts/security_fresh_projection.py capture --tool semgrep --exit-code "$status"; then
+            export SECURITY_PROJECTION_CAPTURE_OK=1
+          fi
+          python - "$status" <<'PY'
+          from pathlib import Path
+          import json, sys
+          status = int(sys.argv[1])
+          path = Path('semgrep.json')
+          try:
+              data = json.loads(path.read_text(encoding='utf-8'))
+          except Exception:
+              data = None
+          if status not in (0, 42) or not isinstance(data, dict) or not isinstance(data.get('results'), list) or not isinstance(data.get('errors'), list):
+              results = data.get('results') if isinstance(data, dict) else None
+              path.write_text(json.dumps({'results': results if isinstance(results, list) else [],
+                                          'errors': [{'level': 'error', 'message': 'Semgrep collection failed'}]}), encoding='utf-8')
+          PY
+          if [ "$status" = 0 ]; then
+            echo 'complete=true' >> "$GITHUB_OUTPUT"
+          fi
+
+          if timeout --kill-after=2s 30s python scripts/security_fresh_projection.py seal --tool semgrep; then
+            echo 'sealed=true' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Install pinned scanner binaries strictly
         env:
@@ -54,10 +108,30 @@ jobs:
       - name: Collect pip-audit evidence
         run: |
           status=0
-          pip-audit -r requirements.txt --format json --output pip-audit.json || status=$?
+          pip-audit -r requirements.txt --strict --format json --output pip-audit.json || status=$?
           if [ "$status" -gt 1 ] || [ ! -s pip-audit.json ]; then
             echo '{"status":"unavailable","reason":"pip-audit capture failed"}' > pip-audit.json
           fi
+
+      - name: Verify installed runtime and complete advisory coverage
+        run: |
+          status=0
+          python -m pip_audit --local --strict -f json -o pip-audit-runtime.json || status=$?
+          test "$status" -le 1
+          python scripts/qualified_pillow.py verify "$NICO_WHEEL_DIR"
+          python - <<'PYTHON'
+          import json
+          from pathlib import Path
+          from nico.ci_audit_receipt import workflow_identity
+          from scripts.security_audit_gate import _pillow_backport
+          import os
+          path = Path("./pip-audit.json")
+          review = _pillow_backport(Path("."), json.loads(path.read_bytes())["dependencies"])
+          if review["status"] != "qualified":
+              raise SystemExit("Unverified Pillow runtime or advisory coverage")
+          identity = workflow_identity(os.environ["GITHUB_SHA"])
+          print(json.dumps({"identity": identity, "pillow": review}, sort_keys=True))
+          PYTHON
 
       - name: Collect Bandit evidence
         run: |
@@ -114,39 +188,6 @@ jobs:
               'items': items,
           }, indent=2, sort_keys=True), encoding='utf-8')
           PY
-
-      - name: Collect Semgrep evidence
-        id: semgrep_projection
-        run: |
-          export SECURITY_PROJECTION_PREPARE_OK=0
-          export SECURITY_PROJECTION_CAPTURE_OK=0
-          if timeout --kill-after=2s 30s python scripts/security_fresh_projection.py prepare --tool semgrep; then
-            export SECURITY_PROJECTION_PREPARE_OK=1
-          fi
-          set +e
-          semgrep scan --config auto --json --output semgrep.json >/dev/null 2>semgrep.stderr.txt
-          status=$?
-          set -e
-          if timeout --kill-after=2s 30s python scripts/security_fresh_projection.py capture --tool semgrep --exit-code "$status"; then
-            export SECURITY_PROJECTION_CAPTURE_OK=1
-          fi
-          python - "$status" <<'PY'
-          from pathlib import Path
-          import json, sys
-          status = int(sys.argv[1])
-          path = Path('semgrep.json')
-          try:
-              data = json.loads(path.read_text(encoding='utf-8'))
-          except Exception:
-              data = None
-          if status != 0 or not isinstance(data, dict) or not isinstance(data.get('results'), list) or not isinstance(data.get('errors'), list):
-              reason = Path('semgrep.stderr.txt').read_text(encoding='utf-8', errors='replace')[-2000:]
-              path.write_text(json.dumps({'results': [], 'errors': [{'level': 'error', 'message': reason or f'exit {status}'}]}, indent=2), encoding='utf-8')
-          PY
-
-          if timeout --kill-after=2s 30s python scripts/security_fresh_projection.py seal --tool semgrep; then
-            echo 'sealed=true' >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Collect OSV Scanner evidence
         run: |
@@ -428,3 +469,24 @@ jobs:
           name: security-audit-evidence
           path: ci-audit-receipt.json
           if-no-files-found: error
+
+      - name: Require full Semgrep execution
+        env:
+          COMPLETE: ${{ steps.semgrep_projection.outputs.complete }}
+          SCOPE: ${{ steps.semgrep_projection.outputs.scope }}
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from scripts.collect_staged_semgrep import identity
+          scope = json.loads(os.environ["SCOPE"])
+          from scripts.staged_semgrep_rules import require_engine
+          require_engine(Path(os.environ["NICO_SEMGREP_CORE"]), scope["core_sha256"])
+          tool = json.loads(Path("ci-audit-receipt.json").read_bytes())["tools"]["semgrep"]
+          if any(scope[k] != v for k, v in identity(Path.cwd()).items()) or scope["report_sha256"] != tool["artifact_hash"]:
+              raise SystemExit("Semgrep execution binding mismatch")
+          print(json.dumps(scope, sort_keys=True))
+          if (os.environ["COMPLETE"] != "true" or scope["complete"] is not True or scope["timeouts"]["count"]
+                  or scope["findings"]["count"] != tool["finding_count"] or tool["capture_complete"] is not True):
+              raise SystemExit("Incomplete Semgrep execution")
+          PY

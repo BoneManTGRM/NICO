@@ -126,7 +126,7 @@ def main():
     args = parser.parse_args()
     require(not args.output.exists(), "fresh output directory required")
     require(re.fullmatch(r"[0-9a-f]{40}", args.checkout_sha), "exact checkout SHA required")
-    pins = {"reportlab": "5.1.0", "pillow": "13.0.0", "pypdf": "6.21.4"}
+    pins = {"reportlab": "5.1.0", "pillow": "13.0.0", "pypdf": "7.2.0"}
     require(platform.python_version() == "3.11.18", "exact Python runtime required")
     require({name: version(name) for name in pins} == pins, "exact PDF dependencies required")
     from nico.api import final_report_worker_bootstrap as worker

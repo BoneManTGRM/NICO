@@ -91,10 +91,10 @@ import io
 import os
 from hashlib import sha256
 from pathlib import Path
-from wheel_pins import FONTS, REPORTLAB, WHEELS, verify_reportlab_fonts
+from wheel_pins import HISTORICAL, FONTS, REPORTLAB, WHEELS, verify_reportlab_fonts
 
 
-def _archive_bytes(root, filename):
+def _archive_bytes(root, filename, pins):
     path = root / filename
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as f:
@@ -102,7 +102,7 @@ def _archive_bytes(root, filename):
         if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= LIMIT_FILE:
             raise ValueError("wheel-archive-type")
         raw = f.read(st.st_size + 1)
-    if len(raw) != st.st_size or sha256(raw).hexdigest() != WHEELS[filename]:
+    if len(raw) != st.st_size or sha256(raw).hexdigest() != pins[filename]:
         raise ValueError("wheel-archive-content")
     return raw
 
@@ -118,12 +118,13 @@ def _distribution(wheel, filename):
     return expected
 
 
-def stage_locked_wheels(archives, dest):
+def stage_locked_wheels(archives, dest, *, historical=False):
     """Approved preparation only. No pip, imports, subprocesses or network."""
+    pins = HISTORICAL if historical else WHEELS
     archives, dest = Path(archives), Path(dest)
     if (archives.is_symlink() or dest.is_symlink() or not archives.is_dir()
             or not dest.is_dir() or any(dest.iterdir())
-            or {p.name for p in archives.iterdir()} != set(WHEELS)):
+            or {p.name for p in archives.iterdir()} != set(pins)):
         raise ValueError("wheel-stage-input")
     # Keep the destination inaccessible to other processes until the
     # outer sealer has verified every input and made the bind root read-only.
@@ -135,8 +136,8 @@ def stage_locked_wheels(archives, dest):
     archive_budget = 0
     font_pins = None
     manifest = {}
-    for filename in sorted(WHEELS):
-        data = _archive_bytes(archives, filename)
+    for filename in sorted(pins):
+        data = _archive_bytes(archives, filename, pins)
         archive_budget += len(data)
         if archive_budget > LIMIT_BYTES:
             raise ValueError("wheel-input-budget")

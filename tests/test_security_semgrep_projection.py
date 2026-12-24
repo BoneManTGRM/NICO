@@ -105,12 +105,15 @@ def test_wrong_or_missing_version_never_claims_recognized_types():
         assert result[1]['unknown']==1 and result[1]['warning']==0
 
 
-def test_full_frame_26_duplicate_errors_and148_results(capture_root):
-    value={'version':'1.170.0','results':[{'check_id':'owned-review'}]*148,'errors':[error()for _ in range(26)],'paths':{'scanned':['owned/input.py']*1991}}
+@pytest.mark.parametrize('version', ['1.170.0', '1.185.0'])
+def test_full_frame_26_duplicate_errors_and148_results(capture_root,version):
+    value={'version':version,'results':[{'check_id':'owned-review'}]*148,'errors':[error()for _ in range(26)],'paths':{'scanned':['owned/input.py']*1991}}
     output=complete(capture_root,semgrep=value)
     assert p.validate_console(output) and CANARY.encode()not in output
     rows=records(output)
-    assert next(r for r in rows if r.get('record')=='semgrep_categories')['parse']==26
+    categories=next(r for r in rows if r.get('record')=='semgrep_categories')
+    assert categories['parse']==26 and categories['schema_sha256']==s.SCHEMAS[version][1]
+    assert next(r for r in rows if r.get('record')=='semgrep_version')['expected']==version
     assert next(r for r in rows if r.get('record')=='semgrep_group')['occurrences']==26
     assert next(r for r in rows if r.get('record')=='semgrep_coverage')['scanned']==1991
 

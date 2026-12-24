@@ -14,7 +14,7 @@ RUN if [ -n "${RAILWAY_GIT_COMMIT_SHA:-}" ]; then apt-get update \
 RUN sh /owned-build/tool/build_inputs.sh /owned-build/current /owned-build/tool \
     /owned-build/support /owned-install "${RAILWAY_GIT_COMMIT_SHA:-}"
 
-FROM python:3.11-slim
+FROM python:3.11-slim@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d
 
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
 COPY --from=node-runtime /usr/local/lib/node_modules /usr/local/lib/node_modules
@@ -93,10 +93,12 @@ RUN npm install -g \
     && node -e "const parser=require.resolve('@typescript-eslint/parser'); if (!parser.endsWith('.js')) process.exit(1); require('@eslint/js')"
 
 COPY requirements.txt ./
+COPY scripts/ordinary_pdf_comparison_v6/pillow_asset.py ./scripts/ordinary_pdf_comparison_v6/
+COPY scripts/qualified_pillow.py scripts/qualified-runtime.lock ./scripts/
 COPY scripts/install_hosted_scanner_binaries.py ./scripts/install_hosted_scanner_binaries.py
 RUN set -eu; \
-    python -m pip install --upgrade pip \
-    && pip install --no-cache-dir -r requirements.txt \
+    python scripts/qualified_pillow.py install /opt/nico-qualified-pillow \
+    && pip install --no-cache-dir -r requirements.txt --no-index \
     && python -c "import psycopg; assert psycopg.pq.__impl__ == 'binary', psycopg.pq.__impl__" \
     && pip install --no-cache-dir coverage \
     && python -m venv "$NICO_SEMGREP_HOME" \
@@ -113,12 +115,18 @@ RUN set -eu; \
 # changes must rebuild Railway so the web client and API use the same exact SHA.
 COPY . .
 RUN python -m pip install --no-cache-dir --no-deps . \
+    && python scripts/qualified_pillow.py verify /opt/nico-qualified-pillow \
     && if [ -f apps/web/package-lock.json ]; then cd apps/web && npm ci --ignore-scripts --no-audit --no-fund; fi \
     && chown -R nico:nico /app /data /opt/nico-tools
 
 # The payload contains tool bytes only, never a target checkout. Copy after the
 # legacy path ownership mutations; UID 10001 cannot write this hierarchy.
 COPY --from=owned-typecheck-build --chown=0:0 /owned-install/ /opt/nico-owned-typecheck/
+
+# Bind build claims for subsequent provider-side source and image reconciliation.
+ARG RAILWAY_GIT_COMMIT_SHA
+LABEL org.opencontainers.image.revision="${RAILWAY_GIT_COMMIT_SHA}" \
+      com.nicoaudit.pillow.sha256="6ecba8f6934c6e55d051a291d0de6ad3581ff77e5ea1df71438252471a818406"
 
 USER nico
 

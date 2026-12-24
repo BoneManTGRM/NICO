@@ -57,12 +57,12 @@ def _append_preserving_outline(
         )
     )
 
-    for index, page in enumerate(base_reader.pages):
-        if index < len(overlay_reader.pages):
-            page.merge_page(overlay_reader.pages[index], over=True)
-
+    from nico.pdf_overlay import merge_report_overlay
     writer = PdfWriter()
     writer.append(base_reader, import_outline=True)
+    for index, page in enumerate(writer.pages):
+        if index < len(overlay_reader.pages):
+            merge_report_overlay(page, overlay_reader.pages[index])
     appendix_start = len(base_reader.pages)
     writer.append(appendix_reader, import_outline=False)
     try:

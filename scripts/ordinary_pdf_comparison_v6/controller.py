@@ -3,6 +3,7 @@ import base64
 import json
 from hashlib import sha256
 import re
+import subprocess
 
 from guarded_launcher import GuardedHold, LAUNCH_HOLDS
 from reduce_reports import ANCHORS, first_boundary, missing_revision
@@ -127,7 +128,77 @@ def _drift(phase, members, labels):
     }
 
 
-def run_comparison(launch, manifest):
+# Full independent ELF catalogs, then the exact observed mappings within each.
+# The 23 signed (side, path, file digest) differences are retained separately.
+_CATALOG = {
+    True: "32bba6bdaf0c183e8aec4e7ad58eaa9bdb9745fc56bb8600551627e2b570d4ce",
+    False: "a27a118f0e7f7b58fe80da2f36a66fe93bb35a28ef84eb09aaa76673c7db5f76",
+}
+_LOADED = {
+    True: "70ba5e400d42fde6d796d35631097ebeedb4d2f470869ff3af298addf409db68",
+    False: "6bedf77edce7518d06984816a5deaf0a7ec91e65d9c073f16604ef796306b73b",
+}
+_DELTA = "3d17aea4210692a517fcee0f5ae80d3162349a996b962f966d23f651fe51be13"
+_ORIGINAL = "37adda1adb747b4a066082c89a134213630b3bf562ae04973e06977c1b12ebd4"
+_COMMON = "c7bc92cd010cff640002c54295bf93eb791e318ab174a7131073d3a84508e868"
+
+
+def _digest(value):
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _native_match(members, keys):
+    history, live = members["staging"], members["current"]
+    if history != members["production"] or live != members["historical_copy"]:
+        return False
+    delta = [("history", *keys[i]) for i in history - live]
+    delta.extend(("live", *keys[i]) for i in live - history)
+    return len(delta) == 23 and _digest(sorted(delta)) == _DELTA
+
+
+# Only the two byte-identical, already authenticated staging documents may
+# reach this isolated reader. No candidate import path, report files or logs.
+_READER = """
+import io, json, sys
+sys.path.insert(0, sys.argv[1])
+from pypdf import PdfReader
+pages = [p.extract_text() or "" for p in PdfReader(io.BytesIO(sys.stdin.buffer.read())).pages]
+sys.stdout.write(json.dumps(pages, ensure_ascii=True))
+"""
+
+
+def _common_pages(pdf, python_root, wheel):
+    if (sha256(pdf).hexdigest() != ANCHORS["staging"] or wheel.is_symlink()
+            or sha256(wheel.read_bytes()).hexdigest() !=
+            "5edb9b033dd55cecead9303370e6854c1a3b979669bde1c46024cde0228405b1"):
+        raise ValueError("common-reader-input")
+    result = subprocess.run(
+        [python_root / "bin/python3.11", "-I", "-S", "-B", "-c", _READER, wheel],
+        env={"LD_LIBRARY_PATH": str(python_root / "lib")}, input=pdf,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12, check=True)
+    pages = json.loads(result.stdout)
+    if _digest(pages) != _COMMON:
+        raise ValueError("common-reader-text")
+    return pages
+
+
+def _compare_bound(current, reference, read_pages):
+    # Preserve original extraction and visibility checks. pypdf 6.21.4
+    # inserts a newline on page 1 at offset 65 absent under 7.2.0.
+    original = first_boundary(current, reference)
+    if original != "page-text":
+        return "original-reader-drift" if original == "exact-match" else original
+    if (_digest(reference["pages"]) != _ORIGINAL or _digest(current["pages"]) != _COMMON
+            or reference["baseline_pdf"] != current["baseline_pdf"]):
+        return "original-reader-drift"
+    left = read_pages(current["baseline_pdf"])
+    right = read_pages(reference["baseline_pdf"])
+    if left != current["pages"] or right != left:
+        return "page-text"
+    return first_boundary(dict(current, pages=left), dict(reference, pages=right))
+
+
+def run_comparison(launch, catalogs, read_pages):
     """Use only the exact approved launcher, with isolated fresh processes.
 
     The launcher must enforce absolute deadline, bounded pipes, exact mounts
@@ -136,18 +207,37 @@ def run_comparison(launch, manifest):
     """
     stage = "historical-controls"
     try:
-        paths, labels = _catalog(manifest)
+        # Indices belong to the mounted catalog. Compare the actual path
+        # AND digest, never equal index numbers from disjoint inventories.
+        if set(catalogs) != {True, False} or any(
+                _digest(catalogs[k]) != pin for k, pin in _CATALOG.items()):
+            raise ValueError("native-catalog-identity")
+        views = {key: _catalog(catalogs[key])[0] for key in (True, False)}
+        keys = sorted(set().union(*(m.items() for m in catalogs.values())))
+        indexes = {pair: i for i, pair in enumerate(keys)}
+        labels = tuple("N" + sha256(path.encode("utf-8") + b"\0" +
+                                    bytes.fromhex(digest)).hexdigest()[:16]
+                       for path, digest in keys)
+        if len(set(labels)) != len(labels):
+            raise ValueError("native-catalog-collision")
+
+        def resolved(row, role):
+            control = role in ("production", "staging")
+            if row["native_set"] != _LOADED[control]:
+                raise ValueError("native-loaded-identity")
+            paths = views[control]
+            return frozenset(indexes[paths[i], catalogs[control][paths[i]]]
+                             for i in _members(row, paths))
+
         members = {}
         baselines = {}
         inputs = {}
-        baseline_native = set()
         for role in PROCESSES:
             stage = "historical-launch"
             raw = launch(role, "baseline")
             stage = "historical-receipt"
             receipt = decode_receipt(raw, "baseline")
-            members[role] = _members(receipt, paths)
-            baseline_native.add(receipt["native_set"])
+            members[role] = resolved(receipt, role)
             data = receipt["pdf"]
             if role in ANCHORS and sha256(data).hexdigest() != ANCHORS[role]:
                 return {"status": "held", "stage": "historical-anchor-mismatch", "control": role}
@@ -158,25 +248,24 @@ def run_comparison(launch, manifest):
                     return {"status": "held", "stage": "historical-base64-mismatch"}
             baselines[role] = data
             inputs[role] = receipt["inputs"]
-        if len(baseline_native) != 1 or len(set(members.values())) != 1:
+        if not _native_match(members, keys):
             return _drift("baseline", members, labels)
         stage = "structural-replay"
         members = {}
         snapshots = {}
-        structural_native = set()
         for role in PROCESSES:
             stage = "structural-launch"
             raw = launch(role, "structural")
             stage = "structural-receipt"
             row = decode_receipt(raw, "structural")
-            members[role] = _members(row, paths)
-            structural_native.add(row.pop("native_set"))
+            members[role] = resolved(row, role)
+            row.pop("native_set")
             if row["inputs"] != inputs[role] or row["pdf"] != baselines[role]:
                 return {"status": "held", "stage": "structural-replay-mismatch", "control": role}
             row["structural_pdf"] = row.pop("pdf")
             row["baseline_pdf"] = baselines[role]
             snapshots[role] = row
-        if len(structural_native) != 1 or len(set(members.values())) != 1:
+        if not _native_match(members, keys):
             return _drift("structural", members, labels)
         # Require equivalent inputs across mounts, including insertion order
         # and all three EN/es-MX/EN calls, before interpreting output.
@@ -186,7 +275,7 @@ def run_comparison(launch, manifest):
                 return {"status": "held", "stage": "fixture-input-drift"}
         stage = "private-evidence-reducer"
         reference = snapshots["staging"]
-        current = first_boundary(snapshots["current"], reference)
+        current = _compare_bound(snapshots["current"], reference, read_pages)
         policy = missing_revision(snapshots["production"], snapshots["historical_copy"])
         passed = current == "exact-match" and policy == "withheld"
         return {"status": "compared" if passed else "held",
