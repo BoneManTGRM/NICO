@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 from scripts import staged_semgrep_predicates as predicates
-from scripts.staged_semgrep_rules import freeze_config, verify_rules
+from scripts.staged_semgrep_rules import check_population, freeze_config, require_engine, verify_rules
 from scripts.verify_staged_semgrep import _Bundle, _findings, bundle_commitment
 
 
@@ -122,11 +122,15 @@ class Scanner:
         if self.core is None:
             self.core, self.core_hash = binary, file_sha(binary)
         require(self.core == binary, "scanner-engine-changed")
+        require_engine(binary, self.core_hash)
         shards = sorted(state.glob("semgrep_rules_*.json"))
         require(len(shards) == 1 and shards[0].name == "semgrep_rules_0.json", "unsupported-rule-sharding")
         shutil.copyfile(shards[0], dest / (prefix + "rules.json"))
         shutil.copyfile(state / "semgrep_targets.txt", dest / (prefix + "targets.json"))
-        return self.bundle.plan(directory, prefix)
+        rules, targets = self.bundle.plan(directory, prefix)
+        if directory == "full" and "NICO_SEMGREP_CORE" in os.environ:
+            check_population(rules=rules.items(), targets=targets.keys())
+        return rules, targets
 
     def stage(self, name, config, args, expected_rules, inventory_by_path, expected_targets=None):
         directory = "stages/" + name

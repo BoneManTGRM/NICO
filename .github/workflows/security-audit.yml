@@ -50,9 +50,50 @@ jobs:
           python -m venv "$RUNNER_TEMP/nico-semgrep"
           "$RUNNER_TEMP/nico-semgrep/bin/python" -m pip install --upgrade pip
           "$RUNNER_TEMP/nico-semgrep/bin/pip" install semgrep==1.185.0
+          python -m scripts.staged_semgrep_rules
           mkdir -p "$RUNNER_TEMP/nico-tools-bin"
           ln -s "$RUNNER_TEMP/nico-semgrep/bin/semgrep" "$RUNNER_TEMP/nico-tools-bin/semgrep"
           echo "$RUNNER_TEMP/nico-tools-bin" >> "$GITHUB_PATH"
+
+      - name: Collect Semgrep evidence
+        id: semgrep_projection
+        run: |
+          : "${NICO_SEMGREP_CORE:?}"
+          export SECURITY_PROJECTION_PREPARE_OK=0
+          export SECURITY_PROJECTION_CAPTURE_OK=0
+          if timeout --kill-after=2s 30s python scripts/security_fresh_projection.py prepare --tool semgrep; then
+            export SECURITY_PROJECTION_PREPARE_OK=1
+          fi
+          # Keep the freshness context outside the target set until capture.
+          context=.security-projection-semgrep.json
+          mv "$context" "$RUNNER_TEMP/$context"
+          status=0
+          python -m scripts.security_semgrep_scope >/dev/null 2>"$RUNNER_TEMP/semgrep.stderr.txt" || status=$?
+          mv "$RUNNER_TEMP/$context" "$context"
+          if timeout --kill-after=2s 30s python scripts/security_fresh_projection.py capture --tool semgrep --exit-code "$status"; then
+            export SECURITY_PROJECTION_CAPTURE_OK=1
+          fi
+          python - "$status" <<'PY'
+          from pathlib import Path
+          import json, sys
+          status = int(sys.argv[1])
+          path = Path('semgrep.json')
+          try:
+              data = json.loads(path.read_text(encoding='utf-8'))
+          except Exception:
+              data = None
+          if status not in (0, 42) or not isinstance(data, dict) or not isinstance(data.get('results'), list) or not isinstance(data.get('errors'), list):
+              results = data.get('results') if isinstance(data, dict) else None
+              path.write_text(json.dumps({'results': results if isinstance(results, list) else [],
+                                          'errors': [{'level': 'error', 'message': 'Semgrep collection failed'}]}), encoding='utf-8')
+          PY
+          if [ "$status" = 0 ]; then
+            echo 'complete=true' >> "$GITHUB_OUTPUT"
+          fi
+
+          if timeout --kill-after=2s 30s python scripts/security_fresh_projection.py seal --tool semgrep; then
+            echo 'sealed=true' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Install pinned scanner binaries strictly
         env:
@@ -147,43 +188,6 @@ jobs:
               'items': items,
           }, indent=2, sort_keys=True), encoding='utf-8')
           PY
-
-      - name: Collect Semgrep evidence
-        id: semgrep_projection
-        run: |
-          export SECURITY_PROJECTION_PREPARE_OK=0
-          export SECURITY_PROJECTION_CAPTURE_OK=0
-          if timeout --kill-after=2s 30s python scripts/security_fresh_projection.py prepare --tool semgrep; then
-            export SECURITY_PROJECTION_PREPARE_OK=1
-          fi
-          set +e
-          python -m scripts.security_semgrep_scope >/dev/null 2>semgrep.stderr.txt
-          status=$?
-          set -e
-          if timeout --kill-after=2s 30s python scripts/security_fresh_projection.py capture --tool semgrep --exit-code "$status"; then
-            export SECURITY_PROJECTION_CAPTURE_OK=1
-          fi
-          python - "$status" <<'PY'
-          from pathlib import Path
-          import json, sys
-          status = int(sys.argv[1])
-          path = Path('semgrep.json')
-          try:
-              data = json.loads(path.read_text(encoding='utf-8'))
-          except Exception:
-              data = None
-          if status not in (0, 42) or not isinstance(data, dict) or not isinstance(data.get('results'), list) or not isinstance(data.get('errors'), list):
-              results = data.get('results') if isinstance(data, dict) else None
-              path.write_text(json.dumps({'results': results if isinstance(results, list) else [],
-                                          'errors': [{'level': 'error', 'message': 'Semgrep collection failed'}]}), encoding='utf-8')
-          PY
-          if [ "$status" = 0 ]; then
-            echo 'complete=true' >> "$GITHUB_OUTPUT"
-          fi
-
-          if timeout --kill-after=2s 30s python scripts/security_fresh_projection.py seal --tool semgrep; then
-            echo 'sealed=true' >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Collect OSV Scanner evidence
         run: |
@@ -476,6 +480,8 @@ jobs:
           from pathlib import Path
           from scripts.collect_staged_semgrep import identity
           scope = json.loads(os.environ["SCOPE"])
+          from scripts.staged_semgrep_rules import require_engine
+          require_engine(Path(os.environ["NICO_SEMGREP_CORE"]), scope["core_sha256"])
           tool = json.loads(Path("ci-audit-receipt.json").read_bytes())["tools"]["semgrep"]
           if any(scope[k] != v for k, v in identity(Path.cwd()).items()) or scope["report_sha256"] != tool["artifact_hash"]:
               raise SystemExit("Semgrep execution binding mismatch")

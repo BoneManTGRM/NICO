@@ -19,6 +19,9 @@ def reconcile(data, rules, targets, inputs):
     paths = {path for path, _ in targets.values()}
     require(rules and paths and paths == inputs.keys(), "inventory-mismatch")
     findings = _findings(data, set(rules), paths, inputs)
+    if "NICO_SEMGREP_CORE" in os.environ:
+        from scripts.staged_semgrep_rules import check_population
+        check_population(findings=findings)
     locations = {(row["check_id"], row["path"], row["start"]["offset"], row["end"]["offset"])
                  for row in findings}
     require(len(locations) == len(findings), "ambiguous-finding-multiplicity")
