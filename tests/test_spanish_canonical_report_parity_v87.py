@@ -1110,7 +1110,7 @@ def test_same_canonical_package_has_exact_spanish_publication_parity() -> None:
     from importlib.metadata import PackageNotFoundError, version
 
     expected_pdf_runtime = {"pytest": "9.1.1", "reportlab": "5.1.0",
-                            "Pillow": "13.0.0", "pypdf": "6.21.4"}
+                            "Pillow": "13.0.0", "pypdf": "7.2.0"}
     try:
         matches = all(version(name) == pin for name, pin in expected_pdf_runtime.items())
     except PackageNotFoundError:

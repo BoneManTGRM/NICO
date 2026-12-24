@@ -10,7 +10,9 @@ from copy import deepcopy
 from typing import Any, Mapping
 
 from pypdf import PdfReader, PdfWriter
+
 from pypdf.generic import ByteStringObject, ContentStream, TextStringObject
+from nico.pdf_overlay import merge_report_overlay
 
 VERSION = "nico.comprehensive_report_coverage_synchronization.v63"
 
@@ -273,10 +275,10 @@ def _ensure_pdf_coverage_alias(
     overlay.drawString(42, 35, f"{label}: {expected}%")
     overlay.save()
 
-    target.merge_page(PdfReader(io.BytesIO(overlay_buffer.getvalue())).pages[0])
     writer = PdfWriter()
     for page in reader.pages:
         writer.add_page(page)
+    merge_report_overlay(writer.pages[target_index], PdfReader(io.BytesIO(overlay_buffer.getvalue())).pages[0])
     output = io.BytesIO()
     writer.write(output)
     rendered = output.getvalue()

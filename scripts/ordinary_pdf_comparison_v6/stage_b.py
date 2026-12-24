@@ -7,7 +7,7 @@ import stat
 import tempfile
 from hashlib import sha256
 
-from controller import ROLES, run_comparison
+from controller import ROLES, _common_pages, run_comparison
 from guarded_launcher import prepare_launcher
 from image_inventory import snapshot_existing_image
 from pinned_inputs import collect_inputs, stage_sqlite
@@ -116,7 +116,9 @@ def launch_stage_b(*, lease, approved_sha, driver_hashes,
                 # Never use mutable network inputs during fixture execution.
                 image = snapshot_existing_image(root, lease)
                 stage = "pinned-public-inputs"
-                collect_inputs(lease, python_input, wheels)
+                history_dir = root / "input-historical"
+                history_dir.mkdir(mode=0o700)
+                collect_inputs(lease, python_input, wheels, history_dir)
                 stage = "python-reference-layout"
                 interpreter_receipt = selected_tree(python_input / PYTHON_ARCHIVE, ".", reference)
                 stage = "exact-python-cache-match"
@@ -125,19 +127,31 @@ def launch_stage_b(*, lease, approved_sha, driver_hashes,
                 sqlite = stage_sqlite(lease, root, py)
                 staged_python = {**interpreter_receipt, "lib/libsqlite3.so.0": sqlite}
                 stage = "locked-wheel-and-font-files"
-                dep_receipt = stage_locked_wheels(wheels, deps)
+                history = root / "historical-deps"
+                history.mkdir(mode=0o700)
+                deps_by_control = {True: history, False: deps}
+                receipts_by_control = {
+                    True: stage_locked_wheels(history_dir, history, historical=True),
+                    False: stage_locked_wheels(wheels, deps),
+                }
                 stage = "native-reference-pinning"
-                native_files = {key: val["sha256"] for key, val in image["elf_files"].items()}
-                for native in ({"/runtime/python/lib/libsqlite3.so.0": sqlite[1]},
-                               _packages_elf(reference, "/runtime/python", interpreter_receipt),
-                               _packages_elf(deps, "/runtime/deps", dep_receipt)):
-                    if native_files.keys() & native.keys():
-                        raise ValueError("stage-ambiguous-native-origin")
-                    native_files.update(native)
-                native = json.dumps({"baseline": native_files, "structural": native_files},
-                                    sort_keys=True, separators=(",", ":")).encode("ascii")
-                if not 0 < len(native) <= 768 * 1024:
-                    raise ValueError("stage-native-reference-budget")
+                catalogs = {}
+                manifests = {}
+                for control, dep_receipt in receipts_by_control.items():
+                    deps = deps_by_control[control]
+                    native_files = {key: val["sha256"] for key, val in image["elf_files"].items()}
+                    for native in ({"/runtime/python/lib/libsqlite3.so.0": sqlite[1]},
+                                   _packages_elf(reference, "/runtime/python", interpreter_receipt),
+                                   _packages_elf(deps, "/runtime/deps", dep_receipt)):
+                        if native_files.keys() & native.keys():
+                            raise ValueError("stage-ambiguous-native-origin")
+                        native_files.update(native)
+                    native = json.dumps({"baseline": native_files, "structural": native_files},
+                                        sort_keys=True, separators=(",", ":")).encode("ascii")
+                    if not 0 < len(native) <= 768 * 1024:
+                        raise ValueError("stage-native-reference-budget")
+                    catalogs[control] = native_files
+                    manifests[control] = native
                 stage = "credential-free-source-export"
                 mounts = {}
                 receipts = {}
@@ -150,7 +164,9 @@ def launch_stage_b(*, lease, approved_sha, driver_hashes,
                     driver_receipt = {}
                     for name, blob in drivers.items():
                         _stage_bytes(driver / name, blob, driver_receipt)
-                    _stage_bytes(driver / "runtime-native.json", native, driver_receipt)
+                    control = role in PINS
+                    deps = deps_by_control[control]
+                    _stage_bytes(driver / "runtime-native.json", manifests[control], driver_receipt)
                     mounts[role] = {"/runtime/python": py, "/runtime/deps": deps,
                                     "/fixture": fixture, "/driver": driver}
                     receipts[role] = driver_receipt
@@ -162,12 +178,19 @@ def launch_stage_b(*, lease, approved_sha, driver_hashes,
                     if _nested_mounts(tuple(mounts[role].values())):
                         raise ValueError("stage-unexpected-submount")
                     verify_staged_tree(py, staged_python)
-                    verify_staged_tree(deps, dep_receipt)
+                    verify_staged_tree(mounts[role]["/runtime/deps"], receipts_by_control[role in PINS])
                     verify_staged_tree(mounts[role]["/driver"], receipts[role])
                     # Source files were materialized from verified immutable
                     # git objects into a fresh sealed host-only directory.
                 run = prepare_launcher(lease, mounts.__getitem__, verify)
-                return run_comparison(run, native_files)
+                def read_pages(pdf):
+                    lease.require_current("current", "structural")
+                    verify_staged_tree(py, staged_python)
+                    pages = _common_pages(pdf, py, wheels / "pypdf-7.2.0-py3-none-any.whl")
+                    lease.require_current("current", "structural")
+                    return pages
+
+                return run_comparison(run, catalogs, read_pages)
             finally:
                 _restore_for_delete(root)
     except Exception:
