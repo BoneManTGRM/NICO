@@ -276,3 +276,35 @@ def test_nested_timeout_retains_findings_without_complete_credit(capture_root):
     report['time']['fixpoint_timeouts'] = None
     _write(capture_root, 'semgrep.json', report)
     assert gate._semgrep(capture_root)['status'] == 'unavailable'
+
+
+def test_security_full_plan_requires_unique_findings_and_complete_execution():
+    from copy import deepcopy
+    from scripts.security_semgrep_scope import reconcile
+
+    scope = ({"rule": {}}, {"target": ("a.py", "python")}, {"a.py": (10, "0" * 64)})
+    result = dict(check_id="rule", path="a.py", start=dict(line=1, col=1, offset=0),
+                  end=dict(line=1, col=2, offset=1),
+                  extra=dict(engine_kind="OSS", severity="WARNING", message=CANARY, metadata={}))
+    scan = dict(version="1.185.0", engine_requested="OSS", errors=[], skipped_rules=[],
+                time={"fixpoint_timeouts": []}, paths={"scanned": ["a.py"]}, results=[result])
+    reconcile(scan, *scope)
+    for invalid in (dict(results=[result, deepcopy(result)]), dict(time={}),
+                    dict(time={"fixpoint_timeouts": [{}]}), dict(skipped_rules=["rule"]),
+                    dict(paths={"scanned": []}), dict(paths={"scanned": ["a.py", "a.py"]}),
+                    dict(results=[dict(result, check_id="other")])):
+        with pytest.raises(ValueError):
+            reconcile(dict(scan, **invalid), *scope)
+    with pytest.raises(ValueError):
+        reconcile(scan, *scope[:2], {})
+
+
+def test_security_workflow_retains_partial_receipt_and_rejects_incomplete_scan():
+    workflow = yaml.safe_load((Path(__file__).parents[1]/'.github/workflows/security-audit.yml').read_text())
+    steps = workflow["jobs"]["audit-evidence"]["steps"]
+    assert steps[-2]["name"] == "Retain verified security receipt"
+    gate_step = steps[-1]
+    assert gate_step["name"] == "Require full Semgrep execution"
+    assert gate_step["env"]["SCOPE"] == "${{ steps.semgrep_projection.outputs.scope }}"
+    assert 'scope["report_sha256"] != tool["artifact_hash"]' in gate_step["run"]
+    assert 'tool["capture_complete"] is not True' in gate_step["run"]

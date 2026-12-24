@@ -157,7 +157,7 @@ jobs:
             export SECURITY_PROJECTION_PREPARE_OK=1
           fi
           set +e
-          semgrep scan --config auto --json --output semgrep.json >/dev/null 2>semgrep.stderr.txt
+          python -m scripts.security_semgrep_scope >/dev/null 2>semgrep.stderr.txt
           status=$?
           set -e
           if timeout --kill-after=2s 30s python scripts/security_fresh_projection.py capture --tool semgrep --exit-code "$status"; then
@@ -172,10 +172,14 @@ jobs:
               data = json.loads(path.read_text(encoding='utf-8'))
           except Exception:
               data = None
-          if status != 0 or not isinstance(data, dict) or not isinstance(data.get('results'), list) or not isinstance(data.get('errors'), list):
-              reason = Path('semgrep.stderr.txt').read_text(encoding='utf-8', errors='replace')[-2000:]
-              path.write_text(json.dumps({'results': [], 'errors': [{'level': 'error', 'message': reason or f'exit {status}'}]}, indent=2), encoding='utf-8')
+          if status not in (0, 42) or not isinstance(data, dict) or not isinstance(data.get('results'), list) or not isinstance(data.get('errors'), list):
+              results = data.get('results') if isinstance(data, dict) else None
+              path.write_text(json.dumps({'results': results if isinstance(results, list) else [],
+                                          'errors': [{'level': 'error', 'message': 'Semgrep collection failed'}]}), encoding='utf-8')
           PY
+          if [ "$status" = 0 ]; then
+            echo 'complete=true' >> "$GITHUB_OUTPUT"
+          fi
 
           if timeout --kill-after=2s 30s python scripts/security_fresh_projection.py seal --tool semgrep; then
             echo 'sealed=true' >> "$GITHUB_OUTPUT"
@@ -461,3 +465,22 @@ jobs:
           name: security-audit-evidence
           path: ci-audit-receipt.json
           if-no-files-found: error
+
+      - name: Require full Semgrep execution
+        env:
+          COMPLETE: ${{ steps.semgrep_projection.outputs.complete }}
+          SCOPE: ${{ steps.semgrep_projection.outputs.scope }}
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from scripts.collect_staged_semgrep import identity
+          scope = json.loads(os.environ["SCOPE"])
+          tool = json.loads(Path("ci-audit-receipt.json").read_bytes())["tools"]["semgrep"]
+          if any(scope[k] != v for k, v in identity(Path.cwd()).items()) or scope["report_sha256"] != tool["artifact_hash"]:
+              raise SystemExit("Semgrep execution binding mismatch")
+          print(json.dumps(scope, sort_keys=True))
+          if (os.environ["COMPLETE"] != "true" or scope["complete"] is not True or scope["timeouts"]["count"]
+                  or scope["findings"]["count"] != tool["finding_count"] or tool["capture_complete"] is not True):
+              raise SystemExit("Incomplete Semgrep execution")
+          PY

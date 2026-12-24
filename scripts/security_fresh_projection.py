@@ -24,7 +24,7 @@ REPORTS = {'gitleaks':'gitleaks.json','semgrep':'semgrep.json'}
 CONTEXTS = {tool:'.security-projection-'+tool+'.json' for tool in TOOLS}
 INVOCATIONS = {
     'gitleaks':['gitleaks','detect','--source','.','--report-format','json','--report-path','gitleaks.json','--no-banner','--redact'],
-    'semgrep':['semgrep','scan','--config','auto','--json','--output','semgrep.json'],
+    'semgrep':['python','-m','scripts.security_semgrep_scope'],
 }
 BINDING_KEYS = ('head','tree','run','attempt','refset','helper','common','gate','disposition_helper',
                 'approved_manifest','workflow','semgrep_schema','tool','invocation','requested_config')
