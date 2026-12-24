@@ -49,7 +49,7 @@ def release_only():
     if ref == CANDIDATE_REF:
         checked_candidate(os.environ, json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()), git)
         return True
-    if ref in (MAIN, "refs/heads/release/ordinary-test-merge"):
+    if ref in (MAIN, "refs/heads/release/ordinary-test-merge-2"):
         from ordinary_pdf_comparison_v6.squash_admission import checked_push, require_current_pr
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
         binding = checked_push(os.environ, event, git)

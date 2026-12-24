@@ -5,15 +5,15 @@ import re
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 REPO = "BoneManTGRM/NICO"
-MIRROR = "refs/heads/release/ordinary-test-merge"
+MIRROR = "refs/heads/release/ordinary-test-merge-2"
 MAIN = "refs/heads/main"
-CANDIDATE = "release/ordinary-candidate-recovery-3"
+CANDIDATE = "release/ordinary-candidate-recovery-4"
 CANDIDATE_REF = "refs/heads/" + CANDIDATE
 WORKFLOW = ".github/workflows/nico-ci.yml"
-PAYLOAD = "4089f41d71d0851c03faf84786b5a1b56483b664"
-PAYLOAD_TREE = "8f4d2e4aa5204ee5be451f9cf861d6d1015f5cf8"
-PRODUCT = "dfa2d9fef48511aadf5c18d560b7b680b4491650"
-FIXTURES = "47ab40c54744b3a58e1719c134deee7371dc4c2a"
+PAYLOAD = "fe77abd9b7301348406a138a991632b1d306e5f4"
+PAYLOAD_TREE = "7be670abf05b1f480b82874ede75ee3ab04393bf"
+PRODUCT = "eee31e2d5883f9f57298a1b923b26e51ef12aebc"
+FIXTURES = "68a5e3b745e59609fd68169fcf979937a3ec46fc"
 
 
 def checked_push(env, event, git):
@@ -31,7 +31,7 @@ def checked_push(env, event, git):
     sha = event["after"] if landed else merge
     revisions = [base, head, merge] + ([sha] if landed else [])
     if (not re.fullmatch("[1-9][0-9]{0,9}", number)
-            or base != "bb832500af802c18477fbc24eb6577930008a257"
+            or base != "16a2673ffc59b434402c507be8bde6082a295442"
             or len(set(revisions)) != len(revisions)
             or any(not re.fullmatch("[0-9a-f]{40}", x) or x == "0"*40 for x in [*revisions, tree])
             or not re.fullmatch("[0-9a-f]{64}", digest)):
@@ -113,7 +113,7 @@ def require_current_pr(env, binding):
     if (candidate["sha"] != head or candidate["tree"]["sha"] != tree
             or [p["sha"] for p in candidate["parents"]] != [PAYLOAD]
             or payload["sha"] != PAYLOAD or payload["tree"]["sha"] != PAYLOAD_TREE
-            or [p["sha"] for p in payload["parents"]] != ["e89df9c2bf70870a813984e1f9b754c2ddb782e0"]):
+            or [p["sha"] for p in payload["parents"]] != ["16a2673ffc59b434402c507be8bde6082a295442"]):
         raise ValueError("release-payload-lineage")
     pr = read("pulls/" + number)
     if (pr["number"] != int(number) or pr["draft"] is not False or pr["merged"] is not landed
