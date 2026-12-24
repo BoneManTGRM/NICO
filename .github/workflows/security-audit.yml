@@ -32,8 +32,14 @@ jobs:
       - name: Require exact checkout and qualified runtime before scanning
         run: |
           test "$GITHUB_REPOSITORY_ID" = 1282576027
+          workspace="$(realpath -e -- "${GITHUB_WORKSPACE:?}")"
+          test "$workspace" = /__w/NICO/NICO
+          test "$(pwd -P)" = "$workspace"
+          git config --global --add safe.directory "$workspace"
           test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
-          printf 'run=%s/%s sha=%s tree=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')"
+          tree="$(git rev-parse --verify "$GITHUB_SHA^{tree}")"
+          test "$(git write-tree)" = "$tree"
+          printf 'run=%s/%s sha=%s tree=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$tree"
           python -m venv "$RUNNER_TEMP/nico-runtime"
           "$RUNNER_TEMP/nico-runtime/bin/python" scripts/qualified_pillow.py install "$NICO_WHEEL_DIR"
           "$RUNNER_TEMP/nico-runtime/bin/pip" install --no-cache-dir -r requirements.txt --no-index
