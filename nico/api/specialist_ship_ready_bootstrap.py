@@ -7,6 +7,10 @@ import re
 import time
 from typing import Any
 
+from starlette._utils import get_route_path
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+
 from nico.admin_security import require_comprehensive_operator
 
 from nico.comprehensive_approved_lifecycle_consistency_v1 import (
@@ -47,6 +51,28 @@ from nico.comprehensive_scanner_checkout_recovery_v1 import install_scanner_chec
 
 SPECIALIST_READINESS_ROUTE = "/diagnostics/specialist-readiness"
 app = production_app
+
+# Keep the compatibility modules for stored evidence and internal composition.
+# Deny standalone creation before body parsing, inside specialist authentication.
+_RETIRED_START = re.compile(
+    r"/assessment/(?:github|express-run|mid|mid-run|full-run"
+    r"|(?:mid|full)-run/[^/]+/status"
+    r"|mid-run/[^/]+/(?:report/draft|approval/request)"
+    r"|mid-run/approval/[^/]+/[^/]+)"
+    r"|/operations/recovery/assessment/[^/]+/resume"
+    r"|/operations/final-review/\s*(?i:express)\s*/[^/]+/[^/]+"
+)
+
+
+@app.middleware("http")
+async def comprehensive_only(request: Request, call_next):
+    path = get_route_path(request.scope).rstrip("/")
+    if (path == "/service-catalog" or path.startswith("/service-catalog/")
+            or (request.method == "POST" and _RETIRED_START.fullmatch(path))):
+        return JSONResponse({"detail": {"code": "retired_assessment_product"}}, status_code=410)
+    return await call_next(request)
+
+
 SPECIALIST_ACCESS = install_specialist_access(app)
 REVIEW_SESSION_BRIDGE = install_specialist_review_session_bridge(app)
 SCANNER_EVIDENCE_INVENTORY = install_comprehensive_scanner_inventory(app)

@@ -370,12 +370,14 @@ def _front_matter_overlay(
 def _overlay_front_matter(pdf_bytes: bytes, overlay_bytes: bytes) -> bytes:
     from pypdf import PdfReader, PdfWriter
 
+    from nico.pdf_overlay import merge_report_overlay
+
     reader = PdfReader(io.BytesIO(pdf_bytes))
     overlay = PdfReader(io.BytesIO(overlay_bytes))
-    for index in range(min(2, len(reader.pages), len(overlay.pages))):
-        reader.pages[index].merge_page(overlay.pages[index], over=True)
     writer = PdfWriter()
     writer.append(reader, import_outline=True)
+    for index in range(min(2, len(writer.pages), len(overlay.pages))):
+        merge_report_overlay(writer.pages[index], overlay.pages[index])
     output = io.BytesIO()
     writer.write(output)
     return output.getvalue()

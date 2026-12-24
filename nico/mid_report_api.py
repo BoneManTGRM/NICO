@@ -93,6 +93,7 @@ def mid_draft_report_pdf_response(
 ) -> Response:
     result = generate_mid_draft_report(
         run_id,
+        stored_only=True,
         customer_id=customer_id,
         project_id=project_id,
         admin_token=x_nico_admin_token,

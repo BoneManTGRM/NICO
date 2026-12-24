@@ -34,6 +34,7 @@ BINDINGS=('head','tree','pr_head','base','run','attempt','tool','config','helper
 DISPOSITIONS={'blocking':'blocking','approved_test_placeholder':'approved_test_placeholders',
     'approved_public_verifier_digest':'approved_public_verifiers',
     'approved_public_signing_fingerprint':'approved_public_signing_fingerprints',
+    'approved_nonsecret_source_metadata':'approved_nonsecret_source_metadata',
     'approved_public_source_hash':'approved_public_source_hashes'}
 PHASES = frozenset({'cli', 'prepare', 'seal', 'emit'})
 REASONS = frozenset({
@@ -314,7 +315,7 @@ def parse_findings(raw, summary_raw):
     return result
 
 
-def validate_manifest(raw,report_raw,summary_raw,rows):
+def validate_manifest(raw,report_raw,summary_raw,rows,*,root):
     value=decode(raw)
     require(type(value)is dict and set(value)=={'artifact_schema','worker_execution_state','repository','run_id','trufflehog_capture_contract','generated_at','tools','partial_capture_tools','security_gate','human_review_required','client_delivery_allowed'})
     require(value['artifact_schema']==gate.VERSION and value['human_review_required']is True and value['client_delivery_allowed']is False)
@@ -329,7 +330,7 @@ def validate_manifest(raw,report_raw,summary_raw,rows):
         require(type(record.get('status'))is str)
     record=tools['gitleaks']
     required={'status','finding_count','artifact','artifact_hash','blocking','needs_review','approved_test_placeholders','approved_public_verifiers','triage','summary_artifact_hash'}
-    require(required<=set(record)and set(record)<=required|{'approved_public_signing_fingerprints','approved_public_source_hashes'})
+    require(required<=set(record)and set(record)<=required|{'approved_public_signing_fingerprints','approved_public_source_hashes','approved_nonsecret_source_metadata'})
     require(record['status']=='completed'and record['artifact']==REPORT and record['artifact_hash']==digest(report_raw)and record['summary_artifact_hash']==digest(summary_raw))
     require(record['finding_count']==len(rows)and record['needs_review']==0)
     triage=record['triage'];require(type(triage)is list and len(triage)==len(rows))
@@ -341,8 +342,12 @@ def validate_manifest(raw,report_raw,summary_raw,rows):
         require(type(item['disposition'])is str and item['disposition']in DISPOSITIONS)
         row['disposition']=item['disposition'];counts[item['disposition']]+=1
     for disposition,key in DISPOSITIONS.items():require(record.get(key,0)==counts[disposition])
-    expected_gate={'scope':'blocking_risk_policy','status':'blocked'if gate.evaluate_gate(tools)else'passed',
-        'blockers':gate.evaluate_gate(tools),'review_required':gate.evaluate_review_required(tools),
+    # Recompute the producer's artifact-specific decision, never trust a supplied backport.
+    observed = {**tools, 'pip-audit': gate._pip_audit(root)}
+    blockers = gate.evaluate_gate(observed, root=root)
+    require(canonical(observed['pip-audit']) == canonical(tools['pip-audit']))
+    expected_gate={'scope':'blocking_risk_policy','status':'blocked'if blockers else'passed',
+        'blockers':blockers,'review_required':gate.evaluate_review_required(tools),
         'known_production_dependency_vulnerabilities_allowed':False,'missing_required_scanners_allowed':False,
         'untriaged_secret_findings_allowed':False,'high_confidence_workflow_injection_allowed':False}
     require(canonical(value['security_gate'])==canonical(expected_gate))

@@ -56,3 +56,5 @@ Thumbs.db
 .local/
 postgres-data/
 redis-data/
+.nico-pdf-private-input/
+*.whl

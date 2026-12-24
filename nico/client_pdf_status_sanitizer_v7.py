@@ -48,13 +48,16 @@ def _flowing_review_page(text: str) -> bool:
          r'pagina de revision ([1-9][0-9]{0,3}) de ([1-9][0-9]{0,3})'),
     )
     valid_footer = False
-    for index in range(2, len(lines)):
+    for index in range(1, len(lines)):
         for boundary, draft, pattern in footers:
-            if lines[index - 2:index] != [boundary, draft]:
+            # pypdf 7 groups the draft and right-aligned counter on a single
+            # baseline. Require the complete adjacent footer in either layout.
+            if index >= 2 and lines[index - 2:index] == [boundary, draft]:
+                counter = re.fullmatch(pattern, lines[index])
+            elif lines[index - 1] == boundary:
+                counter = re.fullmatch(re.escape(draft) + " " + pattern, lines[index])
+            else:
                 continue
-            # Only the bounded whole counter line in the footer block counts.
-            # Earlier literal evidence must neither mask nor supply this value.
-            counter = re.fullmatch(pattern, lines[index])
             if counter and int(counter[1]) <= int(counter[2]):
                 valid_footer = True
     if not valid_footer:
