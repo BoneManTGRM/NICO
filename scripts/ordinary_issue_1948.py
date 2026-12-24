@@ -231,11 +231,11 @@ def mutate(path, bearer, payload=None):
         return json.loads(reply.read(reader._MAX_JSON + 1), object_pairs_hook=reader._unique_fields)
 
 
-def suite(token, expected):
-    row = get(f"/check-suites/{SUITE}", token)
-    require(row["app"]["id"] == reader._APP_ID and row["head_sha"] == MERGE
-            and row["id"] == SUITE and row["repository"]["id"] == route.REPO_ID)
-    page = get(f"/check-suites/{SUITE}/check-runs", token, filter="all", per_page=100)
+def suite(token, expected, *, merge=MERGE, suite_id=SUITE):
+    row = get(f"/check-suites/{suite_id}", token)
+    require(row["app"]["id"] == reader._APP_ID and row["head_sha"] == merge
+            and row["id"] == suite_id and row["repository"]["id"] == route.REPO_ID)
+    page = get(f"/check-suites/{suite_id}/check-runs", token, filter="all", per_page=100)
     require(page["total_count"] == len(expected) and [c["id"] for c in page["check_runs"]] == expected)
 
 

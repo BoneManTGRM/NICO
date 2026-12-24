@@ -180,11 +180,11 @@ def main():
     evidence = mirror(repo, gate.OPEN, gate.READ, deadline)
     # Pin the commissioned mirror evidence, never its shadow authorization.
     canonical = json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
-    need(hashlib.sha256(canonical).hexdigest() == "8980280bafec77905fd9dd3e942de10e43a3e6903a9cbd6f5f8aebdce4abba1f")
+    need(hashlib.sha256(canonical).hexdigest() == "87dce64e5aa31c8481509145263af41652e35881ceabfd2e05fce07eaeed35fb")
     print("Authenticated mirror uploads and contents reconciled", flush=True)
     gate.publisher(gate.READ, cutoff)
     gate.locked()
-    gate.suite(gate.READ, [])
+    gate.suite(gate.READ, [], merge=MERGE, suite_id=139563993317)
     need(origin(repo, sha, tree, run)["id"] == run and approval(repo, sha, run, mode) == auth)
     digest = hashlib.sha256(payload(sha, tree, run, row["check_suite_id"], None, evidence)).hexdigest()
     if auth:
