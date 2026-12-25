@@ -25,7 +25,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         ref: ${{ github.event.pull_request.head.sha || github.sha }}
-        fetch-depth: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/ordinary-ci-publisher') && '0' || '1' }}
+        fetch-depth: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/ordinary-publisher-1953-e9c35214') && '0' || '1' }}
         persist-credentials: false
 
     - name: Verify the fixture scope for the checked-out change

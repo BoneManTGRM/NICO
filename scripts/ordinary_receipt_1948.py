@@ -49,10 +49,8 @@ def mirror(repo, opener, token, deadline):
 
 
 def origin(repo, sha, tree, run_id):
-    event, = [e for e in repo("/activity", ref=route.REF, per_page=100) if e["after"] == sha]
-    need(event["actor"]["id"] == route.OWNER_ID and event["actor"]["login"] == route.OWNER
-         and event["activity_type"] == "push" and event["ref"] == route.REF
-         and event["before"] == route.COMMISSIONING_PARENT)
+    import ordinary_issue_1948 as gate
+    event = gate.creation(repo, sha)
     path = f"/actions/workflows/{WID}/runs"
     page = repo(path, branch=route.BRANCH, head_sha=sha, event="push", per_page=100)
     row, = reader._bounded_page(page, "workflow_runs", 1)["workflow_runs"]
@@ -63,21 +61,21 @@ def origin(repo, sha, tree, run_id):
              and r["head_sha"] == r["head_commit"]["id"] == sha and r["path"] == PATH
              and r["workflow_id"] == WID and r["head_branch"] == route.BRANCH
              and r["head_commit"]["tree_id"] == tree and r["check_suite_id"] == row["check_suite_id"])
-    return row
+    return dict(row, enrollment_event=event["id"], enrolled_at=event["timestamp"])
 
 
-def approval(repo, sha, run, mode):
+def approval(repo, sha, run, mode, binding):
     # The approvals endpoint has no attempt ID or approval timestamp.
     # Only record references this environment, after an unapproved readiness.
     import ordinary_issue_1948 as gate
     env = repo("/environments/" + gate.ENV)
     rules = env["protection_rules"]
-    need(env["id"] == 31378755964 and env["name"] == gate.ENV
+    need(env["id"] == binding[0] and env["name"] == gate.ENV
          and env["can_admins_bypass"] is False
          and sorted(r["type"] for r in rules) == ["branch_policy", "required_reviewers"])
     rule, = [r for r in rules if r["type"] == "required_reviewers"]
     reviewer, = rule["reviewers"]
-    need(rule["id"] == 77890782 and rule["prevent_self_review"] is False and reviewer["type"] == "User"
+    need(rule["id"] == binding[2] and rule["prevent_self_review"] is False and reviewer["type"] == "User"
          and reviewer["reviewer"]["id"] == route.OWNER_ID)
     reviews = repo(f"/actions/runs/{run}/approvals")
     if mode == "readiness":
@@ -164,35 +162,40 @@ def main():
     need("APP_KEY" not in os.environ)
     sha, run, repo = gate.SHA, gate.RUN, gate.get
     tree = route.git("rev-parse", "HEAD^{tree}")
-    gate.locked()
+    seals = gate.locked()
     row = origin(repo, sha, tree, run)
     need(row["status"] == "in_progress" and row["conclusion"] is None)
     mode, = sys.argv[1:]
     need(mode in ("readiness", "record", "readback") and os.environ["GITHUB_JOB"] == mode)
     if mode == "readiness":
         gate.wait_for_publisher(gate.READ)
-    auth = approval(repo, sha, run, mode)
     # Bound fresh evidence reads, never the owner's decision time.
+    binding = gate.environment_binding(gate.READ)
+    auth = approval(repo, sha, run, mode, binding)
     cutoff = gate.epoch(auth["ready_at"]) if auth else int(time.time())
     deadline = int(time.time()) + 480
-    gate.publisher(gate.READ, cutoff)
+    need(gate.publisher(gate.READ, cutoff) == binding)
     print("Protected publisher CI and environment reconciled", flush=True)
     evidence = mirror(repo, gate.OPEN, gate.READ, deadline)
     # Pin the commissioned mirror evidence, never its shadow authorization.
     canonical = json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
     need(hashlib.sha256(canonical).hexdigest() == "87dce64e5aa31c8481509145263af41652e35881ceabfd2e05fce07eaeed35fb")
     print("Authenticated mirror uploads and contents reconciled", flush=True)
-    gate.publisher(gate.READ, cutoff)
-    gate.locked()
+    need(gate.publisher(gate.READ, cutoff) == binding and gate.locked() == seals)
     gate.suite(gate.READ, [], merge=MERGE, suite_id=139563993317)
-    need(origin(repo, sha, tree, run)["id"] == run and approval(repo, sha, run, mode) == auth)
+    again = origin(repo, sha, tree, run)
+    need(all(again[k] == row[k] for k in ("enrollment_event", "enrolled_at", "check_suite_id"))
+         and approval(repo, sha, run, mode, binding) == auth)
+    evidence = dict(evidence, enrollment=dict(event=row["enrollment_event"],
+                    at=row["enrolled_at"], lock=seals[0], seal=seals[1], environment=binding[0],
+                    branch_policy=binding[1], reviewer_rule=binding[2]))
     digest = hashlib.sha256(payload(sha, tree, run, row["check_suite_id"], None, evidence)).hexdigest()
     if auth:
         need(digest == auth["evidence_sha256"])
     if mode == "readback":
         readback(repo, gate.OPEN, gate.READ, sha, tree, run, row["check_suite_id"], auth, evidence)
-        gate.locked()
-        need(approval(repo, sha, run, mode) == auth and time.time() < deadline)
+        need(gate.locked() == seals and gate.publisher(gate.READ, cutoff) == binding)
+        need(approval(repo, sha, run, mode, binding) == auth and time.time() < deadline)
         return
     page = repo(f"/actions/runs/{run}/artifacts", per_page=100)
     reader._bounded_page(page, "artifacts", 0)

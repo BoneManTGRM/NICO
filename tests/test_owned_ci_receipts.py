@@ -134,7 +134,7 @@ def test_workflow_consumes_positive_scope_before_external_corpus_and_public_uplo
         "owned": "${{ steps.route.outputs.owned }}",
         "publisher_tree": "${{ steps.route.outputs.publisher_tree }}",
     }
-    assert qt["steps"][0]["with"]["fetch-depth"] == "${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/ordinary-ci-publisher') && '0' || '1' }}"
+    assert qt["steps"][0]["with"]["fetch-depth"] == "${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/ordinary-publisher-1953-e9c35214') && '0' || '1' }}"
     external = next(step for step in qt["steps"] if step.get("with", {}).get("repository") == "bitcoin/bitcoin")
     local = next(step for step in qt["steps"] if "verify_owned_qt_translation_corpus.py" in step.get("run", ""))
     assert external["if"] == (
@@ -251,7 +251,7 @@ def test_ordinary_publisher_bootstrap_has_no_publication_or_environment():
     path = ROOT / ".github/workflows/ordinary-ci-publisher.yml"
     workflow = yaml.load(path.read_bytes(), Loader=yaml.BaseLoader)
     assert set(workflow) == {"name", "on", "permissions", "jobs"}
-    assert workflow["on"] == {"push": {"branches": ["release/ordinary-ci-publisher"]}}
+    assert workflow["on"] == {"push": {"branches": ["release/ordinary-publisher-1953-e9c35214"]}}
     assert workflow["permissions"] == {"contents": "read"}
     assert set(workflow["jobs"]) == {"bootstrap-review"}
     job = workflow["jobs"]["bootstrap-review"]
@@ -263,6 +263,6 @@ def test_ordinary_publisher_bootstrap_has_no_publication_or_environment():
         "ref": "${{ github.sha }}", "fetch-depth": "2", "persist-credentials": "false",
     }
     assert set(source) == {"name", "shell", "run"}
-    assert 'test "$(git rev-parse HEAD^)" = 12ea8000301d2eaee6d2c47a922369501b7930a2' in source["run"]
+    assert 'test "$(git rev-parse HEAD^)" = 311bf87c61368ae86ecf621fa945861be55b9a71' in source["run"]
     assert "ordinary_publisher_first_push.py" in source["run"]
     assert "ast.parse" in source["run"]

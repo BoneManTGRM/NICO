@@ -7,6 +7,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 from urllib.request import Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -15,7 +16,7 @@ import ordinary_merge_verdict as policy
 import ordinary_publisher_first_push as route
 
 MERGE = "74159b83bac3ca002d8e68983c85763246f54279"
-ENV = "nico-ordinary-ci-publisher"
+ENV = "nico-1953-e9c35214"
 SUITE = 138063984263  # Release Gate suite, distinct from Actions
 OPEN = build_opener(reader._NoRedirect())
 PREFIX = reader._PREFIX
@@ -61,37 +62,78 @@ def release():
     return row["id"], epoch(row["created_at"])
 
 
+def positive(value):
+    require(type(value) is int and value > 0)
+    return value
+
+
+def creation(repo, sha):
+    event, = repo("/activity", ref=route.REF, per_page=100)
+    require(event["actor"]["id"] == route.OWNER_ID and event["actor"]["login"] == route.OWNER
+         and event["activity_type"] == "branch_creation" and event["ref"] == route.REF
+         and event["before"] == "0" * 40 and event["after"] == sha
+         and type(event["id"]) is int and event["id"] > 0)
+    epoch(event["timestamp"])
+    return event
+
+
 def locked(*, restoring=False):
+    # The external enrollment record must independently pin the commit, rule IDs
+    # and explicit empty bypass lists. Read-only GitHub views can omit the latter.
     stage("publisher-ref")
-    require(get("/git/ref/heads/" + route.BRANCH)["object"]["sha"] == SHA)
+    ref = get("/git/ref/heads/" + route.BRANCH)
+    require(ref["ref"] == route.REF and ref["object"]["type"] == "commit"
+            and ref["object"]["sha"] == SHA)
     stage("effective-rules")
-    rules = get("/rules/branches/release%2Fordinary-ci-publisher")
-    effective = {r["type"] for r in rules if r["ruleset_id"] == 29968133}
-    required = {"creation", "update", "deletion", "non_fast_forward"}
-    require(effective >= required or (restoring and effective == required - {"update"}))
-    stage("ruleset")
-    detail = get("/rulesets/29968133")
-    require(detail["id"] == 29968133 and detail["enforcement"] == "active")
-    # GitHub hides bypasses from read-only roles. Owner must verify zero
-    # bypasses before the exact release comment. Never infer zero from omission.
-    if "bypass_actors" in detail:
-        require(detail["bypass_actors"] == [])
-    restored = effective >= required and {r["type"] for r in detail["rules"]} >= required
-    require(restoring or restored)
-    return restored
+    rows = get("/rules/branches/" + quote(route.BRANCH, safe=""))
+
+    def exact(types, name):
+        selected = [r for r in rows if r["type"] in types]
+        require(len(selected) == len(types) and {r["type"] for r in selected} == types)
+        identifier, = {positive(r["ruleset_id"]) for r in selected}
+        detail = get(f"/rulesets/{identifier}")
+        require(detail["id"] == identifier and detail["name"] == name
+                and detail["enforcement"] == "active" and detail["target"] == "branch"
+                and detail["source_type"] == "Repository" and detail["source"] == route.REPO
+                and detail["conditions"] == {"ref_name": {"include": [route.REF], "exclude": []}}
+                and len(detail["rules"]) == len(types)
+                and {r["type"] for r in detail["rules"]} == types)
+        if "bypass_actors" in detail:
+            require(detail["bypass_actors"] == [])
+        return identifier
+
+    environment, policy_id, reviewer = environment_binding(READ)
+    lock = exact({"update", "deletion", "non_fast_forward"},
+                 f"nico-1953-lock-{SHA}-{environment}-{policy_id}-{reviewer}")
+    if restoring and not any(r["type"] == "creation" for r in rows):
+        return False
+    event = creation(get, SHA)
+    seal = exact({"creation"}, f"nico-1953-seal-{lock}-{event['id']}-{RUN}")
+    require(lock != seal)
+    return (lock, seal)
 
 
-def publisher(token, approved):
+def environment_binding(token):
     stage("environment")
     env = get("/environments/" + ENV, token)
-    require(env["id"] == 31378755964 and env["name"] == ENV
+    require(env["name"] == ENV and env["id"] != 31378755964
             and env["deployment_branch_policy"] == {"custom_branch_policies": True,
                                                    "protected_branches": False})
     require(env["can_admins_bypass"] is False)
     stage("branch-policy")
     policies = get("/environments/" + ENV + "/deployment-branch-policies", token, per_page=100)
     branch, = reader._bounded_page(policies, "branch_policies", 1)["branch_policies"]
-    require(branch["id"] == 71662710 and branch["name"] == route.BRANCH and branch["type"] == "branch")
+    require(branch["name"] == route.BRANCH and branch["type"] == "branch")
+    review, = [r for r in env["protection_rules"] if r["type"] == "required_reviewers"]
+    reviewer, = review["reviewers"]
+    require(sorted(r["type"] for r in env["protection_rules"]) == ["branch_policy", "required_reviewers"]
+            and review["prevent_self_review"] is False and reviewer["type"] == "User"
+            and reviewer["reviewer"]["id"] == route.OWNER_ID)
+    return (positive(env["id"]), positive(branch["id"]), positive(review["id"]))
+
+
+def publisher(token, approved):
+    binding = environment_binding(token)
     stage("publisher-ci-bootstrap")
     for wid, names in ((307341347, policy._JOB_NAMES), (460669493, {"bootstrap-review"})):
         page = get(f"/actions/workflows/{wid}/runs", token, branch=route.BRANCH,
@@ -129,6 +171,8 @@ def publisher(token, approved):
                 step("Verify complete original corpus membership and exact classification", "skipped")
             if job["name"] == "bootstrap-review":
                 step("Verify source-only bootstrap")
+
+    return binding
 
 
 def encode(data):
