@@ -242,3 +242,69 @@ def test_ignored_fields_canaries_and_nonfinite_capture(capture_root):
     assert CANARY.encode()not in output and p.validate_console(output)
     finding['Entropy']=float('nan')
     with pytest.raises(p.Invalid,match='gitleaks_validation'):complete(capture_root,[finding])
+
+
+def test_emit_reconciles_current_runtime_and_rejects_changed_review(capture_root, monkeypatch):
+    original = _clean_evidence
+    runtime = capture_root / 'pip-audit-runtime.json'
+    runtime.write_bytes(b'{}')
+
+    def report(root):
+        original(root)
+        _write(root, 'pip-audit.json', {'dependencies': [{'name': 'pillow', 'vulns': [{}]}]})
+
+    def review(root, dependencies):
+        assert root == capture_root and dependencies[0]['name'] == 'pillow'
+        return {'status': 'qualified', 'runtime_audit_sha256': p.common.digest(runtime.read_bytes())}
+
+    monkeypatch.setitem(complete.__globals__, '_clean_evidence', report)
+    monkeypatch.setattr(gate, '_pillow_backport', review)
+    assert p.validate_console(complete(capture_root))
+    runtime.write_bytes(b'{"changed":true}')
+    with pytest.raises(p.Invalid, match='manifest'):
+        p.emit(capture_root)
+
+
+def test_nested_timeout_retains_findings_without_complete_credit(capture_root):
+    report = {'version': '1.185.0', 'results': [{'check_id': 'review'}], 'errors': [],
+              'time': {'fixpoint_timeouts': [{'message': CANARY}]}}
+    out = complete(capture_root, semgrep=report)
+    assert CANARY.encode() not in out and p.validate_console(out)
+    record = json.loads((capture_root / 'scanner-worker-artifact.json').read_bytes())['tools']['semgrep']
+    assert record['finding_count'] == record['diagnostic_count'] == 1
+    assert record['capture_complete'] is False
+    report['time']['fixpoint_timeouts'] = None
+    _write(capture_root, 'semgrep.json', report)
+    assert gate._semgrep(capture_root)['status'] == 'unavailable'
+
+
+def test_security_full_plan_requires_unique_findings_and_complete_execution():
+    from copy import deepcopy
+    from scripts.security_semgrep_scope import reconcile
+
+    scope = ({"rule": {}}, {"target": ("a.py", "python")}, {"a.py": (10, "0" * 64)})
+    result = dict(check_id="rule", path="a.py", start=dict(line=1, col=1, offset=0),
+                  end=dict(line=1, col=2, offset=1),
+                  extra=dict(engine_kind="OSS", severity="WARNING", message=CANARY, metadata={}))
+    scan = dict(version="1.185.0", engine_requested="OSS", errors=[], skipped_rules=[],
+                time={"fixpoint_timeouts": []}, paths={"scanned": ["a.py"]}, results=[result])
+    reconcile(scan, *scope)
+    for invalid in (dict(results=[result, deepcopy(result)]), dict(time={}),
+                    dict(time={"fixpoint_timeouts": [{}]}), dict(skipped_rules=["rule"]),
+                    dict(paths={"scanned": []}), dict(paths={"scanned": ["a.py", "a.py"]}),
+                    dict(results=[dict(result, check_id="other")])):
+        with pytest.raises(ValueError):
+            reconcile(dict(scan, **invalid), *scope)
+    with pytest.raises(ValueError):
+        reconcile(scan, *scope[:2], {})
+
+
+def test_security_workflow_retains_partial_receipt_and_rejects_incomplete_scan():
+    workflow = yaml.safe_load((Path(__file__).parents[1]/'.github/workflows/security-audit.yml').read_text())
+    steps = workflow["jobs"]["audit-evidence"]["steps"]
+    assert steps[-2]["name"] == "Retain verified security receipt"
+    gate_step = steps[-1]
+    assert gate_step["name"] == "Require full Semgrep execution"
+    assert gate_step["env"]["SCOPE"] == "${{ steps.semgrep_projection.outputs.scope }}"
+    assert 'scope["report_sha256"] != tool["artifact_hash"]' in gate_step["run"]
+    assert 'tool["capture_complete"] is not True' in gate_step["run"]

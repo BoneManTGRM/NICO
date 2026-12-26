@@ -651,7 +651,7 @@ jobs:
 
     - name: Read immutable PDF comparison source
       id: v6_source
-      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && ((github.event.created == true && (github.ref == 'refs/heads/release/ordinary-production-promotion-v22' || github.ref == 'refs/heads/release/ordinary-candidate-recovery-3' || github.ref == 'refs/heads/release/ordinary-test-merge')) || (github.event.created == false && github.ref == 'refs/heads/main')) && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' }}
+      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && ((github.event.created == true && (github.ref == 'refs/heads/release/ordinary-production-promotion-v22' || github.ref == 'refs/heads/release/ordinary-candidate-recovery-8' || github.ref == 'refs/heads/release/ordinary-test-merge-3')) || (github.event.created == false && github.ref == 'refs/heads/main')) && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' }}
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         ref: ${{ github.sha }}
@@ -661,7 +661,7 @@ jobs:
 
     - name: Read immutable PDF comparison control-production
       id: v6_control_production
-      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && ((github.event.created == true && (github.ref == 'refs/heads/release/ordinary-production-promotion-v22' || github.ref == 'refs/heads/release/ordinary-candidate-recovery-3' || github.ref == 'refs/heads/release/ordinary-test-merge')) || (github.event.created == false && github.ref == 'refs/heads/main')) && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' }}
+      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && ((github.event.created == true && (github.ref == 'refs/heads/release/ordinary-production-promotion-v22' || github.ref == 'refs/heads/release/ordinary-candidate-recovery-8' || github.ref == 'refs/heads/release/ordinary-test-merge-3')) || (github.event.created == false && github.ref == 'refs/heads/main')) && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' }}
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         ref: bb832500af802c18477fbc24eb6577930008a257
@@ -671,7 +671,7 @@ jobs:
 
     - name: Read immutable PDF comparison control-staging
       id: v6_control_staging
-      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && ((github.event.created == true && (github.ref == 'refs/heads/release/ordinary-production-promotion-v22' || github.ref == 'refs/heads/release/ordinary-candidate-recovery-3' || github.ref == 'refs/heads/release/ordinary-test-merge')) || (github.event.created == false && github.ref == 'refs/heads/main')) && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' }}
+      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && ((github.event.created == true && (github.ref == 'refs/heads/release/ordinary-production-promotion-v22' || github.ref == 'refs/heads/release/ordinary-candidate-recovery-8' || github.ref == 'refs/heads/release/ordinary-test-merge-3')) || (github.event.created == false && github.ref == 'refs/heads/main')) && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' }}
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         ref: 164486315ffe153828874ae0598281c2233c02bd
@@ -681,7 +681,7 @@ jobs:
 
     - name: Require immutable PDF replay and bound release parity
       id: v6_exact_pdf_comparison
-      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && ((github.event.created == true && (github.ref == 'refs/heads/release/ordinary-production-promotion-v22' || github.ref == 'refs/heads/release/ordinary-candidate-recovery-3' || github.ref == 'refs/heads/release/ordinary-test-merge')) || (github.event.created == false && github.ref == 'refs/heads/main')) && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' && steps.v6_source.outcome == 'success' && steps.v6_control_production.outcome == 'success' && steps.v6_control_staging.outcome == 'success' }}
+      if: ${{ !cancelled() && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.triggering_actor == github.actor && github.event_name == 'push' && github.event.forced == false && github.event.deleted == false && github.run_attempt == 1 && ((github.event.created == true && (github.ref == 'refs/heads/release/ordinary-production-promotion-v22' || github.ref == 'refs/heads/release/ordinary-candidate-recovery-8' || github.ref == 'refs/heads/release/ordinary-test-merge-3')) || (github.event.created == false && github.ref == 'refs/heads/main')) && matrix.shard == 0 && needs.qt_applicability.outputs.release_tree != '' && steps.v6_source.outcome == 'success' && steps.v6_control_production.outcome == 'success' && steps.v6_control_staging.outcome == 'success' }}
       timeout-minutes: 16
       shell: bash
       env:

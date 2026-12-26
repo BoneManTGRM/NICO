@@ -128,7 +128,19 @@ def _approved_bindings():
     return frozenset(identities)
 
 
-def approved_indices(raw_report, raw_summary, findings, summary):
+# Full redacted shapes in run 51344817704, from b8060b4532aad6ddbe292ef0e418178be5fe6fb0.
+# Keep these distinct from the 36-entry analyzer digest manifest.
+REVIEWED_SOURCE_METADATA = frozenset({
+    # scripts/assemble_cli_facade_evidence.py:17, recomputed CLI script pin.
+    ('a6b8bb3067079563f4d4e95753c6c7d952ddfd54d4c6d2a10925272d177ccc3f',
+     '543717e541fb50b14e30279b49ff5dd79d30f7615cc8804683c531cfd1d64827'),
+    # nico/ordinary_reviewer_callback_v1.py:283, attribute expression, no literal.
+    ('b5edfe19d744d13ce1dfad01686bca76832b11c633854ad823ea45266a8e7e72',
+     'abb1f5dc9c6382144969e38377e4d260573bcc4d911fa9840010508c4681a59f'),
+})
+
+
+def approved_indices(raw_report, raw_summary, findings, summary, *, source_metadata=False):
     """Return only exact reviewed indices from a fully validated matching capture.
 
     Canonical byte comparison preserves JSON type distinctions (e.g. bool/int)
@@ -148,6 +160,8 @@ def approved_indices(raw_report, raw_summary, findings, summary):
         _require(_canonical(parsed) == _canonical(findings)
                  and _canonical(captured_summary) == _canonical(summary))
         approved = _approved_bindings()
+        if source_metadata:
+            approved = REVIEWED_SOURCE_METADATA
         seen = set()
         indices = set()
         for index, finding in enumerate(parsed):
@@ -161,10 +175,10 @@ def approved_indices(raw_report, raw_summary, findings, summary):
         return frozenset()
 
 
-def approved_indices_from_files(root, findings, summary):
+def approved_indices_from_files(root, findings, summary, *, source_metadata=False):
     try:
         report = _bounded_read(root / 'gitleaks.json')
         captured_summary = _bounded_read(root / 'gitleaks-summary.json')
     except (OSError, ValueError):
         return frozenset()
-    return approved_indices(report, captured_summary, findings, summary)
+    return approved_indices(report, captured_summary, findings, summary, source_metadata=source_metadata)

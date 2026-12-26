@@ -540,45 +540,8 @@ def _roadmap_packages(
             related = [stub["finding_id"] for stub in finding_stubs if not categories or stub["category"] in categories]
             for finding_id in related:
                 mapping[finding_id].append(package_id)
-            raw_acceptance = package.get("acceptance_criteria") or package.get("acceptance") or []
-            if isinstance(raw_acceptance, str):
-                raw_acceptance = [raw_acceptance]
-            acceptance = [
-                _criterion_from_text(
-                    finding_id=package_id,
-                    index=index,
-                    description=_text(value, 700),
-                    commit_sha=commit_sha,
-                    category="roadmap_work_package",
-                    location=title,
-                )
-                for index, value in enumerate(raw_acceptance or ["The work package is verified against the remediation commit."], start=1)
-            ]
-            dependencies = [_text(item, 300) for item in package.get("dependencies") or [] if _text(item, 300)]
-            effort = _text(package.get("effort") or package.get("effort_range") or "Requires estimation", 80)
-            output.append(
-                RoadmapWorkPackage(
-                    work_package_id=package_id,
-                    title=title,
-                    time_window=time_window,  # type: ignore[arg-type]
-                    related_finding_ids=related,
-                    objective=_text(package.get("objective"), 700) or "Resolve the related evidence-bound risks in dependency order.",
-                    ordered_implementation_steps=[
-                        "Confirm scope and evidence anchors against the assessed commit.",
-                        "Implement the bounded remediation and associated tests.",
-                        "Run the structured acceptance criteria against the remediation commit.",
-                    ],
-                    dependencies=dependencies,
-                    owner_role=_text(package.get("owner_role") or package.get("owner"), 120) or "Product Engineering Architect",
-                    supporting_roles=[_text(item, 120) for item in package.get("supporting_roles") or [] if _text(item, 120)],
-                    effort_range=effort,
-                    classification=_classification(effort, time_window, dependencies),
-                    expected_technical_impact=_text(package.get("expected_impact"), 700) or "Improves the affected technical control and verification coverage.",
-                    expected_business_impact=_text(package.get("expected_business_impact"), 700) or "Reduces delivery uncertainty, rework exposure, and decision latency.",
-                    acceptance_criteria=acceptance,
-                    residual_risk=_residual_risk(Priority.P1, "roadmap"),
-                    sequencing_rationale=_text(window.get("objective"), 500) or "Scheduled according to risk, dependency, and verification readiness.",
-                )
+            _append_work_package(
+                output, package, package_id, title, time_window, related, commit_sha, window
             )
     first_30_day = next((item.work_package_id for item in output if item.time_window == "0-30 days"), None)
     if first_30_day:
@@ -589,6 +552,58 @@ def _roadmap_packages(
                     if package.work_package_id == first_30_day and stub["finding_id"] not in package.related_finding_ids:
                         package.related_finding_ids.append(stub["finding_id"])
     return output, mapping
+
+
+def _append_work_package(
+    output: list[RoadmapWorkPackage],
+    package: dict[str, Any],
+    package_id: str,
+    title: str,
+    time_window: str,
+    related: list[str],
+    commit_sha: str,
+    window: dict[str, Any],
+) -> None:
+    raw_acceptance = package.get("acceptance_criteria") or package.get("acceptance") or []
+    if isinstance(raw_acceptance, str):
+        raw_acceptance = [raw_acceptance]
+    acceptance = [
+        _criterion_from_text(
+            finding_id=package_id,
+            index=index,
+            description=_text(value, 700),
+            commit_sha=commit_sha,
+            category="roadmap_work_package",
+            location=title,
+        )
+        for index, value in enumerate(raw_acceptance or ["The work package is verified against the remediation commit."], start=1)
+    ]
+    dependencies = [_text(item, 300) for item in package.get("dependencies") or [] if _text(item, 300)]
+    effort = _text(package.get("effort") or package.get("effort_range") or "Requires estimation", 80)
+    output.append(
+        RoadmapWorkPackage(
+            work_package_id=package_id,
+            title=title,
+            time_window=time_window,  # type: ignore[arg-type]
+            related_finding_ids=related,
+            objective=_text(package.get("objective"), 700) or "Resolve the related evidence-bound risks in dependency order.",
+            ordered_implementation_steps=[
+                "Confirm scope and evidence anchors against the assessed commit.",
+                "Implement the bounded remediation and associated tests.",
+                "Run the structured acceptance criteria against the remediation commit.",
+            ],
+            dependencies=dependencies,
+            owner_role=_text(package.get("owner_role") or package.get("owner"), 120) or "Product Engineering Architect",
+            supporting_roles=[_text(item, 120) for item in package.get("supporting_roles") or [] if _text(item, 120)],
+            effort_range=effort,
+            classification=_classification(effort, time_window, dependencies),
+            expected_technical_impact=_text(package.get("expected_impact"), 700) or "Improves the affected technical control and verification coverage.",
+            expected_business_impact=_text(package.get("expected_business_impact"), 700) or "Reduces delivery uncertainty, rework exposure, and decision latency.",
+            acceptance_criteria=acceptance,
+            residual_risk=_residual_risk(Priority.P1, "roadmap"),
+            sequencing_rationale=_text(window.get("objective"), 500) or "Scheduled according to risk, dependency, and verification readiness.",
+        )
+    )
 
 
 def _normalize_findings(

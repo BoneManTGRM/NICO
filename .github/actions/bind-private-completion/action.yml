@@ -9,7 +9,7 @@ runs:
         set -euo pipefail
         python -m venv "${RUNNER_TEMP}/nico-private-closure-python"
         "${RUNNER_TEMP}/nico-private-closure-python/bin/python" -m pip install --disable-pip-version-check --no-cache-dir \
-          "pypdf>=6.21.4,<7" "reportlab>=4,<5"
+          "pypdf>=7.2.0,<8" "reportlab>=4,<5"
     - name: Wait for and capture every exact-current-head production context
       id: current_head
       shell: bash

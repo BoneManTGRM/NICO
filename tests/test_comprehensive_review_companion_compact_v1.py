@@ -156,7 +156,8 @@ def test_review_geometry_rejects_real_drawn_overlap(spanish,production_layout,oc
     from reportlab.pdfgen.canvas import Canvas
     from nico.comprehensive_pdf_layout_polish_v1 import _render_polished_review_pdf
     render = _render_polished_review_pdf if production_layout else render_paired_substantive_review_pdf
-    reader=PdfReader(io.BytesIO(render(_canonical(),spanish=spanish)))
+    from pypdf import PdfWriter
+    reader=PdfWriter(clone_from=io.BytesIO(render(_canonical(),spanish=spanish)))
     page=next(p for p in reader.pages if any(item[0]=='label' for item in _review_geometry(p)))
     box=next(item[1] for item in _review_geometry(page) if item[0]=='label')
     stream=io.BytesIO();canvas=Canvas(stream,pagesize=(float(page.mediabox.width),float(page.mediabox.height)))

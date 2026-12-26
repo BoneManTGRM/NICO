@@ -1,4 +1,6 @@
 """Freeze the CE 1.185.0 Registry input and check the native planner retained it."""
+import hashlib
+import os
 import json
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -162,3 +164,85 @@ def verify_rules(requested: dict, resolved: dict) -> None:
             langs = sorted({"ts", *(aliases.get(lang, lang) for lang in langs)})
         if _canonical(dict(raw, languages=langs)) != _canonical(planned):
             raise ValueError("requested-rule-changed")
+
+
+# Exact NICO CE build. The upstream CLI looks in semgrep/bin before PATH.
+CORE_SHA = "2c26456ec2d25988e90b494b542a1186bab3225003fe8689aa9f8c5fdc9b8344"
+CORE_URL = ("https://raw.githubusercontent.com/BoneManTGRM/NICO/"
+            "3daaee356fa3fc977bc88c8ebf19693f4371f659/artifacts/semgrep-1.185.0-2c26456ec2d2/core.xz")
+QUALIFICATION_REF = "refs/heads/qualification/pillow-13.0.0-6ecba8f6934c"
+QUALIFIED = {
+    "rules": (1074, "ce0df9e46ed19cc7fa7b51342004fc36f488441f469022d6574a134a84b2d7c2"),
+    "targets": (5955, "3cbbe610521da72855bd9a74f3b55f2723e7f522d444f2739db68f4ee3158d59"),
+    "findings": (166, "5f24a1e1ef929be39d3b04bd8d962362bd385b1d7d21c95dbfe187f18f567c99"),
+}
+
+
+def _file_sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def install(core, chunks):
+    import lzma
+    import tempfile
+
+    if (core.is_symlink() or not core.is_file()
+            or _file_sha(core) != "38fd08794fa488263b4a324f1b71eb6c0817f0ddaff372d46fe3629b3f78672d"):
+        raise ValueError("unexpected-stock-core")
+    with tempfile.TemporaryDirectory(dir=core.parent) as temp:
+        archive = Path(temp) / "core.xz"
+        binary = Path(temp) / "core"
+        with archive.open("xb") as stream:
+            for chunk in chunks:
+                if stream.tell() + len(chunk) > 48998652:
+                    raise ValueError("oversized-engine-archive")
+                stream.write(chunk)
+        if _file_sha(archive) != "d832251efb4cc4fdef8484566f61528e1ea6ee16404a9bc724602ae7eb67049f":
+            raise ValueError("engine-archive-drift")
+        with lzma.open(archive) as source, binary.open("xb") as dest:
+            while chunk := source.read(1024 * 1024):
+                if dest.tell() + len(chunk) > 257743904:
+                    raise ValueError("oversized-core")
+                dest.write(chunk)
+        if _file_sha(binary) != CORE_SHA:
+            raise ValueError("engine-drift")
+        binary.chmod(0o555)
+        binary.replace(core)
+    if _file_sha(core) != CORE_SHA:
+        raise ValueError("installed-engine-drift")
+
+
+def require_engine(core, digest):
+    if "NICO_SEMGREP_CORE" in os.environ:
+        if (core != Path(os.environ["NICO_SEMGREP_CORE"]) or digest != CORE_SHA
+                or _file_sha(core) != CORE_SHA):
+            raise ValueError("engine-changed")
+
+
+def check_population(**groups):
+    if os.environ.get("GITHUB_REF") != QUALIFICATION_REF:
+        return
+    if (os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"):
+        raise ValueError("unexpected-qualification-event")
+    for key, values in groups.items():
+        members = sorted(hashlib.sha256(_canonical(v).encode()).hexdigest() for v in values)
+        if (len(members), hashlib.sha256(_canonical(members).encode()).hexdigest()) != QUALIFIED[key]:
+            raise ValueError("qualification-" + key + "-drift")
+
+
+if __name__ == "__main__":
+    root = Path(os.environ["RUNNER_TEMP"]).resolve() / "nico-semgrep"
+    core, = root.glob("lib/python*/site-packages/semgrep/bin/semgrep-core")
+    if core.resolve() != core or root.is_relative_to(Path.cwd()):
+        raise SystemExit("unexpected Semgrep environment")
+    with requests.Session() as session:
+        session.trust_env = False
+        with session.get(CORE_URL, stream=True, timeout=(10, 60), allow_redirects=False) as response:
+            if response.status_code != 200 or response.url != CORE_URL:
+                raise SystemExit("Semgrep engine unavailable")
+            install(core, response.iter_content(1024 * 1024))
+    with Path(os.environ["GITHUB_ENV"]).open("a") as out:
+        print(f"NICO_SEMGREP_CORE={core}", file=out)
+    print("Verified NICO Semgrep CE engine", CORE_SHA)

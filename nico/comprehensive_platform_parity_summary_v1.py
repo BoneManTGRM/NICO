@@ -112,6 +112,7 @@ def overlay_platform_parity_summary(
         raise ValueError("platform-parity summary requires a valid PDF")
 
     from pypdf import PdfReader, PdfWriter
+    from nico.pdf_overlay import merge_report_overlay
     from reportlab.lib import colors
     from reportlab.pdfgen import canvas
 
@@ -141,10 +142,9 @@ def overlay_platform_parity_summary(
     overlay.save()
 
     overlay_page = PdfReader(io.BytesIO(overlay_buffer.getvalue())).pages[0]
-    first.merge_page(overlay_page)
 
     writer = PdfWriter()
-    writer.add_page(first)
+    merge_report_overlay(writer.add_page(first), overlay_page)
     for page in reader.pages[1:]:
         writer.add_page(page)
     output = io.BytesIO()
