@@ -1,14 +1,14 @@
-name: NICO protected mirror verdict 1953 (no merge or deployment)
+name: NICO protected landed verdict 1953 (no merge or deployment)
 on:
   push:
-    branches: [release/ordinary-publisher-1953-e9c35214-v2]
+    branches: [release/ordinary-landed-1953-be72c77a]
 permissions:
   contents: read
   actions: read
   checks: read
   pull-requests: read
 concurrency:
-  group: nico-ordinary-mirror-1953-e9c35214-v2
+  group: nico-ordinary-landed-1953-be72c77a
   cancel-in-progress: false
 jobs:
   admit:
@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     environment:
-      name: nico-1953-admit-v2
+      name: nico-1953-landed-admit
       deployment: false
     outputs:
       enrollment: ${{ steps.enroll.outputs.enrollment }}
@@ -48,7 +48,7 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 2
           persist-credentials: false
-      - name: Verify protected publisher and mirror evidence
+      - name: Verify protected publisher and landed evidence
         id: verify
         env:
           READ_TOKEN: ${{ github.token }}
@@ -60,7 +60,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     environment:
-      name: nico-1953-verdict-v2
+      name: nico-1953-landed-verdict
       deployment: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -68,17 +68,17 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 2
           persist-credentials: false
-      - name: Reconcile exact mirror and owner authorization
+      - name: Reconcile exact landed and owner authorization
         env:
           READ_TOKEN: ${{ github.token }}
           ENROLLMENT: ${{ needs.admit.outputs.enrollment }}
           READY_DIGEST: ${{ needs.readiness.outputs.evidence }}
         run: python3 -IS scripts/ordinary_receipt_1948.py record
-      - name: Retain protected mirror verdict
+      - name: Retain protected landed verdict
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: nico-1953-mirror-verdict-v1
-          path: mirror-verdict.json
+          name: nico-1953-landed-verdict-v1
+          path: landed-verdict.json
           if-no-files-found: error
           overwrite: false
   readback:
@@ -92,7 +92,7 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 2
           persist-credentials: false
-      - name: Verify protected mirror verdict bytes and upload job
+      - name: Verify protected landed verdict bytes and upload job
         env:
           READ_TOKEN: ${{ github.token }}
           ENROLLMENT: ${{ needs.admit.outputs.enrollment }}
