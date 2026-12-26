@@ -9,10 +9,10 @@ description = "NICO local-first, repair-first defensive cybersecurity platform"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-  "fastapi>=0.139,<0.163",
-  "uvicorn>=0.50,<0.55",
+  "fastapi>=0.139,<0.169",
+  "uvicorn>=0.50,<0.59",
   "pydantic>=2.13,<3",
-  "httpx>=0.28,<0.29",
+  "httpx>=0.28,<0.30",
   "requests>=2.34,<3",
   "reportlab>=5,<6",
   "pillow>=13.0.0,<14",
