@@ -59,7 +59,7 @@ jobs:
         run: python3 scripts/qualify_cpp_worker_container.py
       - name: Retain actual runtime boundary evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cpp-worker-boundary-${{ github.sha }}-${{ github.run_id }}
           path: cpp-worker-boundary-evidence.json
@@ -117,7 +117,7 @@ jobs:
         run: python -m scripts.qualify_cppcheck_worker_control --image "$(cat cppcheck-image-id.txt)"
       - name: Retain native control and resource evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cppcheck-native-control-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -149,7 +149,7 @@ jobs:
       - name: Retain exact image bytes for later trusted publication
         timeout-minutes: 2
         if: success() && github.event_name != 'pull_request'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cppcheck-image-handoff-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: cppcheck-image-handoff/
@@ -196,7 +196,7 @@ jobs:
           }, sort_keys=True) + '\n')
           PY
       - name: Retain reservation before publication
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cpp-image-publication-intent-${{ github.sha }}-${{ github.run_id }}
           path: image-publication-intent.json
@@ -209,7 +209,7 @@ jobs:
         run: python -m scripts.cpp_worker_image_release
       - name: Retain publication outcome including uncertain pushes
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cpp-image-publication-${{ github.sha }}-${{ github.run_id }}
           path: image-publication/publication.json
@@ -271,7 +271,7 @@ jobs:
           python -m scripts.cpp_worker_image_release
       - name: Retain anonymous retrieval outcome
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cpp-image-retrieval-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: image-retrieval/verification.json
