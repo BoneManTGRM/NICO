@@ -134,7 +134,7 @@ def test_workflow_consumes_positive_scope_before_external_corpus_and_public_uplo
         "owned": "${{ steps.route.outputs.owned }}",
         "publisher_tree": "${{ steps.route.outputs.publisher_tree }}",
     }
-    assert qt["steps"][0]["with"]["fetch-depth"] == "${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/ordinary-publisher-1953-e9c35214') && '0' || '1' }}"
+    assert qt["steps"][0]["with"]["fetch-depth"] == "${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/ordinary-publisher-1953-e9c35214-v2') && '0' || '1' }}"
     external = next(step for step in qt["steps"] if step.get("with", {}).get("repository") == "bitcoin/bitcoin")
     local = next(step for step in qt["steps"] if "verify_owned_qt_translation_corpus.py" in step.get("run", ""))
     assert external["if"] == (
@@ -251,7 +251,7 @@ def test_ordinary_publisher_bootstrap_has_no_publication_or_environment():
     path = ROOT / ".github/workflows/ordinary-ci-publisher.yml"
     workflow = yaml.load(path.read_bytes(), Loader=yaml.BaseLoader)
     assert set(workflow) == {"name", "on", "permissions", "jobs"}
-    assert workflow["on"] == {"push": {"branches": ["release/ordinary-publisher-1953-e9c35214"]}}
+    assert workflow["on"] == {"push": {"branches": ["release/ordinary-publisher-1953-e9c35214-v2"]}}
     assert workflow["permissions"] == {"contents": "read"}
     assert set(workflow["jobs"]) == {"bootstrap-review"}
     job = workflow["jobs"]["bootstrap-review"]
@@ -263,6 +263,56 @@ def test_ordinary_publisher_bootstrap_has_no_publication_or_environment():
         "ref": "${{ github.sha }}", "fetch-depth": "2", "persist-credentials": "false",
     }
     assert set(source) == {"name", "shell", "run"}
-    assert 'test "$(git rev-parse HEAD^)" = 311bf87c61368ae86ecf621fa945861be55b9a71' in source["run"]
+    assert 'test "$(git rev-parse HEAD^)" = 54b52c457ae8ef00d69655d8da9bb86b31c5792f' in source["run"]
     assert "ordinary_publisher_first_push.py" in source["run"]
     assert "ast.parse" in source["run"]
+
+
+def test_publisher_readback_accepts_admit_and_rejects_stale_relock(monkeypatch):
+    import io
+    import zipfile
+    import yaml
+    from scripts import ordinary_receipt_1948 as receipt
+
+    workflow = yaml.load((ROOT / receipt.PATH).read_bytes(), Loader=yaml.BaseLoader)
+    assert list(workflow["jobs"]) == ["admit", "readiness", "record", "readback"]
+    args = ("a" * 40, "b" * 40, 101, 102, {"scope": "test"}, {})
+    sha, _, run, *_ = args
+    success = dict(status="completed", conclusion="success")
+    jobs = [dict(id=i, name=name, run_id=run, run_attempt=1, head_sha=sha, **success)
+            for i, name in enumerate(workflow["jobs"], 1)]
+    jobs[-1].update(status="in_progress", conclusion=None)
+    upload = workflow["jobs"]["record"]["steps"][-1]
+    jobs[2]["steps"] = [dict(number=4, name=upload["name"], **success)]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("mirror-verdict.json", receipt.payload(*args))
+    data = buf.getvalue()
+    digest = hashlib.sha256(data).hexdigest()
+    name = upload["with"]["name"]
+    source = dict(id=run, head_sha=sha, head_branch=receipt.route.BRANCH,
+                  repository_id=receipt.route.REPO_ID, head_repository_id=receipt.route.REPO_ID)
+    row = dict(id=103, name=name, expired=False, workflow_run=source,
+               size_in_bytes=len(data), digest="sha256:" + digest)
+    pages = {
+        "/actions/runs/101/attempts/1/jobs": dict(total_count=4, jobs=jobs),
+        "/actions/runs/101/artifacts": dict(total_count=1, artifacts=[row]),
+    }
+    lines = [
+        "##[group]Run " + upload["uses"], "with:", "  name: " + name, "##[endgroup]",
+        "SHA256 digest of uploaded artifact is " + digest,
+        f"Artifact {name} successfully finalized. Artifact ID 103",
+        f"Artifact {name} has been successfully uploaded! Final size is {len(data)} bytes. Artifact ID is 103",
+        "Artifact download URL: https://github.com/BoneManTGRM/NICO/actions/runs/101/artifacts/103",
+    ]
+    log = "".join(f"2026-12-26T00:00:00.1Z {line}\n" for line in lines).encode()
+    downloads = {"/actions/jobs/3/steps/4/logs": log, "/actions/artifacts/103/zip": data}
+    monkeypatch.setattr(receipt.reader, "_download", lambda op, token, path, limit: downloads[path])
+
+    def read():
+        return receipt.readback(lambda path, **kw: pages[path], None, None, *args)
+
+    assert read() == (103, row["digest"])
+    jobs[0]["name"] = "relock"
+    with pytest.raises(receipt.reader.ReadbackDenied, match="receipt-binding"):
+        read()

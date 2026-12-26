@@ -1,17 +1,17 @@
 name: NICO protected mirror verdict 1953 (no merge or deployment)
 on:
   push:
-    branches: [release/ordinary-publisher-1953-e9c35214]
+    branches: [release/ordinary-publisher-1953-e9c35214-v2]
 permissions:
   contents: read
   actions: read
   checks: read
   pull-requests: read
 concurrency:
-  group: nico-ordinary-mirror-1953-e9c35214
+  group: nico-ordinary-mirror-1953-e9c35214-v2
   cancel-in-progress: false
 jobs:
-  relock:
+  admit:
     if: >-
       github.repository_id == '1282576027' && github.actor_id == '235159333' &&
       github.triggering_actor == 'BoneManTGRM' && github.run_attempt == 1 &&
@@ -19,6 +19,11 @@ jobs:
       !github.event.forced && github.event.created && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 12
+    environment:
+      name: nico-1953-admit-v2
+      deployment: false
+    outputs:
+      enrollment: ${{ steps.enroll.outputs.enrollment }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -26,11 +31,12 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - name: Require sealed one-use publisher ref
+        id: enroll
         env:
           READ_TOKEN: ${{ github.token }}
-        run: python3 -IS scripts/ordinary_issue_1948.py relock
+        run: python3 -IS scripts/ordinary_receipt_1948.py admit
   readiness:
-    needs: relock
+    needs: admit
     if: github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 55
@@ -46,14 +52,15 @@ jobs:
         id: verify
         env:
           READ_TOKEN: ${{ github.token }}
+          ENROLLMENT: ${{ needs.admit.outputs.enrollment }}
         run: python3 -IS scripts/ordinary_receipt_1948.py readiness
   record:
-    needs: readiness
+    needs: [admit, readiness]
     if: github.run_attempt == 1 && needs.readiness.outputs.evidence != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     environment:
-      name: nico-1953-e9c35214
+      name: nico-1953-verdict-v2
       deployment: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -64,6 +71,7 @@ jobs:
       - name: Reconcile exact mirror and owner authorization
         env:
           READ_TOKEN: ${{ github.token }}
+          ENROLLMENT: ${{ needs.admit.outputs.enrollment }}
           READY_DIGEST: ${{ needs.readiness.outputs.evidence }}
         run: python3 -IS scripts/ordinary_receipt_1948.py record
       - name: Retain protected mirror verdict
@@ -74,7 +82,7 @@ jobs:
           if-no-files-found: error
           overwrite: false
   readback:
-    needs: [readiness, record]
+    needs: [admit, readiness, record]
     if: github.run_attempt == 1 && needs.readiness.outputs.evidence != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 12
@@ -87,5 +95,6 @@ jobs:
       - name: Verify protected mirror verdict bytes and upload job
         env:
           READ_TOKEN: ${{ github.token }}
+          ENROLLMENT: ${{ needs.admit.outputs.enrollment }}
           READY_DIGEST: ${{ needs.readiness.outputs.evidence }}
         run: python3 -IS scripts/ordinary_receipt_1948.py readback

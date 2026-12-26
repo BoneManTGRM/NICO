@@ -1,7 +1,7 @@
 name: Ordinary publisher bootstrap (no publication)
 on:
   push:
-    branches: [release/ordinary-publisher-1953-e9c35214]
+    branches: [release/ordinary-publisher-1953-e9c35214-v2]
 permissions:
   contents: read
 jobs:
@@ -20,7 +20,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 311bf87c61368ae86ecf621fa945861be55b9a71
+          test "$(git rev-parse HEAD^)" = 54b52c457ae8ef00d69655d8da9bb86b31c5792f
           test "$(python3 -I scripts/ordinary_publisher_first_push.py)" = true
           python3 -I - <<'PY'
           import ast

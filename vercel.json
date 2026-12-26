@@ -4,6 +4,7 @@
       "main": true,
       "release/ordinary-ci-publisher": false,
       "release/ordinary-publisher-1953-e9c35214": false,
+      "release/ordinary-publisher-1953-e9c35214-v2": false,
       "release/ordinary-private-delivery": false,
       "release/ordinary-pdf-cache-reprobe": false,
       "release/ordinary-report-locale-followup": false,

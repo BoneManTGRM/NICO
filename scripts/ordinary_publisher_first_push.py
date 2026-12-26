@@ -6,26 +6,26 @@ from pathlib import Path
 import subprocess
 
 REPO = "BoneManTGRM/NICO"
-BRANCH = "release/ordinary-publisher-1953-e9c35214"
+BRANCH = "release/ordinary-publisher-1953-e9c35214-v2"
 REF = f"refs/heads/{BRANCH}"
 REPO_ID = 1282576027
 OWNER = "BoneManTGRM"
 OWNER_ID = 235159333
-COMMISSIONING_PARENT = "311bf87c61368ae86ecf621fa945861be55b9a71"
+COMMISSIONING_PARENT = "54b52c457ae8ef00d69655d8da9bb86b31c5792f"
 
 # Route CI only. The independent commissioning record must pin this
 # selector's containing commit and tree outside the publisher checkout.
 # Freeze the verifier (including the routing head, tree, payload and CI
 # digest) and reader as reviewed Git blobs, without executing either.
 COMMISSIONING_BLOBS = {
-    ".github/workflows/nico-ci.yml": "71dd5727b13a0c2de098481a0c07a6d921be7ff7",
-    ".github/workflows/ordinary-ci-publisher.yml": "7516afcb8a8ae8bb162cb622455a4038707360aa",
-    ".github/workflows/ordinary-mirror-1948.yml": "08c39a49fdd0c3a180308d838c0c4e0db8a7a725",
-    "tests/test_owned_ci_receipts.py": "715a66034ed3752484e7174db30c7c17c1182588",
-    "scripts/ordinary_issue_1948.py": "39ac11eb7a1bc1165f5e95d98cf3c712c4db091a",
-    "scripts/ordinary_receipt_1948.py": "f320ce6a5307f0d9f933508662ca8f465e39f49e",
-    "vercel.json": "7b2a457f0fb191b63480306f0f8157e5dd3aa84b",
-    "apps/web/vercel.json": "eab506681bbd4a606dd1b97a20461dcd249910de",
+    ".github/workflows/nico-ci.yml": "054fbf01f9658e3d0fd845957ca81e80f5c43f34",
+    ".github/workflows/ordinary-ci-publisher.yml": "a2c3bd9efdf1ab542e0fce4cf5d3394bbbf740b6",
+    ".github/workflows/ordinary-mirror-1948.yml": "49e9c0fe4dfa8bd145876c88208d4bc14df4a2d2",
+    "tests/test_owned_ci_receipts.py": "09c426d51e8ef820197cd6b15a5450a9e560a691",
+    "scripts/ordinary_issue_1948.py": "7c6379ae3ad686c7e515a9018cd8cb01c8cea6ea",
+    "scripts/ordinary_receipt_1948.py": "01c786f48e350aabb569b178d22e73d388885f90",
+    "vercel.json": "fa71c93e991ca4ab7776f7da5312207c0a8aeb14",
+    "apps/web/vercel.json": "5da76a915577c093d0456ed16e024154d6023443",
     "scripts/ordinary_merge_verdict.py": "a32f01f1006d521576b285bce2639cb5763ae9f2",
     "scripts/ordinary_github_evidence_reader.py": "5cdeb8ad487156086a07c518a59e0711cc11b1b2",
 }

@@ -16,7 +16,8 @@ import ordinary_merge_verdict as policy
 import ordinary_publisher_first_push as route
 
 MERGE = "74159b83bac3ca002d8e68983c85763246f54279"
-ENV = "nico-1953-e9c35214"
+ENV = "nico-1953-verdict-v2"
+ADMIT = "nico-1953-admit-v2"
 SUITE = 138063984263  # Release Gate suite, distinct from Actions
 OPEN = build_opener(reader._NoRedirect())
 PREFIX = reader._PREFIX
@@ -77,7 +78,7 @@ def creation(repo, sha):
     return event
 
 
-def locked(*, restoring=False):
+def locked():
     # The external enrollment record must independently pin the commit, rule IDs
     # and explicit empty bypass lists. Read-only GitHub views can omit the latter.
     stage("publisher-ref")
@@ -105,23 +106,24 @@ def locked(*, restoring=False):
     environment, policy_id, reviewer = environment_binding(READ)
     lock = exact({"update", "deletion", "non_fast_forward"},
                  f"nico-1953-lock-{SHA}-{environment}-{policy_id}-{reviewer}")
-    if restoring and not any(r["type"] == "creation" for r in rows):
-        return False
+    admission = environment_binding(READ, ADMIT)
+    require(admission[0] != environment)
     event = creation(get, SHA)
-    seal = exact({"creation"}, f"nico-1953-seal-{lock}-{event['id']}-{RUN}")
+    ids = "-".join(map(str, admission))
+    seal = exact({"creation"}, f"nico-1953-seal-{lock}-{event['id']}-{RUN}-{ids}")
     require(lock != seal)
-    return (lock, seal)
+    return (lock, seal, admission)
 
 
-def environment_binding(token):
+def environment_binding(token, name=ENV):
     stage("environment")
-    env = get("/environments/" + ENV, token)
-    require(env["name"] == ENV and env["id"] != 31378755964
+    env = get("/environments/" + name, token)
+    require(env["name"] == name and env["id"] not in (31378755964, 32165375705)
             and env["deployment_branch_policy"] == {"custom_branch_policies": True,
                                                    "protected_branches": False})
     require(env["can_admins_bypass"] is False)
     stage("branch-policy")
-    policies = get("/environments/" + ENV + "/deployment-branch-policies", token, per_page=100)
+    policies = get("/environments/" + name + "/deployment-branch-policies", token, per_page=100)
     branch, = reader._bounded_page(policies, "branch_policies", 1)["branch_policies"]
     require(branch["name"] == route.BRANCH and branch["type"] == "branch")
     review, = [r for r in env["protection_rules"] if r["type"] == "required_reviewers"]
@@ -384,13 +386,6 @@ def main():
     stage("route")
     require(route.main() and os.environ["GITHUB_WORKFLOW_REF"] ==
             f"{route.REPO}/.github/workflows/ordinary-mirror-1948.yml@{route.REF}")
-    if sys.argv[1:] == ["relock"]:
-        require(not key)
-        for _ in range(40):
-            if locked(restoring=True):
-                return
-            time.sleep(15)
-        raise TimeoutError()
     if sys.argv[1:] == ["readiness"]:
         stage("key-input")
         require(key)
