@@ -34,8 +34,10 @@
       "release/ordinary-candidate-recovery-6": false,
       "release/ordinary-candidate-recovery-7": false,
       "release/ordinary-candidate-recovery-8": false,
+      "release/ordinary-candidate-recovery-9": false,
       "release/ordinary-test-merge-2": false,
       "release/ordinary-test-merge-3": false,
+      "release/ordinary-test-merge-4": false,
       "release/ordinary-production-promotion-v22": false
     }
   }

@@ -45,11 +45,11 @@ def release_only():
     ref = os.environ.get("GITHUB_REF")
     repo = os.environ.get("GITHUB_REPOSITORY")
     head_ref = os.environ.get("GITHUB_HEAD_REF")
-    from ordinary_pdf_comparison_v6.squash_admission import CANDIDATE_REF, checked_candidate
+    from ordinary_pdf_comparison_v6.squash_admission import CANDIDATE_REF, MIRROR, checked_candidate
     if ref == CANDIDATE_REF:
         checked_candidate(os.environ, json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()), git)
         return True
-    if ref in (MAIN, "refs/heads/release/ordinary-test-merge-3"):
+    if ref in (MAIN, MIRROR):
         from ordinary_pdf_comparison_v6.squash_admission import checked_push, require_current_pr
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
         binding = checked_push(os.environ, event, git)
