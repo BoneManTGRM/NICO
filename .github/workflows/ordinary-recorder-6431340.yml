@@ -1,0 +1,123 @@
+name: Ordinary deployment recorder 6431340
+on:
+  workflow_dispatch:
+    inputs:
+      release_sha:
+        description: Approved main commit (40 lowercase hex)
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: nico-6431340-production-recorder
+  cancel-in-progress: false
+jobs:
+  record:
+    if: >-
+      github.repository == 'BoneManTGRM/NICO' &&
+      github.repository_id == '1282576027' &&
+      github.repository_owner_id == '235159333' &&
+      github.actor_id == '235159333' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.run_attempt == '1' &&
+      github.ref == 'refs/heads/release/ordinary-recorder-6431340' &&
+      github.ref_protected &&
+      github.workflow_sha == github.sha
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+      checks: read
+      statuses: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: nico-production-recorder
+      deployment: false
+    steps:
+      - name: Load only the three pinned recorder modules from the locked commit
+        shell: bash
+        env:
+          NICO_READ: ${{ github.token }}
+        run: |
+          set -eu
+          umask 077
+          /usr/bin/python3 -I -S -B - <<'PY'
+          import hashlib, http.client, os, pathlib, re, ssl
+          sha = os.environ["GITHUB_SHA"]
+          if not re.fullmatch("[a-f0-9]{40}", sha):
+              raise SystemExit(1)
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "sealed6431340"
+          target = root / "recorder"
+          root.mkdir(mode=0o700)
+          target.mkdir(mode=0o700)
+          pins = {"plan.py": "2df445d201d725c6531da7e52f6db704eb1d931f8c5d29df9ceca71d5c4f9f56", "protected.py": "27e7a7f4ae6e78b081027cea6951d365d2bc285140b51defb710cb034eecdf9b", "record.py": "2e56c3df897bfd1ef0ed948e8bf61e8a51177d2ee59beca353685054ee548894"}
+          for name, digest in pins.items():
+              path = "/repos/BoneManTGRM/NICO/contents/scripts/ordinary_recorder_6431340/" + name + "?ref=" + sha
+              con = http.client.HTTPSConnection("api.github.com", timeout=12, context=ssl.create_default_context())
+              con.request("GET", path, headers={"Authorization":"Bearer " + os.environ["NICO_READ"],
+                          "User-Agent":"nico-recorder-6431340", "Accept":"application/vnd.github.raw+json"})
+              r = con.getresponse()
+              raw = r.read(100001)
+              con.close()
+              if r.status != 200 or hashlib.sha256(raw).hexdigest() != digest:
+                  raise SystemExit(1)
+              with (target / name).open("xb") as f:
+                  f.write(raw)
+          PY
+      - name: Require fresh independent authority without the App token
+        shell: bash
+        env:
+          NICO_READ: ${{ github.token }}
+          NICO_RELEASE: ${{ inputs.release_sha }}
+          NICO_ENVELOPE: ${{ secrets.NICO_6431340_PACKET }}
+          NICO_PHASE: preflight
+        run: |
+          set -eu
+          exec /usr/bin/python3 -I -S -B - <<'PY'
+          import hashlib, os, pathlib, sys
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "sealed6431340"
+          target = root / "recorder"
+          pins = {"plan.py": "2df445d201d725c6531da7e52f6db704eb1d931f8c5d29df9ceca71d5c4f9f56", "protected.py": "27e7a7f4ae6e78b081027cea6951d365d2bc285140b51defb710cb034eecdf9b", "record.py": "2e56c3df897bfd1ef0ed948e8bf61e8a51177d2ee59beca353685054ee548894"}
+          if set(target.iterdir()) != {target / x for x in pins} or set(root.iterdir()) != {target}:
+              raise SystemExit(1)
+          for name, digest in pins.items():
+              path = target / name
+              if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                  raise SystemExit(1)
+          sys.path.insert(0, str(root))
+          from recorder import record
+          try:
+              record.main()
+          except BaseException:
+              print("NICO_STOP", record.STAGE, flush=True)
+              os._exit(1)
+          PY
+      - name: Record once and compare using the separate read-only token
+        shell: bash
+        env:
+          NICO_READ: ${{ github.token }}
+          NICO_RELEASE: ${{ inputs.release_sha }}
+          NICO_ENVELOPE: ${{ secrets.NICO_6431340_PACKET }}
+          NICO_INSTALLATION: ${{ secrets.NICO_6431340_ONCE }}
+          NICO_PHASE: record
+        run: |
+          set -eu
+          exec /usr/bin/python3 -I -S -B - <<'PY'
+          import hashlib, os, pathlib, sys
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "sealed6431340"
+          target = root / "recorder"
+          pins = {"plan.py": "2df445d201d725c6531da7e52f6db704eb1d931f8c5d29df9ceca71d5c4f9f56", "protected.py": "27e7a7f4ae6e78b081027cea6951d365d2bc285140b51defb710cb034eecdf9b", "record.py": "2e56c3df897bfd1ef0ed948e8bf61e8a51177d2ee59beca353685054ee548894"}
+          if set(target.iterdir()) != {target / x for x in pins} or set(root.iterdir()) != {target}:
+              raise SystemExit(1)
+          for name, digest in pins.items():
+              path = target / name
+              if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                  raise SystemExit(1)
+          sys.path.insert(0, str(root))
+          from recorder import record
+          try:
+              record.main()
+          except BaseException:
+              print("NICO_STOP", record.STAGE, flush=True)
+              os._exit(1)
+          PY
