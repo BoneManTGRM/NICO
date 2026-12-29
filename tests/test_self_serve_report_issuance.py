@@ -11,51 +11,18 @@ from fastapi.testclient import TestClient
 from pypdf import PdfReader
 
 from nico import comprehensive_api_routes as ordinary
-from nico import comprehensive_native_providers_v5 as providers
-from nico.candidate_phase1_workload_refinement_v1 import refine_candidate_review_workload
 from nico.comprehensive_api_controller import ComprehensiveApiController
-from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
-from nico.comprehensive_run_record import FINAL_REPORT_STAGE_ID, apply_comprehensive_stage_result, create_comprehensive_run_record
+from nico.comprehensive_run_record import create_comprehensive_run_record
 from nico.comprehensive_run_service import ComprehensiveRunService
 from nico.comprehensive_run_store import ComprehensiveRunStore
-from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
 from nico.self_serve_candidate import report_issuance
 from nico.self_serve_candidate.issuer_worker import native_issuer_client
 from nico.self_serve_candidate.bilingual_seal import SQLITE_SCHEMA
 from nico.self_serve_candidate.download_binding import Edition, Principal, private_download
 from nico.self_serve_candidate.report_store import GRANT_SCHEMA, RequesterReportStore
 from tests.test_comprehensive_review_decision_v1 import _review_ready_record
-from tests.test_v2_premium_report_renderer import _package
-
-
-def eligible_requester_package(identity, report_id):
-    """Build the ordinary report and its work counts from a clean synthetic scan."""
-    language = identity["report_language"]
-    document = _package(language)["json"]
-    document["report_id"] = report_id
-    document["identity"].update(identity)
-    document["canonical_findings"] = []
-    scanner = document["scanner_execution_records"][0]
-    scanner.update(status="completed_no_findings", state="completed_no_findings", findings=[])
-    register = providers.build_canonical_scanner_finding_register(
-        {"scanner_results": [scanner], "snapshot_commit_sha": identity["commit_sha"]}, identity["commit_sha"],
-    )
-    document["assessment"]["canonical_scanner_finding_register"] = refine_candidate_review_workload(register)
-    return rebuild_client_artifacts({"json": document, "report_id": report_id})
-
-
-def eligible_requester_record(identity, report_id):
-    record = create_comprehensive_run_record(authorized=True, **{k: identity[k] for k in (
-        "run_id", "repository", "commit_sha", "evidence_ledger_id", "customer_id", "project_id",
-        "assessment_depth", "report_language",
-    )})
-    package = eligible_requester_package(record["identity"], report_id)
-    for stage in COMPREHENSIVE_STAGES:
-        result = {"status": "complete"}
-        if stage == FINAL_REPORT_STAGE_ID:
-            result.update(report_package=package, assessment=package["json"]["assessment"])
-        record = apply_comprehensive_stage_result(record, stage_id=stage, result=result)
-    return record
+from nico.source_function_witness_v1 import STORE_STATE_KEY
+from tests.requester_issuance_fixture import LocalScans, finish
 
 
 def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
@@ -63,7 +30,7 @@ def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
     record = _review_ready_record()
     identity = record["identity"]
     identity.update(run_id=run_id, customer_id="github-user-12", project_id="github-repository-78")
-    record = eligible_requester_record(identity, "synthetic-requester-edition")
+    record = create_comprehensive_run_record(authorized=True, **identity)
 
     def connect():
         return sqlite3.connect(tmp_path / "issuance.sqlite")
@@ -74,7 +41,8 @@ def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
         db.execute(SQLITE_SCHEMA)
         db.execute(GRANT_SCHEMA)
     service = ComprehensiveRunService(storage, {})
-    service._store.create(record)
+    record = finish(storage, storage.create(record), LocalScans(tmp_path, monkeypatch),
+                    "synthetic-requester-edition")
     reservation = {"run_id": run_id, "provider": "github", "repository": identity["repository"],
                    "project_id": identity["project_id"], "customer_id": identity["customer_id"],
                    "requester_binding": {"actor_id": 12, "app_id": 56, "installation_id": 34,
@@ -85,6 +53,7 @@ def issuer_fixture(tmp_path, monkeypatch, *, automatic=False):
     assert service.complete_public_intake(run_id=run_id, lease_id=lease["lease_id"], commit_sha=identity["commit_sha"])
     reports = RequesterReportStore(connect, dialect="sqlite")
     app = FastAPI()
+    setattr(app.state, STORE_STATE_KEY, storage)
     app.state.comprehensive_api_controller = ComprehensiveApiController(service)
     app.include_router(report_issuance.requester_issuance_router(reports, automatic=automatic))
     url = "/internal/requester-reports/" + run_id + "/"

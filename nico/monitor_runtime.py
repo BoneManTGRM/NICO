@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from nico.postgres_schema_authority import preprovisioned_postgres
+
 import json
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -105,6 +107,51 @@ class MonitorRuntimeStore:
         connection = self._connection_factory()
         try:
             cursor = connection.cursor()
+            if self.dialect == "postgres" and preprovisioned_postgres():
+                from nico.postgres_schema_authority import verify_runtime_schema
+                verify_runtime_schema(
+                    cursor,
+                    {
+                        'nico_monitor_definitions': (
+                            'monitor_id',
+                            'repository',
+                            'customer_id',
+                            'project_id',
+                            'enabled',
+                            'revision',
+                            'payload_json',
+                            'integrity_sha256',
+                            'updated_at',
+                        ),
+                        'nico_monitor_runtime_state': (
+                            'monitor_id',
+                            'next_run_at',
+                            'revision',
+                            'payload_json',
+                            'integrity_sha256',
+                            'updated_at',
+                        ),
+                        'nico_monitor_leases': (
+                            'monitor_id',
+                            'lease_id',
+                            'owner_id',
+                            'acquired_at',
+                            'expires_at',
+                        ),
+                        'nico_monitor_observations': (
+                            'observation_id',
+                            'monitor_id',
+                            'immutable_sha',
+                            'observed_at',
+                            'payload_json',
+                            'integrity_sha256',
+                        ),
+                    },
+                    (
+                        ('idx_nico_monitor_due', 'nico_monitor_runtime_state'),
+                    ),
+                )
+                return
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS nico_monitor_definitions (

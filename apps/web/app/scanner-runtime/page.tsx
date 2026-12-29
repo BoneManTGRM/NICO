@@ -21,6 +21,8 @@ type RuntimeDiagnostics = {
   status?: string;
   generated_at?: string;
   purpose?: string;
+  scope?: string;
+  project_worker_capability?: string;
   runtime?: {
     python_version?: string;
     platform?: string;
@@ -81,6 +83,9 @@ export default function ScannerRuntimePage() {
     void loadDiagnostics();
   }, []);
 
+  const webReady = !loading && !error && data?.scope === "web" && data.status === "ok"
+    && data.summary?.runtime_ready === true && data.blockers?.length === 0
+    && data.config?.NICO_ALLOW_PROJECT_COMMANDS === false && data.project_worker_capability === "unverified";
   const tools = data?.tools || [];
   const byCategory = ["runtime", "dependency", "static", "secret"].map((category) => ({
     category,
@@ -92,16 +97,16 @@ export default function ScannerRuntimePage() {
       <section className="hero">
         <p className="eyebrow">NICO hosted scanner diagnostics</p>
         <h1>Scanner Runtime Verification</h1>
-        <p className="lead">This page checks deployed container tool availability. It does not mark scanner output clean and it does not change scoring.</p>
+        <p className="lead">This page checks web container tools only. Project commands require independently verified worker capability. It does not mark scanner output clean and it does not change scoring.</p>
       </section>
 
       <section className="section panel">
         <div className="section-head">
           <div>
             <p className="eyebrow">Runtime readiness</p>
-            <h2>{data?.summary?.runtime_ready ? "Runtime ready" : data ? "Runtime blockers found" : "Checking runtime"}</h2>
+            <h2>{webReady ? "Web tools ready" : data ? "Runtime blockers found" : "Checking runtime"}</h2>
           </div>
-          <span className={data?.summary?.runtime_ready ? "status green" : data ? "status yellow" : "status gray"}>{loading ? "loading" : data?.status || "not loaded"}</span>
+          <span className={webReady ? "status green" : data ? "status yellow" : "status gray"}>{loading ? "loading" : webReady ? "web ready" : "unverified"}</span>
         </div>
         {error ? <p className="error-box">{error}</p> : null}
         <p className="warning-box">Missing tools stay unavailable evidence. This page only proves deployment/runtime availability.</p>

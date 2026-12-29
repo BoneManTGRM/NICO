@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from nico.postgres_schema_authority import preprovisioned_postgres
+
 import hashlib
 import hmac
 import json
@@ -88,6 +90,8 @@ def _secret() -> bytes:
         os.getenv("NICO_DELIVERY_RATE_LIMIT_SECRET", "").strip()
         or os.getenv("NICO_ADMIN_TOKEN", "").strip()
     )
+    if preprovisioned_postgres() and not configured:
+        raise RuntimeError("postgres_runtime_rate_limit_key_unavailable")
     return configured.encode("utf-8") if configured else _PROCESS_SECRET
 
 
@@ -101,12 +105,32 @@ def _connect() -> Any:
     import psycopg
     from psycopg.rows import dict_row
 
-    return psycopg.connect(_database_url(), row_factory=dict_row)
+    from nico.postgres_schema_authority import runtime_connect
+    return runtime_connect(psycopg, _database_url(), row_factory=dict_row)
 
 
 def _ensure_schema() -> None:
     with _connect() as conn:
         with conn.cursor() as cur:
+            if preprovisioned_postgres():
+                from nico.postgres_schema_authority import verify_runtime_schema
+                verify_runtime_schema(
+                    cur,
+                    {
+                        'approved_delivery_rate_limits': (
+                            'bucket_key',
+                            'route',
+                            'window_started_at',
+                            'expires_at',
+                            'request_count',
+                            'updated_at',
+                        ),
+                    },
+                    (
+                        ('idx_approved_delivery_rate_limits_expiry', 'approved_delivery_rate_limits'),
+                    ),
+                )
+                return
             cur.execute(_RATE_LIMIT_SCHEMA)
         conn.commit()
 
@@ -114,6 +138,11 @@ def _ensure_schema() -> None:
 def _postgres_available() -> bool:
     global _SCHEMA_READY_URL, _SCHEMA_RETRY_AT
     database_url = _database_url()
+    if preprovisioned_postgres():
+        if not database_url:
+            raise RuntimeError("postgres_runtime_rate_limit_unavailable")
+        _ensure_schema()
+        return True
     if not database_url:
         return False
     monotonic_now = time.monotonic()
@@ -216,17 +245,25 @@ def consume_public_delivery_limit(path: str, fingerprint: str, now_epoch: int | 
     limit = route_limit(route_name)
     window_started_at = now_value - (now_value % window)
     expires_at = window_started_at + window
-    bucket_key = _bucket_key(path, fingerprint, window_started_at)
     adapter = "memory"
+    bucket_key = None
     try:
+        bucket_key = _bucket_key(path, fingerprint, window_started_at)
         if _postgres_available():
             count = _increment_postgres(bucket_key, route_name, window_started_at, expires_at, now_value)
             adapter = "postgres"
         else:
             count = _increment_memory(bucket_key, route_name, expires_at, now_value)
     except Exception:
-        count = _increment_memory(bucket_key, route_name, expires_at, now_value)
-        adapter = "memory_fallback"
+        if preprovisioned_postgres():
+            # A lost durable rate-limit store cannot silently grant more requests.
+            count = limit + 1
+            adapter = "postgres_unavailable"
+        else:
+            if bucket_key is None:
+                raise
+            count = _increment_memory(bucket_key, route_name, expires_at, now_value)
+            adapter = "memory_fallback"
     remaining = max(0, limit - count)
     return {
         "allowed": count <= limit,
@@ -407,14 +444,27 @@ def install_public_delivery_boundary(target: FastAPI) -> FastAPI:
 
 
 def public_delivery_boundary_status() -> dict[str, Any]:
+    preprovisioned = preprovisioned_postgres()
+    durable_schema_observed = None
+    if preprovisioned:
+        try:
+            _secret()  # requires a configured shared binding; never expose its value
+            durable_schema_observed = _postgres_available()
+        except Exception:
+            durable_schema_observed = False
     return {
-        "status": "ready",
+        "status": "ready" if not preprovisioned or durable_schema_observed else "blocked",
         "paths": sorted(PUBLIC_DELIVERY_PATHS),
         "window_seconds": rate_limit_window_seconds(),
         "limits": {name: route_limit(name) for name in sorted(DEFAULT_LIMITS)},
         "max_body_bytes": public_delivery_max_body_bytes(),
         "field_limits": dict(PUBLIC_FIELD_LIMITS),
         "trusted_proxy_headers": os.getenv("NICO_TRUST_PROXY_HEADERS", "false").strip().lower() in {"1", "true", "yes", "on"},
-        "persistence": "postgres_when_available_with_memory_fallback",
+        "persistence": (
+            "postgres_preprovisioned_fail_closed" if preprovisioned
+            else "postgres_when_available_with_memory_fallback"
+        ),
+        "durable_schema_observed": durable_schema_observed,
+        "provider_or_write_qualification": False,
         "privacy": "Client network identifiers are HMAC-fingerprinted and are not stored or audited in raw form.",
     }

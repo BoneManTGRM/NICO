@@ -135,7 +135,8 @@ def requester_prefill_router(
             return _error(409, "terms_changed")
         try:
             if form.launch_id is not None and (
-                ordinary is None or not await run_in_threadpool(ordinary.automatic_available)
+                (direct is not None and getattr(direct, "same_origin", False))
+                or ordinary is None or not await run_in_threadpool(ordinary.automatic_available)
             ):
                 return _error(400, "automatic_intake_unavailable")
             draft = PendingIntake(form.repository, form.full_name, form.permission_attested,
@@ -244,6 +245,10 @@ def requester_prefill_router(
                 return _error(403, "sign_in_unavailable")
             try:
                 response = finish(request, direct.redeem(cookies[0], deps))
+                if (getattr(direct, "same_origin", False) and response.status_code == 200
+                        and response.media_type == "application/json"):
+                    from .requester_gateway import progress_page
+                    response = progress_page(response)
             except Exception:
                 response = _error(403, "sign_in_unavailable")
             response.headers.append("Set-Cookie", f"{COOKIE}=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax")

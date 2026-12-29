@@ -13,7 +13,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  post-promotion:
+    if: contains(github.event.head_commit.message, 'Run public-proxy production Express diagnostic')
+    permissions: {}
+    uses: ./.github/workflows/require-post-promotion.yml
+
   diagnose:
+    needs: post-promotion
     if: contains(github.event.head_commit.message, 'Run public-proxy production Express diagnostic')
     runs-on: ubuntu-latest
     timeout-minutes: 35

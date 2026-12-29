@@ -29,7 +29,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  post-promotion:
+    permissions: {}
+    uses: ./.github/workflows/require-post-promotion.yml
+
   production-assessment-smoke:
+    needs: post-promotion
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: production-smoke

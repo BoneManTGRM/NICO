@@ -15,7 +15,6 @@ from .direct_return import PROTOCOL, backend_request
 from .download_binding import DownloadUnavailable, Edition, Principal, private_download
 from .github_standing_client import check_requester
 from .issuer_policy import pinned_request_scope
-from .ordinary_intake import RequesterContinuation
 from .prefill_http import _PRIVATE, _error, _read_form
 from .provider_download import VerifiedSession
 from .report_store import RequesterReportStore
@@ -82,19 +81,20 @@ class RequesterReports:
         return ((expected is None or current == expected)
                 and not current.terminal and current.status in ("ready", "running"))
 
-    def _progress(self, request, run, current_session, buffered_pdf=None):
+    def _progress(self, request, run, buffered_pdf=None):
         if buffered_pdf is not None and (not self.delivery_ready or not run.terminal or run.status != "review_required"):
             raise DownloadUnavailable()
-        controller = ordinary_routes._controller(request)
-        service = ordinary_routes._service(controller)
+        service = ordinary_routes._service(ordinary_routes._controller(request))
+        # Only explicit acceptance dispatches work. Read the validated projection
+        # without refreshing it or initializing a missing review commitment.
         try:
-            source = service.load_browser_projection(run.run_id)
+            source = service._store.load_browser_projection(run.run_id)
         except ValueError:
             # An old derived projection may remain after another worker saved
             # the run. The independent canonical read still validates integrity.
             source = None
         if not source or source.get("revision") != run.revision or source.get("integrity_sha256") != run.integrity:
-            source = service.load_read_only(run.run_id)
+            source = service.load_capture_diagnostics_record(run.run_id)
         if source.get("revision") != run.revision or source.get("integrity_sha256") != run.integrity:
             raise ValueError("requester_progress_changed")
         completed = source.get("completed_stages")
@@ -104,9 +104,6 @@ class RequesterReports:
             status = "completed" if run.status == "review_required" else "blocked" if run.status == "blocked" else "failed"
         elif run.status in ("ready", "running"):
             status = "queued" if run.status == "ready" else "running"
-            guard = partial(self.can_continue, current_session=current_session, expected=run)
-            guarded = RequesterContinuation(controller, guard, record_pinned_start=self._pinned_scope is not None)
-            ordinary_routes.dispatch_browser_continuation(guarded, run_id=run.run_id, payload={})
         else:
             status = "blocked"
         locales = self.store.available_locales(run, buffered_pdf=buffered_pdf) if self.delivery_ready else []
@@ -128,7 +125,7 @@ class RequesterReports:
                                      store=self.store.for_authorized_run(run))
             response = Response(value.content, headers={**_PRIVATE, **value.headers})
         elif action == "progress":
-            response = self._progress(request, run, current_session, buffered_pdf)
+            response = self._progress(request, run, buffered_pdf)
         else:
             raise DownloadUnavailable()
         if self._pinned_scope is not None and not self._pinned_scope.allows_pinned_request(
@@ -139,6 +136,9 @@ class RequesterReports:
         if action == "download":
             principal = Principal("https://github.com", str(session.actor_id))
             self.store.require_current_delivery(run, principal, Edition(run_id, locale), response.body)
+            from nico.requester_activity import record_request_evidence
+            record_request_evidence(run.run_id, run.request_digest, run.commit,
+                                    locale=locale, content=response.body)
         return response
 
     def router(self, ordinary, *, browser_origin, direct=None):

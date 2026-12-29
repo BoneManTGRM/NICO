@@ -452,6 +452,9 @@ def run_isolated_final_report(
             else:
                 state["worker_process"] = None
                 state["physical_worker_exit_confirmed"] = True
+            if state.get("lifecycle_origin"):
+                state["lifecycle_returncode"] = process.returncode
+                state["lifecycle_elapsed_ms"] = int((time.perf_counter() - started) * 1000)
             state["render_clock"] = snapshot(clock_path)
             state.pop("read_render_clock", None)
 

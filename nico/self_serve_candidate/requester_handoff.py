@@ -93,12 +93,18 @@ class OrdinaryRequesterHandoff:
     def rotate(self, request):
         self._revoke(_key(request))
 
-    def _issue(self, session, record, destination, *, perform=None):
+    def _issue(self, session, record, destination, *, perform=None, intent=None):
         self.prune_expired()
         if self._pilot:
             record = dict(record, pilot=True)
         handle = token_urlsafe(32)
         key = _session_key(handle)
+        if intent is not None:
+            from . import receiver_runtime
+            if receiver_runtime.enabled():
+                if self._pilot:
+                    raise PermissionError
+                record = dict(record, run_id=receiver_runtime.propose(key, record, intent))
         with self._guard:
             if len(self._credentials) >= _MAX_ACTIVE_SESSIONS or key in self._credentials:
                 return JSONResponse({"reason": "handoff_unavailable"}, status_code=503)
@@ -147,21 +153,23 @@ class OrdinaryRequesterHandoff:
         if target is None or target.standing.actor_id != resumed.session.actor_id:
             return JSONResponse({"reason": "requester_authority_required"}, status_code=403)
         intake = resumed.intake
-        run_id = None
+        run_id = intent = None
         if intake.permission_attested:
             intent = verified_request_digest(
                 authority=target.standing, source_commit=target.commit,
                 full_name=intake.full_name, permission_attested=True, terms_revision=intake.terms_shown,
                 automatic=intake.launch_id is not None,
             )
-            message = (intent + "/" + intake.locale).encode("ascii")
-            run_id = new_requester_run_id(hmac.digest(self._key, message, "sha256"))
+            from . import receiver_runtime
+            if not receiver_runtime.enabled():
+                message = (intent + "/" + intake.locale).encode("ascii")
+                run_id = new_requester_run_id(hmac.digest(self._key, message, "sha256"))
         draft = asdict(intake)
         if intake.launch_id is None:
             draft.pop("launch_id")
         record = {"intake": draft, "target": asdict(target), "locale": intake.locale,
                   "handoff_id": token_urlsafe(32), "run_id": run_id, "accepted": False}
-        return self._issue(resumed.session, record, intake.assessment_path)
+        return self._issue(resumed.session, record, intake.assessment_path, intent=intent)
 
     def _fresh_target(self, key, actor, record, session):
         if session.actor_id != actor or not self._store.session_is_active(key=key, actor_id=actor):
@@ -249,7 +257,9 @@ class OrdinaryRequesterHandoff:
                 # receipt. The report store independently requires an accepted run.
                 current_session = partial(self._run_session, continuation_key or key, require_accepted=False)
                 verify_continuation = partial(self.reports.can_continue, current_session=current_session)
-            actual = self._accept(request, run_id=record["run_id"], authority=Standing(**target["standing"]),
+            from .receiver_runtime import submitting
+            with submitting(key, record):
+                actual = self._accept(request, run_id=record["run_id"], authority=Standing(**target["standing"]),
                                   source_commit=target["commit"], intake=replace(intake, repository=target["repository"]),
                                   verify_continuation=verify_continuation)
             if actual != record["run_id"]:

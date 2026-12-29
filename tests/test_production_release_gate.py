@@ -226,12 +226,31 @@ def record_script(authorized_pair, monkeypatch):
                 raise response
             return response, {"status": "ok", "status_code": 201 if method == "POST" else 200}
 
-        monkeypatch.setattr(recorder, "_request_json", request)
-        result = recorder.record_last_known_good(
+        # Archived response cases only. No write-capable transport in the reader.
+        def transcript(url):
+            return request(url, method="POST" if url in (_DEPLOYMENTS, _STATUSES) else "GET")
+
+        assert recorder.record_last_known_good(
             repository=REPO, release_sha=RELEASE_SHA, frontend_url=FRONTEND_URL, backend_url=BACKEND_URL,
             release_identity_sha256=manifest["release_identity_sha256"],
             manifest_proofs=manifest["reconciled_proofs"], token="synthetic",
-        )
+        ) == {"status": "blocked", "error_type": "independent_writer_required"}
+        did, error = recorder._confirmed_object(_DEPLOYMENTS, {
+            "repository_url": _REPOSITORY_URL, "sha": RELEASE_SHA, "environment": "production",
+        }, transcript=transcript)
+        result = dict(status="write_unverified", deployment_id=did)
+        if error:
+            result.update(stage="deployment", error_type=error)
+        else:
+            url = f"{_DEPLOYMENTS}/{did}"
+            sid, error = recorder._confirmed_object(url + "/statuses", {
+                "repository_url": _REPOSITORY_URL, "deployment_url": url, "state": "success",
+            }, transcript=transcript)
+            result.update(deployment_status_id=sid)
+            if error:
+                result.update(stage="deployment_status", error_type=error)
+            else:
+                result.update(status="recorded", repository=REPO, release_sha=RELEASE_SHA)
         assert not pending
         return result
 

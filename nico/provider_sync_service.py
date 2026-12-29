@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from nico.postgres_schema_authority import preprovisioned_postgres
+
 import json
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -154,6 +156,25 @@ class ProviderSyncStore:
         connection = self._connection_factory()
         try:
             cursor = connection.cursor()
+            if self.dialect == "postgres" and preprovisioned_postgres():
+                from nico.postgres_schema_authority import verify_runtime_schema
+                verify_runtime_schema(
+                    cursor,
+                    {
+                        'nico_provider_sync': (
+                            'provider',
+                            'repository_id',
+                            'revision',
+                            'state',
+                            'payload_json',
+                            'integrity_sha256',
+                            'updated_at',
+                        ),
+                    },
+                    (
+                    ),
+                )
+                return
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS nico_provider_sync (

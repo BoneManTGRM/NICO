@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from nico.postgres_schema_authority import preprovisioned_postgres
+
 from datetime import datetime, timezone
 from typing import Any
 
@@ -162,7 +164,8 @@ def verify_storage_schema(store: Any = STORE) -> dict[str, Any]:
     blockers: list[str] = []
     error_type = ""
     try:
-        _ensure_migration_ledger(adapter, contract, now)
+        if not preprovisioned_postgres():
+            _ensure_migration_ledger(adapter, contract, now)
         catalog = normalize_catalog_rows(_query_catalog(adapter))
         catalog_result = compare_schema_catalog(catalog)
         ledger_rows = _read_migration_ledger(adapter)

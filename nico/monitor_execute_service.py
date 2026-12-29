@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from nico.postgres_schema_authority import preprovisioned_postgres
+
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -164,6 +166,29 @@ class MonitorExecuteStore:
         connection = self._connection_factory()
         try:
             cursor = connection.cursor()
+            if self.dialect == "postgres" and preprovisioned_postgres():
+                from nico.postgres_schema_authority import verify_runtime_schema
+                verify_runtime_schema(
+                    cursor,
+                    {
+                        'nico_monitor_work_items': (
+                            'work_item_id',
+                            'repository',
+                            'immutable_sha',
+                            'customer_id',
+                            'project_id',
+                            'state',
+                            'revision',
+                            'payload_json',
+                            'integrity_sha256',
+                            'updated_at',
+                        ),
+                    },
+                    (
+                        ('idx_nico_monitor_scope', 'nico_monitor_work_items'),
+                    ),
+                )
+                return
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS nico_monitor_work_items (

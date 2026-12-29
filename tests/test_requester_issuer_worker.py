@@ -45,6 +45,7 @@ def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, mo
     bound = store.bound_run(run_id, recipient)
     policy = policy_for(bound.commit)
     mode = "tamper"
+    committed = []
     attempts = []
     fake = BytesIO()
     page = canvas.Canvas(fake, invariant=True)
@@ -94,8 +95,13 @@ def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, mo
                     return httpx.Response(200, content=draft, headers={"Content-Type": "application/pdf",
                                                                        "Content-Language": "en"})
                 if mode == "lost" and request.url.path.endswith("/activate"):
-                    assert upstream.status_code == 200
-                    raise httpx.ReadError("synthetic acknowledgment lost")
+                    if upstream.status_code == 200:
+                        committed.append(request.url.path)
+                        raise httpx.ReadError("synthetic acknowledgment lost")
+                    # A racing worker may reach the consumed seal after the winner.
+                    assert upstream.status_code == 409
+                    assert upstream.json() == {"reason": "issuance_unavailable"}
+                    assert store.available_locales(bound) == ["en", "es-MX"]
                 return httpx.Response(upstream.status_code, content=upstream.content, headers=upstream.headers)
 
             async with httpx.AsyncClient(base_url="https://backend.example.test",
@@ -128,7 +134,9 @@ def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, mo
                 # Both workers see the same durable prepared pair. A commit can
                 # succeed before its acknowledgment reaches either worker.
                 replies = await asyncio.gather(tick(), tick())
-                assert any(reply.get("unconfirmed") == 1 for reply in replies)
+                assert committed == [url + "activate"]
+                assert sum(reply.get("unconfirmed", 0) for reply in replies) == 1
+                assert all(reply["activated"] == 0 for reply in replies)
                 assert store.available_locales(bound) == ["en", "es-MX"]
                 with sqlite3.connect(tmp_path / "issuance.sqlite") as db:
                     assert db.execute("SELECT state FROM nico_self_serve_report_grants").fetchall() == [("active",)]

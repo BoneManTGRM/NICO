@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from nico.postgres_schema_authority import preprovisioned_postgres
+
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -96,6 +98,31 @@ class CredentialRotationLedger:
         connection = self._connection_factory()
         try:
             cursor = connection.cursor()
+            if self.dialect == "postgres" and preprovisioned_postgres():
+                from nico.postgres_schema_authority import verify_runtime_schema
+                verify_runtime_schema(
+                    cursor,
+                    {
+                        'nico_provider_credential_versions': (
+                            'provider',
+                            'key_id',
+                            'version',
+                            'secret_reference',
+                            'activated_at',
+                            'expires_at',
+                            'activated_by',
+                            'approved_by',
+                            'status',
+                            'predecessor_version',
+                            'retired_at',
+                            'retired_by',
+                            'record_sha256',
+                        ),
+                    },
+                    (
+                    ),
+                )
+                return
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS nico_provider_credential_versions (

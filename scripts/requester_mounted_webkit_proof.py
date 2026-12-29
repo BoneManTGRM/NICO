@@ -158,8 +158,6 @@ def _backend(directory, port):
 
     from nico import comprehensive_api_routes as ordinary
     from nico.comprehensive_api_controller import ComprehensiveApiController
-    from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
-    from nico.comprehensive_run_record import FINAL_REPORT_STAGE_ID, apply_comprehensive_stage_result
     from nico.comprehensive_run_service import ComprehensiveRunService
     from nico.comprehensive_run_store import ComprehensiveRunStore
     from nico.self_serve_candidate.bilingual_seal import SQLITE_SCHEMA as EDITIONS
@@ -191,7 +189,13 @@ def _backend(directory, port):
     if os.environ.get("NICO_REQUESTER_HANDOFF_ENABLED") == "1":
         from nico.admin_security import ADMIN_TOKEN_ENV, COMPREHENSIVE_OPERATOR_PASSWORD_ENV, SARA_OPERATOR_PASSWORD_ENV
         from nico.self_serve_candidate import report_issuance
-        from tests.test_self_serve_report_issuance import eligible_requester_package
+        from pytest import MonkeyPatch
+        from tests.requester_issuance_fixture import LocalScans, finish
+        from nico.source_function_witness_v1 import STORE_STATE_KEY
+
+        setattr(app.state, STORE_STATE_KEY, storage)
+        # The local backend process owns these two scanner input adapters.
+        scans = LocalScans(directory, MonkeyPatch())
 
         assert all(name not in os.environ for name in (
             ADMIN_TOKEN_ENV, COMPREHENSIVE_OPERATOR_PASSWORD_ENV, SARA_OPERATOR_PASSWORD_ENV,
@@ -226,19 +230,7 @@ def _backend(directory, port):
             assert identity["customer_id"] == f"github-user-{OWNER}"
             with closing(connect()) as connection, connection:
                 connection.execute("INSERT INTO fixture_jobs VALUES (?, ?, ?)", (run_id, OWNER, identity["report_language"]))
-            for stage in COMPREHENSIVE_STAGES[len(record["completed_stages"]):]:
-                result = {"status": "complete", "summary": stage}
-                if stage == "immutable_repository_snapshot":
-                    result["snapshot"] = {"tree_sha": "b" * 40}
-                if stage == "dependency_security_static_analysis":
-                    result["scan_id"] = "synthetic-review"
-                if stage == FINAL_REPORT_STAGE_ID:
-                    package = eligible_requester_package(identity, "synthetic-" + run_id)
-                    result.update(report_package=package, assessment=package["json"]["assessment"])
-                if stage == "client_acceptance_pending":
-                    result["status"] = "review_required"
-                updated = apply_comprehensive_stage_result(record, stage_id=stage, result=result)
-                record = storage.save(updated, expected_revision=record["revision"])
+            finish(storage, record, scans, "synthetic-" + run_id, browser=True)
 
         def no_acquisition(*args, **kwargs):
             raise AssertionError("the synthetic dispatcher must never acquire source")

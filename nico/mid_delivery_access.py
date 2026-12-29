@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from nico.postgres_schema_authority import preprovisioned_postgres
+
 import base64
 import hashlib
 import hmac
@@ -122,19 +124,63 @@ def _connect() -> Any:
     import psycopg
     from psycopg.rows import dict_row
 
-    return psycopg.connect(_database_url(), row_factory=dict_row)
+    from nico.postgres_schema_authority import runtime_connect
+    return runtime_connect(psycopg, _database_url(), row_factory=dict_row)
 
 
 def _postgres_available() -> bool:
     if not _database_url():
+        if preprovisioned_postgres():
+            raise RuntimeError("postgres_runtime_delivery_unavailable")
         return False
     try:
         with _connect() as conn:
             with conn.cursor() as cur:
-                cur.execute(_SCHEMA)
+                if preprovisioned_postgres():
+                    from nico.postgres_schema_authority import verify_runtime_schema
+                    verify_runtime_schema(
+                        cur,
+                        {
+                            'mid_delivery_access': (
+                                'access_id',
+                                'customer_id',
+                                'project_id',
+                                'run_id',
+                                'report_id',
+                                'approval_id',
+                                'token_hash',
+                                'status',
+                                'expires_at',
+                                'max_downloads',
+                                'download_count',
+                                'payload',
+                                'created_at',
+                                'updated_at',
+                            ),
+                            'mid_delivery_receipts': (
+                                'receipt_id',
+                                'access_id',
+                                'customer_id',
+                                'project_id',
+                                'run_id',
+                                'report_id',
+                                'approval_id',
+                                'downloaded_at',
+                                'payload',
+                            ),
+                        },
+                        (
+                            ('idx_mid_delivery_access_scope', 'mid_delivery_access'),
+                            ('idx_mid_delivery_receipts_scope', 'mid_delivery_receipts'),
+                        ),
+                    )
+                else:
+                    cur.execute(_SCHEMA)
             conn.commit()
         return True
     except Exception:
+        if preprovisioned_postgres():
+            raise RuntimeError("postgres_runtime_delivery_unavailable") from None
         return False
 
 

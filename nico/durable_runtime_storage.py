@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from nico.postgres_schema_authority import preprovisioned_postgres
+
 import json
 import os
 import re
@@ -291,6 +293,9 @@ def install_durable_runtime_storage() -> dict[str, Any]:
     postgres = _install_resolved_postgres()
     if postgres and postgres.get("persistence_available"):
         return {"version": DURABLE_RUNTIME_STORAGE_VERSION, **postgres}
+
+    if preprovisioned_postgres():
+        raise RuntimeError("postgres_runtime_storage_unverified")
 
     current = STORE.status()
     if bool(current.get("persistence_available")) and current.get("adapter") != "memory":

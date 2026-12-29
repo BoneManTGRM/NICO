@@ -38,10 +38,23 @@ The smoke check verifies:
 
 - `/health` is reachable and reports `status=ok`.
 - `/operations/readiness` is reachable and reports `status=ready`.
-- `/diagnostics/hosted-scanner-runtime` is reachable.
-- `/diagnostics/release-readiness` is reachable.
+- `/diagnostics/hosted-scanner-runtime` passes every web tool probe with project commands disabled, autorun and full history enabled.
+- `/diagnostics/release-readiness` reports the complete component chain with no blockers and delivery disabled.
 
 A successful operations-readiness decision proves that required production controls are present. Passing smoke checks prove endpoint reachability plus the required semantic status. Neither proves scanner output is clean, release evidence is complete, or client delivery is approved.
+
+## Worker evidence is separate
+
+The hosted smoke result covers web only. It cannot admit a workload. Before
+admission, bind the exact source SHA and applicable tool profiles to the
+independently authenticated worker revision, execution policy, analyzer
+identities and capabilities. Hold unknown applicability and missing, stale
+or contradictory proof. Project-aware ESLint, project TypeScript and coverage
+require this separate authority wherever applicable. A web version probe,
+an environment switch or a worker self-report cannot supply it. Keep every
+existing exact-source analyzer, complete-output and CI receipt check.
+Trusted global ESLint and NICO-specific TypeScript evidence retain only
+their existing scope. Never enable project commands on web.
 
 ## Before running an assessment
 
