@@ -30,6 +30,7 @@ jobs:
           fetch-depth: 0
 
       - name: Require exact checkout and qualified runtime before scanning
+        id: audit_checkout
         run: |
           test "$GITHUB_REPOSITORY_ID" = 1282576027
           workspace="$(realpath -e -- "${GITHUB_WORKSPACE:?}")"
@@ -39,6 +40,7 @@ jobs:
           test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
           tree="$(git rev-parse --verify "$GITHUB_SHA^{tree}")"
           test "$(git write-tree)" = "$tree"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
           printf 'run=%s/%s sha=%s tree=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$tree"
           python -m venv "$RUNNER_TEMP/nico-runtime"
           "$RUNNER_TEMP/nico-runtime/bin/python" scripts/qualified_pillow.py install "$NICO_WHEEL_DIR"
@@ -253,6 +255,7 @@ jobs:
           fi
 
       - name: Collect trufflehog git-history evidence
+        id: audit_capture
         run: |
           umask 077
           capture_dir="$(mktemp -d "$RUNNER_TEMP/nico-trufflehog.XXXXXX")"
@@ -264,6 +267,10 @@ jobs:
           python scripts/sanitize_security_audit_trufflehog.py \
             --input "$capture_dir/trufflehog.jsonl" --stderr "$capture_dir/stderr.txt" \
             --exit-code "$status" --output-dir .
+          if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+            summary="$(sha256sum trufflehog-summary.json)"
+            echo "summary=${summary%% *}" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Collect built-in high-confidence credential evidence
         run: |
@@ -460,6 +467,9 @@ jobs:
 
       - name: Require complete clean security evidence
         if: always()
+        env:
+          NICO_AUDIT_TREE: ${{ steps.audit_checkout.outcome == 'success' && steps.audit_checkout.outputs.tree || '' }}
+          NICO_CAPTURE_SUMMARY: ${{ steps.audit_capture.outcome == 'success' && steps.audit_capture.outputs.summary || '' }}
         run: python scripts/security_audit_gate.py --enforce --require-sanitized-trufflehog
 
       - name: Verify security evidence bytes
