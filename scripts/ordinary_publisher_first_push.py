@@ -6,32 +6,30 @@ from pathlib import Path
 import subprocess
 
 REPO = "BoneManTGRM/NICO"
-BRANCH = "release/ordinary-landed-1953-be72c77a"
+BRANCH = "release/ordinary-publisher-1954-66f9c573-v2"
 REF = f"refs/heads/{BRANCH}"
 REPO_ID = 1282576027
 OWNER = "BoneManTGRM"
 OWNER_ID = 235159333
-COMMISSIONING_PARENT = "3ca766426534849619497bfd1507b32c71744233"
+COMMISSIONING_PARENT = "9131d86d7a1c1a2508139a8f16d703d6e2d619f3"
 
 # Route CI only. The independent commissioning record must pin this
 # selector's containing commit and tree outside the publisher checkout.
 # Freeze the verifier (including the routing head, tree, payload and CI
 # digest) and reader as reviewed Git blobs, without executing either.
 COMMISSIONING_BLOBS = {
-    ".github/workflows/nico-ci.yml": "08c56e492f129c2968e82195dc0bca17eb25dd2f",
-    ".github/workflows/ordinary-ci-publisher.yml": "7b17c42120c9c5624947a58b83ce54f94e9d3325",
-    ".github/workflows/ordinary-mirror-1948.yml": "258ff96e3746dc4b4e2d851c6f9375cc108670e7",
-    "tests/test_owned_ci_receipts.py": "d6d71c9e984bae67e8871b57d4a1e8df22a56622",
-    "scripts/ordinary_issue_1948.py": "25d62f3cddd18106e613471e0f615665ee538bb7",
-    "scripts/ordinary_receipt_1948.py": "681a15da5b054819573edbeacb9b7615db71ee9d",
-    "vercel.json": "bdc078c4a9e8ed9e70aee4f2e6fb294ac15d3635",
-    "apps/web/vercel.json": "f2f8a8c41b8ebe5479ce136cb5b72339f18916b9",
-    "scripts/ordinary_merge_verdict.py": "a32f01f1006d521576b285bce2639cb5763ae9f2",
-    "scripts/ordinary_github_evidence_reader.py": "5cdeb8ad487156086a07c518a59e0711cc11b1b2",
+    ".github/workflows/nico-ci.yml": "3b0972db150d1ba1799380ec712ca77770f53766",
+    ".github/workflows/ordinary-ci-publisher.yml": "ac0fdf4079379881e2bdd99ffdb4ea2463578716",
+    ".github/workflows/ordinary-mirror-1948.yml": "1fe2429efd163e713c225fcb4d8295ac351311ef",
+    "apps/web/vercel.json": "d2edfd14bf5b9979b83e0000571d2536419a896f",
+    "scripts/ordinary_github_evidence_reader.py": "cb0c729ac5a566d8e61ed66944a09889ce7910f0",
+    "scripts/ordinary_issue_1948.py": "f393bcf6e0fbed8c4d07ef3324f7f1f80b1dc329",
+    "scripts/ordinary_merge_verdict.py": "d347a9d844ab2cc9ab357e5798c4cff2b59f7765",
+    "scripts/ordinary_receipt_1948.py": "42e0cdbaa2bfa6082eca0edc046a545eb1288cf3",
+    "tests/test_owned_ci_receipts.py": "d91976051a87911a3775d2801127126e1d19c89b",
+    "vercel.json": "7d2a42d5336aefc5020abf095a936bcbc01dfec0"
 }
-CHANGED = set(COMMISSIONING_BLOBS) - {
-    "scripts/ordinary_merge_verdict.py", "scripts/ordinary_github_evidence_reader.py",
-}
+CHANGED = set(COMMISSIONING_BLOBS)
 COMMISSIONING_PATHS = CHANGED | {"scripts/ordinary_publisher_first_push.py"}
 
 

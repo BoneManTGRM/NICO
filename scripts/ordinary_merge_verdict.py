@@ -52,13 +52,13 @@ class MergeAdmission:
 
     def valid_route(self):
         landed = self.landed is not None
-        return (self.ref == ("main" if landed else "release/ordinary-test-merge-3")
-                and self.pr_head_ref == "release/ordinary-candidate-recovery-8"
-                and self.base == "16a2673ffc59b434402c507be8bde6082a295442"
-                and self.head == "24e495b8576bb98be22ff865a35d637ab743cc5d"
-                and self.tree == "5226b6a336ea4cb3237c74897e3709121dd72010"
+        return (self.ref == ("main" if landed else "release/ordinary-test-merge-8")
+                and self.pr_head_ref == "release/ordinary-candidate-recovery-13"
+                and self.base == "be72c77acf25e1618b87fbad9b2b5dd38fe5efce"
+                and self.head == "c20820140d82b6b771c13a78eee96401cfac506e"
+                and self.tree == "2650fe9ecf00c18b02534bfac5fa25384e368922"
                 and self.workflow_path == ".github/workflows/nico-ci.yml"
-                and self.workflow_sha256 == "bf358add270b4aec7264c5c24ba429a5cd24fb6afb7621ffac89fe64cc140420"
+                and self.workflow_sha256 == "29548d58de86bd4fcfb47379b60ad9f674b25597659c3abcf3cc3c2cf89203d6"
                 and self.job_tree_step == "Require the exact Ordinary release tree"
                 and self.actor_id == self.triggering_actor_id == 235159333
                 and type(self.workflow_id) is int and self.workflow_id > 0
@@ -127,7 +127,7 @@ def ci_holds(p, before, after, candidate, merge, workflow, run, jobs_page, check
     landed = p.landed is not None
     need(p.valid_route(), "invalid-protected-route")
     need(candidate["sha"] == p.head and candidate["tree"]["sha"] == p.tree
-         and [row["sha"] for row in candidate["parents"]] == ["0a65e394c11650196030e1b5dee044d5607ab528"],
+         and [row["sha"] for row in candidate["parents"]] == ["c62fdf5c723aad5595abe01970016441f3b847e5"],
          "candidate-payload-lineage")
     if landed:
         # Provenance only. All job, suite and verdict targets below are the squash.
