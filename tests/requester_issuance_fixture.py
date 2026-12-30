@@ -14,6 +14,7 @@ from nico import comprehensive_native_providers_v4 as scoring
 from nico.comprehensive_native_providers_v5 import build_canonical_scanner_finding_register
 from nico.candidate_phase1_workload_refinement_v1 import refine_candidate_review_workload
 from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
+from nico.comprehensive_report_package import _stage_summary
 from nico.comprehensive_run_record import FINAL_REPORT_STAGE_ID, apply_comprehensive_stage_result
 from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
 from nico.provider_control_objective_parity_v1 import provider_neutral_immutable_ci_score
@@ -144,13 +145,19 @@ def finish(storage, record, scans, report_id, *, browser=False):
             assessment = _assessment(record, storage, repo, complexity, scan)
             result.update(assessment=deepcopy(assessment))
         elif stage == FINAL_REPORT_STAGE_ID:
+            stage_id = "repository_and_delivery_evidence"
+            retained = record["stage_results"][stage_id]
+            assert retained["stage_id"] == stage_id
+            for field in ("run_id", "repository", "commit_sha", "evidence_ledger_id"):
+                assert retained[field] == identity[field]
+            summary = _stage_summary(stage_id, retained)
+            assert summary["profile_coverage"] == complexity["profile_coverage"]
             document = _package(identity["report_language"])["json"]
             document["identity"].update(identity)
             document.update(report_id=report_id, assessment=deepcopy(assessment), canonical_findings=[],
                             scanner_execution_records=deepcopy(scan["scanner_results"]),
                             requested_scanner_records=deepcopy(scan["scanner_results"]),
-                            stage_summaries=[dict(stage_id="repository_and_delivery_evidence",
-                                                  profile_coverage=complexity["profile_coverage"])])
+                            stage_summaries=[summary])
             package = rebuild_client_artifacts({"json": document, "report_id": report_id})
             assert rubric._seven(package["json"]["assessment"]) == rubric._seven(assessment)
             result.update(report_package=package, assessment=package["json"]["assessment"])
