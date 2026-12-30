@@ -134,17 +134,24 @@ jobs:
           osv-scanner scan source --format=json --verbosity=error --recursive . > remediation-evidence/osv.json 2> remediation-evidence/osv.stderr
           echo "$?" > remediation-evidence/osv.exit
           python -m pip_audit -r requirements.txt --strict -f json -o remediation-evidence/pip-audit.json > remediation-evidence/pip-audit.stdout 2> remediation-evidence/pip-audit.stderr
-          echo "$?" > remediation-evidence/pip-audit.exit
+          status=$?
+          echo "$status" > remediation-evidence/pip-audit.exit
+          echo "NICO_REQUIREMENTS_AUDIT_EXIT=$status"
           (cd apps/web && npm audit --json --package-lock-only --ignore-scripts) > remediation-evidence/npm-audit.json 2> remediation-evidence/npm-audit.stderr
           echo "$?" > remediation-evidence/npm-audit.exit
           exit 0
 
       - name: Verify installed runtime and complete advisory coverage
+        id: advisory_coverage
         run: |
           status=0
           python -m pip_audit --local --strict -f json -o pip-audit-runtime.json || status=$?
+          echo "NICO_RUNTIME_AUDIT_EXIT=$status"
           test "$status" -le 1
-          python scripts/qualified_pillow.py verify "$NICO_WHEEL_DIR"
+          if ! python scripts/qualified_pillow.py verify "$NICO_WHEEL_DIR" 2>/dev/null; then
+            echo "NICO_BACKPORT_STOP_V1 wheel-precheck failed" >&2
+            exit 1
+          fi
           python - <<'PYTHON'
           import json
           from pathlib import Path
@@ -152,12 +159,21 @@ jobs:
           from scripts.security_audit_gate import _pillow_backport
           import os
           path = Path("remediation-evidence/pip-audit.json")
-          review = _pillow_backport(Path("."), json.loads(path.read_bytes())["dependencies"])
+          try:
+              rows = json.loads(path.read_bytes())["dependencies"]
+          except Exception:
+              raise SystemExit("NICO_BACKPORT_STOP_V1 requirements-report unavailable") from None
+          review = _pillow_backport(Path("."), rows, diagnose=True)
           if review["status"] != "qualified":
               raise SystemExit("Unverified Pillow runtime or advisory coverage")
           identity = workflow_identity(os.environ["GITHUB_SHA"])
           print(json.dumps({"identity": identity, "pillow": review}, sort_keys=True))
           PYTHON
+
+      - name: Record bounded dependency diagnostics
+        if: always() && (steps.advisory_coverage.outcome == 'failure' || steps.advisory_coverage.outcome == 'success')
+        run: |
+          timeout --kill-after=2s 15s python -I -B scripts/audit_membership_diagnostic.py remediation 2>/dev/null
 
       - name: Collect static evidence
         shell: bash

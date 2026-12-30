@@ -87,7 +87,7 @@ _QUALIFIED_PILLOW_WHEELS: frozenset[str] = frozenset({
 _BACKPORT_REQUIREMENTS = "8c48074c02c92f1e11d6c89dcbbeb9428ef346fc7c57148922a3bf893c089936"
 
 
-def _pillow_backport(root: Path, requirements: list) -> dict:
+def _pillow_backport(root: Path, requirements: list, *, diagnose: bool = False) -> dict:
     """Preserve raw findings. Bind remediation to the audited runtime itself."""
     from importlib import metadata
     import sys
@@ -101,6 +101,11 @@ def _pillow_backport(root: Path, requirements: list) -> dict:
     wheel = qualified_pillow.WHEEL
     digest = qualified_pillow.DIGEST
     held = {"advisory": advisory, "cve": cve, "status": "unverified"}
+
+    def reject(reason="unverified"):
+        if diagnose:
+            print("NICO_BACKPORT_STOP_V1", stage, reason, file=sys.stderr, flush=True)
+        return held
 
     def inventory(rows, scan):
         versions = {}
@@ -121,23 +126,44 @@ def _pillow_backport(root: Path, requirements: list) -> dict:
             raise ValueError("finding-count")
         return hashlib.sha256("\n".join(sorted(k + "==" + v for k, v in versions.items())).encode()).hexdigest()
 
+    stage = "wheel"
     try:
         archive = Path(os.environ.get("NICO_WHEEL_DIR", root)) / wheel
-        if (_digest(archive.parent, wheel) != digest or sys.implementation.cache_tag != "cpython-311"
-                or _digest(root, "requirements.txt") != _BACKPORT_REQUIREMENTS):
-            return held
+        if _digest(archive.parent, wheel) != digest:
+            return reject()
+        stage = "interpreter"
+        if sys.implementation.cache_tag != "cpython-311":
+            return reject()
+        stage = "requirements-file"
+        if _digest(root, "requirements.txt") != _BACKPORT_REQUIREMENTS:
+            return reject()
+        stage = "runtime-report"
         runtime = json.loads((root / "pip-audit-runtime.json").read_bytes())
+        stage = "installed-distributions"
         observed = [{"name": d.metadata["Name"], "version": d.version} for d in metadata.distributions()]
         expected = "5224325b91b0db533c17c18ad9586b0591586239dc326886175aa0662926cfc2"
-        if (inventory(requirements, True) != "b0737281b28d44776cc13b6aa1cd3d95558935f615c9aafc9587ede0d3582eb2"
-                or inventory(runtime["dependencies"], True) != expected
-                or inventory(observed, False) != expected):
-            return held
+        stage = "requirements"
+        if inventory(requirements, True) != "b0737281b28d44776cc13b6aa1cd3d95558935f615c9aafc9587ede0d3582eb2":
+            return reject("membership")
+        stage = "runtime"
+        if inventory(runtime["dependencies"], True) != expected:
+            return reject("membership")
+        stage = "installed"
+        if inventory(observed, False) != expected:
+            return reject("membership")
+        stage = "verify-install"
         qualified_pillow.verify_install(archive)
-        return {**held, "wheel_sha256": digest, "runtime_audit_sha256": _digest(root, "pip-audit-runtime.json"),
-                "status": "qualified" if digest in _QUALIFIED_PILLOW_WHEELS else "pdf-qualification-held"}
-    except Exception:
-        return held
+        stage = "qualification"
+        result = {**held, "wheel_sha256": digest, "runtime_audit_sha256": _digest(root, "pip-audit-runtime.json"),
+                  "status": "qualified" if digest in _QUALIFIED_PILLOW_WHEELS else "pdf-qualification-held"}
+        if diagnose and result["status"] != "qualified":
+            print("NICO_BACKPORT_STOP_V1 qualification pdf-held", file=sys.stderr, flush=True)
+        return result
+    except Exception as exc:
+        for code in ("inventory", "coverage", "different-advisory", "finding-count"):
+            if type(exc) is ValueError and exc.args == (code,):
+                return reject(code)
+        return reject("invalid-or-unavailable")
 
 
 def _pip_audit(root: Path) -> dict[str, Any]:
