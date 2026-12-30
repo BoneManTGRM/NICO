@@ -130,6 +130,7 @@ def test_historical_frontend_overlay_members_are_exact_pinned_source():
         'apps/web/app/assessment/useAssessmentRun.ts',
         'apps/web/app/layout.tsx',
         'apps/web/app/operations/ComprehensiveRecoveryPanel.tsx',
+        'apps/web/app/scanner-runtime/page.tsx',
         'apps/web/next.config.js',
         'apps/web/vercel.json',
     }

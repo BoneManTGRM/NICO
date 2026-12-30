@@ -251,9 +251,9 @@ class RequesterHandoffTest(unittest.TestCase):
         self.install(app, pilot_scope=app.state.requester_pilot_scope)
         return self.browser(app), scope, policy_file
 
-    def recover(self, browser, run_id, action, *, locale="en", code="owner"):
+    def recover(self, browser, run_id, action, *, locale="en", code="owner", **accept_fields):
         started = browser.post(PREFIX + "/recover", headers={"Origin": ORIGIN}, json={
-            "run_id": run_id, "action": action, "locale": locale})
+            "run_id": run_id, "action": action, "locale": locale, **accept_fields})
         self.assertEqual(started.status_code, 200, started.text)
         state = parse_qs(urlsplit(started.json()["authorization_url"]).query)["state"][0]
         return browser.get(PREFIX + "/callback", params={"state": state, "code": code})
@@ -394,25 +394,52 @@ class RequesterHandoffTest(unittest.TestCase):
 
         run_id = withdraw_before_worker_entry(lambda: self.accept(browser, handoff), revoke_provider)
         self.github.revoked.remove(OWNER)
-        self.assertEqual(self.recover(browser, run_id, "resume").status_code, 303)
-
         def progress():
             return browser.post(PREFIX + "/progress", headers={"Origin": ORIGIN}, json={"run_id": run_id})
 
-        self.assertEqual(withdraw_before_worker_entry(progress, revoke_provider), run_id)
+        def check_progress(response):
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["run_id"], run_id)
+            self.assertEqual(response.json()["status"], "queued")
+
+        # Reopening a session and reading its projection must never submit work.
+        with patch.object(ordinary, "dispatch_browser_continuation",
+                          wraps=ordinary.dispatch_browser_continuation) as dispatch:
+            resumed = self.recover(browser, run_id, "resume")
+            self.assertEqual(resumed.status_code, 303, resumed.text)
+            self.assertEqual(resumed.headers["location"], "/requester/assessment")
+            check_progress(progress())
+            check_progress(self.recover(browser, run_id, "progress"))
+            dispatch.assert_not_called()
+
+        def accept_again():
+            # A consumed handoff only returns its receipt. Fresh consent for the
+            # same verified intent re-enters the accepted reservation.
+            fresh, _ = self.sign_in(browser)
+            pending = browser.get(PREFIX + "/prefill")
+            self.assertEqual(pending.status_code, 200, pending.text)
+            self.assertEqual(pending.json()["request_run_id"], run_id)
+            callback = self.recover(browser, run_id, "accept", locale=FORM["locale"],
+                                    handoff_id=fresh, terms_shown=FORM["terms_shown"])
+            self.assertEqual(callback.status_code, 303, callback.text)
+            self.assertEqual(callback.headers["location"], "/es/requester/assessment")
+            return browser.get(PREFIX + "/prefill")
+
+        self.assertEqual(withdraw_before_worker_entry(accept_again, revoke_provider), run_id)
         self.github.revoked.remove(OWNER)
 
         def expire():
             self.now += PREFILL_TTL_SECONDS + 1
 
-        self.assertEqual(withdraw_before_worker_entry(progress, expire), run_id)
+        self.assertEqual(withdraw_before_worker_entry(accept_again, expire), run_id)
         self.assertEqual(progress().status_code, 401)
 
-        def recover_progress():
-            return self.recover(browser, run_id, "progress")
-
-        self.assertEqual(withdraw_before_worker_entry(recover_progress, lambda: self.start(browser)), run_id)
-        self.assertEqual(recover_progress().json()["run_id"], run_id)
+        self.assertEqual(withdraw_before_worker_entry(accept_again, lambda: self.start(browser)), run_id)
+        check_progress(self.recover(browser, run_id, "progress"))
+        self.assertEqual(self.jobs, [])
+        accepted = accept_again()
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        self.assertEqual(accepted.json()["run_id"], run_id)
         self.assertTrue(self.job_started.wait(5))
         self.assertEqual((self.starts, self.jobs), ([run_id], [run_id]))
 
