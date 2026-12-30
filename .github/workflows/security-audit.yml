@@ -107,8 +107,10 @@ jobs:
 
       - name: Collect pip-audit evidence
         run: |
+          python scripts/qualified_pillow.py constraints "$NICO_WHEEL_DIR"
           status=0
-          pip-audit -r requirements.txt --strict --format json --output pip-audit.json || status=$?
+          PIP_CONSTRAINT="$NICO_WHEEL_DIR/audit-constraints.txt" PIP_ONLY_BINARY=:all: \
+            pip-audit -r requirements.txt --strict --format json --output pip-audit.json || status=$?
           if [ "$status" -gt 1 ] || [ ! -s pip-audit.json ]; then
             echo '{"status":"unavailable","reason":"pip-audit capture failed"}' > pip-audit.json
           fi

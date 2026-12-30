@@ -129,11 +129,13 @@ jobs:
       - name: Collect dependency evidence
         shell: bash
         run: |
+          python scripts/qualified_pillow.py constraints "$NICO_WHEEL_DIR"
           mkdir -p remediation-evidence
           set +e
           osv-scanner scan source --format=json --verbosity=error --recursive . > remediation-evidence/osv.json 2> remediation-evidence/osv.stderr
           echo "$?" > remediation-evidence/osv.exit
-          python -m pip_audit -r requirements.txt --strict -f json -o remediation-evidence/pip-audit.json > remediation-evidence/pip-audit.stdout 2> remediation-evidence/pip-audit.stderr
+          PIP_CONSTRAINT="$NICO_WHEEL_DIR/audit-constraints.txt" PIP_ONLY_BINARY=:all: \
+            python -m pip_audit -r requirements.txt --strict -f json -o remediation-evidence/pip-audit.json > remediation-evidence/pip-audit.stdout 2> remediation-evidence/pip-audit.stderr
           echo "$?" > remediation-evidence/pip-audit.exit
           (cd apps/web && npm audit --json --package-lock-only --ignore-scripts) > remediation-evidence/npm-audit.json 2> remediation-evidence/npm-audit.stderr
           echo "$?" > remediation-evidence/npm-audit.exit

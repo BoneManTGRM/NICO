@@ -2,6 +2,8 @@
 from hashlib import sha256
 from importlib import metadata
 import json
+import os
+import re
 from pathlib import Path
 from time import monotonic
 import subprocess
@@ -27,7 +29,9 @@ def require(ok):
 
 def verified(path, digest):
     require(path.is_file() and not path.is_symlink())
-    require(sha256(path.read_bytes()).hexdigest() == digest)
+    raw = path.read_bytes()
+    require(sha256(raw).hexdigest() == digest)
+    return raw
 
 
 def verify_install(archive):
@@ -47,6 +51,28 @@ def verify_install(archive):
         require(path == dist.locate_file("PIL/" + path.name))
 
 
+def audit_constraints(archive):
+    """Constrain pip-audit's tool bootstrap and independent requirements dry run."""
+    require(os.environ.get("_PIP_IN_BUILD_IGNORE_CONSTRAINTS") != "1")
+    require(not any(c.isspace() for c in str(archive)))
+    requirements = verified(Path("requirements.txt"), REQUIREMENTS).decode("ascii").splitlines()
+    require(requirements.count("pillow==13.0.0") == 1)
+    pins = {}
+    for line in verified(LOCK, LOCK_DIGEST).decode("ascii").splitlines():
+        match = re.fullmatch(r"([A-Za-z0-9_.-]+)==([0-9]+(?:\.[0-9]+)*) --hash=sha256:[a-f0-9]{64}", line)
+        require(match is not None)
+        name = re.sub(r"[-_.]+", "-", match[1].lower())
+        require(name not in pins and name != "pillow")
+        pins[name] = match[2]
+    require(len(pins) == 62 and {"pip", "wheel", "setuptools", "packaging"} <= pins.keys())
+    # Constraints are not roots. Do not pass the hashed install lock as a
+    # requirements file or enable hash mode on unpinned requirements.txt.
+    with (archive.parent / "audit-constraints.txt").open("x", encoding="ascii") as out:
+        for name, version in sorted(pins.items()):
+            print(f"{name}=={version}", file=out)
+        print(f"pillow @ {archive.as_uri()}#sha256={DIGEST}", file=out)
+
+
 def install(archive):
     verified(archive, DIGEST)
     verified(LOCK, LOCK_DIGEST)
@@ -63,7 +89,7 @@ def install(archive):
 if __name__ == "__main__":
     _, operation, directory = sys.argv
     archive = Path(directory).absolute() / WHEEL
-    require(operation in ("install", "verify") and sys.implementation.cache_tag == "cpython-311")
+    require(operation in ("install", "verify", "constraints") and sys.implementation.cache_tag == "cpython-311")
     if operation == "install":
         archive.parent.mkdir(mode=0o700, exist_ok=False)
         try:
@@ -74,4 +100,6 @@ if __name__ == "__main__":
             output.write(data)
         install(archive)
     verify_install(archive)
+    if operation == "constraints":
+        audit_constraints(archive)
     print("verified Pillow wheel sha256=" + DIGEST)
