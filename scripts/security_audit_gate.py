@@ -1260,10 +1260,22 @@ def main() -> int:
             tool = manifest["tools"]["trufflehog"]
             if tool.get("engine_history") != {"count": 177, "sha256": _ENGINE_HISTORY_SHA256}:
                 raise ValueError
-            envelope = seal(tool, locations)
+            if (os.environ["NICO_REJECTION_SCOPE"] != "true"
+                    or gate["blockers"] != [f"trufflehog reported {len(locations)} unapproved potential secrets"]):
+                raise ValueError
+            ciphertext = seal(tool, locations).encode("ascii")
+            if len(ciphertext) > 15000 or not re.fullmatch(rb"[A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+){4}", ciphertext):
+                raise ValueError
+            # No workspace file or log transport. Publish readiness only after close.
+            folder = Path(os.environ["RUNNER_TEMP"]) / "nico-rejection-v2"
+            folder.mkdir(mode=0o700)
+            fd = os.open(folder / "receipt.jwe", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as out:
+                out.write(ciphertext)
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
+                output.write("rejection_ready=true\n")
         except Exception:
-            envelope = "withheld"
-        print("NICO_REJECTION_JWE_V1", envelope, flush=True)
+            print("NICO_REJECTION_V2 withheld")
     if commits:
         print(json.dumps(_blocked_trufflehog_history(root, commits), sort_keys=True))
     return 1 if args.enforce and gate["blockers"] else 0

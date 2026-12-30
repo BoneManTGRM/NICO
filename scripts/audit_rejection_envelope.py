@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-# Both placeholders stay empty until separately approved for an exact protected ref.
+# Only for a separately approved ordinary qualification on this protected ref.
 PUBLIC_PEM = b"""-----BEGIN PUBLIC KEY-----
 MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAldvOlEPlDL0UqUbJn7F0
 /u5K2YVcgFlqs0nIjUTRSavCI4h7fkfhMUl4XFY4IAG5odYSfa8HdQ8awyaJMpig
@@ -23,7 +23,7 @@ kaJyo2lyFU1S5qeCSzhDAyjynGaSeUJ7qwWMhwQFRVDUP6MFwH6iOSOm2jid49pA
 3JLbj2s60KTrYtdDQINvsjBDpv79MPwU7wMZW9NGKApvAgMBAAE=
 -----END PUBLIC KEY-----
 """
-APPROVED_REF = "refs/heads/qualification/audit-private-envelope-bc46ca52"
+APPROVED_REF = "refs/heads/qualification/audit-rejection-receipt-647aa178"
 KID = "53d0d42c2415fb9f094932de02e3ed25762fce1d527e1e1b42a3fd0a4bff951f"
 PEM_SHA = "f99f577c4ec3c83db8b2420850b243dc16f5379e2e8cde8d541a4c2a19aa14ca"
 WORKFLOW = "BoneManTGRM/NICO/.github/workflows/security-audit.yml"
@@ -49,7 +49,7 @@ def seal(tool, locations):
             and env["GITHUB_ACTIONS"] == "true" and env["GITHUB_JOB"] == "audit-evidence"
             and env["GITHUB_WORKFLOW_REF"] == WORKFLOW + "@" + APPROVED_REF
             and env["GITHUB_REF"] == APPROVED_REF and env["GITHUB_REF_PROTECTED"] == "true"
-            and env["GITHUB_EVENT_NAME"] in ("workflow_dispatch", "push")
+            and env["GITHUB_EVENT_NAME"] == "workflow_dispatch" and env["GITHUB_ACTOR_ID"] == "235159333"
             and env["GITHUB_RUN_ATTEMPT"] == "1" and re.fullmatch("[1-9][0-9]{0,19}", env["GITHUB_RUN_ID"]))
     require(env["GITHUB_WORKFLOW_SHA"] == env["GITHUB_SHA"]
             and all(re.fullmatch("[a-f0-9]{40}", env[k]) for k in ("GITHUB_SHA", "NICO_AUDIT_TREE"))
@@ -76,11 +76,11 @@ def seal(tool, locations):
     require(len(body) <= 9216)
 
     # RFC 7516 compact JWE. The protected header contains only job-wide bindings.
-    scope = dict(workflow=WORKFLOW, workflow_sha=env["GITHUB_WORKFLOW_SHA"], job="audit-evidence",
+    scope = dict(ref=APPROVED_REF, actor_id=235159333, workflow=WORKFLOW, workflow_sha=env["GITHUB_WORKFLOW_SHA"], job="audit-evidence",
                  repository_id=1282576027, event=env["GITHUB_EVENT_NAME"], head=env["GITHUB_SHA"],
                  tree=env["NICO_AUDIT_TREE"], run=env["GITHUB_RUN_ID"], attempt="1",
                  summary_sha256=tool["summary_artifact_hash"], blocked=len(rows), release=False)
-    aad = b64(canonical(dict(alg="RSA-OAEP-256", enc="A256GCM", kid=KID, nico_v1=scope)))
+    aad = b64(canonical(dict(alg="RSA-OAEP-256", enc="A256GCM", kid=KID, nico_rejection_v2=scope)))
     cek, iv = AESGCM.generate_key(bit_length=256), os.urandom(12)
     wrapped = key.encrypt(cek, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),
                                              algorithm=hashes.SHA256(), label=None))
