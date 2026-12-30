@@ -14,7 +14,13 @@ from nico import comprehensive_native_providers_v4 as scoring
 from nico.comprehensive_native_providers_v5 import build_canonical_scanner_finding_register
 from nico.candidate_phase1_workload_refinement_v1 import refine_candidate_review_workload
 from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
+from nico.comprehensive_report_package import _stage_summary
+from nico.comprehensive_retained_scanner_evidence_v1 import compact_scanner_records
 from nico.comprehensive_run_record import FINAL_REPORT_STAGE_ID, apply_comprehensive_stage_result
+from nico.comprehensive_score_truth_scope_v4 import install_score_truth_scope
+from nico.comprehensive_spanish_current_copy_worker_v98 import (
+    install_comprehensive_spanish_current_copy_worker_v98,
+)
 from nico.phase17_canonical_artifact_rebuild_v1 import rebuild_client_artifacts
 from nico.provider_control_objective_parity_v1 import provider_neutral_immutable_ci_score
 from nico.snapshot_repository_evidence import collect_snapshot_repository_evidence
@@ -68,6 +74,8 @@ class LocalScans:
                             retained_bytes=len(raw), gzip_bytes=len(compressed), redacted=True)
             rows.append(dict(scope, tool=tool, scanner_name=tool, status="completed", state="completed",
                              completed=True, verified=True, applicable=True, exact_commit_match=True,
+                             current_run=True, required=True,
+                             raw_artifact_capture_complete=gzip.decompress((self.root / key).read_bytes()) == raw,
                              execution_observed_for_this_report=True, source_checkout_verified=True,
                              output_capture_complete=True, timed_out=False, output_truncated=False,
                              returncode=0, returncode_valid=True, findings=[], findings_count=0,
@@ -124,6 +132,14 @@ def finish(storage, record, scans, report_id, *, browser=False):
     """Persist each real fixture revision before the next stage reads its witness."""
     identity = record["identity"]
     install_typescript_ast_complexity_v1()
+    # Match production before the first canonical rebuild, including localized issuance.
+    scope = install_score_truth_scope()
+    assert scope["bound"] is True and scope["section_score_contracts_preserved"] is True
+    # The in-process issuer bypasses both production Spanish renderer bootstraps.
+    copy_state = install_comprehensive_spanish_current_copy_worker_v98()
+    assert copy_state["status"] in {"installed", "already_installed"}
+    assert copy_state["bound"] is True and copy_state["current_report_copy_contract_bound"] is True
+    assert copy_state["unknown_prose_still_delegates_fail_closed"] is True
     snapshot = dict(identity, provider="github", status="attached", exact_commit_verified=True,
                     tree_sha=git_profile(_FILES)["tree_sha"], snapshot_id="fixture_" + identity["run_id"],
                     captured_at="2026-09-08T10:00:00Z")
@@ -144,13 +160,28 @@ def finish(storage, record, scans, report_id, *, browser=False):
             assessment = _assessment(record, storage, repo, complexity, scan)
             result.update(assessment=deepcopy(assessment))
         elif stage == FINAL_REPORT_STAGE_ID:
+            stage_id = "repository_and_delivery_evidence"
+            retained = record["stage_results"][stage_id]
+            assert retained["stage_id"] == stage_id
+            for field in ("run_id", "repository", "commit_sha", "evidence_ledger_id"):
+                assert retained[field] == identity[field]
+            summary = _stage_summary(stage_id, retained)
+            assert summary["profile_coverage"] == complexity["profile_coverage"]
             document = _package(identity["report_language"])["json"]
             document["identity"].update(identity)
+            records = compact_scanner_records(scan, commit_sha=identity["commit_sha"])
+            assert sorted(row["scanner_name"] for row in records) == sorted(REQUIRED_TOOLS)
+            for row in records:
+                retained, = [r for r in scan["scanner_results"] if r["tool"] == row["scanner_name"]]
+                assert row["run_id"] == identity["run_id"] and row["scan_id"] == scan["scan_id"]
+                assert row["current_run"] and row["verified_complete"] and row["exact_commit_match"]
+                assert row["raw_artifact_capture_complete"] and row["commit_sha"] == identity["commit_sha"]
+                assert row["raw_artifact_sha256"] == retained["raw_artifact"]["sha256"]
+                assert row["evidence_reference"] == "scanner_runs/" + scan["scan_id"]
             document.update(report_id=report_id, assessment=deepcopy(assessment), canonical_findings=[],
-                            scanner_execution_records=deepcopy(scan["scanner_results"]),
-                            requested_scanner_records=deepcopy(scan["scanner_results"]),
-                            stage_summaries=[dict(stage_id="repository_and_delivery_evidence",
-                                                  profile_coverage=complexity["profile_coverage"])])
+                            scanner_execution_records=deepcopy(records),
+                            requested_scanner_records=deepcopy(records),
+                            stage_summaries=[summary])
             package = rebuild_client_artifacts({"json": document, "report_id": report_id})
             assert rubric._seven(package["json"]["assessment"]) == rubric._seven(assessment)
             result.update(report_package=package, assessment=package["json"]["assessment"])

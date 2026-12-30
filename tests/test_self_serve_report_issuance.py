@@ -98,8 +98,43 @@ def test_nico_activates_only_the_exact_prepared_pair(tmp_path, monkeypatch):
             for changed in ({"recipient_actor_id": 99}, {"exact_artifact_confirmed": False},
                             {"expected_artifact_identity": {"revision": 0}}):
                 assert (await client.post(url + "prepare", json=intent | changed)).status_code == 409
-            prepared = await client.post(url + "prepare", json=intent)
-            assert prepared.status_code == 200, prepared.text
+            # Observe the unmodified positive path. Keep exceptions private even on failure.
+            progress = []
+
+            def observe(module, name):
+                original = getattr(module, name)
+
+                def checked(*args, **kwargs):
+                    progress.append(name)
+                    try:
+                        return original(*args, **kwargs)
+                    except Exception as error:
+                        # Only static NICO code locations. Never include exception text or frame locals.
+                        cause = error.__context__ or error
+                        trace = cause.__traceback__
+                        while trace is not None:
+                            module_name = trace.tb_frame.f_globals.get("__name__", "")
+                            if module_name.startswith("nico."):
+                                progress.append((module_name, trace.tb_lineno))
+                            trace = trace.tb_next
+                        raise
+
+                scoped.setattr(module, name, checked)
+
+            with monkeypatch.context() as scoped:
+                observe(ordinary, "require_automated_delivery_authorization")
+                for name in ("_verify_automatic_report", "_assemble_target",
+                             "_prepare_automated_delivery_pdf", "_verify_certificate"):
+                    observe(report_issuance, name)
+                observe(reports, "prepare_pair")
+                prepared = await client.post(url + "prepare", json=intent)
+            assert prepared.status_code == 200, (prepared.text, progress)
+            assert progress == [
+                "require_automated_delivery_authorization", "_verify_automatic_report",
+                "prepare_pair", "_assemble_target", "require_automated_delivery_authorization",
+                "_prepare_automated_delivery_pdf", "_verify_certificate",
+                "_prepare_automated_delivery_pdf", "_verify_certificate",
+            ]
             seals = prepared.json()["editions"]
             assert set(seals) == {"en", "es-MX"}
             bound = reports.bound_run(run_id, principal)

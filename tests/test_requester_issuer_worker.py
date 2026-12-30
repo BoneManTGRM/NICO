@@ -85,6 +85,12 @@ def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, mo
                     policy_file.unlink()
                 upstream = await backend.request(request.method, request.url.path, headers=dict(request.headers),
                                                  content=request.content)
+                if mode in ("tamper", "draft", "withdraw"):
+                    if mode == "withdraw" and request.url.path == url + "activate":
+                        assert upstream.status_code == 409
+                        assert upstream.json() == {"reason": "issuance_unavailable"}
+                    else:
+                        assert upstream.status_code == 200, request.url.path.rsplit("/", 1)[-1]
                 if mode == "tamper" and request.url.path.endswith("/read-en"):
                     return httpx.Response(200, headers=upstream.headers, content=upstream.content[:-1] + b"X")
                 if mode == "draft" and request.url.path.endswith("/prepare"):
@@ -114,11 +120,16 @@ def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, mo
                     policy_file.write_text(json.dumps(policy | changes))
                     assert await tick(**changes) == {"activated": 0, "blocked": 0, "next_after": None}
                 policy_file.write_text(json.dumps(policy))
+                through_en = ["/internal/requester-reports/candidates", url + "inspect",
+                              url + "prepare", url + "read-en"]
                 for mode in ("tamper", "draft"):
+                    start = len(attempts)
                     assert await tick() == {"activated": 0, "blocked": 1, "next_after": None}
                     assert not store.available_locales(bound)
+                    assert attempts[start:] == through_en
                     assert url + "activate" not in attempts
                 mode = "withdraw"
+                start = len(attempts)
                 try:
                     result = await tick()
                 except RuntimeError as exc:
@@ -126,11 +137,18 @@ def test_worker_recovers_prepared_and_ambiguous_activation_failures(tmp_path, mo
                 else:
                     assert result["activated"] == 0
                 assert not store.available_locales(bound)
+                assert attempts[start:] == through_en + [url + "read-es-MX", url + "activate"]
+                assert not policy_file.exists()
                 from nico.self_serve_candidate.download_binding import DownloadUnavailable
                 with pytest.raises(DownloadUnavailable):
                     store.prepared_pair(record=record, recipient=recipient)
                 mode = "lost"
                 policy_file.write_text(json.dumps(policy))
+                pair = store.prepared_pair(record=record, recipient=recipient, policy=IssuerPolicy.model_validate(policy))
+                assert [edition.locale for edition in pair] == ["en", "es-MX"]
+                for edition in pair:
+                    assert len(edition.content) == edition.binding.size
+                    assert sha256(edition.content).hexdigest() == edition.binding.sha256_hex
                 # Both workers see the same durable prepared pair. A commit can
                 # succeed before its acknowledgment reaches either worker.
                 replies = await asyncio.gather(tick(), tick())
