@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from nico.postgres_schema_authority import preprovisioned_postgres
+
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -77,6 +79,25 @@ class ApprovalRevocationStore:
         connection = self._connection_factory()
         try:
             cursor = connection.cursor()
+            if self.dialect == "postgres" and preprovisioned_postgres():
+                from nico.postgres_schema_authority import verify_runtime_schema
+                verify_runtime_schema(
+                    cursor,
+                    {
+                        'nico_monitor_approval_revocations': (
+                            'approval_sha256',
+                            'proposal_id',
+                            'work_item_id',
+                            'revoked_by',
+                            'revoked_at',
+                            'reason',
+                            'revocation_sha256',
+                        ),
+                    },
+                    (
+                    ),
+                )
+                return
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS nico_monitor_approval_revocations (

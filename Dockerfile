@@ -123,8 +123,31 @@ RUN python -m pip install --no-cache-dir --no-deps . \
 # legacy path ownership mutations; UID 10001 cannot write this hierarchy.
 COPY --from=owned-typecheck-build --chown=0:0 /owned-install/ /opt/nico-owned-typecheck/
 
-# Bind build claims for subsequent provider-side source and image reconciliation.
 ARG RAILWAY_GIT_COMMIT_SHA
+# Opt-in closed edition only. The regular edition keeps its original owners.
+# A baked selector prevents a missing runtime variable from opening the web app.
+ARG NICO_ORDINARY_LAUNCH=off
+RUN set -eu; case "$NICO_ORDINARY_LAUNCH" in \
+    off) ;; \
+    closed-v1) \
+      groupadd --gid 10002 nico-requester; \
+      groupadd --gid 10003 nico-watch; \
+      useradd -M --uid 10002 --gid 10002 --shell /usr/sbin/nologin nico-requester; \
+      useradd -M --uid 10003 --gid 10003 --shell /usr/sbin/nologin nico-watch; \
+      if [ "$(id -g nico)" != 10001 ]; then groupmod -g 10001 nico; fi; \
+      test "$(id -g nico)" = 10001; \
+      install -D -o 0 -g 0 -m 0555 /app/scripts/ordinary_closed_launch.py /usr/local/libexec/nico-closed; \
+      for d in /app /opt/nico-tools /opt/nico-owned-typecheck /opt/nico-qualified-pillow /usr/local; do \
+        find "$d" ! -uid 0 -exec chown -h 0:0 {} +; \
+        find "$d" ! -type l -perm /6022 -exec chmod ug-s,go-w {} +; \
+      done; \
+      chmod 0700 /data; \
+      test -n "${RAILWAY_GIT_COMMIT_SHA:-}"; \
+      printf '%s' "$RAILWAY_GIT_COMMIT_SHA" > /usr/local/libexec/nico-closed.sha; \
+      chmod 0444 /usr/local/libexec/nico-closed.sha ;; \
+    *) exit 78 ;; esac
+
+# Bind build claims for subsequent provider-side source and image reconciliation.
 LABEL org.opencontainers.image.revision="${RAILWAY_GIT_COMMIT_SHA}" \
       com.nicoaudit.pillow.sha256="6ecba8f6934c6e55d051a291d0de6ad3581ff77e5ea1df71438252471a818406"
 
@@ -141,4 +164,4 @@ EXPOSE 8000
 # uvicorn nico.api.same_run_locale_report_bootstrap:app
 # Runtime starts one layer later so authenticated specialist access and exact release
 # provenance wrap the complete established Comprehensive production chain.
-CMD ["sh", "-c", "workers=${NICO_WEB_WORKERS:-1}; case \"$workers\" in ''|*[!0-9]*) echo 'NICO_WEB_WORKERS must be a positive integer' >&2; exit 1;; esac; if [ \"$workers\" -lt 1 ]; then echo 'NICO_WEB_WORKERS must be at least 1' >&2; exit 1; fi; exec python /app/scripts/requester_scoped_startup.py uvicorn nico.api.specialist_ship_ready_bootstrap:app --host 0.0.0.0 --port ${PORT:-8000} --workers $workers"]
+CMD ["sh", "-c", "if [ -e /usr/local/libexec/nico-closed ] || [ \"${NICO_ORDINARY_LAUNCH-off}\" != off ] || [ \"$(/usr/bin/id -u)\" != 10001 ]; then exec /usr/local/bin/python3 -I -S -B /usr/local/libexec/nico-closed; fi; workers=${NICO_WEB_WORKERS:-1}; case \"$workers\" in ''|*[!0-9]*) echo 'NICO_WEB_WORKERS must be a positive integer' >&2; exit 1;; esac; if [ \"$workers\" -lt 1 ]; then echo 'NICO_WEB_WORKERS must be at least 1' >&2; exit 1; fi; exec python /app/scripts/requester_scoped_startup.py uvicorn nico.api.specialist_ship_ready_bootstrap:app --host 0.0.0.0 --port ${PORT:-8000} --workers $workers"]

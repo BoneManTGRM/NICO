@@ -1136,6 +1136,11 @@ def _reserve_prepared_public_intake(
     controller = _controller(request)
     service = getattr(controller, "_service", None)
     request_hash = _public_intake_request_sha256(payload)
+    from nico.self_serve_candidate import receiver_runtime
+    if receiver_runtime.enabled():
+        if service is None or not isinstance(verified, VerifiedOrdinaryRequest):
+            raise PermissionError("generation_verified_request_required")
+        receiver_runtime.before_reservation(payload, request_hash)
     if service is None:
         return {
             "run_id": payload["run_id"],

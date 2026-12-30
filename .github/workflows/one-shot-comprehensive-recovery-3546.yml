@@ -9,7 +9,13 @@ permissions:
   contents: read
 
 jobs:
+  post-promotion:
+    if: contains(github.event.head_commit.message, '[recover-comprun-3546]')
+    permissions: {}
+    uses: ./.github/workflows/require-post-promotion.yml
+
   recover-preserved-run:
+    needs: post-promotion
     name: Recover preserved Comprehensive run 3546
     if: contains(github.event.head_commit.message, '[recover-comprun-3546]')
     runs-on: ubuntu-latest

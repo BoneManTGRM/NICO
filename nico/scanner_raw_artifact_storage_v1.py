@@ -92,6 +92,15 @@ class ScannerArtifactStore:
 
     def ensure_schema(self) -> None:
         with self.connect() as connection:
+            if self.dialect == "postgres":
+                from nico.postgres_schema_authority import preprovisioned_postgres, verify_runtime_schema
+                if preprovisioned_postgres():
+                    from nico.storage_schema_contract_v1 import EXPECTED_TABLE_COLUMNS
+                    with connection.cursor() as cursor:
+                        verify_runtime_schema(cursor, {
+                            "scanner_raw_artifacts": EXPECTED_TABLE_COLUMNS["scanner_raw_artifacts"],
+                        })
+                    return
             connection.cursor().execute(SCANNER_ARTIFACT_SCHEMA)
             connection.commit()
 

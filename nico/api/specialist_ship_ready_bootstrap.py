@@ -281,6 +281,20 @@ from nico.review_pdf_preparation_api_v1 import install_review_pdf_preparation_ap
 install_review_pdf_preparation_api(app)
 
 # Requester form recovery is independent of the specialist and assessment routes.
-from nico.self_serve_candidate.runtime_mount import install_observed_requester
-install_observed_requester(app)
+from nico.self_serve_candidate.receiver_runtime import enabled as _generation_enabled
+if _generation_enabled():
+    from nico.self_serve_candidate.generation_mount import install_observed_requester
+else:
+    from nico.self_serve_candidate.runtime_mount import install_observed_requester
+from nico.self_serve_candidate.requester_origin import requested as _dedicated_requested
+if "NICO_ORDINARY_IPC" in os.environ:
+    if os.environ["NICO_ORDINARY_IPC"] != "core" or not _generation_enabled() or not _dedicated_requested():
+        raise RuntimeError("unapproved core launch")
+    from nico.self_serve_candidate.requester_split import bind_core
+    app = bind_core(app)
+elif _dedicated_requested():
+    from nico.self_serve_candidate.requester_gateway import dedicated_requester
+    app = dedicated_requester(app, install_observed_requester)
+else:
+    install_observed_requester(app)
 

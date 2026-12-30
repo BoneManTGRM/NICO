@@ -124,11 +124,12 @@ def _run_order(run: dict[str, Any]) -> tuple[int, int, int]:
 
 
 def _protected_reconciliation(repository: str, sha: str) -> dict[str, tuple[int, int, int]] | None:
-    # No authenticated Atlas reader is available. Never populate this from CLI
-    # arguments, workflow inputs, statuses or the candidate's environment.
-    # A future reader must authenticate the same rollout approval, landed tree,
-    # independent verdict and ordered provider receipts before returning IDs.
-    return None
+    # The strict receipt validator now exists. Its independent publisher intake
+    # is deliberately uncommissioned and returns None; no candidate input can
+    # stand in for exact rollout approval or provider-backed reconciliation.
+    from nico.production_release_protected_reader import read_commissioned_reconciliation
+
+    return read_commissioned_reconciliation(repository, sha)
 
 
 def reconciled_proofs(repository: str, sha: str, runs: list[Any]) -> dict[str, dict[str, Any]]:

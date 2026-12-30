@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from nico.postgres_schema_authority import preprovisioned_postgres
+
 import os
 import sqlite3
 from collections.abc import Mapping
@@ -242,6 +244,16 @@ def install_comprehensive_production_bootstrap(
     storage_source = "explicit_connection_factory" if connection_factory is not None else "postgres"
     survives_container_replacement = False
     persistence_proof_source = ""
+
+    if preprovisioned_postgres() and (
+        (resolved_factory is None and not resolved_url)
+        or (resolved_factory is not None and str(resolved_dialect or "").lower() != "postgres")
+    ):
+        register_comprehensive_api_routes(app)
+        app.state.comprehensive_runtime = _blocked_state(
+            reason="postgres_preprovisioned_runtime_required", supplied=len(executors)
+        )
+        return None
 
     if resolved_factory is None and not resolved_url:
         if not _env_true("NICO_ENABLE_SQLITE_DURABLE_STORAGE"):

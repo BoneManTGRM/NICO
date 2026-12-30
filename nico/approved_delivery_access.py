@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from nico.postgres_schema_authority import preprovisioned_postgres
+
 import base64
 import hashlib
 import hmac
@@ -91,23 +93,55 @@ def _connect() -> Any:
     import psycopg
     from psycopg.rows import dict_row
 
-    return psycopg.connect(_database_url(), row_factory=dict_row)
+    from nico.postgres_schema_authority import runtime_connect
+    return runtime_connect(psycopg, _database_url(), row_factory=dict_row)
 
 
 def _ensure_schema() -> None:
     with _connect() as conn:
         with conn.cursor() as cur:
+            if preprovisioned_postgres():
+                from nico.postgres_schema_authority import verify_runtime_schema
+                verify_runtime_schema(
+                    cur,
+                    {
+                        'approved_delivery_access': (
+                            'access_id',
+                            'customer_id',
+                            'project_id',
+                            'run_id',
+                            'report_id',
+                            'approval_id',
+                            'token_hash',
+                            'status',
+                            'expires_at',
+                            'max_downloads',
+                            'download_count',
+                            'payload',
+                            'created_at',
+                            'updated_at',
+                        ),
+                    },
+                    (
+                        ('idx_approved_delivery_access_scope', 'approved_delivery_access'),
+                    ),
+                )
+                return
             cur.execute(_ACCESS_SCHEMA)
         conn.commit()
 
 
 def _postgres_available() -> bool:
     if not _database_url():
+        if preprovisioned_postgres():
+            raise RuntimeError("postgres_runtime_delivery_unavailable")
         return False
     try:
         _ensure_schema()
         return True
     except Exception:
+        if preprovisioned_postgres():
+            raise RuntimeError("postgres_runtime_delivery_unavailable") from None
         return False
 
 

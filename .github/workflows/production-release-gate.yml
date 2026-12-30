@@ -34,7 +34,7 @@ jobs:
 
   production-release-gate:
     needs: post-promotion
-    name: Verify and record production release
+    name: Verify independently recorded production release
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 20
@@ -80,7 +80,7 @@ jobs:
             --backend-url "${NICO_PRODUCTION_API_URL}" \
             --frontend-url "${NICO_PRODUCTION_FRONTEND_URL}" \
             --output release-manifest.json \
-            --record-deployment
+            --verify-recorded-deployment
 
       - name: Publish release-gate summary
         if: always()

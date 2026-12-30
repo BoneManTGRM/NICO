@@ -60,7 +60,8 @@ def _database_dependencies(
                 import psycopg
             except ImportError as exc:
                 raise RuntimeError("post_release_psycopg_not_installed") from exc
-            return psycopg.connect(database_url)
+            from nico.postgres_schema_authority import runtime_connect
+            return runtime_connect(psycopg, database_url)
 
         return postgres_connection, "postgres", {
             "adapter": "postgres",

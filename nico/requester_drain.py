@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from time import monotonic
 
+from nico import requester_lifecycle as lifecycle
 from nico.requester_activity import ACTIVITY_TABLE_OK
 from nico.storage import STORE, PostgresAdapter
 
@@ -16,7 +17,7 @@ _COUNTS = (
     "prepared_current", "unmatched_accepted", "scans_recovery_required",
     "outstanding_attempts",
 )
-_SQL = f"""
+_QUERY = f"""
 WITH intake AS (
     SELECT run_id, status, accepted_commit_sha, failure_retryable,
            lease_until_epoch, attempt_count
@@ -58,7 +59,7 @@ SELECT statement_timestamp(), pg_is_in_recovery(),
         AND commit_sha IS DISTINCT FROM accepted_commit_sha),
     (SELECT count(*) FROM scanner_runs s JOIN intake i ON i.run_id = (s.payload->>'run_id')
         WHERE s.status = 'recovery_required'),
-    (SELECT count(*) FROM nico_requester_activity)
+    (SELECT count(*) FROM nico_requester_activity){{identity}}
 WHERE {ACTIVITY_TABLE_OK} AND NOT EXISTS (
     SELECT 1 FROM unnest(ARRAY[
         'nico_comprehensive_intake_reservations', 'nico_comprehensive_runs',
@@ -67,6 +68,12 @@ WHERE {ACTIVITY_TABLE_OK} AND NOT EXISTS (
     ]) AS sources(name) WHERE row_security_active(name::regclass)
 )
 """
+
+
+_SQL = _QUERY.format(identity="")
+_BOUND_SQL = _QUERY.format(identity=(
+    ", current_database(), current_schema(), session_user, current_user, pg_postmaster_start_time()"
+))
 
 
 def requester_drain(app):
@@ -83,19 +90,35 @@ def requester_drain(app):
                 or getattr(app.state, "requester_pilot_scope", None) is not None
                 or not isinstance(STORE.adapter, PostgresAdapter)):
             return unknown
+        origin = lifecycle.current()
+        if lifecycle.requested() and (not origin or not origin["database_binding_sha256"]
+                                      or origin["entry_veto"] is not True
+                                      or origin["requester_routes_registered"] is not False
+                                      or origin["prefill_enabled"] is not False):
+            return unknown
         connect = _configured_factory(app)
         with closing(connect()) as conn, conn.cursor() as cur:
             cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             cur.execute("SET LOCAL statement_timeout = '3s'")
-            cur.execute(_SQL)
+            # Project backend identity in the same statement and snapshot.
+            cur.execute(_BOUND_SQL if origin else _SQL)
             observed, standby, *counts = cur.fetchone()
+            identity = counts[len(_COUNTS):]
+            counts = counts[:len(_COUNTS)]
             conn.rollback()
         if (standby is not False or observed.tzinfo is None
                 or not 0 <= (datetime.now(timezone.utc) - observed).total_seconds() <= 5
-                or monotonic() - started > 5
+                or len(identity) != (5 if origin else 0)
+                or (elapsed := monotonic() - started) > 5
                 or not all(type(n) is int and n >= 0 for n in counts)):
             return unknown
-        return {"drain": "unknown", "observed_at": observed.astimezone(timezone.utc).isoformat(),
-                "counts": dict(zip(_COUNTS, counts, strict=True))}
+        result = {"drain": "unknown", "observed_at": observed.astimezone(timezone.utc).isoformat(),
+                  "counts": dict(zip(_COUNTS, counts, strict=True))}
+        if origin:
+            binding = lifecycle.drain_binding(origin, observed, result["counts"], int(elapsed * 1000), *identity)
+            if binding is None:
+                return unknown
+            result["local_observation"] = binding
+        return result
     except Exception:
         return unknown

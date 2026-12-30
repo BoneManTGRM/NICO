@@ -164,12 +164,12 @@ def build_operations_readiness(
         and int(recovery_payload.get("recovery_required") or 0) == 0
         and int(recovery_payload.get("stale_active") or 0) == 0
     )
-    scanner_execution_enabled = bool(features_payload.get("scanner_execution_enabled"))
+    scanner_execution_enabled = features_payload.get("scanner_execution_enabled") is True
     report_truth_active = truth_payload.get("status") == "ok" and bool(truth_payload.get("guard_active"))
     runtime_loaded = runtime_payload.get("status") == "ok"
     admin = _dict(features_payload.get("admin"))
     admin_configured = bool(admin.get("admin_writes_configured"))
-    project_commands_disabled = not bool(features_payload.get("project_commands_allowed"))
+    project_commands_disabled = features_payload.get("project_commands_allowed") is False
 
     checks = [
         _check(
@@ -279,10 +279,10 @@ def build_operations_readiness(
             "project_commands_disabled",
             "Project command execution default",
             passed=project_commands_disabled,
-            required=False,
+            required=True,
             observed=features_payload.get("project_commands_allowed"),
             expected=False,
-            remediation="Disable project command execution unless a separately reviewed authorized workflow requires it.",
+            remediation="Keep project commands disabled on web. Require separate verified worker evidence for applicable tools.",
         ),
     ]
 
@@ -354,4 +354,4 @@ def _next_action(status: str, blockers: list[dict[str, Any]], warnings: list[dic
     if status == "degraded":
         labels = ", ".join(str(item.get("label") or item.get("id")) for item in warnings)
         return f"Core operation is available, but resolve advisory warnings before full operator use: {labels}."
-    return "Run the post-deployment smoke check, then perform fresh Mid and Full acceptance runs before client delivery."
+    return "Check web readiness, then independently verify applicable worker capabilities before Comprehensive acceptance."

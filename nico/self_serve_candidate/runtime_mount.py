@@ -56,6 +56,33 @@ def _configured_factory(app):
     return store._connection_factory
 
 
+def _signin_factory(app, *, pilot, admission):
+    from nico.postgres_schema_authority import preprovisioned_postgres
+    from .signin_authority import storage_factory, _MODE
+
+    if admission is not None:
+        # Mandatory dedicated origin. No catch-and-retry on the core factory.
+        return storage_factory(admission)
+    if (preprovisioned_postgres() or _MODE in os.environ
+            or getattr(app.state, "requester_production_mount", False)):
+        raise RuntimeError("isolated_sign_in_required")
+    # Only the existing inert pilot and embedded local harness reach this point.
+    # Never permit the regular PostgreSQL connection as a legacy fallback.
+    local = _configured_factory(app)
+    if pilot:
+        return local
+
+    def embedded():
+        from sqlite3 import Connection
+        conn = local()
+        if not isinstance(conn, Connection):
+            conn.close()
+            raise RuntimeError("isolated_sign_in_required")
+        return conn
+
+    return embedded
+
+
 def _verify_tables(connect):
     # No migrations or provisioning on web boot. Do not select real intake data.
     with closing(connect()) as connection, closing(connection.cursor()) as cursor:
@@ -221,7 +248,11 @@ def _application_revision():
 
 def install_observed_requester(app):
     """Wrap the final production mount, including a deliberately closed boot."""
+    from nico import requester_lifecycle as lifecycle
+
     revision = _application_revision()
+    prefill = os.getenv("NICO_REQUESTER_PREFILL_ENABLED")
+    app.state.requester_production_mount = True
     registered = install_requester_prefill(app)
     routes = tuple(app.routes)
     original = app.router.lifespan_context
@@ -246,16 +277,33 @@ def install_observed_requester(app):
                     "observed_at": datetime.now(timezone.utc).isoformat(),
                 }
 
+            def startup_view():
+                if prefill != os.getenv("NICO_REQUESTER_PREFILL_ENABLED"):
+                    return None
+                view = observe()
+                if view is not None:
+                    view["prefill_enabled"] = prefill == "1" if prefill in ("0", "1") else None
+                return view
+
             target.state.requester_veto_observer = observe
             try:
+                if lifecycle.requested():
+                    await run_in_threadpool(lifecycle.start, startup_view)
                 yield state
             finally:
                 target.state.requester_veto_observer = None
+                if lifecycle.requested():
+                    await run_in_threadpool(lifecycle.stop, startup_view)
 
     app.router.lifespan_context = lifespan
 
 
 async def _require_entry(request: Request):
+    bound = getattr(request.app.state, "requester_tls_admission", None)
+    if bound is not None and (
+        request.scope.get("nico.requester") is not bound or not bound.current()
+    ):
+        raise HTTPException(404, detail="not_found", headers={"Cache-Control": "private, no-store"})
     if _entry_open():
         return
     # An already mounted private issuer may still withdraw a grant. The
@@ -281,6 +329,14 @@ async def _track_requester(request: Request):
 def install_requester_prefill(app, *, pilot=False):
     """Mount commissioned requester routes and maintenance on the existing application."""
     # A typo or an enabled pilot on the regular API must never select live dispatch.
+    from .requester_origin import requested, authorized
+    dedicated = requested()
+    admission = authorized() if dedicated else None
+    if dedicated and (pilot or admission is None
+                      or getattr(app.state, "requester_tls_admission", None) != admission):
+        return False
+    if not dedicated and getattr(app.state, "requester_tls_admission", None) is not None:
+        return False
     mode = os.getenv("NICO_REQUESTER_PILOT_ONLY", "0")
     if mode != ("1" if pilot else "0"):
         return False
@@ -301,10 +357,13 @@ def install_requester_prefill(app, *, pilot=False):
     secret = os.getenv("NICO_REQUESTER_GITHUB_CLIENT_SECRET", "")
     terms = os.getenv("NICO_REQUESTER_TERMS_REVISION", "")
     backend = os.getenv("NICO_REQUESTER_BACKEND_ORIGIN", "")
-    if not approved_origins(origin, backend):
+    if dedicated:
+        if origin != backend or origin != admission.origin:
+            return False
+    elif not approved_origins(origin, backend):
         return False
     callback_path = "/internal/requester-pilot/self-serve/railway-callback" if pilot else CALLBACK
-    if (os.getenv("NICO_REQUESTER_DIRECT_RETURN_ENABLED") != "1" or origin == backend
+    if (os.getenv("NICO_REQUESTER_DIRECT_RETURN_ENABLED") != "1" or (origin == backend and not dedicated)
             or redirect != backend + callback_path or not _TERMS.fullmatch(terms)
             or not _CLIENT_ID.fullmatch(client_id) or not 1 <= len(secret) <= 256
             or not secret.isascii() or not secret.isalnum()):
@@ -327,7 +386,7 @@ def install_requester_prefill(app, *, pilot=False):
             app.state.requester_pilot_scope = policy
         app.state.requester_pinned_scope = policy
     try:
-        connect = _configured_factory(app)
+        connect = _signin_factory(app, pilot=pilot, admission=admission)
         store = SqlRequesterPrefill(connect, dialect="postgres", clock=time)
         state = SqlOAuthStateStore(connect, dialect="postgres")
         handoff = (_configured_handoff(app, store)
@@ -335,9 +394,14 @@ def install_requester_prefill(app, *, pilot=False):
         if app.state.requester_pinned_scope is not None and (handoff.reports is None or not handoff.reports.delivery_ready):
             return False
         retention = _Retention(state, store, handoff)
-        flow = GithubAppFlow(state, configured_redirect=redirect, clock=time)
+        options = {}
+        if dedicated:
+            if handoff is None or handoff.reports is None or not handoff.reports.delivery_ready:
+                return False
+            options["admission"] = admission
+        flow = GithubAppFlow(state, configured_redirect=redirect, clock=time, **options)
         direct = DirectReturn(connect, dialect="postgres", front=origin, backend=backend,
-                              client_id=client_id, secret=secret, clock=time, pilot=pilot)
+                              client_id=client_id, secret=secret, clock=time, pilot=pilot, **options)
         router = compose_requester_prefill(
             PrefillDependencies(origin, client_id, flow, lambda: terms,
                                 partial(_exchange, client_id, secret, redirect),

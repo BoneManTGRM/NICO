@@ -158,7 +158,8 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
         actor = binding.get("actor_id")
         if reservation.get("status") != "accepted" or type(actor) is not int or actor <= 0:
             raise DownloadUnavailable()
-        record = service.load_read_only(run_id)
+        # Inspection and sealed reads must never initialize missing review history.
+        record = service.load_capture_diagnostics_record(run_id)
         if record["identity"]["run_id"] != run_id or record["identity"]["commit_sha"] != binding["source_commit"]:
             raise DownloadUnavailable()
         package = report_package_from_record(record)
@@ -189,9 +190,28 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
         identity = assert_expected_review_artifact_identity(record, form.expected_artifact_identity)
         ordinary.require_automated_delivery_authorization(record, payload)
         verified_scores = None
-        if policy.from_installation and operation in ("prepare", "activate"):
+        score_pin = None
+        # V1/V2 narrow delegation, not the retained evidence requirement.
+        if not pilot and operation in ("prepare", "activate"):
+            from nico.source_acquisition_truth import _digest
             from nico.source_function_witness_v1 import STORE_STATE_KEY
             verified_scores = _verify_automatic_report(record, getattr(request.app.state, STORE_STATE_KEY, None))
+            score_pin = _digest(["nico.prepared-seven.v1", run_id, record["revision"],
+                                 record["integrity_sha256"], verified_scores])
+        epoch = getattr(request.app.state, "requester_ipc_epoch", None)
+        if epoch is not None and operation in ("prepare", "activate"):
+            # Only the native issuer reaches here, after the original policy,
+            # recipient, artifact, scanner and seven-score checks. No browser
+            # operation can name a pair, provide seals or confirm an approval.
+            from secrets import token_hex
+            from .requester_core import observe
+            from .requester_wire import digest, encode, need
+            need(not pilot and score_pin and actor == policy.recipient_actor_id)
+            nonce = token_hex(32)
+            subject = dict(nonce=nonce, run=run_id, revision=record["revision"],
+                           commit=record["identity"]["commit_sha"], locales=["en","es-MX"],
+                           scores=score_pin, form=form.model_dump(mode="json"))
+            observe(epoch, nonce, operation + "_pair", digest(encode(subject)))
         if operation.startswith("read-"):
             locale = operation.removeprefix("read-")
             if locale not in _LANGUAGES:
@@ -217,7 +237,7 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
                     or sources["en"] == sources["es-MX"]):
                 raise DownloadUnavailable()
             store.activate_pair(record=record, recipient=recipient, expected=expected, policy=form.policy_scope,
-                                printed_sources=sources,
+                                printed_sources=sources, score_pin=score_pin,
                                 authorize=lambda: bound_native_policy(request, form.policy_scope))
             return {"state": "active", "human_reviewed": False}
 
@@ -229,7 +249,8 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
                 raise DownloadUnavailable()
             return pair
 
-        seals = store.prepare_pair(record=record, recipient=recipient, render=render, policy=form.policy_scope)
+        seals = store.prepare_pair(record=record, recipient=recipient, render=render,
+                                   policy=form.policy_scope, score_pin=score_pin)
         return {"editions": seals, "human_reviewed": False}
 
     @router.post("/candidates")

@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from nico import production_release_gate as gate
 from nico.production_release_gate import build_production_release_manifest, reconciled_proofs, safe_origin
 
 DEFAULT_GITHUB_API = "https://api.github.com"
@@ -35,23 +36,30 @@ def _headers(token: str = "", *, github: bool = False) -> dict[str, str]:
     return headers
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _unique(items):
+    value = {}
+    for key, item in items:
+        if key in value:
+            raise ValueError("ambiguous_json")
+        value[key] = item
+    return value
+
+
 def _request_json(
     url: str,
     *,
     token: str = "",
     github: bool = False,
-    method: str = "GET",
-    payload: dict[str, Any] | None = None,
     timeout_seconds: int = 30,
 ) -> tuple[Any, dict[str, Any]]:
-    data = None
-    headers = _headers(token, github=github)
-    if payload is not None:
-        data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    request = Request(url, data=data, headers=headers, method=method)
+    request = Request(url, headers=_headers(token, github=github), method="GET")
     try:
-        with urlopen(request, timeout=timeout_seconds) as response:
+        with build_opener(_NoRedirect()).open(request, timeout=timeout_seconds) as response:
             raw = response.read().decode("utf-8")
             status_code = int(getattr(response, "status", None) or getattr(response, "code", 0) or 0)
     except HTTPError as exc:
@@ -59,7 +67,7 @@ def _request_json(
     except (URLError, TimeoutError, OSError):
         return {}, {"status": "failed", "error_type": "network_error", "status_code": None}
     try:
-        value = json.loads(raw or "{}")
+        value = json.loads(raw or "{}", object_pairs_hook=_unique)
     except json.JSONDecodeError:
         return {}, {"status": "failed", "error_type": "invalid_json", "status_code": status_code}
     return value, {"status": "ok", "status_code": status_code}
@@ -78,6 +86,8 @@ def collect_github_evidence(
     api_base: str = DEFAULT_GITHUB_API,
     timeout_seconds: int = 30,
 ) -> dict[str, Any]:
+    if api_base != DEFAULT_GITHUB_API or repository != "BoneManTGRM/NICO":
+        raise ValueError("release_repository_mismatch")
     repo, repo_status = _request_json(
         _github_url(api_base, repository, ""),
         token=token,
@@ -95,24 +105,40 @@ def collect_github_evidence(
     ref_payload = ref if isinstance(ref, dict) else {}
     main_head_sha = str((ref_payload.get("object") or {}).get("sha") or "") if isinstance(ref_payload.get("object"), dict) else ""
 
-    runs, runs_status = _request_json(
-        _github_url(api_base, repository, f"actions/runs?head_sha={quote(expected_sha, safe='')}&per_page=100"),
-        token=token,
-        github=True,
-        timeout_seconds=timeout_seconds,
-    )
-    checks, checks_status = _request_json(
-        _github_url(api_base, repository, f"commits/{quote(expected_sha, safe='')}/check-runs?per_page=100"),
-        token=token,
-        github=True,
-        timeout_seconds=timeout_seconds,
-    )
-    statuses, statuses_status = _request_json(
-        _github_url(api_base, repository, f"commits/{quote(expected_sha, safe='')}/status"),
-        token=token,
-        github=True,
-        timeout_seconds=timeout_seconds,
-    )
+    if (repo_status["status_code"] != 200 or ref_status["status_code"] != 200
+            or repo_payload.get("id") != 1282576027 or repo_payload.get("full_name") != repository
+            or repo_payload["owner"]["id"] != 235159333 or repo_payload["default_branch"] != "main"
+            or ref_payload["ref"] != "refs/heads/main" or ref_payload["object"]["type"] != "commit"):
+        raise ValueError("release_identity")
+
+    def complete(suffix, field):
+        rows, seen, total = [], set(), None
+        for page in range(1, 11):  # Actions filters expose at most 1,000 results.
+            url = _github_url(api_base, repository, suffix + f"per_page=100&page={page}")
+            body, meta = _request_json(url, token=token, github=True, timeout_seconds=timeout_seconds)
+            if (meta["status_code"] != 200 or not isinstance(body[field], list)
+                    or type(body["total_count"]) is not int
+                    or (total is not None and body["total_count"] != total)
+                    or (field == "statuses" and body["sha"] != expected_sha)):
+                raise ValueError("release_page_drift")
+            total = body["total_count"]
+            for row in body[field]:
+                ident = row["id"]
+                if (type(ident) is not int or ident <= 0 or ident in seen
+                        or (field != "statuses" and row["head_sha"] != expected_sha)):
+                    raise ValueError("release_item_drift")
+                seen.add(ident)
+                rows.append(row)
+            if len(rows) == total:
+                return {field: rows}, dict(meta, pages=page)
+            if len(body[field]) != 100 or len(rows) > total:
+                break
+        raise ValueError("incomplete_release_inventory")
+
+    sha = quote(expected_sha, safe="")
+    runs, runs_status = complete(f"actions/runs?head_sha={sha}&", "workflow_runs")
+    checks, checks_status = complete(f"commits/{sha}/check-runs?", "check_runs")
+    statuses, statuses_status = complete(f"commits/{sha}/status?", "statuses")
     runs_payload = runs if isinstance(runs, dict) else {}
     checks_payload = checks if isinstance(checks, dict) else {}
     statuses_payload = statuses if isinstance(statuses, dict) else {}
@@ -158,15 +184,13 @@ def collect_deployment_evidence(
     }
 
 
-def _create_confirmed(
-    collection: str, payload: dict[str, Any], expected: dict[str, str], *,
-    token: str, timeout_seconds: int,
+def _confirmed_object(
+    collection: str, expected: dict[str, str], *, transcript,
 ) -> tuple[int | None, str | None]:
-    """POST exactly once. Never follow a response-supplied object URL."""
+    """Decode a retained creation transcript. No token, body or HTTP transport."""
     object_id = None
     try:
-        body, result = _request_json(collection, token=token, github=True, method="POST",
-                                     payload=payload, timeout_seconds=timeout_seconds)
+        body, result = transcript(collection)
         value = body.get("id") if isinstance(body, dict) else None
         if type(value) is int and value > 0:
             object_id = value
@@ -183,7 +207,7 @@ def _create_confirmed(
         if any(body[key] != val for key, val in required.items() if key in body):
             return object_id, "identity_mismatch"
         if not required.keys() <= body.keys():
-            body, result = _request_json(url, token=token, github=True, timeout_seconds=timeout_seconds)
+            body, result = transcript(url)
             if result.get("status") != "ok" or result.get("status_code") != 200:
                 return object_id, "readback_unavailable"
             if (not isinstance(body, dict) or type(body.get("id")) is not int
@@ -211,75 +235,16 @@ def record_last_known_good(
         return {"status": "blocked", "error_type": "github_token_missing"}
     if api_base != DEFAULT_GITHUB_API or repository != "BoneManTGRM/NICO" or not manifest_proofs:
         return {"status": "blocked", "error_type": "unverified_production_proofs"}
-    # Re-read the current attempts and protected binding at the write boundary.
+    # Legacy diagnostic only. Even an exact match cannot write.
     current = collect_github_evidence(repository, release_sha, token=token, timeout_seconds=timeout_seconds)
     proofs = reconciled_proofs(repository, release_sha, current["workflow_runs"])
     if not proofs or proofs != manifest_proofs or current["main_head_sha"] != release_sha:
         return {"status": "blocked", "error_type": "production_proof_drift"}
-    deployment_payload = {
-        "ref": release_sha,
-        "environment": "production",
-        "description": f"NICO last-known-good release {release_sha[:12]} identity {release_identity_sha256[:12]}",
-        "auto_merge": False,
-        "required_contexts": [],
-        "transient_environment": False,
-        "production_environment": True,
-        "payload": {
-            "artifact_schema": "nico.last_known_good.v1",
-            "release_sha": release_sha,
-            "release_identity_sha256": release_identity_sha256,
-            "frontend_origin": safe_origin(frontend_url),
-            "backend_origin": safe_origin(backend_url),
-        },
-    }
-    repo_url = _github_url(api_base, repository, "").rstrip("/")
-    deployment_id, error = _create_confirmed(
-        f"{repo_url}/deployments", deployment_payload,
-        {"repository_url": repo_url, "sha": release_sha, "environment": "production"},
-        token=token, timeout_seconds=timeout_seconds,
-    )
-    if error:
-        return {"status": "write_unverified", "stage": "deployment", "error_type": error,
-                "deployment_id": deployment_id}
-
-    server = os.getenv("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
-    run_id = os.getenv("GITHUB_RUN_ID", "").strip()
-    log_url = f"{server}/{repository}/actions/runs/{run_id}" if run_id else ""
-    status_payload = {
-        "state": "success",
-        "description": f"Release gate passed for {release_sha[:12]}",
-        "environment": "production",
-        "environment_url": safe_origin(frontend_url),
-        "auto_inactive": True,
-    }
-    if log_url:
-        status_payload["log_url"] = log_url
-    deployment_url = f"{repo_url}/deployments/{deployment_id}"
-    status_id, error = _create_confirmed(
-        f"{deployment_url}/statuses", status_payload,
-        {"repository_url": repo_url, "deployment_url": deployment_url, "state": "success"},
-        token=token, timeout_seconds=timeout_seconds,
-    )
-    if error:
-        return {"status": "write_unverified", "stage": "deployment_status", "error_type": error,
-                "deployment_id": deployment_id, "deployment_status_id": status_id}
-    return {
-        "status": "recorded",
-        "record_type": "github_production_deployment",
-        "deployment_id": deployment_id,
-        "deployment_status_id": status_id,
-        "repository": repository,
-        "release_sha": release_sha,
-        "release_identity_sha256": release_identity_sha256,
-        "environment": "production",
-        "environment_url": safe_origin(frontend_url),
-        "backend_origin": safe_origin(backend_url),
-        "log_url": log_url,
-    }
+    return {"status": "blocked", "error_type": "independent_writer_required"}
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Fail-closed NICO production release gate.")
+    parser = argparse.ArgumentParser(allow_abbrev=False, description="Fail-closed NICO production release gate.")
     parser.add_argument("--repository", default=os.getenv("GITHUB_REPOSITORY", ""))
     parser.add_argument("--sha", default=os.getenv("GITHUB_SHA", ""))
     parser.add_argument("--backend-url", default=os.getenv("NICO_PRODUCTION_API_URL", ""))
@@ -287,7 +252,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--github-api", default=os.getenv("GITHUB_API_URL", DEFAULT_GITHUB_API))
     parser.add_argument("--output", default="release-manifest.json")
     parser.add_argument("--timeout", type=int, default=30)
-    parser.add_argument("--record-deployment", action="store_true")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--record-deployment", action="store_true",
+                      help="Retired inline write mode. Always blocks.")
+    mode.add_argument("--verify-recorded-deployment", action="store_true")
     return parser
 
 
@@ -334,32 +302,40 @@ def main(argv: list[str] | None = None) -> int:
         "errors": collection_errors,
     }
 
-    if args.record_deployment:
-        if manifest.get("release_ready") is True:
-            manifest["last_known_good_record"] = record_last_known_good(
-                repository=args.repository,
-                release_sha=str(manifest.get("release_sha") or ""),
-                frontend_url=args.frontend_url,
-                backend_url=args.backend_url,
-                manifest_proofs=manifest["reconciled_proofs"],
-                release_identity_sha256=str(manifest.get("release_identity_sha256") or ""),
-                token=token,
-                api_base=args.github_api,
-                timeout_seconds=max(5, args.timeout),
-            )
-            if manifest["last_known_good_record"].get("status") != "recorded":
-                manifest["status"] = "blocked"
-                manifest["release_ready"] = False
-                manifest["last_known_good_eligible"] = False
-                manifest.setdefault("blockers", []).append("last_known_good_record")
-                manifest["next_action"] = (
-                    "Stop and reconcile the attempted write with GitHub. Do not retry."
-                    if manifest["last_known_good_record"]["status"] == "write_unverified"
-                    else "No deployment write attempted. Resolve the recording precondition."
-                )
-        else:
-            manifest["last_known_good_record"] = {"status": "not_recorded", "reason": "release_gate_blocked"}
+    if manifest.get("release_ready") is True:
+        # No candidate checkout can commission an issuer or publish its own
+        # deployment. Keep legacy write invocations visibly blocked.
+        def read_github(url):
+            data, meta = _request_json(url, token=token, github=True,
+                                       timeout_seconds=max(5, args.timeout))
+            if meta.get("status") != "ok" or meta.get("status_code") != 200:
+                raise ValueError("readback")
+            return data
 
+        try:
+            from nico.production_release_protected_reader import verify_recorded_edition
+            if (not args.verify_recorded_deployment or args.record_deployment
+                    or args.github_api != DEFAULT_GITHUB_API or not token or collection_errors
+                    or args.repository != "BoneManTGRM/NICO" or github["default_branch"] != "main"
+                    or args.sha != manifest["release_sha"] or github["main_head_sha"] != args.sha
+                    or "Spanish Comprehensive Production Proof" not in gate.REQUIRED_WORKFLOWS):
+                raise ValueError("read_only_gate")
+            manifest["last_known_good_record"] = verify_recorded_edition(manifest, get=read_github)
+        except Exception:
+            manifest["last_known_good_record"] = {
+                "status": "blocked", "error_type": "protected_record_unverified",
+            }
+        if manifest["last_known_good_record"].get("status") != "recorded":
+            manifest["status"] = "blocked"
+            manifest["release_ready"] = False
+            manifest["last_known_good_eligible"] = False
+            manifest.setdefault("blockers", []).append("last_known_good_record")
+            manifest["next_action"] = "Hold. Reconcile independent authorization and recording. Do not retry."
+    else:
+        manifest["last_known_good_record"] = {"status": "not_recorded", "reason": "release_gate_blocked"}
+
+    if manifest["last_known_good_record"].get("status") == "recorded":
+        manifest["next_action"] = "Independent edition verified. No further recording action."
     manifest.pop("manifest_sha256", None)
     manifest["manifest_sha256"] = _canonical_hash(manifest)
     output_path = Path(args.output)

@@ -3,6 +3,8 @@ from contextlib import asynccontextmanager, closing, contextmanager
 from contextvars import ContextVar
 from uuid import uuid4
 
+from nico import requester_lifecycle as lifecycle
+
 _current = ContextVar("requester_activity", default=None)
 
 
@@ -32,12 +34,21 @@ class _Attempt:
         self.connect = connect
         self.key = uuid4()
         self.unresolved = False
+        self.origin = lifecycle.accepting()
+        if lifecycle.requested() and self.origin is None:
+            raise RuntimeError("requester_generation_unavailable")
         self._write(f"""
             INSERT INTO nico_requester_activity (attempt)
             SELECT %s WHERE {ACTIVITY_TABLE_OK}
               AND has_table_privilege('nico_requester_activity', 'DELETE')
               AND has_column_privilege('nico_requester_activity', 'attempt', 'SELECT')
         """)
+
+        parent = _current.get()
+        if self.origin and not lifecycle.activity_event(
+                self.origin, self.key, "attempt_registered", parent.key if parent else None):
+            # Preserve the committed activity key on any evidence gap.
+            raise RuntimeError("requester_activity_unconfirmed")
 
     def _write(self, statement):
         try:
@@ -53,8 +64,54 @@ class _Attempt:
             raise RuntimeError("requester_activity_unconfirmed") from None
 
     def finish(self):
+        if self.origin and self.origin != lifecycle.accepting():
+            self.unresolved = True
         if not self.unresolved:
             self._write(f"DELETE FROM nico_requester_activity WHERE attempt = %s AND {ACTIVITY_TABLE_OK}")
+            lifecycle.activity_event(self.origin, self.key, "activity_row_retired")
+
+
+def attempt_origin():
+    attempt = _current.get()
+    if attempt is not None and attempt.origin == lifecycle.current():
+        return attempt.origin
+    return None
+
+
+def require_current_attempt():
+    attempt = _current.get()
+    if lifecycle.requested() or (attempt is not None and attempt.origin):
+        if attempt is None or not attempt.origin or attempt.origin != lifecycle.accepting():
+            retain_attempt()
+            raise RuntimeError("requester_generation_unavailable")
+    return attempt
+
+
+def record_request_evidence(run_id, request_digest, commit, *, locale=None, content=None):
+    """Retain the existing verified intent and edition identity, never a bearer or report."""
+    attempt = require_current_attempt()
+    if attempt is None or attempt.origin is None:
+        return
+    if (not lifecycle.request_event(attempt.origin, attempt.key, run_id, request_digest,
+                                    commit, locale, content)
+            or attempt.origin != lifecycle.accepting()):
+        retain_attempt()
+        raise PermissionError("requester_evidence_unconfirmed")
+
+
+def attempt_fenced():
+    """Only gate existing requester work. Never fence unrelated specialist jobs."""
+    attempt = _current.get()
+    if attempt is not None and (attempt.origin or lifecycle.requested()):
+        if not attempt.origin or attempt.origin != lifecycle.accepting():
+            retain_attempt()
+            return True
+    return False
+
+
+def attempt_digest():
+    attempt = _current.get()
+    return lifecycle.fingerprint(attempt.key) if attempt is not None else None
 
 
 def retain_attempt():
@@ -90,6 +147,7 @@ def guarded_target(target, *, stopped=None):
     if parent is None:
         return target
     try:
+        require_current_attempt()
         child = _Attempt(parent.connect)
     except BaseException:
         # The caller may convert the failed handoff to a terminal run status.
@@ -99,6 +157,7 @@ def guarded_target(target, *, stopped=None):
     def invoke(*args, **kwargs):
         token = _current.set(child)
         try:
+            # Supervisors must still be able to stop a child after a veto.
             result = target(*args, **kwargs)
         finally:
             _current.reset(token)

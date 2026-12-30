@@ -739,7 +739,13 @@ jobs:
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/statuses/${RELEASE_SHA}" \
             --data-binary @/tmp/spanish-status.json
 
+  diagnostic-post-promotion:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.diagnostic_run_id != '' }}
+    permissions: {}
+    uses: ./.github/workflows/require-post-promotion.yml
+
   blocked-run-diagnostic:
+    needs: diagnostic-post-promotion
     name: Read-only blocked-run diagnosis (not release acceptance)
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.diagnostic_run_id != '' }}
     runs-on: ubuntu-latest

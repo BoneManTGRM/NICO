@@ -213,7 +213,7 @@ class RequesterReportStore:
             raise DownloadUnavailable()
         return run
 
-    def _grant(self, cur, run, *, lock=False, expected_issuer=None):
+    def _grant(self, cur, run, *, lock=False, expected_issuer=None, score_pin=None):
         suffix = " FOR UPDATE" if lock and self.dialect == "postgres" else ""
         cur.execute((_SELECT_GRANT + suffix).replace("?", self.p), (run.run_id, run.revision))
         row = cur.fetchone()
@@ -237,6 +237,13 @@ class RequesterReportStore:
         if set(seals) != set(LOCALES):
             raise DownloadUnavailable()
         sources = {lang: seal["source_pdf_sha256"] for lang, seal in seals.items() if "source_pdf_sha256" in seal}
+        # A prepared pair can outlive the code that rendered it. Never adopt
+        # unverified old drafts or an active pair as a new verified issuance.
+        if score_pin is not None and (
+            row[0] != "prepared" or set(sources) != set(LOCALES)
+            or any(seal.get("prepared_seven_v1") != score_pin for seal in seals.values())
+        ):
+            raise DownloadUnavailable()
         return row[0], {lang: SealedPdf(seal["sha256"], seal["size"]) for lang, seal in seals.items()}, sources
 
     def _retained(self, cur, run, locale, seal):
@@ -252,7 +259,11 @@ class RequesterReportStore:
             grant = self._grant(cur, run, lock=True, expected_issuer=self._native_issuer if policy is not None else "legacy")
             return tuple(self._retained(cur, run, lang, grant[1][lang]) for lang in LOCALES) if grant else ()
 
-    def prepare_pair(self, *, record, recipient, editions=None, policy=None, render=None):
+    def prepare_pair(self, *, record, recipient, editions=None, policy=None, render=None, score_pin=None):
+        if policy is not None and not self.pilot and (
+            render is None or not re.fullmatch("[0-9a-f]{64}", score_pin or "")
+        ):
+            raise DownloadUnavailable()
         with self._transaction(write=True) as cur:
             issuer = self._native_issuer if policy is not None else "legacy"
             if render is not None:
@@ -265,10 +276,10 @@ class RequesterReportStore:
                     if cur.fetchone()[0] is not True:
                         raise PreparationInProgress()
                 run = self._issuer_run(cur, record, recipient, policy, lock=False)
-                if not self._grant(cur, run, expected_issuer=issuer):
+                if not self._grant(cur, run, expected_issuer=issuer, score_pin=score_pin):
                     editions = render()
             run = self._issuer_run(cur, record, recipient, policy)
-            existing = self._grant(cur, run, lock=True, expected_issuer=issuer)
+            existing = self._grant(cur, run, lock=True, expected_issuer=issuer, score_pin=score_pin)
             if existing:
                 editions = tuple(self._retained(cur, run, lang, existing[1][lang]) for lang in LOCALES)
             else:
@@ -288,14 +299,21 @@ class RequesterReportStore:
                         raise DownloadUnavailable()
                     retained = {lang: {**seal, "source_pdf_sha256": sources[lang]}
                                 for lang, seal in seals.items()}
+                if score_pin is not None:
+                    for seal in retained.values():
+                        seal["prepared_seven_v1"] = score_pin
                 cur.execute(_PREPARE.replace("?", self.p),
                             (run.run_id, run.revision, json.dumps(authority), json.dumps(retained)))
             return seals
 
-    def activate_pair(self, *, record, recipient, expected, policy=None, authorize=None, printed_sources=None):
+    def activate_pair(self, *, record, recipient, expected, policy=None, authorize=None, printed_sources=None,
+                      score_pin=None):
+        if policy is not None and not self.pilot and not re.fullmatch("[0-9a-f]{64}", score_pin or ""):
+            raise DownloadUnavailable()
         with self._transaction(write=True) as cur:
             run = self._issuer_run(cur, record, recipient, policy)
-            grant = self._grant(cur, run, lock=True, expected_issuer=self._native_issuer if policy is not None else "legacy")
+            grant = self._grant(cur, run, lock=True, score_pin=score_pin,
+                                expected_issuer=self._native_issuer if policy is not None else "legacy")
             # Historical grants predate draft digests. Their locked final
             # seals and issuer checks continue to govern access.
             if grant is None or grant[1] != expected or (grant[2] and grant[2] != printed_sources):

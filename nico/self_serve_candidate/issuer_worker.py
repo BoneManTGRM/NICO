@@ -153,7 +153,7 @@ async def _process(client, policy, candidate, *, pilot=False):
             raise _Ineligible()
         await run_in_threadpool(_verify_certificate, content, locale=lang, run_id=run_id,
                                 repository=repository, commit_sha=commit, pilot=pilot,
-                                require_disclosure=policy.from_installation)
+                                require_disclosure=not pilot)
     if verified["en"]["sha256"] == verified["es-MX"]["sha256"]:
         raise _Ineligible()
     result = await _read(client, "POST", path + "activate", payload={**intent, "editions": verified})
@@ -192,6 +192,19 @@ async def reconcile_requester_reports(client, *, policy, after=None, pilot=False
 
 def native_issuer_client(app, *, halt=None):
     async def trusted(scope, receive, send):
+        # The dedicated listener requires its exact in-process capability.
+        # Never propagate it to an arbitrary ASGI target or a network request.
+        bound = getattr(app.state, "requester_tls_admission", None)
+        if bound is not None:
+            if (scope.get("type") != "http" or not scope.get("path", "").startswith(_PREFIX + "/")
+                    or not bound.current()):
+                raise RuntimeError("issuer_origin_unavailable")
+            epoch = getattr(app.state, "requester_ipc_epoch", None)
+            if epoch is not None:
+                # Keep issue authority private. No TLS opcode maps to this entry.
+                from .requester_wire import CORE
+                epoch.current(CORE)
+            scope = {**scope, "nico.requester": bound}
         await app({**scope, "nico.requester_issuer": _NATIVE_ISSUER, "nico.requester_issuer_halt": halt}, receive, send)
 
     # ASGI dispatch to this application only. It opens no socket and cannot

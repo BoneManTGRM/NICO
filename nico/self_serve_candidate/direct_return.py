@@ -40,9 +40,15 @@ def backend_request(request, backend):
 
 class DirectReturn(SqlOAuthStateStore):
     """Use the existing expiring state table. Encrypt sensitive values before insertion."""
-    def __init__(self, connect, *, dialect, front, backend, client_id, secret, clock, pilot=False):
+    def __init__(self, connect, *, dialect, front, backend, client_id, secret, clock, pilot=False, admission=None):
         super().__init__(connect, dialect=dialect)
-        if not approved_origins(front, backend):
+        self.same_origin = admission is not None
+        if self.same_origin:
+            from .requester_origin import Admission
+            if (type(admission) is not Admission or not admission.current() or pilot
+                    or front != backend or front != admission.origin):
+                raise ValueError("unapproved requester origins")
+        elif not approved_origins(front, backend):
             raise ValueError("unapproved requester origins")
         self.front, self.backend = front, backend
         self.clock = clock
@@ -92,7 +98,10 @@ class DirectReturn(SqlOAuthStateStore):
         launch, finish = token_urlsafe(32), token_urlsafe(32)
         self._put("launch", self._key("launch", launch),
                   [encode_pending(intake), self._key("complete", finish).hex()], self.clock() + TTL_SECONDS)
-        response = JSONResponse({"protocol": PROTOCOL, "launch": launch}, headers=PRIVATE)
+        payload = {"protocol": PROTOCOL, "launch": launch}
+        if self.same_origin:
+            payload["action"] = self.start_url
+        response = JSONResponse(payload, headers=PRIVATE)
         response.set_cookie(COOKIE, finish, max_age=TTL_SECONDS, secure=True, httponly=True, samesite="lax")
         return response
 

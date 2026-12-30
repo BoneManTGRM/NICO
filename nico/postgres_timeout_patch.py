@@ -38,7 +38,8 @@ def install_postgres_timeout_patch() -> dict[str, Any]:
     connect_kwargs = postgres_connect_kwargs()
 
     def bounded_connect(self: PostgresAdapter):
-        return self._psycopg.connect(
+        from nico.self_serve_candidate.receiver_runtime import runtime_connect
+        return runtime_connect(self._psycopg,
             self.database_url,
             row_factory=self._dict_row,
             **connect_kwargs,
