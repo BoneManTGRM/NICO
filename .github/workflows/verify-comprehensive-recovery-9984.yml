@@ -12,7 +12,13 @@ permissions:
   pull-requests: write
 
 jobs:
+  post-promotion:
+    if: contains(github.event.head_commit.message, '[verify-comprun-9984]')
+    permissions: {}
+    uses: ./.github/workflows/require-post-promotion.yml
+
   verify-preserved-run:
+    needs: post-promotion
     name: Verify exact Comprehensive run 9984
     if: contains(github.event.head_commit.message, '[verify-comprun-9984]')
     runs-on: ubuntu-latest

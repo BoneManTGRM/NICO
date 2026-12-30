@@ -152,6 +152,9 @@ def _durable_job(task_id: str) -> dict[str, Any]:
     try:
         value = STORE.get("client_jobs", task_id)
     except Exception:
+        from nico.self_serve_candidate.receiver_runtime import enabled
+        if enabled():
+            raise RuntimeError("generation_background_read_unconfirmed") from None
         return {}
     return deepcopy(dict(value)) if isinstance(value, Mapping) else {}
 
@@ -165,6 +168,9 @@ def _put_job(task_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
     try:
         return STORE.put("client_jobs", task_id, job)
     except Exception:
+        from nico.self_serve_candidate.receiver_runtime import enabled
+        if enabled():
+            raise RuntimeError("generation_background_receipt_missing") from None
         # The canonical assessment run remains the authority. A local task may still
         # finish and be consumed by the request process when durable task telemetry is
         # temporarily unavailable.

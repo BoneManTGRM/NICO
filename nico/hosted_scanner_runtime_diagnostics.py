@@ -103,7 +103,7 @@ def _tool_record(spec: dict[str, str]) -> dict[str, Any]:
     }
 
 
-def hosted_scanner_runtime_diagnostics() -> dict[str, Any]:
+def hosted_scanner_runtime_diagnostics(*, web: bool = False) -> dict[str, Any]:
     tools = [_tool_record(spec) for spec in REQUIRED_RUNTIME_TOOLS]
     scanner_tools = [item for item in tools if item["category"] in {"dependency", "static", "secret"}]
     # Preserve the summary contract: missing includes tools whose availability is unverified.
@@ -119,7 +119,12 @@ def hosted_scanner_runtime_diagnostics() -> dict[str, Any]:
     blockers: list[str] = []
     if not config["NICO_ENABLE_HOSTED_SCANNER_AUTORUN"]:
         blockers.append("NICO_ENABLE_HOSTED_SCANNER_AUTORUN is false, so hosted scanner execution is disabled.")
-    if not config["NICO_ALLOW_PROJECT_COMMANDS"]:
+    # The mounted route is fixed to web. Direct process diagnostics retain
+    # their command-capable policy. Neither can attest a separate worker.
+    if web:
+        if os.getenv("NICO_ALLOW_PROJECT_COMMANDS", "false").lower() != "false":
+            blockers.append("Web requires NICO_ALLOW_PROJECT_COMMANDS=false.")
+    elif not config["NICO_ALLOW_PROJECT_COMMANDS"]:
         blockers.append("NICO_ALLOW_PROJECT_COMMANDS is false, so ESLint/TypeScript project-command evidence will stay unavailable.")
     if not config["NICO_ENABLE_FULL_HISTORY_SECRET_SCAN"]:
         blockers.append("NICO_ENABLE_FULL_HISTORY_SECRET_SCAN is false, so gitleaks/trufflehog full-history coverage is disabled.")
@@ -133,6 +138,8 @@ def hosted_scanner_runtime_diagnostics() -> dict[str, Any]:
         ) + ".")
     return {
         "status": "ok",
+        "scope": "web" if web else "process",
+        "project_worker_capability": "unverified",
         "generated_at": _now_iso(),
         "purpose": "Hosted scanner runtime verification. This reports deployed container tool availability only; it does not mark a scanner result clean.",
         "runtime": {
@@ -162,7 +169,7 @@ def register_hosted_scanner_runtime_diagnostics_routes(app: Any) -> None:
 
     @app.get(_ROUTE_PATH)
     def hosted_scanner_runtime_diagnostics_endpoint() -> dict[str, Any]:
-        return hosted_scanner_runtime_diagnostics()
+        return hosted_scanner_runtime_diagnostics(web=True)
 
 
 def install_hosted_scanner_runtime_diagnostics_route() -> None:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from nico.postgres_schema_authority import preprovisioned_postgres
+
 import json
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -104,6 +106,26 @@ class NotificationStore:
         connection = self._connection_factory()
         try:
             cursor = connection.cursor()
+            if self.dialect == "postgres" and preprovisioned_postgres():
+                from nico.postgres_schema_authority import verify_runtime_schema
+                verify_runtime_schema(
+                    cursor,
+                    {
+                        'nico_notification_delivery': (
+                            'notification_id',
+                            'dedup_key',
+                            'destination',
+                            'status',
+                            'next_attempt_at',
+                            'payload_json',
+                            'updated_at',
+                        ),
+                    },
+                    (
+                        ('idx_nico_notification_due', 'nico_notification_delivery'),
+                    ),
+                )
+                return
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS nico_notification_delivery (

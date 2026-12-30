@@ -22,7 +22,8 @@ def pin_sources():
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, timeout=5).decode().strip()
     if os.environ.get("GITHUB_ACTIONS") == "true" and revision != os.environ.get("GITHUB_SHA"):
         raise RuntimeError("candidate_checkout_revision_mismatch")
-    for module in (bilingual_seal, oauth_state, oauth_state_store, sealed_readback, run_identity, pending_intake,
+    from tests import requester_issuance_fixture
+    for module in (requester_issuance_fixture, bilingual_seal, oauth_state, oauth_state_store, sealed_readback, run_identity, pending_intake,
                    issuer_policy, prefill_store, report_store, runtime_mount, requester_report_schema):
         path = Path(module.__file__).resolve()
         relative = path.relative_to(root).as_posix()
@@ -102,6 +103,12 @@ class Proof(unittest.TestCase):
 
     def test_authorized_issuer_discovery_and_retained_pair_retry(self):
         from psycopg.errors import LockNotAvailable
+        from tempfile import TemporaryDirectory
+        from pytest import MonkeyPatch
+        from tests.requester_issuance_fixture import LocalScans, finish
+        from nico.self_serve_candidate import report_issuance as issue
+        from nico.source_acquisition_truth import _digest
+        scans = LocalScans(self.enterContext(TemporaryDirectory()), self.enterContext(MonkeyPatch.context()))
         from nico.comprehensive_orchestration_contract import COMPREHENSIVE_STAGES
         from nico.comprehensive_run_record import apply_comprehensive_stage_result, create_comprehensive_run_record
         from nico.comprehensive_run_store import ComprehensiveRunStore, _public_intake_payload_sha256
@@ -125,10 +132,13 @@ class Proof(unittest.TestCase):
                             project_id="github-repository-4")
             record = create_comprehensive_run_record(**identity, authorized=True, commit_sha=commit,
                                                      evidence_ledger_id=f"fixture-{index}")
-            if terminal:
+            if index == 0 and namespace == "5251":
+                record = finish(canonical, canonical.create(record), scans, "synthetic-" + run_id)
+            elif terminal:
                 for stage in COMPREHENSIVE_STAGES:
                     record = apply_comprehensive_stage_result(record, stage_id=stage, result={"status": "complete"})
-            canonical.create(record)
+            if index != 0 or namespace != "5251":
+                canonical.create(record)
             binding = dict(actor_id=actor, app_id=2, installation_id=installation, repository_id=4,
                            source_commit=commit, request_sha256="sha256:" + "a" * 64)
             payload = dict(**identity, provider="github", requester_binding=binding)
@@ -170,14 +180,39 @@ class Proof(unittest.TestCase):
                           for record in [*eligible, later_revision]])
         principal = Principal("https://github.com", str(policy.recipient_actor_id))
         issuer = dict(record=eligible[0], recipient=principal, policy=policy)
-        editions = fixture()
+        record = eligible[0]
+        intent = dict(expected_artifact_identity=issue.review_artifact_identity(record),
+                      automated_authorization_confirmed=True, exact_artifact_confirmed=True,
+                      automated_disclosure_confirmed=True)
+        issue.ordinary.require_automated_delivery_authorization(record, intent)
+
+        def verified():
+            scores = issue._verify_automatic_report(record, canonical)
+            return scores, _digest(["nico.prepared-seven.v1", run_ids[0], record["revision"],
+                                    record["integrity_sha256"], scores])
+
+        scores, pin = verified()
+        editions = issue._sealed_pair(record, intent, verified_scores=scores)
         seals = {edition.locale: edition.binding for edition in editions}
-        reports.prepare_pair(**issuer, editions=editions)
+        sources = {edition.locale: edition.source_pdf_sha256 for edition in editions}
+        self.assertEqual(set(sources), {"en", "es-MX"})
+        self.assertEqual(len(set(sources.values())), 2)
+        public_seals = {lang: {"sha256": seal.sha256_hex, "size": seal.size} for lang, seal in seals.items()}
+        self.assertEqual(reports.prepare_pair(**issuer, render=lambda: editions, score_pin=pin), public_seals)
+        self.assertEqual(reports.prepare_pair(**issuer, render=lambda: self.fail("rerender"),
+                                              score_pin=pin), public_seals)
         self.assertEqual(discover(), run_ids)
         for edition in editions:
-            self.assertEqual(reports.read_prepared(**issuer, locale=edition.locale), edition)
+            saved = reports.read_prepared(**issuer, locale=edition.locale)
+            self.assertEqual((saved.locale, saved.binding, saved.content),
+                             (edition.locale, edition.binding, edition.content))
+            self.assertEqual(issue._verify_certificate(
+                saved.content, locale=saved.locale, run_id=run_ids[0], repository=record["identity"]["repository"],
+                commit_sha=policy.commit_sha, require_disclosure=True), sources[saved.locale])
+        self.assertEqual(verified(), (scores, pin))
+        activate = dict(expected=seals, printed_sources=sources, score_pin=pin)
         with self.assertRaises(DownloadUnavailable):
-            reports.activate_pair(**issuer, expected=seals)
+            reports.activate_pair(**issuer, **activate)
         with self.assertRaises(DownloadUnavailable):
             reports.activate_pair(record=eligible[0], recipient=principal, expected=seals)
 
@@ -191,22 +226,25 @@ class Proof(unittest.TestCase):
             return allowed
 
         with self.assertRaises(DownloadUnavailable):
-            reports.activate_pair(**issuer, expected=seals, authorize=lambda: check_policy_while_locked(False))
+            reports.activate_pair(**issuer, **activate, authorize=lambda: check_policy_while_locked(False))
         with self.assertRaises(DownloadUnavailable):
-            reports.activate_pair(**issuer, expected=seals, authorize=lambda: 1)
+            reports.activate_pair(**issuer, **activate, authorize=lambda: 1)
         self.assertEqual(reports.available_locales(reports.bound_run(run_ids[0], principal)), [])
-        reports.activate_pair(**issuer, expected=seals, authorize=lambda: check_policy_while_locked(True))
-        reports.activate_pair(**issuer, expected=seals, authorize=lambda: True)
+        reports.activate_pair(**issuer, **activate, authorize=lambda: check_policy_while_locked(True))
+        # Activation consumes the draft pins. No second activation of the active pair.
+        with self.assertRaises(DownloadUnavailable):
+            reports.activate_pair(**issuer, **activate, authorize=lambda: True)
+        self.assertEqual(reports.available_locales(reports.bound_run(run_ids[0], principal)), ["en", "es-MX"])
         self.assertEqual(discover(), run_ids[1:])
         self.assertTrue(reports.revoke_pair(run_id=run_ids[0], revision=eligible[0]["revision"]))
         self.assertEqual(discover(), run_ids[1:])
         with self.assertRaises(DownloadUnavailable):
-            reports.activate_pair(**issuer, expected=seals, authorize=lambda: True)
+            reports.activate_pair(**issuer, **activate, authorize=lambda: True)
         # A native issuer must not adopt a pair prepared under the legacy authority.
         reports.prepare_pair(record=eligible[1], recipient=principal, editions=editions)
         with self.assertRaises(DownloadUnavailable):
             reports.activate_pair(record=eligible[1], recipient=principal, policy=policy,
-                                  expected=seals, authorize=lambda: True)
+                                  **activate, authorize=lambda: True)
 
     def test_bilingual_rollback_restart_readback_and_duplicate(self):
         def stage(conn):

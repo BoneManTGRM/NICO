@@ -5,15 +5,15 @@ import re
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 REPO = "BoneManTGRM/NICO"
-MIRROR = "refs/heads/release/ordinary-test-merge-3"
+MIRROR = "refs/heads/release/ordinary-test-merge-8"
 MAIN = "refs/heads/main"
-CANDIDATE = "release/ordinary-candidate-recovery-8"
+CANDIDATE = "release/ordinary-candidate-recovery-13"
 CANDIDATE_REF = "refs/heads/" + CANDIDATE
 WORKFLOW = ".github/workflows/nico-ci.yml"
-PAYLOAD = "0a65e394c11650196030e1b5dee044d5607ab528"
-PAYLOAD_TREE = "9bd82e1811ca38fe76dc636fa6e6727ce2dac237"
-PRODUCT = "633d8f6bae73d018ced22842b1c524b06b2d8ef6"
-FIXTURES = "224dc9a8fbe8791998674e0df44a105e46b8d39c"
+PAYLOAD = "c62fdf5c723aad5595abe01970016441f3b847e5"
+PAYLOAD_TREE = "0865784729156adc57b3d8b37c80dd7a2298bfa5"
+PRODUCT = "1d512639ccf8f052a683f4266e4ba3624591fda7"
+FIXTURES = "f4374c98a927a6f4ae4d99934c6e18235d8665e0"
 
 
 def checked_push(env, event, git):
@@ -31,14 +31,16 @@ def checked_push(env, event, git):
     sha = event["after"] if landed else merge
     revisions = [base, head, merge] + ([sha] if landed else [])
     if (not re.fullmatch("[1-9][0-9]{0,9}", number)
-            or base != "16a2673ffc59b434402c507be8bde6082a295442"
+            or base != "be72c77acf25e1618b87fbad9b2b5dd38fe5efce"
+            or env.get("NICO_CANDIDATE_ROUTE") != f"{head}:{tree}:{digest}"
+            or PAYLOAD in revisions or tree == PAYLOAD_TREE
             or len(set(revisions)) != len(revisions)
             or any(not re.fullmatch("[0-9a-f]{40}", x) or x == "0"*40 for x in [*revisions, tree])
             or not re.fullmatch("[0-9a-f]{64}", digest)):
         raise ValueError("release-identities")
     _verify_checkout(env, event, git, ref, sha, tree, digest,
                      base if landed else "0"*40, [base] if landed else [base, head])
-    return number, base, head, sha, tree
+    return number, base, head, sha, tree, merge
 
 
 def checked_candidate(env, event, git):
@@ -49,6 +51,8 @@ def checked_candidate(env, event, git):
     sha, tree, digest = pin.split(":")
     if env["GITHUB_REF"] != CANDIDATE_REF or any(not field.strip("0") for field in (sha, tree, digest)):
         raise ValueError("candidate-identity")
+    if sha == PAYLOAD or tree == PAYLOAD_TREE:
+        raise ValueError("control-child-required")
     # Read raw parent headers even in the depth-one Qt checkout.
     _verify_checkout(env, event, git, CANDIDATE_REF, sha, tree, digest, "0"*40, [PAYLOAD])
 
@@ -83,7 +87,7 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 def require_current_pr(env, binding):
-    number, base, head, sha, tree = binding
+    number, base, head, sha, tree, merge = binding
     landed = env["GITHUB_REF"] == MAIN
     token = env["NICO_PR_READ"]
     if not token:
@@ -113,8 +117,12 @@ def require_current_pr(env, binding):
     if (candidate["sha"] != head or candidate["tree"]["sha"] != tree
             or [p["sha"] for p in candidate["parents"]] != [PAYLOAD]
             or payload["sha"] != PAYLOAD or payload["tree"]["sha"] != PAYLOAD_TREE
-            or [p["sha"] for p in payload["parents"]] != ["16a2673ffc59b434402c507be8bde6082a295442"]):
+            or [p["sha"] for p in payload["parents"]] != ["be72c77acf25e1618b87fbad9b2b5dd38fe5efce"]):
         raise ValueError("release-payload-lineage")
+    test_merge = read("git/commits/" + merge)
+    if (test_merge["sha"] != merge or test_merge["tree"]["sha"] != tree
+            or [p["sha"] for p in test_merge["parents"]] != [base, head]):
+        raise ValueError("test-merge-lineage")
     pr = read("pulls/" + number)
     if (pr["number"] != int(number) or pr["draft"] is not False or pr["merged"] is not landed
             or pr["state"] != ("closed" if landed else "open") or pr["merge_commit_sha"] != sha

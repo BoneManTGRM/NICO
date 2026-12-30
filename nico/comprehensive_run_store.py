@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from nico.postgres_schema_authority import preprovisioned_postgres
+
 from nico.report_delivery_timing_v1 import report_delivery_phase
 from nico.review_pdf_admission_observability_v1 import timed, phase
 
@@ -333,6 +335,64 @@ class ComprehensiveRunStore:
         """
         with self._connection() as connection:
             cursor = connection.cursor()
+            if self._dialect == "postgres" and preprovisioned_postgres():
+                from nico.postgres_schema_authority import verify_runtime_schema
+                verify_runtime_schema(
+                    cursor,
+                    {
+                        'nico_comprehensive_runs': (
+                            'run_id',
+                            'customer_id',
+                            'project_id',
+                            'repository',
+                            'commit_sha',
+                            'evidence_ledger_id',
+                            'status',
+                            'revision',
+                            'terminal',
+                            'integrity_sha256',
+                            'updated_at',
+                            'payload',
+                        ),
+                        'nico_comprehensive_final_report_jobs': (
+                            'lease_id',
+                            'run_id',
+                            'status',
+                            'started_epoch',
+                            'heartbeat_epoch',
+                            'updated_at',
+                        ),
+                        'nico_comprehensive_review_history_commitments': (
+                            'run_id',
+                            'event_count',
+                            'chain_sha256',
+                        ),
+                        'nico_comprehensive_browser_projections': (
+                            'run_id',
+                            'revision',
+                            'run_integrity_sha256',
+                            'projection_sha256',
+                            'updated_at',
+                            'projection',
+                        ),
+                        'nico_comprehensive_intake_reservations': (
+                            'run_id',
+                            'request_sha256',
+                            'status',
+                            'lease_id',
+                            'lease_until_epoch',
+                            'attempt_count',
+                            'failure_code',
+                            'failure_retryable',
+                            'accepted_commit_sha',
+                            'updated_at',
+                            'payload',
+                        ),
+                    },
+                    (
+                    ),
+                )
+                return
             cursor.execute(run_statement)
             cursor.execute(final_report_job_statement)
             cursor.execute(review_history_statement)

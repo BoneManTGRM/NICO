@@ -150,13 +150,17 @@ class WorkerJobs:
             if contract is not None:
                 payload["contract"] = contract
             if scan is not None:
-                from nico.requester_activity import retain_attempt
+                from nico.requester_activity import retain_attempt, attempt_origin, require_current_attempt
 
                 # Same primary, same transaction as the insert-only job identity.
                 # Do not ship the local activity key in the public worker projection.
                 attempt = retain_attempt()
                 if attempt is not None:
+                    require_current_attempt()
                     payload["requester_attempt"] = attempt
+                    origin = attempt_origin()
+                    if origin:
+                        payload["requester_lifecycle"] = {"origin": origin, "transitions": []}
                     self._require_original_attempt(connection, payload)
                 payload["source_access"] = {"mode": scan.get("provider_access_mode"),
                                             "credential_used": scan.get("provider_credential_used")}
@@ -169,6 +173,7 @@ class WorkerJobs:
             existing = self._read(connection, identity, lock=True)
             if (existing is None or existing["limits"] != asdict(limits)
                     or existing.get("requester_attempt") != payload.get("requester_attempt")
+                    or self._generation(existing) != self._generation(payload)
                     or existing.get("contract") != contract
                     or existing.get("source_access") != payload.get("source_access")):
                 raise JobConflict("worker_job_enqueue_conflict")
@@ -205,9 +210,25 @@ class WorkerJobs:
             payload = self._read(connection, identity, lock=True)
             if payload is None:
                 raise JobConflict("worker_job_missing")
+            from nico import requester_lifecycle as lifecycle
+
+            def transition():
+                dispatch = payload.get("dispatch") or {}
+                return (payload["status"], payload["attempts"], dispatch.get("state"),
+                        dispatch.get("run_id"), dispatch.get("oidc_worker"))
+
+            origin = self._generation(payload)
+            if origin:
+                self._require_original_attempt(connection, payload)
+            before = transition() if origin else None
             # Read database time after acquiring ownership lock, not before waiting.
             result, changed = operation(payload, self._now(connection), connection)
+            receipt = None
             if changed:
+                if origin and before != transition():
+                    receipt = lifecycle.worker_transition(origin, payload)
+                    if receipt is None:
+                        raise JobConflict("worker_generation_unconfirmed")
                 connection.execute(
                     "UPDATE client_jobs SET status=%s,payload=%s,updated_at=clock_timestamp() "
                     "WHERE job_id=%s AND customer_id=%s AND project_id=%s AND payload->>'workflow'=%s",
@@ -224,7 +245,23 @@ class WorkerJobs:
                                 worker_failure_code=payload.get("failure_code", ""))
                     connection.execute("UPDATE scanner_runs SET status=%s,payload=%s,updated_at=clock_timestamp() "
                                        "WHERE scan_id=%s", (scan["status"], self.adapter._jsonb(scan), identity.scan_id))
-            return result
+            # Publication callbacks share this transaction. A veto during the
+            # callback rolls back its writes along with the worker mutation.
+            if self._generation(payload) != origin:
+                raise JobConflict("worker_generation_changed")
+        if receipt:
+            lifecycle.record_committed_transition(origin, receipt)
+        return result
+
+    @staticmethod
+    def _generation(payload):
+        from nico import requester_lifecycle as lifecycle
+        if "requester_lifecycle" in payload or ("requester_attempt" in payload and lifecycle.requested()):
+            origin = lifecycle.worker_generation(payload)
+            if origin is None:
+                raise JobConflict("worker_generation_unconfirmed")
+            return origin
+        return None
 
     @staticmethod
     def _require_original_attempt(connection, payload):
@@ -234,7 +271,14 @@ class WorkerJobs:
 
         run_id = payload["identity"]["run_id"]
         if "requester_attempt" in payload:
-            if connection.execute(
+            from nico.postgres_schema_authority import (
+                lock_requester_attempt, preprovisioned_postgres,
+            )
+
+            if preprovisioned_postgres():
+                if not lock_requester_attempt(connection, payload["requester_attempt"]):
+                    raise JobConflict("worker_activity_unconfirmed")
+            elif connection.execute(
                 "SELECT 1 FROM nico_requester_activity WHERE attempt=%s "
                 f"AND {ACTIVITY_TABLE_OK} FOR KEY SHARE",
                 (payload["requester_attempt"],),

@@ -11,7 +11,8 @@ from fastapi import FastAPI
 
 from nico import comprehensive_final_report_background_v1 as background
 from nico import comprehensive_final_report_execution_boundary_v4 as boundary
-from nico.requester_activity import guarded_target
+from nico import requester_lifecycle as lifecycle
+from nico.requester_activity import attempt_digest, attempt_fenced, guarded_target
 from nico.comprehensive_api_controller import ComprehensiveApiController
 from nico.comprehensive_run_service import ComprehensiveRunService
 from nico.comprehensive_final_report_process_worker_v1 import (
@@ -529,6 +530,11 @@ def _isolated_start_worker(
                 outcome = "superseded"
                 return
 
+            if attempt_fenced():
+                outcome = "cancelled"
+                return
+            state["lifecycle_origin"] = lifecycle.current()
+            state["lifecycle_attempt"] = attempt_digest()
             raw, process_execution = run_isolated_final_report(
                 context,
                 stop=stop,
@@ -545,6 +551,9 @@ def _isolated_start_worker(
                 durable_coordinator_owns_lifetime=True,
             )
             validation = _with_process_execution(validation, process_execution)
+            if attempt_fenced():
+                outcome = "cancelled"
+                return
             outcome = self._publish_result(
                 lease_id=lease_id,
                 run_id=_text(context.get("run_id")),
@@ -573,7 +582,9 @@ def _isolated_start_worker(
             else:
                 outcome = "expired" if bool(state.get("deadline_expired")) else "cancelled"
         except BaseException as exc:
-            if stop.is_set():
+            if attempt_fenced():
+                outcome = "cancelled"
+            elif stop.is_set():
                 outcome = "expired"
             else:
                 blocked = _process_worker_failure(context, exc, state)
@@ -595,6 +606,18 @@ def _isolated_start_worker(
             with state_lock:
                 if not state.get("recovery_pending"):
                     supervisor_stop.set()
+            if state.get("lifecycle_origin"):
+                from nico.isolated_render_clock import retained_clock
+                lifecycle.renderer_event(
+                    state, lease_id, "renderer_cleanup",
+                    group_exit_confirmed=renderer_stopped(),
+                    child_exit_confirmed=(bool(state.get("worker_pid")) and
+                                          state.get("physical_worker_exit_confirmed") is True),
+                    child_started=bool(state.get("worker_pid")),
+                    exit_code=state.get("lifecycle_returncode"),
+                    elapsed_ms=state.get("lifecycle_elapsed_ms"),
+                    clock=retained_clock(state.get("render_clock")),
+                )
 
     def renderer_stopped() -> bool:
         if (state.get("physical_worker_exit_confirmed") is not True

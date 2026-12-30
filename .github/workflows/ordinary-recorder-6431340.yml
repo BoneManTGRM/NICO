@@ -1,0 +1,15 @@
+name: Ordinary deployment recorder 6431340
+on:
+  workflow_dispatch:
+    inputs:
+      release_sha:
+        description: Approved main commit (40 lowercase hex)
+        required: true
+        type: string
+permissions: {}
+jobs:
+  record:
+    if: ${{ false }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 1

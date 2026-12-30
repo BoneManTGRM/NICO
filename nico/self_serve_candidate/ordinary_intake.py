@@ -100,6 +100,9 @@ def accept_ordinary_request(request: Request, *, run_id: str, authority: Standin
     if scope is not None and (verify_continuation is None
                               or not scope.allows_pinned_request(authority.actor_id, authority, source_commit)):
         raise OrdinaryIntakeDenied("requester_authority_required")
+    from nico.requester_activity import require_current_attempt, record_request_evidence
+
+    require_current_attempt()
     verified = VerifiedOrdinaryRequest(binding, authority, source_commit, repository, intake.locale,
                                        pilot=pilot_scope is not None, automatic=intake.launch_id is not None)
     # An internal Request supplies the same app/controller, with no specialist
@@ -155,6 +158,7 @@ def accept_ordinary_request(request: Request, *, run_id: str, authority: Standin
             or reservation["accepted_commit_sha"] != source_commit
             or result.get("commit_sha") != source_commit):
         raise OrdinaryIntakeDenied("requester_intake_unaccepted")
+    record_request_evidence(run_id, binding.request_sha256, source_commit)
     if result.get("terminal") is not True:
         # Resume the admitted run using the ordinary dispatcher. Its per-run
         # exclusions include the cross-worker advisory lock in PostgreSQL.

@@ -71,7 +71,28 @@ def prepare(argv: list[str], env: Mapping[str, str], private_root=None):
 
 
 def main():
-    argv, env = prepare(sys.argv[1:], os.environ)
+    command = sys.argv[1:]
+    # Neither half of a misconfigured qualification launch may reach the app.
+    mode = os.environ.get("NICO_REQUESTER_TLS_QUALIFY", "0")
+    if mode != "0" or "--closed-requester-tls" in command:
+        try:
+            if (mode == "1" and command == ["--closed-requester-tls"]
+                    and sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
+                import runpy
+                runpy.run_path("/app/scripts/requester_tls_closed.py")["qualify"]()
+                os._exit(0)
+        except BaseException:
+            pass
+        os._exit(1)
+    receipt = None
+    if os.getenv("NICO_REQUESTER_SAME_ORIGIN", "0") != "0":
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from nico.self_serve_candidate.requester_origin import listener_options
+        options, receipt = listener_options(command)
+        command = command + options
+    argv, env = prepare(command, os.environ)
+    if receipt:
+        env["NICO_REQUESTER_BOOT_RECEIPT"] = receipt
     os.execvpe(argv[0], argv, env)
 
 

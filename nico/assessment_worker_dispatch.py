@@ -175,6 +175,9 @@ def dispatch_existing_job(jobs, job, repository, repository_id, *, submit=submit
     reservation = jobs.reserve_dispatch(identity, repository, authentication_mode=mode, **options)
     if reservation is None:
         return jobs.get(identity)
+    if "requester_lifecycle" in job:
+        # On drift retain the pending reservation. Never make a second submission.
+        jobs._generation(job)
     try:
         result = submit(identity.job_id, repository, repository_id, deadline_epoch=job['deadline_epoch'], mode=mode)
     except Exception:

@@ -50,8 +50,13 @@ def _now(clock):
 
 
 class GithubAppFlow:
-    def __init__(self, store: Store, *, configured_redirect: str, clock):
-        if (not isinstance(configured_redirect, str)
+    def __init__(self, store: Store, *, configured_redirect: str, clock, admission=None):
+        if admission is not None:
+            from .requester_origin import Admission
+            if (type(admission) is not Admission or not admission.current()
+                    or configured_redirect != admission.callback):
+                raise ValueError("invalid_configured_redirect")
+        elif (not isinstance(configured_redirect, str)
                 or re.fullmatch(r"https://[a-z0-9.-]+/[A-Za-z0-9/_-]+", configured_redirect) is None
                 or not urlsplit(configured_redirect).hostname
                 or "//" in urlsplit(configured_redirect).path):

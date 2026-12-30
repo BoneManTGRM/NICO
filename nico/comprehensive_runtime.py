@@ -42,7 +42,8 @@ def _postgres_connection_factory(database_url: str) -> ConnectionFactory:
     except ImportError as exc:  # pragma: no cover - dependency is present in production package
         raise RuntimeError("psycopg_required_for_comprehensive_runtime") from exc
 
-    return lambda: psycopg.connect(normalized, **postgres_connect_kwargs())
+    from nico.self_serve_candidate.receiver_runtime import runtime_connect
+    return lambda: runtime_connect(psycopg, normalized, **postgres_connect_kwargs())
 
 
 class _DetachedProductionComprehensiveRunService(ComprehensiveRunService):
@@ -169,6 +170,9 @@ def configure_comprehensive_runtime(
     if missing:
         raise RuntimeError("comprehensive_capabilities_missing:" + ",".join(missing))
 
+    from nico.postgres_schema_authority import preprovisioned_postgres
+    if connection_factory is not None and preprovisioned_postgres():
+        raise RuntimeError("ordinary_direct_connection_required")
     explicit_connection_factory = connection_factory is not None
     if connection_factory is None:
         resolved_url = str(database_url or os.getenv("DATABASE_URL") or "").strip()

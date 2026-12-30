@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from nico.postgres_schema_authority import preprovisioned_postgres
+
 import os
 import uuid
 from copy import deepcopy
@@ -264,7 +266,8 @@ class PostgresAdapter:
         self._init_schema()
 
     def _connect(self):
-        return self._psycopg.connect(
+        from nico.self_serve_candidate.receiver_runtime import runtime_connect
+        return runtime_connect(self._psycopg,
             self.database_url,
             row_factory=self._dict_row,
             **postgres_connect_kwargs(),
@@ -273,6 +276,140 @@ class PostgresAdapter:
     def _init_schema(self) -> None:
         with self._connect() as conn:
             with conn.cursor() as cur:
+                if preprovisioned_postgres():
+                    from nico.postgres_schema_authority import verify_runtime_schema
+                    verify_runtime_schema(
+                        cur,
+                        {
+                            'customers': (
+                                'customer_id',
+                                'name',
+                                'created_at',
+                            ),
+                            'projects': (
+                                'project_id',
+                                'customer_id',
+                                'name',
+                                'created_at',
+                            ),
+                            'authorized_repositories': (
+                                'repository_id',
+                                'customer_id',
+                                'project_id',
+                                'repository',
+                                'authorization_scope',
+                                'created_at',
+                            ),
+                            'assessment_runs': (
+                                'run_id',
+                                'customer_id',
+                                'project_id',
+                                'workflow',
+                                'status',
+                                'payload',
+                                'risk_trend',
+                                'dependency_trend',
+                                'ci_reliability_trend',
+                                'qa_readiness_trend',
+                                'backlog_health_trend',
+                                'created_at',
+                            ),
+                            'scanner_runs': (
+                                'scan_id',
+                                'customer_id',
+                                'project_id',
+                                'status',
+                                'payload',
+                                'created_at',
+                                'updated_at',
+                            ),
+                            'evidence_items': (
+                                'evidence_id',
+                                'customer_id',
+                                'project_id',
+                                'run_id',
+                                'filename',
+                                'content_type',
+                                'size_bytes',
+                                'metadata',
+                                'created_at',
+                            ),
+                            'reports': (
+                                'report_id',
+                                'customer_id',
+                                'project_id',
+                                'run_id',
+                                'format',
+                                'payload',
+                                'created_at',
+                            ),
+                            'client_jobs': (
+                                'job_id',
+                                'customer_id',
+                                'project_id',
+                                'status',
+                                'payload',
+                                'created_at',
+                                'updated_at',
+                            ),
+                            'client_job_exports': (
+                                'export_id',
+                                'job_id',
+                                'customer_id',
+                                'project_id',
+                                'format',
+                                'payload',
+                                'created_at',
+                            ),
+                            'approval_queue_items': (
+                                'approval_id',
+                                'customer_id',
+                                'project_id',
+                                'status',
+                                'payload',
+                                'created_at',
+                                'updated_at',
+                            ),
+                            'draft_pr_records': (
+                                'draft_pr_id',
+                                'customer_id',
+                                'project_id',
+                                'approval_id',
+                                'status',
+                                'payload',
+                                'created_at',
+                            ),
+                            'audit_log': (
+                                'audit_id',
+                                'customer_id',
+                                'project_id',
+                                'action',
+                                'payload',
+                                'created_at',
+                            ),
+                            'scanner_raw_artifacts': (
+                                'artifact_id',
+                                'run_id',
+                                'scan_id',
+                                'customer_id',
+                                'project_id',
+                                'repository',
+                                'commit_sha',
+                                'scanner_name',
+                                'raw_sha256',
+                                'gzip_sha256',
+                                'gzip_blob',
+                                'created_at',
+                            ),
+                        },
+                        (
+                            ('scanner_runs_recovery_status_updated_idx', 'scanner_runs'),
+                            ('assessment_runs_recovery_status_created_idx', 'assessment_runs'),
+                            ('audit_log_action_scope_created_idx', 'audit_log'),
+                            ('audit_log_action_created_idx', 'audit_log'),
+                        ),
+                    )
+                    return
                 cur.execute(POSTGRES_SCHEMA)
             conn.commit()
 
@@ -518,12 +655,18 @@ class Storage:
     def __init__(self) -> None:
         self.database_url = os.getenv("DATABASE_URL", "").strip()
         self.disable_postgres = os.getenv("NICO_DISABLE_POSTGRES", "false").lower() == "true"
+        from nico.self_serve_candidate.receiver_runtime import enabled
+        enabled()  # refuse any incomplete generation before memory fallback
         self.adapter_error = ""
         self.adapter: StorageAdapter
+        if preprovisioned_postgres() and (not self.database_url or self.disable_postgres):
+            raise RuntimeError("postgres_runtime_connection_required")
         if self.database_url and not self.disable_postgres:
             try:
                 self.adapter = PostgresAdapter(self.database_url)
             except Exception as exc:
+                if preprovisioned_postgres():
+                    raise RuntimeError("postgres_runtime_storage_unverified") from None
                 self.adapter_error = str(exc)
                 self.adapter = MemoryAdapter(
                     "DATABASE_URL is configured, but Postgres persistence could not start; using in-memory fallback and marking persistence unavailable."
