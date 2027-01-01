@@ -120,7 +120,7 @@ jobs:
           --image "$(cat full-project-image-id.txt)"
       - name: Retain native success and failure evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cpp-baseline-qualification-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -167,7 +167,7 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write('sha256=' + digest + '\n')
           PYTHON
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: full-project-image-handoff-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: full-project-image-handoff/
@@ -220,7 +220,7 @@ jobs:
           }, sort_keys=True) + '\n')
           PY
       - name: Retain reservation before publication
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cpp-image-publication-intent-${{ github.sha }}-${{ github.run_id }}
           path: image-publication-intent.json
@@ -233,7 +233,7 @@ jobs:
         run: python -m scripts.cpp_full_project_release
       - name: Retain publication outcome including uncertain pushes
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cpp-image-publication-${{ github.sha }}-${{ github.run_id }}
           path: image-publication/publication.json
@@ -297,7 +297,7 @@ jobs:
           python -m scripts.cpp_full_project_release
       - name: Retain clean retrieval outcome and anonymous access probe
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cpp-image-retrieval-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: image-retrieval/verification.json
