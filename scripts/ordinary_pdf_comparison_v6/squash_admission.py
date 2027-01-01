@@ -5,13 +5,13 @@ import re
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 REPO = "BoneManTGRM/NICO"
-MIRROR = "refs/heads/release/ordinary-test-merge-10"
+MIRROR = "refs/heads/release/ordinary-test-merge-11"
 MAIN = "refs/heads/main"
-CANDIDATE = "release/ordinary-candidate-recovery-15"
+CANDIDATE = "release/ordinary-candidate-recovery-16"
 CANDIDATE_REF = "refs/heads/" + CANDIDATE
 WORKFLOW = ".github/workflows/nico-ci.yml"
-PARENT = "123547a9a87e838b35f3a0dd1bed3e6de70b3a2e"
-PARENT_TREE = "c39e95c8827ab82a7811a7050806c215d2096a5c"
+PARENT = "56a9fc15c678cbc9be194ed354c8c89edb4ae9b3"
+PARENT_TREE = "5a1b3334d3091838191955f6a43f6099820bf7a3"
 PAYLOAD = "4e9a1798e09538bc985e3da545c59231b850a4d6"
 PAYLOAD_TREE = "ce3ab8de37d82d73a3e5bbe679df84c3ca297b08"
 PRODUCT = "01790daf8610998e97ee5361d21e860c25564005"
@@ -119,7 +119,8 @@ def require_current_pr(env, binding):
             or [p["sha"] for p in candidate["parents"]] != [PARENT]):
         raise ValueError("release-payload-lineage")
     for revision, expected_tree, parent in (
-        (PARENT, PARENT_TREE, PAYLOAD),
+        (PARENT, PARENT_TREE, "123547a9a87e838b35f3a0dd1bed3e6de70b3a2e"),
+        ("123547a9a87e838b35f3a0dd1bed3e6de70b3a2e", "c39e95c8827ab82a7811a7050806c215d2096a5c", PAYLOAD),
         (PAYLOAD, PAYLOAD_TREE, "dcee4adf5112bc870925c49679936b0cc851b304"),
         ("dcee4adf5112bc870925c49679936b0cc851b304", "ab1e9af4116b31d74f3287edda6ca8e6366e67ce", "a69d94bee3500b698a4b4ec973e6495f4fc7a06e"),
         ("a69d94bee3500b698a4b4ec973e6495f4fc7a06e", "af690e08bfb5804b6c29a4e76ed04486c804e6e1", base),
