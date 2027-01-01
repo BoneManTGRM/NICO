@@ -30,6 +30,7 @@ jobs:
           fetch-depth: 0
 
       - name: Require exact checkout and qualified runtime before scanning
+        id: audit_checkout
         run: |
           test "$GITHUB_REPOSITORY_ID" = 1282576027
           workspace="$(realpath -e -- "${GITHUB_WORKSPACE:?}")"
@@ -39,6 +40,7 @@ jobs:
           test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
           tree="$(git rev-parse --verify "$GITHUB_SHA^{tree}")"
           test "$(git write-tree)" = "$tree"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
           printf 'run=%s/%s sha=%s tree=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$tree"
           python -m venv "$RUNNER_TEMP/nico-runtime"
           "$RUNNER_TEMP/nico-runtime/bin/python" scripts/qualified_pillow.py install "$NICO_WHEEL_DIR"
@@ -107,8 +109,10 @@ jobs:
 
       - name: Collect pip-audit evidence
         run: |
+          python scripts/qualified_pillow.py constraints "$NICO_WHEEL_DIR"
           status=0
-          pip-audit -r requirements.txt --strict --format json --output pip-audit.json || status=$?
+          PIP_CONSTRAINT="$NICO_WHEEL_DIR/audit-constraints.txt" PIP_ONLY_BINARY=:all: \
+            pip-audit -r requirements.txt --strict --format json --output pip-audit.json || status=$?
           if [ "$status" -gt 1 ] || [ ! -s pip-audit.json ]; then
             echo '{"status":"unavailable","reason":"pip-audit capture failed"}' > pip-audit.json
           fi
@@ -251,17 +255,38 @@ jobs:
           fi
 
       - name: Collect trufflehog git-history evidence
+        id: audit_capture
+        env:
+          NICO_CAPTURE_ENABLED: ${{ github.event_name == 'workflow_dispatch' && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.ref == 'refs/heads/qualification/ordinary-provenance-0d96547e' && github.ref_protected && github.run_attempt == '1' && vars.NICO_ORDINARY_AUDIT_HEAD == github.sha }}
+          NICO_AUDIT_TREE: ${{ steps.audit_checkout.outputs.tree }}
         run: |
           umask 077
           capture_dir="$(mktemp -d "$RUNNER_TEMP/nico-trufflehog.XXXXXX")"
           trap 'rm -f -- "$capture_dir/trufflehog.jsonl" "$capture_dir/stderr.txt"; rmdir -- "$capture_dir"' EXIT
+          scope_snapshot() {
+            python -I -B -c 'import sys; sys.path.insert(0,"/__w/NICO/NICO/scripts"); from audit_rejection_envelope import snapshot; print(snapshot())' 2>/dev/null
+          }
+          before=""
+          if [[ "$NICO_CAPTURE_ENABLED" == true ]]; then
+            before="$(scope_snapshot)" || before=""
+          fi
           set +e
           trufflehog git "file://$PWD" --json --no-update --no-verification > "$capture_dir/trufflehog.jsonl" 2> "$capture_dir/stderr.txt"
           status=$?
           set -e
+          if [[ "$before" =~ ^[0-9a-f]{64}$ ]]; then
+            after="$(scope_snapshot)" || after=""
+            if [[ "$before" == "$after" ]]; then
+              echo "scope=$before" >> "$GITHUB_OUTPUT"
+            fi
+          fi
           python scripts/sanitize_security_audit_trufflehog.py \
             --input "$capture_dir/trufflehog.jsonl" --stderr "$capture_dir/stderr.txt" \
             --exit-code "$status" --output-dir .
+          if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+            summary="$(sha256sum trufflehog-summary.json)"
+            echo "summary=${summary%% *}" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Collect built-in high-confidence credential evidence
         run: |
@@ -457,8 +482,24 @@ jobs:
         run: timeout --kill-after=2s 30s python scripts/security_fresh_projection.py emit
 
       - name: Require complete clean security evidence
+        id: security_gate
         if: always()
+        env:
+          NICO_APPROVED_HEAD: ${{ vars.NICO_ORDINARY_AUDIT_HEAD }}
+          NICO_CAPTURE_SCOPE: ${{ steps.audit_capture.outcome == 'success' && steps.audit_capture.outputs.scope || '' }}
+          NICO_REJECTION_SCOPE: ${{ job.status == 'success' }}
+          NICO_AUDIT_TREE: ${{ steps.audit_checkout.outcome == 'success' && steps.audit_checkout.outputs.tree || '' }}
+          NICO_CAPTURE_SUMMARY: ${{ steps.audit_capture.outcome == 'success' && steps.audit_capture.outputs.summary || '' }}
         run: python scripts/security_audit_gate.py --enforce --require-sanitized-trufflehog
+
+      - name: Retain encrypted rejection only
+        if: failure() && !cancelled() && github.event_name == 'workflow_dispatch' && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.ref == 'refs/heads/qualification/ordinary-provenance-0d96547e' && github.ref_protected && github.run_attempt == '1' && vars.NICO_ORDINARY_AUDIT_HEAD == github.sha && steps.security_gate.outcome == 'failure' && steps.security_gate.outputs.rejection_ready == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: nico-provenance-v3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nico-provenance-v3/receipt.jwe
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Verify security evidence bytes
         run: python -m nico.ci_audit_receipt security-audit .

@@ -78,6 +78,9 @@ def accept_ordinary_request(request: Request, *, run_id: str, authority: Standin
     from nico import comprehensive_api_routes as ordinary
     from nico.comprehensive_run_store import ComprehensiveRunConflict
 
+    from . import receiver_runtime
+    if receiver_runtime._G_PROFILE is not None and receiver_runtime._first.get() is None:
+        raise OrdinaryIntakeDenied("requester_authority_required")
     if not is_requester_run_id(run_id):
         raise OrdinaryIntakeDenied("invalid_requester_run_id")
     binding = bind_verified_intake(
@@ -138,6 +141,9 @@ def accept_ordinary_request(request: Request, *, run_id: str, authority: Standin
     if (not reservation or reservation["payload"].get("requester_binding") != verified.fields()
             or result.get("run_id") != run_id):
         raise OrdinaryIntakeDenied("requester_reservation_mismatch")
+    if receiver_runtime._G_PROFILE is not None and (
+            reservation["status"] != "accepted" or result.get("intake_reserved") is True):
+        raise OrdinaryIntakeDenied("first_intake_unsettled")
     if reservation["status"] == "acquiring":
         # The run can commit just before a worker loses its reservation receipt.
         # Recover it behind fresh requester authorization, using ordinary identity checks.
@@ -158,6 +164,11 @@ def accept_ordinary_request(request: Request, *, run_id: str, authority: Standin
             or reservation["accepted_commit_sha"] != source_commit
             or result.get("commit_sha") != source_commit):
         raise OrdinaryIntakeDenied("requester_intake_unaccepted")
+    if receiver_runtime._G_PROFILE is not None:
+        from .ipc_authority import finish_first
+        finish_first(run_id)
+        # A dispatcher must never inherit the one-use authorization.
+        receiver_runtime._first.set(None)
     record_request_evidence(run_id, binding.request_sha256, source_commit)
     if result.get("terminal") is not True:
         # Resume the admitted run using the ordinary dispatcher. Its per-run

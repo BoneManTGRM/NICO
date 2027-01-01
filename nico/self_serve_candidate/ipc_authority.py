@@ -19,6 +19,8 @@ DDL = "6cd43653eda2af4a8c411a271068bf805c050029b594ab58646aa23125633a56"
 PROFILE = frozenset(OPS) | {"open", "prepare_pair", "activate_pair"}
 PAIR = {"prepare_pair", "activate_pair"}
 _LOCK = Lock()
+# Independently provisioned public verification material only. Never from a reply.
+_G_READER = _G_CONTROL = _G_RECIPIENT = _G_LEDGER = None
 _active = None
 _failed = False
 
@@ -46,6 +48,8 @@ def _binding(epoch):
         r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", e["version"]) is not None
         and e["version"] not in ("08a8c511-b743-4850-877d-acacdf7b4f5a","00000000-0000-0000-0000-000000000000"))
     detail = {k:e[k] for k in ("object","epoch","coordinator","root","policy","custody","module")}
+    if rx._G_PROFILE is not None:
+        _need(e["root"]==_hash(["nico.g.root-authority.v1",keys[5].hex(),_a._scope()]))
     _need(all(_hex(v) for v in detail.values()))
     expected = dict(account=ACCOUNT, worker=WORKER, database=DATABASE, namespace=NS,
                     schema=SOURCE, transport=DDL, version=e["version"], owner=235159333,
@@ -65,8 +69,25 @@ def _consume(epoch, nonce, operation, subject, prior):
         _need(subject == epoch.pin)
     else:
         _need(prior[0] == pin)
+    if operation=="accept_intake" and rx._G_PROFILE is not None:
+        _need(callable(getattr(rx._PORT,"intake_outcome",None)))
     start = time.time()
-    challenge = token_hex(32)
+    fresh = rx._G_PROFILE is not None
+    pair = fresh and operation in PAIR | {"accept_intake"}
+    opening = token_hex(32)
+    challenge = opening
+    if fresh:
+        _need(((operation == "open" and prior is None) or
+               (pair and prior is not None and callable(getattr(rx._PORT, "bind_pair", None))
+                and callable(getattr(rx._PORT, "pair_outcome", None)))) and _hex(_G_LEDGER)
+              and _hex(_G_RECIPIENT) and callable(getattr(rx._PORT, "redeem_open", None))
+              and _G_CONTROL != _G_READER and all(
+                  type(k) is bytes and len(k) == 32 and any(k) and k.hex() not in e["keys"]
+                  for k in (_G_CONTROL, _G_READER)))
+        # Commit before the decision. Only reveal to the separately authenticated
+        # redemption channel after BOTH original signatures and cursor verify.
+        challenge = (_hash(["nico.g.pair.v1", pin, nonce, operation, subject, opening])
+                     if pair else _hash(["nico.g.open.v1", pin, nonce, opening]))
     request = dict(kind="ordinary_ipc", enrollment=pin, launch=epoch.pin, owner=235159333,
                    scope=_a._scope(), operation=operation, subject=subject,
                    nonce=nonce, challenge=challenge)
@@ -95,6 +116,8 @@ def _consume(epoch, nonce, operation, subject, prior):
         _need(delta >= 0 and pos == prior[1] + 1 + 3*delta and
               (delta > 0 or plan["previous"] == prior[3]))
     _need(operation not in PAIR or serial > 0)
+    if fresh and operation=="accept_intake":
+        _need(pos==2 and serial==0 and prior[1:3]==(1,0) and subject!=epoch.pin)
     detail = {k:plan[k] for k in ("previous","veto","evidence","head","resolution")}
     _need(all(_hex(v) for v in detail.values()))
     expected = dict(request=request, pos=pos, serial=serial, issued=i, expires=x,
@@ -112,7 +135,135 @@ def _consume(epoch, nonce, operation, subject, prior):
     checkpoint = _hash(state)
     _need(raw == _bytes(dict(decision=plan, signature=receipt["signature"], checkpoint=checkpoint)))
     _need(_binding(epoch)[1] == pin and rx._PORT is port and i <= time.time() < x)
+    if fresh:
+        # Only a control redemption. Never evidence of a listening socket,
+        # application transaction, delivery or client acknowledgement.
+        issued = _hash(["nico.g.issued.v1", sha256(raw).hexdigest(), sha256(sig).hexdigest()])
+        delivery = _hash(["nico.g.receive.v1", issued, opening])
+        import json
+        if pair:
+            link = _hash(["nico.g.link.v1", rx.root._GENERATION_SHA256, operation,
+                          issued, checkpoint, _hash(plan)])
+            body, signature = port.bind_pair(raw, sig, opening)
+            doc = _a._verify(_G_CONTROL, b"nico.g.r2.evidence.v1\0pair-bind", body, signature)
+            extra = {k:doc[k] for k in ("claim","execution","challenge","completed")}
+            _need(all(_hex(v) for v in extra.values()) and type(doc["until"]) is int
+                  and body == _bytes(dict(extra, scope=_G_LEDGER, operation=operation,
+                      link=link, delivery=delivery, recipient=_G_RECIPIENT, until=doc["until"]))
+                  and _binding(epoch)[1] == pin and rx._PORT is port
+                  and i <= time.time() < doc["until"] <= x)
+            return (pin, pos, serial, checkpoint, port), dict(
+                operation=operation, link=link, expires=doc["until"], effects=[])
+        body, proof, signature = port.redeem_open(raw, sig, opening)
+        _need(type(body) is bytes and 0 < len(body) <= 2048)
+        record = json.loads(body)
+        _need(type(record) is dict and set(record) == {"document", "signature"}
+              and _bytes(record) == body and _hex(record["signature"], 128))
+        doc = _a._verify(_G_CONTROL, b"nico.g.r2.evidence.v1\0recipient",
+                         _bytes(record["document"]), bytes.fromhex(record["signature"]))
+        extra = {k:doc[k] for k in ("claim","post","completed","execution","challenge")}
+        _need(all(_hex(v) for v in extra.values()) and type(doc["until"]) is int
+              and time.time() < doc["until"] <= x)
+        fields = dict(scope=_G_LEDGER, generation=rx.root._GENERATION_SHA256,
+                      operation="open", position=1, checkpoint=checkpoint,
+                      evidence=_hash(plan), issued=issued, delivery=delivery,
+                      disposition="redeemed")
+        _need(_bytes(doc) == _bytes(dict(fields, recipient=_G_RECIPIENT,
+                                         until=doc["until"], **extra)))
+        ack = _a._verify(_G_READER, b"nico.g.r2.evidence.v1\0redemption-get", proof, signature)
+        prefix = "g/" + rx.root._GENERATION_SHA256 + "/"
+        names = "".join(prefix + key + "\n" for key in
+                        ("00000.0","00000.1","00001.0","00001.1","00001.2"))
+        _need(_hex(ack["head"]) and _hex(ack["challenge"]))
+        expected = dict(fields, challenge=ack["challenge"],
+                        key=prefix+"00001.2", head=sha256(body).hexdigest(), direct=True,
+                        complete=True, count=5, attempt=1,
+                        names=sha256(names.encode("ascii")).hexdigest())
+        _need(proof == _bytes(expected) and _binding(epoch)[1] == pin
+              and rx._PORT is port and i <= time.time() < doc["until"])
     return pin, pos, serial, checkpoint, port
+
+
+def start_first(epoch, nonce, subject):
+    """Only the authenticated core exchange can install this one request context."""
+    global _failed
+    deadline=time.monotonic()+30
+    with _LOCK:
+        _need(not _failed and rx._G_PROFILE is not None and _active is not None
+              and _active[1:3]==(1,0) and time.monotonic()<deadline)
+        _failed=True
+        cursor,tx=_consume(epoch,nonce,"accept_intake",subject,_active)
+        tx.update(cursor=cursor,epoch=epoch,deadline=deadline)
+        return tx
+
+
+def finish_first(run_id):
+    # Called after the original accepted-reservation and exact commit checks,
+    # before any background dispatch. Never derive settlement from HTTP.
+    tx=rx._first.get()
+    pending=rx._current.get()
+    _need(tx is not None and pending is not None and pending.run==run_id
+          and pending.receipt==tx["root"] and not tx.get("pending") and not tx.get("done")
+          and time.time()<tx["expires"] and time.monotonic()<tx["deadline"])
+    cursor=tx["cursor"]
+    req=dict(scope=_G_LEDGER,link=tx["link"],effects=_hash(tx["effects"]),
+             challenge=token_hex(32),root=tx["root"],tip=tx["tip"])
+    raw,sig=cursor[4].intake_outcome(_bytes(req))
+    doc=_a._verify(_G_READER,b"nico.g.r2.barrier.intake.v1",raw,sig)
+    extra={k:doc[k] for k in ("head","checkpoint","observations")}
+    _need(all(_hex(v) for v in extra.values()) and
+          raw==_bytes(dict(req,**extra,disposition="accepted",delivered=False))
+          and _binding(tx["epoch"])[1]==cursor[0] and rx._PORT is cursor[4]
+          and time.time()<tx["expires"] and time.monotonic()<tx["deadline"])
+    tx.update(done=True,run=run_id)
+
+
+def check_exchange(tx):
+    _need(_failed and tx.get("done") is True and tx["cursor"][0]==_active[0]
+          and _active[1:3]==(1,0) and rx._PORT is tx["cursor"][4]
+          and time.time()<tx["expires"] and time.monotonic()<tx["deadline"])
+
+
+def finish_exchange(tx):
+    global _active, _failed
+    with _LOCK:
+        check_exchange(tx)
+        _active=tx["cursor"]
+        _failed=False
+
+
+def transact_pair(epoch, nonce, operation, subject, execute):
+    """Only the native issuer wraps its own fixed store operation, never the wire."""
+    global _active, _failed
+    until = time.monotonic() + 30
+    with _LOCK:
+        _need(not _failed and rx._G_PROFILE is not None and operation in PAIR
+              and _active is not None and time.monotonic() < until)
+        _failed = True
+        try:
+            cursor, tx = _consume(epoch, nonce, operation, subject, _active)
+            _need(rx._pair.get() is None)
+            token = rx._pair.set(tx)
+            try:
+                result = execute()
+            finally:
+                rx._pair.reset(token)
+            _need(tx.get("committed") is True and len(tx["effects"]) ==
+                  (1 if operation == "prepare_pair" else 2))
+            req = dict(scope=_G_LEDGER, link=tx["link"], effects=tx["effects"],
+                       challenge=token_hex(32))
+            raw, signature = cursor[4].pair_outcome(_bytes(req))
+            doc = _a._verify(_G_READER, b"nico.g.r2.barrier.pair.v1", raw, signature)
+            extra = {k:doc[k] for k in ("head","checkpoint","observations")}
+            _need(all(_hex(v) for v in extra.values()) and
+                  raw == _bytes(dict(req, **extra, disposition="committed", delivered=False))
+                  and _binding(epoch)[1] == cursor[0] and rx._PORT is cursor[4]
+                  and time.time() < tx["expires"] and time.monotonic() < until)
+            _active = cursor
+        except Exception:
+            raise RuntimeError("pair_quarantined_never_retry") from None
+        _failed = False
+        return result
 
 
 def authorize(epoch, nonce, operation, subject):
@@ -124,8 +275,11 @@ def authorize(epoch, nonce, operation, subject):
         _need(not _failed and time.monotonic() < until)
         _failed = True
         try:
+            _need(rx._G_PROFILE is None or operation == "open")
             _active = _consume(epoch, nonce, operation, subject, _active)
             _need(time.monotonic() < until)
         except Exception:
             raise RuntimeError("ipc_quarantined") from None
         _failed = False
+        if rx._G_PROFILE is not None:
+            return _active[3]

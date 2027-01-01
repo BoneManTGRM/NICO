@@ -149,7 +149,7 @@ def collect_inputs(lease, python_dir, wheel_dir, history_dir):
 
 # Ubuntu Noble amd64 libsqlite3-0 3.45.1-1ubuntu2.12. The package digest
 # comes from the signed Packages inventory, not the CI runner's local lib.
-SQLITE_URL = ("https://archive.ubuntu.com/ubuntu/pool/main/s/sqlite3/"
+SQLITE_URL = ("https://snapshot.ubuntu.com/ubuntu/20261226T120000Z/pool/main/s/sqlite3/"
               "libsqlite3-0_3.45.1-1ubuntu2.12_amd64.deb")
 SQLITE_DEB = "37f8c86a04ede6f07344b78c1d8f49c5af06ceafd74f92f35e9db9275bef9ea4"
 SQLITE_ELF = "fa6d79b17cd5245e288746e4de641e1b75bae90e56aa6287866030efb55a59ba"
@@ -162,7 +162,7 @@ def stage_sqlite(lease, root, py):
     import tarfile
 
     lease.require_current("production", "baseline")
-    data = _read(SQLITE_URL, {"archive.ubuntu.com"}, limit=703124,
+    data = _read(SQLITE_URL, {"snapshot.ubuntu.com"}, limit=703124,
                  deadline=monotonic() + 20)
     if len(data) != 703124 or sha256(data).hexdigest() != SQLITE_DEB:
         raise ValueError("sqlite-package-identity")
