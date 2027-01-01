@@ -134,7 +134,7 @@ def test_workflow_consumes_positive_scope_before_external_corpus_and_public_uplo
         "owned": "${{ steps.route.outputs.owned }}",
         "publisher_tree": "${{ steps.route.outputs.publisher_tree }}",
     }
-    assert qt["steps"][0]["with"]["fetch-depth"] == "${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/ordinary-publisher-1956-57ffb308-v2') && '0' || '1' }}"
+    assert qt["steps"][0]["with"]["fetch-depth"] == "${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/ordinary-landed-1956-8200f352') && '0' || '1' }}"
     external = next(step for step in qt["steps"] if step.get("with", {}).get("repository") == "bitcoin/bitcoin")
     local = next(step for step in qt["steps"] if "verify_owned_qt_translation_corpus.py" in step.get("run", ""))
     assert external["if"] == (
@@ -251,7 +251,7 @@ def test_ordinary_publisher_bootstrap_has_no_publication_or_environment():
     path = ROOT / ".github/workflows/ordinary-ci-publisher.yml"
     workflow = yaml.load(path.read_bytes(), Loader=yaml.BaseLoader)
     assert set(workflow) == {"name", "on", "permissions", "jobs"}
-    assert workflow["on"] == {"push": {"branches": ["release/ordinary-publisher-1956-57ffb308-v2"]}}
+    assert workflow["on"] == {"push": {"branches": ["release/ordinary-landed-1956-8200f352"]}}
     assert workflow["permissions"] == {"contents": "read"}
     assert set(workflow["jobs"]) == {"bootstrap-review"}
     job = workflow["jobs"]["bootstrap-review"]
@@ -263,7 +263,7 @@ def test_ordinary_publisher_bootstrap_has_no_publication_or_environment():
         "ref": "${{ github.sha }}", "fetch-depth": "2", "persist-credentials": "false",
     }
     assert set(source) == {"name", "shell", "run"}
-    assert 'test "$(git rev-parse HEAD^)" = 9131d86d7a1c1a2508139a8f16d703d6e2d619f3' in source["run"]
+    assert 'test "$(git rev-parse HEAD^)" = 06ebc81132a126708bf66abe928237205665206b' in source["run"]
     assert "ordinary_publisher_first_push.py" in source["run"]
     assert "ast.parse" in source["run"]
 
@@ -286,7 +286,7 @@ def test_publisher_readback_accepts_admit_and_rejects_stale_relock(monkeypatch):
     jobs[2]["steps"] = [dict(number=4, name=upload["name"], **success)]
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as archive:
-        archive.writestr("mirror-verdict.json", receipt.payload(*args))
+        archive.writestr("landed-verdict.json", receipt.payload(*args))
     data = buf.getvalue()
     digest = hashlib.sha256(data).hexdigest()
     name = upload["with"]["name"]
