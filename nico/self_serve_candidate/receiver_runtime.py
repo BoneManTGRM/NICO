@@ -23,10 +23,35 @@ _ENDPOINT = None
 _LOCK_BODY = None
 _RUNTIME_CATALOG = None
 _MODE = False
+# Independently pinned G profile only. Never infer it from a schema or env.
+_G_PROFILE = None
+_G_CORE = "b9b6037d41657c3b259bcc265906bf4c70da238316c35dc45e5acead794c1a60"
+
+
+def core_roles():
+    from nico import ordinary_role_boundary as core
+    if _G_PROFILE is None:
+        return core._ROLES
+    a._need(root._hex(_G_PROFILE) and _MODE is True and
+            "NICO_DB_DRAIN_ROLE" not in os.environ)
+    return {k:core._ROLES[k] for k in ("RUNTIME_ROLE","MIGRATION_ROLE","FUNCTION_OWNER")}
+
+_first = ContextVar("g_first_intake", default=None)
+_pair = ContextVar("g_pair", default=None)
+
+
+def pair_hash(fields):
+    return a._digest(root._canonical(fields))
+
+
 _current = ContextVar("ordinary_receiver", default=None)
 
 
 def enabled():
+    if _G_PROFILE is not None:
+        a._need(_MODE is True and root._hex(_G_PROFILE)
+                and os.getenv("NICO_DB_SCHEMA")=="nico_g_"+root._GENERATION_SHA256[:56]
+                and "NICO_DB_DRAIN_ROLE" not in os.environ)
     if _MODE is False:
         if os.getenv("NICO_DB_SCHEMA", "").startswith("nico_g_"):
             raise RuntimeError("generation_not_enrolled")
@@ -92,6 +117,11 @@ def submitting(key, record):
         yield
         return
     a._need(_current.get() is None)
+    if _G_PROFILE is not None:
+        tx = _first.get()
+        a._need(tx is not None and record["accepted"] is False and not tx.get("started")
+                and time.time()<tx["expires"])
+        tx["started"] = True
     pending = _Submission(record["run_id"], _context(key, record))
     tok = _current.set(pending)
     try:
@@ -111,12 +141,19 @@ def before_reservation(payload, request_hash):
     # normalized reservation. No raw payload or OAuth material on this port.
     request = dict(scope=a._scope(), run=pending.run, request_hash=request_hash,
                    challenge=ctx["challenge"], session=ctx["session_commitment"])
+    tx = _first.get()
+    if _G_PROFILE is not None:
+        a._need(tx is not None and tx.get("started") is True and not tx.get("root")
+                and time.time()<tx["expires"])
+        request.update(intake_link=tx["link"])
     raw, sig, original, burn, proof = _PORT.consume_or_resolve(root._canonical(request))
     checked = root.inspect_root(raw, sig, **ctx)
     packet = json.loads(raw)
     a._need(checked["candidate_run_id"] == pending.run
-            and a._reservation(packet, ctx["standing"], payload) == request_hash
+            and a._reservation(packet, ctx["standing"], payload, automatic=ctx["automatic"]) == request_hash
             and root._hex(original))
+    if _G_PROFILE is not None:
+        a._need(original==checked["root_sha256"] and packet["predecessor"]=="first")
     if original == checked["root_sha256"]:
         # Validate the same independent burn as the registrar, without DB access.
         a._root_row(raw, sig, burn, proof, dict(ctx, normalized=payload))
@@ -128,7 +165,11 @@ def before_reservation(payload, request_hash):
              root=original, episode=packet["episode"], predecessor=packet["predecessor"],
              admission=packet["admission"], authorization=checked["root_sha256"],
              request_hash=request_hash, run=pending.run, deny_index=a._DENY_INDEX,
-             session=ctx["session_commitment"], challenge_hash=ctx["challenge"])
+             session=ctx["session_commitment"], challenge_hash=ctx["challenge"],
+             **({"intake_link":tx["link"]} if _G_PROFILE is not None else {}))
+    if _G_PROFILE is not None:
+        a._need(time.time()<tx["expires"] and json.loads(burn)["counter"]==1)
+        tx.update(root=original, tip=original, effects=[[original,a._digest(burn)]])
     pending.receipt = original
 
 
@@ -147,6 +188,21 @@ def _commit(conn, steps):
         # Authority must have its own exact operation plan and authenticated
         # parent evidence. The untrusted proposal alone is never sufficient.
         req = dict(scope=a._scope(), xid=int(xid), backend=pid, steps=steps, root=hint)
+        intake = _first.get()
+        tx = _pair.get()
+        if intake is not None:
+            a._need(_G_PROFILE is not None and tx is None and hint is not None and
+                    hint==intake["root"] and time.time()<intake["expires"] and
+                    not intake.get("pending") and not intake.get("done"))
+            intake["pending"]=True
+            req.update(intake_link=intake["link"])
+        if tx is not None:
+            prepare = tx["operation"] == "prepare_pair"
+            a._need(_G_PROFILE is not None and time.time()<tx["expires"]
+                    and not tx.get("pending") and len(steps)==(3 if prepare else 1)
+                    and len(tx["effects"])==(0 if prepare else 1))
+            tx["pending"] = True
+            req.update(pair_link=tx["link"], approval=None if prepare else tx["effects"][0])
         raw, sig, burn, proof = _PORT.register_plan(root._canonical(req))
         _, args, expires = a._ticket_row(raw, sig, burn, proof)
         p = json.loads(raw)
@@ -154,12 +210,26 @@ def _commit(conn, steps):
                 and (hint is None or hint == p["root"]))
         bound = dict(plan=a._digest(raw), witness=args[-1], root=p["root"],
                      xid=int(xid), backend=pid, head=p["nonce"], previous=p["previous"])
+        if tx is not None:
+            a._need(p["replaces"]=="first" and time.time()<tx["expires"] and
+                    (prepare or (p["root"],p["previous"])==(tx["root"],tx["previous"]))
+                    and p["nonce"]==pair_hash(["nico.g.ticket.v1",tx["link"],p["root"],
+                         p["previous"],p["xid"],pid,p["replaces"],steps,req["approval"]]))
+            bound.update(pair_link=tx["link"])
+        if intake is not None:
+            a._need(json.loads(burn)["counter"]==len(intake["effects"])+1
+                    and p["previous"]==intake["tip"] and p["replaces"]=="first"
+                    and p["nonce"]==pair_hash(["nico.g.intake-ticket.v1",intake["link"],
+                         hint,p["previous"],int(xid),pid,"first",steps])
+                    and time.time()<intake["expires"])
+            bound.update(intake_link=intake["link"])
         _observe("ticket", **bound)
         # New READ COMMITTED snapshot sees the separate, already committed
         # ticket. Fire only the row checks. Whole-batch check stays deferred.
         schema = "nico_g_" + root._GENERATION_SHA256[:56]
         cur.execute(f'SET CONSTRAINTS "{schema}".receiver_write IMMEDIATE')
-        a._need(time.time() < expires)
+        a._need(time.time() < expires and (tx is None or time.time()<tx["expires"])
+                and (intake is None or time.time()<intake["expires"]))
     return bound
 
 
@@ -191,6 +261,17 @@ def _driver(psycopg):
                 super().commit()
                 a._need(self.info.transaction_status.name == "IDLE")
                 _observe("committed", **bound)
+                intake = _first.get()
+                if intake is not None:
+                    a._need(intake["pending"] and time.time()<intake["expires"]
+                            and bound["previous"]==intake["tip"])
+                    intake["effects"].append([bound["plan"],bound["witness"]])
+                    intake.update(tip=bound["head"],pending=False)
+                tx = _pair.get()
+                if tx is not None:
+                    a._need(tx["pending"] and time.time()<tx["expires"])
+                    tx["effects"].append([bound["plan"],bound["witness"]])
+                    tx["committed"] = True
                 self._steps.clear()
             except Exception:
                 self.close()
@@ -203,25 +284,38 @@ def _admit(conn, schema):
     from psycopg.rows import tuple_row
     from nico import ordinary_role_boundary as core
     from nico.storage_schema_contract_v1 import storage_schema_contract
+    roleset=core_roles()
+    fresh=_G_PROFILE is not None
     boot, db, ns, login = a._INSTANCE[:4]
     scope = a._digest(f"nico-scope-v1/{db}/{ns}".encode())
     a._need(os.environ["NICO_DB_SCOPE_SHA256"] == scope
             and os.environ["NICO_ACTIVITY_LOCK_FN_SHA256"] == _LOCK_BODY
-            and all(os.environ["NICO_DB_"+k] == v for k, v in core._ROLES.items()))
+            and all(os.environ["NICO_DB_"+k] == v for k, v in roleset.items()))
     # Same strict original predicate with the operator sealed and confined
     # to the original namespace. The receiver grants no callable functions.
     sql = core._BOUND.replace("IN ('nico_runtime_1953','nico_drain_1953')",
                               "IN ('nico_runtime_1953')").replace(
         "AND has_schema_privilege(r.oid,n.oid,'USAGE')",
         "AND has_schema_privilege(r.oid,n.oid,'USAGE')=(r.rolname<>'nico_drain_1953')")
+    if fresh:
+        marker="(r.rolname='nico_lock_1953' OR has_database_privilege(r.oid,d.oid,'CONNECT'))"
+        a._need(sql.count(marker)==1 and schema=="nico_g_"+root._GENERATION_SHA256[:56]
+                and conn.info.dbname==schema)
+        a._need(_G_PROFILE==core._hash(["nico.g.active.v1",root._GENERATION_SHA256,
+                 root._CATALOG_SHA256,list(a._INSTANCE),_G_CORE,
+                 "5a9533f33366cbd1fe8f51ee8f20ec3bc7bd091b670f7c64e156d8758e013e72"]))
+        sql=sql.replace(marker,"(has_database_privilege(r.oid,d.oid,'CONNECT')=(r.rolname='nico_runtime_1953'))")
     with conn.cursor(row_factory=tuple_row) as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        cur.execute(sql, dict(roles=list(core._ROLES.values()), ns=schema, scope=scope,
+        if fresh:
+            cur.execute("SELECT ssl AND NOT EXISTS(SELECT FROM pg_roles WHERE rolname='nico_drain_1953') FROM pg_stat_ssl WHERE pid=pg_backend_pid()")
+            a._need(cur.fetchall()==[(True,)])
+        cur.execute(sql, dict(roles=list(roleset.values()), ns=schema, scope=scope,
                               fn=f'"{schema}".nico_lock_requester_activity(pg_catalog.uuid)',
                               body=_LOCK_BODY))
         roles = cur.fetchall()
-        a._need(len(roles) == 4 and all(r[-1] for r in roles)
-                and {r[5] for r in roles} == set(core._ROLES.values()))
+        a._need(len(roles) == len(roleset) and all(r[-1] for r in roles)
+                and {r[5] for r in roles} == set(roleset.values()))
         cur.execute("""SELECT d.oid,n.oid,current_user::regrole::oid,
              (extract(epoch FROM pg_postmaster_start_time())*1000000)::bigint,
              pg_my_temp_schema()=0 AND current_setting('synchronous_commit')='on'
@@ -231,14 +325,14 @@ def _admit(conn, schema):
         a._need(cur.fetchall() == [(db, ns, login, boot, True)])
         cur.execute("SELECT pg_backend_pid()")
         a._need(cur.fetchone()==(conn.info.backend_pid,))
-        cur.execute(core._ACLS, (list(core._ROLES.values()),))
+        cur.execute(core._ACLS, (list(roleset.values()),))
         acl = cur.fetchall()
         grants = []
         for role, table, col, right, space, delegable in acl:
             a._need(role is not None and delegable is False and
                     (space == schema if role != "nico_drain_1953" else space != schema))
             grants.append([role, table, col, right])
-        a._need(core._hash(sorted(grants)) == core._GRANTS)
+        a._need(core._hash(sorted(grants)) == (_G_CORE if fresh else core._GRANTS))
         contract = storage_schema_contract()
         cur.execute("SELECT contract_sha256 FROM nico_schema_migrations WHERE version=%s",
                     (contract["version"],))
@@ -252,7 +346,10 @@ def _admit(conn, schema):
         topology = cur.fetchall()
         actual = core._hash([sorted((r[5], r[6]) for r in roles), sorted(acl), topology])
         a._need(actual == _RUNTIME_CATALOG)
-        _observe("live_catalog", projection=actual, backend=conn.info.backend_pid)
+        binding=dict(projection=actual, backend=conn.info.backend_pid)
+        if fresh:
+            binding.update(active_profile=_G_PROFILE,core=_G_CORE)
+        _observe("live_catalog", **binding)
     conn.rollback()
 
 
@@ -279,6 +376,8 @@ def runtime_connect(driver, url, **kwargs):
                     "POSTGRES_PASSWORD") for k,v in os.environ.items() if v)
                 and set(kwargs) <= {"options","row_factory","connect_timeout"}
                 and re.fullmatch(r"-c statement_timeout=[0-9]+", kwargs["options"]) is not None)
+        if _G_PROFILE is not None:
+            a._need(params.get("sslmode")=="verify-full" and params["dbname"]==schema)
         kwargs["options"] += f" -c search_path={schema},pg_temp -c synchronous_commit=on -c client_min_messages=notice"
         conn = _driver(driver).connect(url, **kwargs)
         a._need(not conn.autocommit and not conn.pgconn.pipeline_status and

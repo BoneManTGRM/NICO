@@ -167,6 +167,11 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
         return record, actor
 
     def operate(request, run_id, operation, form):
+        from . import receiver_runtime as rx
+        fresh = rx._G_PROFILE is not None
+        if fresh and (operation not in ("prepare", "activate") or pilot or
+                      getattr(request.app.state, "requester_ipc_epoch", None) is None):
+            raise DownloadUnavailable()
         policy = form.policy_scope if isinstance(form, _Issuance) else current_native_policy()
         if not bound_native_policy(request, policy):
             raise DownloadUnavailable()
@@ -211,7 +216,18 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
             subject = dict(nonce=nonce, run=run_id, revision=record["revision"],
                            commit=record["identity"]["commit_sha"], locales=["en","es-MX"],
                            scores=score_pin, form=form.model_dump(mode="json"))
-            observe(epoch, nonce, operation + "_pair", digest(encode(subject)))
+            subject_hash = digest(encode(subject))
+            if not fresh:
+                observe(epoch, nonce, operation + "_pair", subject_hash)
+
+        def mutate(fn):
+            if not fresh:
+                return fn()
+            from .ipc_authority import transact_pair
+            from .generation_reports import GenerationStore
+            if type(store) is not GenerationStore:
+                raise DownloadUnavailable()
+            return transact_pair(epoch, nonce, operation + "_pair", subject_hash, fn)
         if operation.startswith("read-"):
             locale = operation.removeprefix("read-")
             if locale not in _LANGUAGES:
@@ -236,9 +252,9 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
             if (sources[record["identity"]["report_language"]] != identity["artifact_digests"]["pdf"]["sha256"]
                     or sources["en"] == sources["es-MX"]):
                 raise DownloadUnavailable()
-            store.activate_pair(record=record, recipient=recipient, expected=expected, policy=form.policy_scope,
+            mutate(lambda: store.activate_pair(record=record, recipient=recipient, expected=expected, policy=form.policy_scope,
                                 printed_sources=sources, score_pin=score_pin,
-                                authorize=lambda: bound_native_policy(request, form.policy_scope))
+                                authorize=lambda: bound_native_policy(request, form.policy_scope)))
             return {"state": "active", "human_reviewed": False}
 
         def render():
@@ -249,12 +265,15 @@ def requester_issuance_router(store, *, automatic=False, pilot=False) -> APIRout
                 raise DownloadUnavailable()
             return pair
 
-        seals = store.prepare_pair(record=record, recipient=recipient, render=render,
-                                   policy=form.policy_scope, score_pin=score_pin)
+        seals = mutate(lambda: store.prepare_pair(record=record, recipient=recipient, render=render,
+                                   policy=form.policy_scope, score_pin=score_pin))
         return {"editions": seals, "human_reviewed": False}
 
     @router.post("/candidates")
     async def candidates(request: Request):
+        from . import receiver_runtime as rx
+        if rx._G_PROFILE is not None:
+            return JSONResponse({"reason": "issuer_required"}, status_code=403, headers=_PRIVATE)
         if not native_issuer_origin(request) or request.url.query:
             return JSONResponse({"reason": "issuer_required"}, status_code=403, headers=_PRIVATE)
         form = await _read_form(request, _Discovery)

@@ -136,7 +136,7 @@ def _receipt(admission):
     _need(preprovisioned_postgres() and os.getenv(_MODE) == "isolated-v1")
     _need(type(admission) is origin.Admission and admission.current())
     _need(_binding()["scope"] == rx.a._scope() and
-          all(os.getenv("NICO_DB_" + k) == v for k, v in core._ROLES.items()))
+          all(os.getenv("NICO_DB_" + k) == v for k, v in rx.core_roles().items()))
     runtime = lifecycle._runtime()
     _need(runtime is not None and origin._pin(runtime["database_binding_sha256"]))
     with (origin._DIRECTORY / "generation-storage.json").open("rb") as file:

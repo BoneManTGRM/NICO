@@ -114,6 +114,21 @@ def test_receipt_only_uploaded_files_and_codeql_analysis():
         "frozen-sha-scanner-qualification": "frozen-sha-scanner-qualification.json",
     }.items():
         uploads = [s for s in workflow_steps(workflow) if s.get("uses", "").startswith("actions/upload-artifact@")]
+        if workflow == "security-audit":
+            rejection, verified = uploads
+            assert rejection == {
+                "name": "Retain encrypted rejection only",
+                "if": "failure() && !cancelled() && github.event_name == 'workflow_dispatch' && github.repository_id == '1282576027' && github.actor_id == '235159333' && github.ref == 'refs/heads/qualification/ordinary-provenance-0d96547e' && github.ref_protected && github.run_attempt == '1' && vars.NICO_ORDINARY_AUDIT_HEAD == github.sha && steps.security_gate.outcome == 'failure' && steps.security_gate.outputs.rejection_ready == 'true'",
+                "uses": "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+                "with": {
+                    "name": "nico-provenance-v3-${{ github.run_id }}-${{ github.run_attempt }}",
+                    "path": "${{ runner.temp }}/nico-provenance-v3/receipt.jwe",
+                    "retention-days": 1,
+                    "if-no-files-found": "error",
+                },
+            }
+            assert verified["name"] == "Retain verified security receipt"
+            uploads = [verified]
         assert [s["with"]["path"] for s in uploads] == [path]
         assert all(s.get("if") is None for s in uploads)
     steps = workflow_steps("codeql")

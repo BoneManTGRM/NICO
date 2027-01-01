@@ -841,6 +841,7 @@ def _engine_identifier(row: dict[str, Any], history: dict[str, Any]) -> str | No
 
 
 def _trufflehog(root: Path, *, require_sanitized: bool = False,
+                locations: list[tuple] | None = None,
                 blocking_commits: list[object] | None = None) -> dict[str, Any]:
     findings, error = _read_json_lines(root, "trufflehog.json")
     summary, summary_error = _read_json(root, "trufflehog-summary.json")
@@ -886,7 +887,7 @@ def _trufflehog(root: Path, *, require_sanitized: bool = False,
     historical_keys = [_historical_gitlab_nonsecret(row) for row in findings]
     historical_counts = {key: historical_keys.count(key) for key in _HISTORICAL_GITLAB_NONSECRET}
     triage: list[dict[str, Any]] = []
-    for finding, historical_key in zip(findings, historical_keys):
+    for ordinal, (finding, historical_key) in enumerate(zip(findings, historical_keys), 1):
         path = _trufflehog_source_path(finding)
         verified = finding.get("Verified") is True
         fixture_path = path.startswith("tests/") or path == ".env.example"
@@ -1038,6 +1039,10 @@ def _trufflehog(root: Path, *, require_sanitized: bool = False,
         else:
             disposition = "blocking_unverified_non_fixture"
             blocking += 1
+        if locations is not None and blocking <= 64 and disposition.startswith("blocking_"):
+            git = finding["SourceMetadata"]["Data"]["Git"]
+            locations.append((ordinal, git.get("commit"), git.get("file"),
+                              finding.get("DetectorType"), finding["Verified"], disposition))
         if blocking_commits is not None and len(blocking_commits) < 5 and disposition.startswith("blocking_"):
             blocking_commits.append(finding["SourceMetadata"]["Data"]["Git"].get("commit"))
         triage.append(
@@ -1164,6 +1169,7 @@ def evaluate_review_required(tools: dict[str, dict[str, Any]]) -> list[str]:
 
 def build_manifest(root: Path, *, repository: str = "", run_id: str = "",
                    require_sanitized_trufflehog: bool = False,
+                   locations: list[tuple] | None = None,
                    trufflehog_blocking_commits: list[object] | None = None) -> dict[str, Any]:
     tools = {
         "pip-audit": _pip_audit(root),
@@ -1173,6 +1179,7 @@ def build_manifest(root: Path, *, repository: str = "", run_id: str = "",
         "osv-scanner": _osv(root),
         "gitleaks": _gitleaks(root),
         "trufflehog": _trufflehog(root, require_sanitized=require_sanitized_trufflehog,
+                                 locations=locations if require_sanitized_trufflehog else None,
                                  blocking_commits=trufflehog_blocking_commits if require_sanitized_trufflehog else None),
         "typescript": _summary_tool(root, "typescript-summary.json"),
         "eslint": _eslint(root),
@@ -1223,11 +1230,13 @@ def main() -> int:
 
     root = Path(args.root).resolve()
     commits = [] if args.enforce and args.require_sanitized_trufflehog and os.getenv("GITHUB_EVENT_NAME") == "pull_request" else None
+    locations = [] if args.enforce and args.require_sanitized_trufflehog and os.getenv("NICO_CAPTURE_SCOPE") else None
     manifest = build_manifest(
         root,
         repository=os.getenv("GITHUB_REPOSITORY", ""),
         run_id=os.getenv("GITHUB_RUN_ID", ""),
         require_sanitized_trufflehog=args.require_sanitized_trufflehog,
+        locations=locations,
         trufflehog_blocking_commits=commits,
     )
     (root / args.output).write_text(
@@ -1242,6 +1251,36 @@ def main() -> int:
     print(json.dumps(gate, sort_keys=True))
     if args.enforce and (history := manifest["tools"]["trufflehog"].get("engine_history")):
         print(json.dumps({"trufflehog_engine_history": history}, sort_keys=True))
+    if locations and gate["blockers"]:
+        try:
+            if __package__:
+                from .audit_rejection_envelope import seal
+            else:
+                from audit_rejection_envelope import seal
+            tool = manifest["tools"]["trufflehog"]
+            if tool.get("engine_history") != {"count": 177, "sha256": _ENGINE_HISTORY_SHA256}:
+                raise ValueError
+            if (os.environ["NICO_REJECTION_SCOPE"] != "true"
+                    or gate["blockers"] != [f"trufflehog reported {len(locations)} unapproved potential secrets"]):
+                raise ValueError
+            ciphertext = seal(tool, locations).encode("ascii")
+            if len(ciphertext) > 48000 or not re.fullmatch(rb"[A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+){4}", ciphertext):
+                raise ValueError
+            # No workspace file or log transport. Publish readiness only after close.
+            folder = Path(os.environ["RUNNER_TEMP"]) / "nico-provenance-v3"
+            folder.mkdir(mode=0o700)
+            fd = os.open(folder / "receipt.jwe", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as out:
+                if out.write(ciphertext) != len(ciphertext):
+                    raise ValueError
+            import hashlib as envelope_hash
+            print("NICO_PROVENANCE_V3", os.environ["NICO_CAPTURE_SCOPE"],
+                  tool["summary_artifact_hash"], envelope_hash.sha256(ciphertext).hexdigest(),
+                  "release=false")
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
+                output.write("rejection_ready=true\n")
+        except Exception:
+            print("NICO_PROVENANCE_V3 withheld")
     if commits:
         print(json.dumps(_blocked_trufflehog_history(root, commits), sort_keys=True))
     return 1 if args.enforce and gate["blockers"] else 0
