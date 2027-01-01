@@ -843,7 +843,7 @@ def _engine_identifier(row: dict[str, Any], history: dict[str, Any]) -> str | No
 
 # Exact historical resource identifiers reviewed as complete immutable objects.
 # Audit 53152584672/1, typed provider inventory and two-object review 896a29e4.
-# Never exempt verified findings, other detectors, paths, blobs or multiplicities.
+# Never exempt verified findings, other detectors, paths, blobs or unmatched candidate digests.
 _V3_RAILWAY_OBJECTS = {
     ('9f62349d8ba5375e031baea4e2ffa3d40aae4000', '70c4b129e3478b1a0de0054b207de9810ffcbf741ad2c08066b795a34a5e4cb3'): ('2650fe9ecf00c18b02534bfac5fa25384e368922', '1be4b91918b5d0e58cba56031abe9b53f8829c59', 'be72c77acf25e1618b87fbad9b2b5dd38fe5efce', '5226b6a336ea4cb3237c74897e3709121dd72010', 13174, 'b1b6c18d7b010c1bdcb9919e58c5115d25f1dff5c4ce20f930f678b98b09268b', 15),
     ('9f62349d8ba5375e031baea4e2ffa3d40aae4000', 'b3ef071da8e6ede8151e460fee14d83658e2494018eb64d87244170641c6eb95'): ('2650fe9ecf00c18b02534bfac5fa25384e368922', 'fe15b03a2aac9ab41adff2eceb61a913b4f31e88', 'be72c77acf25e1618b87fbad9b2b5dd38fe5efce', '5226b6a336ea4cb3237c74897e3709121dd72010', 7586, '8a2b98c8de5524c23a3dcf56db7f7255834a7826b9b53f4c6076971353a12a09', 4),
@@ -854,21 +854,26 @@ _V3_RAILWAY_OBJECTS = {
 _V3_RAILWAY_UUID = re.compile(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 
 
-def _v3_railway_approved_rows(root: Path, findings: list[dict[str, Any]], history: dict[str, Any]) -> set[int]:
-    """Precisely bind the reviewed full objects to the corresponding 26 unverified rows.
+def _v3_railway_approved_rows(root: Path, findings: list[dict[str, Any]], history: dict[str, Any], diagnostics: dict[str, Any] | None = None) -> set[int]:
+    """Bind every eligible row to one of the four independently reviewed immutable groups.
 
     All possible detector-999 UUID candidates in each byte-exact blob were independently
-    matched against typed Railway resource metadata. A count or object mismatch earns no credit.
+    matched against typed Railway resource metadata. Preserve each original minimum; any added
+    observation must independently match the same exact object and candidate digest.
     No credential verification, candidate output, network or generalized path exemption.
     """
+    def rejected(reason: str) -> set[int]:
+        if diagnostics is not None:
+            diagnostics["reason"] = reason
+        return set()
     if history != {"count": 177, "sha256": _ENGINE_HISTORY_SHA256}:
-        return set()
+        return rejected("history_mismatch")
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GITHUB_REPOSITORY_ID") != "1282576027" or str(root) != "/__w/NICO/NICO" or os.environ.get("GITHUB_WORKSPACE") != str(root):
-        return set()
+        return rejected("runtime_scope_mismatch")
     groups: dict[tuple[str, str], list[int]] = {key: [] for key in _V3_RAILWAY_OBJECTS}
     for i, row in enumerate(findings):
         if not _valid_sanitized_trufflehog_finding(row):
-            return set()
+            return rejected("sanitized_row_invalid")
         git = row["SourceMetadata"]["Data"]["Git"]
         commit, path = git.get("commit"), git.get("file")
         if type(commit) is not str or type(path) is not str:
@@ -878,8 +883,13 @@ def _v3_railway_approved_rows(root: Path, findings: list[dict[str, Any]], histor
         key = (commit, hashlib.sha256(b"nico-path-v1\0" + path.encode("utf-8")).hexdigest())
         if key in groups:
             groups[key].append(i)
-    if any(len(groups[key]) != scope[-1] for key, scope in _V3_RAILWAY_OBJECTS.items()):
-        return set()
+    counts = [len(groups[key]) for key in _V3_RAILWAY_OBJECTS]
+    minima = [scope[-1] for scope in _V3_RAILWAY_OBJECTS.values()]
+    if diagnostics is not None:
+        diagnostics.update({"observed_group_counts": counts, "reviewed_group_minima": minima,
+                            "total_sanitized_rows": len(findings)})
+    if any(actual < minimum for actual, minimum in zip(counts, minima)) or sum(counts) > 64:
+        return rejected("group_count_mismatch")
     def git_bytes(*args: str, limit: int = 8_388_608) -> bytes:
         env = dict(PATH="/usr/bin:/bin", HOME="/nonexistent", LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0")
         result = subprocess.run(["/usr/bin/git", "-c", "safe.directory=/__w/NICO/NICO", "--no-replace-objects", *args], cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=8)
@@ -904,44 +914,49 @@ def _v3_railway_approved_rows(root: Path, findings: list[dict[str, Any]], histor
     approved: set[int] = set()
     try:
         if git_bytes("rev-parse", "--is-shallow-repository", limit=16) != b"false\n":
-            return set()
+            return rejected("shallow_checkout")
         head = os.environ.get("GITHUB_SHA", "")
         if re.fullmatch(r"[a-f0-9]{40}", head) is None or git_bytes("rev-parse", "HEAD", limit=64) != (head + "\n").encode("ascii"):
-            return set()
+            return rejected("head_mismatch")
         for (commit, path_hash), (tree, blob, parent, prior, size, sha256, _) in _V3_RAILWAY_OBJECTS.items():
             if git_bytes("rev-parse", commit + "^{tree}", limit=64) != (tree + "\n").encode("ascii"):
-                return set()
+                return rejected("commit_tree_mismatch")
             if git_bytes("rev-list", "--parents", "-n", "1", commit, limit=128).split() != [commit.encode("ascii"), parent.encode("ascii")]:
-                return set()
+                return rejected("parent_mismatch")
             if git_bytes("rev-parse", parent + "^{tree}", limit=64) != (prior + "\n").encode("ascii"):
-                return set()
+                return rejected("prior_tree_mismatch")
             hits = tree_matches(tree, path_hash)
             if len(hits) != 1 or hits[0] not in {b"100644 blob " + blob.encode("ascii"), b"100755 blob " + blob.encode("ascii")} or tree_matches(prior, path_hash):
-                return set()
+                return rejected("path_or_blob_mismatch")
             if blob not in candidate_digests:
                 # Only these two immutable source objects were reviewed. Verify bytes before deriving hashes.
                 raw = git_bytes("cat-file", "blob", blob, limit=size)
                 if len(raw) != size or hashlib.sha256(raw).hexdigest() != sha256 or hashlib.sha1(b"blob " + str(size).encode("ascii") + b"\0" + raw).hexdigest() != blob:
-                    return set()
+                    return rejected("blob_bytes_mismatch")
                 matches = _V3_RAILWAY_UUID.findall(raw)
                 digests = {hashlib.sha256(item).hexdigest() for item in matches}
                 if len(matches) != 4 or len(digests) != 4:
-                    return set()
+                    return rejected("uuid_set_mismatch")
                 candidate_digests[blob] = digests
             for i in groups[(commit, path_hash)]:
                 row = findings[i]
                 line = row["SourceMetadata"]["Data"]["Git"].get("line")
                 if type(line) is not int or line <= 0 or row.get("RawSHA256") not in candidate_digests[blob]:
-                    return set()
+                    return rejected("candidate_row_mismatch")
                 approved.add(i)
     except (OSError, ValueError, TypeError, KeyError, UnicodeError, subprocess.SubprocessError):
-        return set()
-    return approved if len(approved) == 26 else set()
+        return rejected("git_or_data_error")
+    if len(approved) != sum(counts):
+        return rejected("exact_membership_mismatch")
+    if diagnostics is not None:
+        diagnostics.update({"reason": "exact_object_membership_passed", "approved_rows": len(approved)})
+    return approved
 
 
 def _trufflehog(root: Path, *, require_sanitized: bool = False,
                 locations: list[tuple] | None = None,
-                blocking_commits: list[object] | None = None) -> dict[str, Any]:
+                blocking_commits: list[object] | None = None,
+                resource_diagnostics: dict[str, Any] | None = None) -> dict[str, Any]:
     findings, error = _read_json_lines(root, "trufflehog.json")
     summary, summary_error = _read_json(root, "trufflehog-summary.json")
     sanitized_rows = isinstance(findings, list) and any("SanitizationSchema" in finding for finding in findings)
@@ -986,7 +1001,7 @@ def _trufflehog(root: Path, *, require_sanitized: bool = False,
     historical_keys = [_historical_gitlab_nonsecret(row) for row in findings]
     historical_counts = {key: historical_keys.count(key) for key in _HISTORICAL_GITLAB_NONSECRET}
     triage: list[dict[str, Any]] = []
-    v3_reviewed_rows = _v3_railway_approved_rows(root, findings, history) if sanitized_rows else set()
+    v3_reviewed_rows = _v3_railway_approved_rows(root, findings, history, resource_diagnostics) if sanitized_rows else set()
     for ordinal, (finding, historical_key) in enumerate(zip(findings, historical_keys), 1):
         path = _trufflehog_source_path(finding)
         verified = finding.get("Verified") is True
@@ -1273,7 +1288,8 @@ def evaluate_review_required(tools: dict[str, dict[str, Any]]) -> list[str]:
 def build_manifest(root: Path, *, repository: str = "", run_id: str = "",
                    require_sanitized_trufflehog: bool = False,
                    locations: list[tuple] | None = None,
-                   trufflehog_blocking_commits: list[object] | None = None) -> dict[str, Any]:
+                   trufflehog_blocking_commits: list[object] | None = None,
+                   resource_diagnostics: dict[str, Any] | None = None) -> dict[str, Any]:
     tools = {
         "pip-audit": _pip_audit(root),
         "npm-audit": _npm_audit(root),
@@ -1283,7 +1299,8 @@ def build_manifest(root: Path, *, repository: str = "", run_id: str = "",
         "gitleaks": _gitleaks(root),
         "trufflehog": _trufflehog(root, require_sanitized=require_sanitized_trufflehog,
                                  locations=locations if require_sanitized_trufflehog else None,
-                                 blocking_commits=trufflehog_blocking_commits if require_sanitized_trufflehog else None),
+                                 blocking_commits=trufflehog_blocking_commits if require_sanitized_trufflehog else None,
+                                 resource_diagnostics=resource_diagnostics if require_sanitized_trufflehog else None),
         "typescript": _summary_tool(root, "typescript-summary.json"),
         "eslint": _eslint(root),
         "credential-scan": _credential_scan(root),
@@ -1334,6 +1351,7 @@ def main() -> int:
     root = Path(args.root).resolve()
     commits = [] if args.enforce and args.require_sanitized_trufflehog and os.getenv("GITHUB_EVENT_NAME") == "pull_request" else None
     locations = [] if args.enforce and args.require_sanitized_trufflehog and os.getenv("NICO_CAPTURE_SCOPE") else None
+    resource_diagnostics: dict[str, Any] = {}
     manifest = build_manifest(
         root,
         repository=os.getenv("GITHUB_REPOSITORY", ""),
@@ -1341,6 +1359,7 @@ def main() -> int:
         require_sanitized_trufflehog=args.require_sanitized_trufflehog,
         locations=locations,
         trufflehog_blocking_commits=commits,
+        resource_diagnostics=resource_diagnostics if args.enforce else None,
     )
     (root / args.output).write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
@@ -1354,6 +1373,8 @@ def main() -> int:
     print(json.dumps(gate, sort_keys=True))
     if args.enforce and (history := manifest["tools"]["trufflehog"].get("engine_history")):
         print(json.dumps({"trufflehog_engine_history": history}, sort_keys=True))
+    if args.enforce and args.require_sanitized_trufflehog:
+        print(json.dumps({"historical_resource_membership": resource_diagnostics}, sort_keys=True))
     if locations and gate["blockers"]:
         try:
             if __package__:
