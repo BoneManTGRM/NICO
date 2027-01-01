@@ -39,6 +39,7 @@
       "release/ordinary-candidate-recovery-11": false,
       "release/ordinary-candidate-recovery-12": false,
       "release/ordinary-candidate-recovery-13": false,
+      "release/ordinary-candidate-recovery-14": false,
       "release/ordinary-test-merge-2": false,
       "release/ordinary-test-merge-3": false,
       "release/ordinary-test-merge-4": false,
@@ -46,6 +47,7 @@
       "release/ordinary-test-merge-6": false,
       "release/ordinary-test-merge-7": false,
       "release/ordinary-test-merge-8": false,
+      "release/ordinary-test-merge-9": false,
       "release/ordinary-production-promotion-v22": false
     }
   }
