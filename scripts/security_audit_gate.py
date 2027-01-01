@@ -840,6 +840,105 @@ def _engine_identifier(row: dict[str, Any], history: dict[str, Any]) -> str | No
     }.get(row["RawSHA256"])
 
 
+
+# Exact historical resource identifiers reviewed as complete immutable objects.
+# Audit 53152584672/1, typed provider inventory and two-object review 896a29e4.
+# Never exempt verified findings, other detectors, paths, blobs or multiplicities.
+_V3_RAILWAY_OBJECTS = {
+    ('9f62349d8ba5375e031baea4e2ffa3d40aae4000', '70c4b129e3478b1a0de0054b207de9810ffcbf741ad2c08066b795a34a5e4cb3'): ('2650fe9ecf00c18b02534bfac5fa25384e368922', '1be4b91918b5d0e58cba56031abe9b53f8829c59', 'be72c77acf25e1618b87fbad9b2b5dd38fe5efce', '5226b6a336ea4cb3237c74897e3709121dd72010', 13174, 'b1b6c18d7b010c1bdcb9919e58c5115d25f1dff5c4ce20f930f678b98b09268b', 15),
+    ('9f62349d8ba5375e031baea4e2ffa3d40aae4000', 'b3ef071da8e6ede8151e460fee14d83658e2494018eb64d87244170641c6eb95'): ('2650fe9ecf00c18b02534bfac5fa25384e368922', 'fe15b03a2aac9ab41adff2eceb61a913b4f31e88', 'be72c77acf25e1618b87fbad9b2b5dd38fe5efce', '5226b6a336ea4cb3237c74897e3709121dd72010', 7586, '8a2b98c8de5524c23a3dcf56db7f7255834a7826b9b53f4c6076971353a12a09', 4),
+    ('c62fdf5c723aad5595abe01970016441f3b847e5', '70c4b129e3478b1a0de0054b207de9810ffcbf741ad2c08066b795a34a5e4cb3'): ('0865784729156adc57b3d8b37c80dd7a2298bfa5', '1be4b91918b5d0e58cba56031abe9b53f8829c59', 'be72c77acf25e1618b87fbad9b2b5dd38fe5efce', '5226b6a336ea4cb3237c74897e3709121dd72010', 13174, 'b1b6c18d7b010c1bdcb9919e58c5115d25f1dff5c4ce20f930f678b98b09268b', 3),
+    ('c62fdf5c723aad5595abe01970016441f3b847e5', 'b3ef071da8e6ede8151e460fee14d83658e2494018eb64d87244170641c6eb95'): ('0865784729156adc57b3d8b37c80dd7a2298bfa5', 'fe15b03a2aac9ab41adff2eceb61a913b4f31e88', 'be72c77acf25e1618b87fbad9b2b5dd38fe5efce', '5226b6a336ea4cb3237c74897e3709121dd72010', 7586, '8a2b98c8de5524c23a3dcf56db7f7255834a7826b9b53f4c6076971353a12a09', 4),
+}
+
+_V3_RAILWAY_UUID = re.compile(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+
+
+def _v3_railway_approved_rows(root: Path, findings: list[dict[str, Any]], history: dict[str, Any]) -> set[int]:
+    """Precisely bind the reviewed full objects to the corresponding 26 unverified rows.
+
+    All possible detector-999 UUID candidates in each byte-exact blob were independently
+    matched against typed Railway resource metadata. A count or object mismatch earns no credit.
+    No credential verification, candidate output, network or generalized path exemption.
+    """
+    if history != {"count": 177, "sha256": _ENGINE_HISTORY_SHA256}:
+        return set()
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GITHUB_REPOSITORY_ID") != "1282576027" or str(root) != "/__w/NICO/NICO" or os.environ.get("GITHUB_WORKSPACE") != str(root):
+        return set()
+    groups: dict[tuple[str, str], list[int]] = {key: [] for key in _V3_RAILWAY_OBJECTS}
+    for i, row in enumerate(findings):
+        if not _valid_sanitized_trufflehog_finding(row):
+            return set()
+        git = row["SourceMetadata"]["Data"]["Git"]
+        commit, path = git.get("commit"), git.get("file")
+        if type(commit) is not str or type(path) is not str:
+            continue
+        if row.get("DetectorType") != 999 or row.get("DetectorName") != "RailwayApp" or row.get("Verified") is not False:
+            continue
+        key = (commit, hashlib.sha256(b"nico-path-v1\0" + path.encode("utf-8")).hexdigest())
+        if key in groups:
+            groups[key].append(i)
+    if any(len(groups[key]) != scope[-1] for key, scope in _V3_RAILWAY_OBJECTS.items()):
+        return set()
+    def git_bytes(*args: str, limit: int = 8_388_608) -> bytes:
+        env = dict(PATH="/usr/bin:/bin", HOME="/nonexistent", LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0")
+        result = subprocess.run(["/usr/bin/git", "-c", "safe.directory=/__w/NICO/NICO", "--no-replace-objects", *args], cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=8)
+        if len(result.stdout) > limit:
+            raise ValueError("historical_object_output_too_large")
+        return result.stdout
+    def tree_matches(tree: str, path_hash: str) -> list[bytes]:
+        raw = git_bytes("ls-tree", "-r", "-z", "--full-tree", tree)
+        if raw and not raw.endswith(b"\0"):
+            raise ValueError("historical_tree_invalid")
+        hit = []
+        for entry in raw.split(b"\0"):
+            if not entry:
+                continue
+            meta, sep, path = entry.partition(b"\t")
+            if not sep:
+                raise ValueError("historical_tree_entry_invalid")
+            if hashlib.sha256(b"nico-path-v1\0" + path).hexdigest() == path_hash:
+                hit.append(meta)
+        return hit
+    candidate_digests: dict[str, set[str]] = {}
+    approved: set[int] = set()
+    try:
+        if git_bytes("rev-parse", "--is-shallow-repository", limit=16) != b"false\n":
+            return set()
+        head = os.environ.get("GITHUB_SHA", "")
+        if re.fullmatch(r"[a-f0-9]{40}", head) is None or git_bytes("rev-parse", "HEAD", limit=64) != (head + "\n").encode("ascii"):
+            return set()
+        for (commit, path_hash), (tree, blob, parent, prior, size, sha256, _) in _V3_RAILWAY_OBJECTS.items():
+            if git_bytes("rev-parse", commit + "^{tree}", limit=64) != (tree + "\n").encode("ascii"):
+                return set()
+            if git_bytes("rev-list", "--parents", "-n", "1", commit, limit=128).split() != [commit.encode("ascii"), parent.encode("ascii")]:
+                return set()
+            if git_bytes("rev-parse", parent + "^{tree}", limit=64) != (prior + "\n").encode("ascii"):
+                return set()
+            hits = tree_matches(tree, path_hash)
+            if len(hits) != 1 or hits[0] not in {b"100644 blob " + blob.encode("ascii"), b"100755 blob " + blob.encode("ascii")} or tree_matches(prior, path_hash):
+                return set()
+            if blob not in candidate_digests:
+                # Only these two immutable source objects were reviewed. Verify bytes before deriving hashes.
+                raw = git_bytes("cat-file", "blob", blob, limit=size)
+                if len(raw) != size or hashlib.sha256(raw).hexdigest() != sha256 or hashlib.sha1(b"blob " + str(size).encode("ascii") + b"\0" + raw).hexdigest() != blob:
+                    return set()
+                matches = _V3_RAILWAY_UUID.findall(raw)
+                digests = {hashlib.sha256(item).hexdigest() for item in matches}
+                if len(matches) != 4 or len(digests) != 4:
+                    return set()
+                candidate_digests[blob] = digests
+            for i in groups[(commit, path_hash)]:
+                row = findings[i]
+                line = row["SourceMetadata"]["Data"]["Git"].get("line")
+                if type(line) is not int or line <= 0 or row.get("RawSHA256") not in candidate_digests[blob]:
+                    return set()
+                approved.add(i)
+    except (OSError, ValueError, TypeError, KeyError, UnicodeError, subprocess.SubprocessError):
+        return set()
+    return approved if len(approved) == 26 else set()
+
+
 def _trufflehog(root: Path, *, require_sanitized: bool = False,
                 locations: list[tuple] | None = None,
                 blocking_commits: list[object] | None = None) -> dict[str, Any]:
@@ -887,6 +986,7 @@ def _trufflehog(root: Path, *, require_sanitized: bool = False,
     historical_keys = [_historical_gitlab_nonsecret(row) for row in findings]
     historical_counts = {key: historical_keys.count(key) for key in _HISTORICAL_GITLAB_NONSECRET}
     triage: list[dict[str, Any]] = []
+    v3_reviewed_rows = _v3_railway_approved_rows(root, findings, history) if sanitized_rows else set()
     for ordinal, (finding, historical_key) in enumerate(zip(findings, historical_keys), 1):
         path = _trufflehog_source_path(finding)
         verified = finding.get("Verified") is True
@@ -1032,6 +1132,9 @@ def _trufflehog(root: Path, *, require_sanitized: bool = False,
         elif _approved_review_pdf_service_occurrence(finding):
             # Retain the observation; approval covers only these exact occurrences.
             disposition = "approved_nonsecret_service_identifier"
+            approved_nonsecret_identifiers += 1
+        elif ordinal - 1 in v3_reviewed_rows:
+            disposition = "approved_nonsecret_exact_historical_railway_resource_identifier"
             approved_nonsecret_identifiers += 1
         elif fixture_path:
             disposition = "approved_unverified_test_placeholder"
