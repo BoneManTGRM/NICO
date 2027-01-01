@@ -70,14 +70,17 @@ def _validate_burn(kind, fields, raw, signature):
     return _digest(raw)
 
 
-def _reservation(packet, standing, normalized):
+def _reservation(packet, standing, normalized, *, automatic):
     # Same serialization as comprehensive_api_routes._public_intake_request_sha256.
     # The issuer must independently construct the normalized payload, not accept
     # a browser's or runtime's claimed requester_binding.
     binding = dict(actor_id=standing.actor_id, app_id=standing.app_id,
                    installation_id=standing.installation_id, repository_id=standing.repository_id,
                    source_commit=packet["commit"], request_sha256=packet["intent"])
-    if packet["automatic"]:
+    # inspect_root already recomputed the signed intent with this exact
+    # mode. Root v2 has no standalone automatic field.
+    _need(type(automatic) is bool)
+    if automatic:
         binding["automatic_report"] = True
     _need(root._canonical(normalized["requester_binding"]) == root._canonical(binding)
           and normalized["provider"] == "github" and normalized["run_id"] == packet["run_id"]
@@ -96,13 +99,13 @@ def _verified_roots(raw, signature, context):
     summary = root.inspect_root(raw, signature, **context)
     standing = context["standing"]
     packet = json.loads(raw)
-    request_hash = _reservation(packet, standing, normalized)
+    request_hash = _reservation(packet, standing, normalized, automatic=context["automatic"])
     repo_hash = _digest(normalized["repository"].encode("utf-8"))
     values = (summary["root_sha256"], packet["issued"], packet["expires"],
               packet["admission"], packet["challenge"], packet["session"], packet["run_id"],
               standing.actor_id, standing.app_id, standing.installation_id, standing.repository_id,
               repo_hash, packet["commit"], packet["intent"], request_hash, packet["locale"],
-              str(packet["automatic"]).lower(), packet["episode"], packet["predecessor"])
+              str(context["automatic"]).lower(), packet["episode"], packet["predecessor"])
     return values
 
 
@@ -209,9 +212,21 @@ def register_once(connection, *, kind, raw, signature, burn=None, proof=None, co
             _need(cur.fetchone() == (True,) and time.time() < expires)
             cur.execute(statement, args)
             _need(cur.rowcount == 1 and time.time() < expires)
+            batch = None
+            if kind == "actions" and args[4] == "approve":
+                from . import receiver_runtime as rx
+                if rx._G_PROFILE is not None:
+                    # Transient selector for an independent observe_g comparison.
+                    # A returned XID alone is never a commit receipt.
+                    cur.execute("SELECT pg_current_xact_id()::text")
+                    batch = int(cur.fetchone()[0])
+                    _need(batch > 0 and time.time() < expires)
         connection.commit()
         _need(connection.info.transaction_status.name == "IDLE" and time.time() < expires)
-        return {"recorded_sha256": _digest(raw), "release": False}
+        result = {"recorded_sha256": _digest(raw), "release": False}
+        if batch is not None:
+            result["batch"] = batch
+        return result
     except Exception:
         raise RuntimeError("receiver_registration_unconfirmed_do_not_retry") from None
     finally:
