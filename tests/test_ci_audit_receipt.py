@@ -170,12 +170,37 @@ def test_failed_scanner_with_well_formed_empty_output_stays_unavailable(tmp_path
             "    Path('captured').touch()\n"
             "else: raise SystemExit(1)\n")
         env.update(RUNNER_TEMP=str(temp), NICO_SEMGREP_CORE=str(stub), GITHUB_OUTPUT=str(temp / "output"))
+    if scanner == "pip-audit":
+        # Model only the already-qualified constraints input to this collection step.
+        wheels = tmp_path / "wheels"
+        wheels.mkdir()
+        env["NICO_WHEEL_DIR"] = str(wheels)
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        (scripts / "qualified_pillow.py").write_text(
+            "import os, sys\nfrom pathlib import Path\n"
+            "wheels = Path.cwd() / 'wheels'\n"
+            "assert sys.argv[1:] == ['constraints', str(wheels)]\n"
+            "assert os.environ['NICO_WHEEL_DIR'] == str(wheels)\n"
+            "(wheels / 'audit-constraints.txt').write_text('# fixture only\\n')\n")
+        stub.write_text(
+            "#!" + sys.executable + "\nimport os, sys\nfrom pathlib import Path\n"
+            "assert sys.argv[1:] == ['-r', 'requirements.txt', '--strict', '--format', 'json', '--output', 'pip-audit.json']\n"
+            "constraints = Path.cwd() / 'wheels' / 'audit-constraints.txt'\n"
+            "assert os.environ['PIP_CONSTRAINT'] == str(constraints)\n"
+            "assert os.environ['PIP_ONLY_BINARY'] == ':all:'\n"
+            "assert constraints.read_text() == '# fixture only\\n'\n"
+            f"Path({output!r}).write_text({raw!r})\n"
+            "Path('pip-audit-invoked').touch(exist_ok=False)\n"
+            "raise SystemExit(2)\n")
     step = next(i["run"] for i in workflow_steps("security-audit") if i["name"] == step_name)
     subprocess.run(["bash", "-eo", "pipefail", "-c", step], cwd=tmp_path, env=env, check=True, capture_output=True)
     result = json.loads((tmp_path / ("gitleaks-summary.json" if scanner == "gitleaks" else output)).read_bytes())
     if scanner == "semgrep":
         assert (tmp_path / "captured").is_file()
         assert not (temp / "output").exists()
+    if scanner == "pip-audit":
+        assert (tmp_path / "pip-audit-invoked").is_file()
     if field == "status":
         assert result[field] == "unavailable"
     else:

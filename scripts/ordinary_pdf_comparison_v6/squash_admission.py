@@ -5,15 +5,17 @@ import re
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 REPO = "BoneManTGRM/NICO"
-MIRROR = "refs/heads/release/ordinary-test-merge-9"
+MIRROR = "refs/heads/release/ordinary-test-merge-10"
 MAIN = "refs/heads/main"
-CANDIDATE = "release/ordinary-candidate-recovery-14"
+CANDIDATE = "release/ordinary-candidate-recovery-15"
 CANDIDATE_REF = "refs/heads/" + CANDIDATE
 WORKFLOW = ".github/workflows/nico-ci.yml"
+PARENT = "123547a9a87e838b35f3a0dd1bed3e6de70b3a2e"
+PARENT_TREE = "c39e95c8827ab82a7811a7050806c215d2096a5c"
 PAYLOAD = "4e9a1798e09538bc985e3da545c59231b850a4d6"
 PAYLOAD_TREE = "ce3ab8de37d82d73a3e5bbe679df84c3ca297b08"
 PRODUCT = "01790daf8610998e97ee5361d21e860c25564005"
-FIXTURES = "53512c960592685ad3e8a4e260355239af47442e"
+FIXTURES = "26cce23575fe7d8c3c665b34a4739a6cb42f916d"
 
 
 def checked_push(env, event, git):
@@ -33,7 +35,7 @@ def checked_push(env, event, git):
     if (not re.fullmatch("[1-9][0-9]{0,9}", number)
             or base != "9f62349d8ba5375e031baea4e2ffa3d40aae4000"
             or env.get("NICO_CANDIDATE_ROUTE") != f"{head}:{tree}:{digest}"
-            or PAYLOAD in revisions or tree == PAYLOAD_TREE
+            or {PARENT, PAYLOAD}.intersection(revisions) or tree in (PARENT_TREE, PAYLOAD_TREE)
             or len(set(revisions)) != len(revisions)
             or any(not re.fullmatch("[0-9a-f]{40}", x) or x == "0"*40 for x in [*revisions, tree])
             or not re.fullmatch("[0-9a-f]{64}", digest)):
@@ -51,10 +53,10 @@ def checked_candidate(env, event, git):
     sha, tree, digest = pin.split(":")
     if env["GITHUB_REF"] != CANDIDATE_REF or any(not field.strip("0") for field in (sha, tree, digest)):
         raise ValueError("candidate-identity")
-    if sha == PAYLOAD or tree == PAYLOAD_TREE:
+    if sha in (PARENT, PAYLOAD) or tree in (PARENT_TREE, PAYLOAD_TREE):
         raise ValueError("control-child-required")
     # Read raw parent headers even in the depth-one Qt checkout.
-    _verify_checkout(env, event, git, CANDIDATE_REF, sha, tree, digest, "0"*40, [PAYLOAD])
+    _verify_checkout(env, event, git, CANDIDATE_REF, sha, tree, digest, "0"*40, [PARENT])
 
 
 def _verify_checkout(env, event, git, ref, sha, tree, digest, before, expected_parents):
@@ -114,9 +116,10 @@ def require_current_pr(env, binding):
     # Squash checkouts need not contain the original head or its parent.
     candidate = read("git/commits/" + head)
     if (candidate["sha"] != head or candidate["tree"]["sha"] != tree
-            or [p["sha"] for p in candidate["parents"]] != [PAYLOAD]):
+            or [p["sha"] for p in candidate["parents"]] != [PARENT]):
         raise ValueError("release-payload-lineage")
     for revision, expected_tree, parent in (
+        (PARENT, PARENT_TREE, PAYLOAD),
         (PAYLOAD, PAYLOAD_TREE, "dcee4adf5112bc870925c49679936b0cc851b304"),
         ("dcee4adf5112bc870925c49679936b0cc851b304", "ab1e9af4116b31d74f3287edda6ca8e6366e67ce", "a69d94bee3500b698a4b4ec973e6495f4fc7a06e"),
         ("a69d94bee3500b698a4b4ec973e6495f4fc7a06e", "af690e08bfb5804b6c29a4e76ed04486c804e6e1", base),
