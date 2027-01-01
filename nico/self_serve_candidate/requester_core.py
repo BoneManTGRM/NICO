@@ -17,6 +17,10 @@ from .requester_wire import (ADDRESS, CORE, TLS, MAX_PDF, check, credentials, di
 
 def observe(epoch, nonce, operation, subject):
     from .ipc_authority import authorize
+    if rx._G_PROFILE is not None:
+        # First intake uses the separate transaction-bound branch in exchange.
+        need(operation == "open" and subject == epoch.pin)
+        return authorize(epoch, nonce, operation, subject)
     authorize(epoch, nonce, operation, subject)
 
 
@@ -104,13 +108,33 @@ async def exchange(reader, writer, private, epoch):
             need(await reader.read(1) == b"" and request == dict(hello, call=request["call"]))
             call = request["call"]
             check(call)
-            await run_in_threadpool(observe, epoch, hello["nonce"], call["op"], digest(encode(request)))
-            epoch.current(CORE)
-            meta, body = await run_operation(private, epoch, call)
-            epoch.current(CORE)
-            writer.write(packet(dict(hello, reply=meta)))
-            writer.write(body)
-            await writer.drain()
+            subject = digest(encode(request))
+            from . import ipc_authority
+            first = rx._G_PROFILE is not None and call["op"]=="accept_intake"
+            if first:
+                need(rx._first.get() is None)
+                tx = await run_in_threadpool(ipc_authority.start_first, epoch, hello["nonce"], subject)
+                token = rx._first.set(tx)
+            else:
+                await run_in_threadpool(observe, epoch, hello["nonce"], call["op"], subject)
+            try:
+                epoch.current(CORE)
+                meta, body = await run_operation(private, epoch, call)
+                if first:
+                    from .requester_wire import decode
+                    ipc_authority.check_exchange(tx)
+                    need(meta["status"]==200
+                         and decode(body)=={"run_id":tx["run"]})
+                epoch.current(CORE)
+                writer.write(packet(dict(hello, reply=meta)))
+                writer.write(body)
+                await writer.drain()
+                if first:
+                    # Local transport errors veto continuation. Never credit delivery.
+                    ipc_authority.finish_exchange(tx)
+            finally:
+                if first:
+                    rx._first.reset(token)
     except Exception:
         # No exception text, compensating action or retry on ambiguous outcome.
         pass
@@ -138,7 +162,12 @@ def install(app, epoch, listener):
             private.state.requester_ipc_epoch = epoch
             install_observed_requester(private)
             need(private.state.requester_reports_enabled is True)
-            await run_in_threadpool(observe, epoch, token_hex(32), "open", epoch.pin)
+            opened = await run_in_threadpool(observe, epoch, token_hex(32), "open", epoch.pin)
+            if rx._G_PROFILE is not None:
+                need(rx.root._hex(opened) and rx.enabled())
+                # External enrollment is absent. Do not expose an accepting
+                # socket or signal application readiness on a control receipt.
+                raise RuntimeError("g_customer_operations_sealed")
             async with private.router.lifespan_context(private):
                 epoch.current(CORE)
                 listener.setblocking(False)

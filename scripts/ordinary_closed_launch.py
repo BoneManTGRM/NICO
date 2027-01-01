@@ -102,10 +102,22 @@ def verify(uid):
     require(all(int(rows["Cap" + k], 16) == 0 for k in ("Inh", "Prm", "Eff", "Bnd", "Amb")))
 
 
+# Future protected enrollment must pin the new project, environment and app.
+# A sealed G boot can only verify closure. It has no serving transition.
+_G_IDS = None
+
+
 def scope():
     require(os.getresuid() == (0, 0, 0) and set(os.environ) <= ALLOWED)
     require(os.path.realpath(sys.executable) == os.path.realpath(PYTHON))
-    require(all(os.getenv(k) == v for k, v in FIXED.items()))
+    fixed = FIXED
+    if os.getenv("NICO_ORDINARY_LAUNCH") == "sealed-g-v1":
+        require(type(_G_IDS) is tuple and len(_G_IDS) == len(set(_G_IDS)) == 3)
+        require(all(re.fullmatch(r"[0-9a-f-]{36}", v) and v not in FIXED.values() for v in _G_IDS))
+        fixed = dict(zip(("RAILWAY_PROJECT_ID", "RAILWAY_ENVIRONMENT_ID",
+                          "RAILWAY_SERVICE_ID"), _G_IDS, strict=True))
+        fixed["NICO_ORDINARY_LAUNCH"] = "sealed-g-v1"
+    require(all(os.getenv(k) == v for k, v in fixed.items()))
     require(os.getenv("RAILWAY_RUN_UID", "0") == "0")
     require(os.getenv("NICO_ALLOW_PROJECT_COMMANDS") == "false")
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
@@ -130,7 +142,7 @@ def scope():
     commit = Path(HERE + ".sha").read_text()
     require(re.fullmatch("[0-9a-f]{40}", commit) and commit != "0" * 40
             and commit == os.environ["RAILWAY_GIT_COMMIT_SHA"])
-    meta.update(FIXED, commit=commit, challenge=os.urandom(32).hex(),
+    meta.update(fixed, commit=commit, challenge=os.urandom(32).hex(),
                 launcher=hashlib.sha256(Path(HERE).read_bytes()).hexdigest())
     return meta
 
@@ -141,7 +153,7 @@ def seconds(end):
     return min(left, 1.0)
 
 
-def bind_private():
+def private_directory():
     directory = Path("/run/nico-ordinary")
     for parent in (Path("/"), directory.parent):
         st = parent.lstat()
@@ -149,7 +161,11 @@ def bind_private():
     directory.mkdir(mode=0o711, exist_ok=False)
     os.chown(directory, 0, 0)
     directory.chmod(0o711)
-    address = directory / "exchange"
+    return directory
+
+
+def bind_private():
+    address = private_directory() / "exchange"
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.bind(str(address))
     os.chown(address, 0, TLS)
@@ -238,6 +254,33 @@ def fork_role(uid, end, preceding, server):
         stop()
 
 
+def sealed_only(row, end):
+    # Only the post-drop watch process reads the signed, content-free bundle.
+    verify(WATCH)
+    path = Path("/run/nico-ordinary/g-seal.json")
+    while not path.exists():
+        select.select([], [], [], seconds(end))
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == 0
+                and st.st_gid == WATCH and stat.S_IMODE(st.st_mode) == 0o440
+                and 0 < st.st_size <= 65536)
+        raw = stream.read(65537)
+        require(len(raw) == st.st_size)
+    sys.path.extend(("/app/scripts", "/usr/local/lib/python3.11/site-packages"))
+    from ordinary_g.bootstrap import startup_interlock
+    bundle = json.loads(raw)
+    require(raw == json.dumps(bundle, sort_keys=True, separators=(",", ":")).encode())
+    require(type(bundle) is list and len(bundle) == 5)
+    pairs = [(bytes.fromhex(msg), bytes.fromhex(sig)) for msg, sig in bundle]
+    result = startup_interlock(*pairs[:4], frame=row, attestation=pairs[4])
+    seconds(end)
+    require(json.loads(result)["admission"] is False)
+    os.write(1, b"NICO_G_SEALED admission=false release=false\n")
+    stop()
+
+
 def supervisor():
     meta = scope()
     os.environ.clear()
@@ -256,6 +299,16 @@ def supervisor():
     os.dup2(null, 2)
     os.close(null)
     end = time.clock_gettime(time.CLOCK_BOOTTIME) + LIMIT
+    if meta["NICO_ORDINARY_LAUNCH"] == "sealed-g-v1":
+        # Validate the parent path and create the protected directory using
+        # the same custody rules. No fork, application, DB connection or listener.
+        private_directory()
+        drop(WATCH)
+        meta.update(watch=os.getpid(), deadline_boottime=end, admitted=False, ready=False)
+        row = b"NICO_CLOSED_V1 " + json.dumps(meta, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+        require(os.write(1, row) == len(row))
+        sealed_only(row, end)
+        stop()
     server = bind_private()
     st = os.lstat(server.getsockname())
     meta["socket"] = [st.st_dev, st.st_ino]

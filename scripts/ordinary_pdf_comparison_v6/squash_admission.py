@@ -5,15 +5,17 @@ import re
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 REPO = "BoneManTGRM/NICO"
-MIRROR = "refs/heads/release/ordinary-test-merge-8"
+MIRROR = "refs/heads/release/ordinary-test-merge-11"
 MAIN = "refs/heads/main"
-CANDIDATE = "release/ordinary-candidate-recovery-13"
+CANDIDATE = "release/ordinary-candidate-recovery-16"
 CANDIDATE_REF = "refs/heads/" + CANDIDATE
 WORKFLOW = ".github/workflows/nico-ci.yml"
-PAYLOAD = "c62fdf5c723aad5595abe01970016441f3b847e5"
-PAYLOAD_TREE = "0865784729156adc57b3d8b37c80dd7a2298bfa5"
-PRODUCT = "1d512639ccf8f052a683f4266e4ba3624591fda7"
-FIXTURES = "f4374c98a927a6f4ae4d99934c6e18235d8665e0"
+PARENT = "56a9fc15c678cbc9be194ed354c8c89edb4ae9b3"
+PARENT_TREE = "5a1b3334d3091838191955f6a43f6099820bf7a3"
+PAYLOAD = "4e9a1798e09538bc985e3da545c59231b850a4d6"
+PAYLOAD_TREE = "ce3ab8de37d82d73a3e5bbe679df84c3ca297b08"
+PRODUCT = "01790daf8610998e97ee5361d21e860c25564005"
+FIXTURES = "26cce23575fe7d8c3c665b34a4739a6cb42f916d"
 
 
 def checked_push(env, event, git):
@@ -31,9 +33,9 @@ def checked_push(env, event, git):
     sha = event["after"] if landed else merge
     revisions = [base, head, merge] + ([sha] if landed else [])
     if (not re.fullmatch("[1-9][0-9]{0,9}", number)
-            or base != "be72c77acf25e1618b87fbad9b2b5dd38fe5efce"
+            or base != "9f62349d8ba5375e031baea4e2ffa3d40aae4000"
             or env.get("NICO_CANDIDATE_ROUTE") != f"{head}:{tree}:{digest}"
-            or PAYLOAD in revisions or tree == PAYLOAD_TREE
+            or {PARENT, PAYLOAD}.intersection(revisions) or tree in (PARENT_TREE, PAYLOAD_TREE)
             or len(set(revisions)) != len(revisions)
             or any(not re.fullmatch("[0-9a-f]{40}", x) or x == "0"*40 for x in [*revisions, tree])
             or not re.fullmatch("[0-9a-f]{64}", digest)):
@@ -51,10 +53,10 @@ def checked_candidate(env, event, git):
     sha, tree, digest = pin.split(":")
     if env["GITHUB_REF"] != CANDIDATE_REF or any(not field.strip("0") for field in (sha, tree, digest)):
         raise ValueError("candidate-identity")
-    if sha == PAYLOAD or tree == PAYLOAD_TREE:
+    if sha in (PARENT, PAYLOAD) or tree in (PARENT_TREE, PAYLOAD_TREE):
         raise ValueError("control-child-required")
     # Read raw parent headers even in the depth-one Qt checkout.
-    _verify_checkout(env, event, git, CANDIDATE_REF, sha, tree, digest, "0"*40, [PAYLOAD])
+    _verify_checkout(env, event, git, CANDIDATE_REF, sha, tree, digest, "0"*40, [PARENT])
 
 
 def _verify_checkout(env, event, git, ref, sha, tree, digest, before, expected_parents):
@@ -113,12 +115,20 @@ def require_current_pr(env, binding):
         require_ref("refs/heads/" + CANDIDATE, head)
     # Squash checkouts need not contain the original head or its parent.
     candidate = read("git/commits/" + head)
-    payload = read("git/commits/" + PAYLOAD)
     if (candidate["sha"] != head or candidate["tree"]["sha"] != tree
-            or [p["sha"] for p in candidate["parents"]] != [PAYLOAD]
-            or payload["sha"] != PAYLOAD or payload["tree"]["sha"] != PAYLOAD_TREE
-            or [p["sha"] for p in payload["parents"]] != ["be72c77acf25e1618b87fbad9b2b5dd38fe5efce"]):
+            or [p["sha"] for p in candidate["parents"]] != [PARENT]):
         raise ValueError("release-payload-lineage")
+    for revision, expected_tree, parent in (
+        (PARENT, PARENT_TREE, "123547a9a87e838b35f3a0dd1bed3e6de70b3a2e"),
+        ("123547a9a87e838b35f3a0dd1bed3e6de70b3a2e", "c39e95c8827ab82a7811a7050806c215d2096a5c", PAYLOAD),
+        (PAYLOAD, PAYLOAD_TREE, "dcee4adf5112bc870925c49679936b0cc851b304"),
+        ("dcee4adf5112bc870925c49679936b0cc851b304", "ab1e9af4116b31d74f3287edda6ca8e6366e67ce", "a69d94bee3500b698a4b4ec973e6495f4fc7a06e"),
+        ("a69d94bee3500b698a4b4ec973e6495f4fc7a06e", "af690e08bfb5804b6c29a4e76ed04486c804e6e1", base),
+    ):
+        payload = read("git/commits/" + revision)
+        if (payload["sha"] != revision or payload["tree"]["sha"] != expected_tree
+                or [r["sha"] for r in payload["parents"]] != [parent]):
+            raise ValueError("release-payload-lineage")
     test_merge = read("git/commits/" + merge)
     if (test_merge["sha"] != merge or test_merge["tree"]["sha"] != tree
             or [p["sha"] for p in test_merge["parents"]] != [base, head]):

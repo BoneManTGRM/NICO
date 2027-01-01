@@ -59,11 +59,18 @@ def _subject(run, root_id, scores, seals):
 
 def _consume(view, operation, subject, *, observed_us=0, evidence=None):
     """Independent port registers once under witness + attestor before replying."""
+    tx = rx._pair.get()
     nonce = token_hex(32)
+    if rx._G_PROFILE is not None:
+        _require(tx is not None and tx["operation"]=="activate_pair" and
+                 operation=="approve" and not tx["effects"] and time.time()<tx["expires"])
+        nonce = rx.pair_hash(["nico.g.approve.v1",tx["link"],view["root"],view["head"],subject])
     request = dict(operation=operation, scope=rx.a._scope(), root=view["root"],
                    subject=subject, head=view["head"], nonce=nonce, observed_us=observed_us)
     if evidence is not None:
         request["evidence"] = evidence
+    if tx is not None:
+        request["pair_link"] = tx["link"]
     raw, signature, burn, proof = rx._PORT.action(rx.root._canonical(request))
     _, args, expires = rx.a.action_row(raw, signature, burn, proof)
     _require((args[0],args[3],args[4],args[5],args[7],args[8]) ==
@@ -72,6 +79,10 @@ def _consume(view, operation, subject, *, observed_us=0, evidence=None):
     rx._observe("action_committed", operation=operation, subject=subject, root=view["root"],
                 head=view["head"], nonce=nonce, action=rx.a._digest(raw), witness=args[-1])
     _require(time.time() < min(expires,view["expires"]))
+    if tx is not None:
+        _require(not tx["effects"] and time.time()<tx["expires"])
+        tx.update(root=view["root"],previous=view["head"])
+        tx["effects"].append([rx.a._digest(raw),args[-1]])
 
 
 class GenerationStore(RequesterReportStore):
@@ -111,9 +122,15 @@ class GenerationStore(RequesterReportStore):
     def prepare_pair(self, **kw):
         _require(kw.get("policy") is not None and rx.root._hex(kw.get("score_pin"))
                  and callable(kw.get("render")))
+        if rx._G_PROFILE is not None:
+            tx = rx._pair.get()
+            _require(tx is not None and tx["operation"]=="prepare_pair" and not tx["effects"])
         return super().prepare_pair(**kw)
 
     def activate_pair(self, **kw):
+        if rx._G_PROFILE is not None:
+            tx = rx._pair.get()
+            _require(tx is not None and tx["operation"]=="activate_pair" and not tx["effects"])
         policy, pin = kw.get("policy"), kw.get("score_pin")
         _require(policy is not None and rx.root._hex(pin) and callable(kw.get("authorize")))
         with self._transaction() as cur:
