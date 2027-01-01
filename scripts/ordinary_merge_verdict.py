@@ -52,13 +52,13 @@ class MergeAdmission:
 
     def valid_route(self):
         landed = self.landed is not None
-        return (self.ref == ("main" if landed else "release/ordinary-test-merge-3")
-                and self.pr_head_ref == "release/ordinary-candidate-recovery-8"
-                and self.base == "16a2673ffc59b434402c507be8bde6082a295442"
-                and self.head == "24e495b8576bb98be22ff865a35d637ab743cc5d"
-                and self.tree == "5226b6a336ea4cb3237c74897e3709121dd72010"
+        return (self.ref == ("main" if landed else "release/ordinary-test-merge-11")
+                and self.pr_head_ref == "release/ordinary-candidate-recovery-16"
+                and self.base == "9f62349d8ba5375e031baea4e2ffa3d40aae4000"
+                and self.head == "80ce6886c6c33c2cc3f8917d5d8f21266bd42d11"
+                and self.tree == "6665f2bd9ae09490aa1b7f98576cc0c1ddd8a338"
                 and self.workflow_path == ".github/workflows/nico-ci.yml"
-                and self.workflow_sha256 == "bf358add270b4aec7264c5c24ba429a5cd24fb6afb7621ffac89fe64cc140420"
+                and self.workflow_sha256 == "2fef57df2705e662bb336000de1189a31d42d6d88d1d6f7c531f2ca573aef284"
                 and self.job_tree_step == "Require the exact Ordinary release tree"
                 and self.actor_id == self.triggering_actor_id == 235159333
                 and type(self.workflow_id) is int and self.workflow_id > 0
@@ -127,7 +127,7 @@ def ci_holds(p, before, after, candidate, merge, workflow, run, jobs_page, check
     landed = p.landed is not None
     need(p.valid_route(), "invalid-protected-route")
     need(candidate["sha"] == p.head and candidate["tree"]["sha"] == p.tree
-         and [row["sha"] for row in candidate["parents"]] == ["0a65e394c11650196030e1b5dee044d5607ab528"],
+         and [row["sha"] for row in candidate["parents"]] == ["56a9fc15c678cbc9be194ed354c8c89edb4ae9b3"],
          "candidate-payload-lineage")
     if landed:
         # Provenance only. All job, suite and verdict targets below are the squash.

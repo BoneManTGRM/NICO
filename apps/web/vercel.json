@@ -6,6 +6,7 @@
   "git": {
     "deploymentEnabled": {
       "main": true,
+      "release/ordinary-publisher-1956-57ffb308-v2": false,
       "release/ordinary-ci-publisher": false,
       "release/ordinary-publisher-1953-e9c35214": false,
       "release/ordinary-publisher-1953-e9c35214-v2": false,

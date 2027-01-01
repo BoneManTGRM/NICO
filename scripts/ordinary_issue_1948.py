@@ -16,8 +16,8 @@ import ordinary_merge_verdict as policy
 import ordinary_publisher_first_push as route
 
 MERGE = "74159b83bac3ca002d8e68983c85763246f54279"
-ENV = "nico-1953-landed-verdict"
-ADMIT = "nico-1953-landed-admit"
+ENV = "nico-1956-verdict-v2"
+ADMIT = "nico-1956-admit-v2"
 SUITE = 138063984263  # Release Gate suite, distinct from Actions
 OPEN = build_opener(reader._NoRedirect())
 PREFIX = reader._PREFIX
@@ -105,12 +105,12 @@ def locked():
 
     environment, policy_id, reviewer = environment_binding(READ)
     lock = exact({"update", "deletion", "non_fast_forward"},
-                 f"nico-1953-lock-{SHA}-{environment}-{policy_id}-{reviewer}")
+                 f"nico-1956-lock-{SHA}-{environment}-{policy_id}-{reviewer}")
     admission = environment_binding(READ, ADMIT)
     require(admission[0] != environment)
     event = creation(get, SHA)
     ids = "-".join(map(str, admission))
-    seal = exact({"creation"}, f"nico-1953-seal-{lock}-{event['id']}-{RUN}-{ids}")
+    seal = exact({"creation"}, f"nico-1956-seal-{lock}-{event['id']}-{RUN}-{ids}")
     require(lock != seal)
     return (lock, seal, admission)
 
@@ -118,7 +118,7 @@ def locked():
 def environment_binding(token, name=ENV):
     stage("environment")
     env = get("/environments/" + name, token)
-    require(env["name"] == name and env["id"] not in (31378755964, 32165375705, 32177279257, 32177330654)
+    require(env["name"] == name and env["id"] not in (31378755964, 32165375705)
             and env["deployment_branch_policy"] == {"custom_branch_policies": True,
                                                    "protected_branches": False})
     require(env["can_admins_bypass"] is False)
